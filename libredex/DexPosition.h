@@ -41,8 +41,8 @@ struct DexPosition final {
   uint32_t line;
 
  private:
-  // Provenance occupies the four bytes of padding already present between
-  // `line` and `parent`:
+  // On 64-bit hosts, provenance fills the four bytes that alignment would
+  // otherwise leave as padding between `line` and `parent`:
   //   bit 0        unreliable source identity
   //   bits [31:1]  alt_id
   //
@@ -197,10 +197,12 @@ struct CandidatePositionEqual {
            a.is_unreliable() == b.is_unreliable();
   }
 };
-static_assert(sizeof(DexPosition) == 32,
-              "DexPosition provenance must stay inside the existing padding "
-              "between `line` and `parent`; growing the struct multiplies "
-              "across millions of live positions.");
+static_assert(sizeof(DexPosition) == 2 * sizeof(const DexString*) +
+                                         sizeof(DexPosition*) +
+                                         2 * sizeof(uint32_t),
+              "DexPosition must stay exactly its fields with no padding; "
+              "growing the struct multiplies across millions of live "
+              "positions.");
 // Provenance reaches cloned positions because copying a DexPosition copies its
 // bytes. A user-declared copy constructor here could keep compiling while
 // silently stopping propagation through clone sites, so pin the property.

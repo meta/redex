@@ -366,6 +366,11 @@ class MultiMethodInliner {
 
   /**
    * Inline callees in the caller if is_inlinable below returns true.
+   *
+   * After the last call to any inline_callees() overload, call flush(): it
+   * makes static the direct instance methods other than constructors that
+   * inlining made public, and rewrites their invoke-direct calls in the scope.
+   * inline_methods() does this itself.
    */
   void inline_callees(DexMethod* caller,
                       const UnorderedSet<DexMethod*>& callees,
@@ -413,7 +418,10 @@ class MultiMethodInliner {
   /**
    * Return true if the callee is inlinable into the caller.
    * The predicates below define the constraints for inlining.
-   * Providing an instrucion is optional, and only used for logging.
+   * `insn`, if given, must be the invoke in `caller` that is to be inlined.
+   * With `respect_sketchy_methods`, it scopes the monitor and try-region check
+   * to that call site; with nullptr, the check rejects inlining when it would
+   * reject it at any method invoke in `caller`.
    */
   InlinableDecision is_inlinable(const DexMethod* caller,
                                  const DexMethod* callee,
@@ -472,9 +480,11 @@ class MultiMethodInliner {
                            const std::vector<Inlinable>& inlinables);
 
   /**
-   * Return true if the method is related to enum (java.lang.Enum and derived).
-   * Cannot inline enum methods because they can be called by code we do
-   * not own.
+   * Whether `callee` must not be inlined because its class or a loaded
+   * superclass is in the configured inliner blocklist (typically classes
+   * reached by reflection), or because it is declared on an enum and
+   * `root(callee)` holds (it may not be deleted). Being an enum method alone
+   * is not enough.
    */
   bool is_blocklisted(const DexMethod* callee);
 
@@ -857,8 +867,8 @@ class MultiMethodInliner {
   // parallel. By default, parallelism is disabled num_threads = 0).
   PriorityThreadPoolDAGScheduler<DexMethod*> m_scheduler;
 
-  // Set of methods that need to be made static eventually. The destructor
-  // of this class will do the necessary delayed work.
+  // Direct instance methods other than constructors that inlining made public,
+  // awaiting `flush()`, which makes them static.
   ConcurrentSet<DexMethod*> m_delayed_make_static;
 
   // Accumulated visibility changes that must be applied eventually.

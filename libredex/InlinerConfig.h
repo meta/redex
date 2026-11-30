@@ -104,10 +104,9 @@ struct InlinerConfig {
   uint64_t max_relevant_invokes_when_local_only{10};
 
   /**
-   * 1. Derive blocklist/caller_blocklist/intradex_allowlist/no_inline_blocklist
-   *    from patterns.
-   * 2. Set rstate of classes and methods if they are annotated by any
-   *    no_inline_annos, force_inline_annos, or match no_inline_blocklist.
+   * Sets the target architecture. Only ARMV7 enables the
+   * armv7_hard_max_instruction_size limit on inlining. Call it before
+   * populate(); after populate(), only the same architecture is accepted.
    */
   void set_architecture(Architecture architecture) {
     if (m_populated) {
@@ -132,6 +131,15 @@ struct InlinerConfig {
                        estimated_callee_size > max - estimated_caller_size);
   }
 
+  /**
+   * 1. Derive the blocklist, caller_blocklist and intradex_allowlist class
+   *    sets from their class-name prefixes.
+   * 2. Set the inlining flags in the rstate of methods: dont_inline from
+   *    no_inline_blocklist (method prefixes) and from no_inline_annos (on the
+   *    method or its class), force_inline from force_inline_annos and
+   *    force_inline_prefixes, unless the method is dont_inline.
+   * Only the first call does anything.
+   */
   void populate(const Scope& scope);
 
   const UnorderedSet<const DexType*>& get_blocklist() const {

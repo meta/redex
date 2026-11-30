@@ -939,14 +939,16 @@ Simulation/testing pass that rewrites boolean-ish SourceBlock `val` magnitudes
 into flow-consistent synthetic per-block counts via a per-method,
 entry-anchored Wu-Larus reverse-post-order solve (entry anchored to the
 method's `call_count`, branch probabilities from coverage + loop/exception
-heuristics). It pins the coverage support -- it never turns a 0 into >0 or a
-covered block into 0 -- and never touches `appear100`, so enabling it is
-No-Functional-Change for every existing optimization decision (all of which
-test only `val > 0`). It is a pure SourceBlock annotator -- it never edits the
-CFG (reducibility is decided by a single-entry loop test, so no dominator solve
-and no dead-block removal are needed), so it is safe over `no_optimizations`
-classes and leaves unprofiled methods byte-identical. It is gated off via a
-`.disabled(True)` pass-list entry.
+heuristics). With `intermethod`, a method's entry count in each interaction is
+its own `call_count` when profiled, else an estimate from its callers' invoke
+blocks; a method whose entry count is 0 keeps its values. It pins the coverage
+support -- it never turns a 0 into >0 or a covered block into 0 -- and never
+touches `appear100`, so decisions that only test `val > 0` do not change;
+consumers that read the magnitude of `val` (the inliner's
+`inline_hot_callsite_count_percentile`) see the synthesized counts. It is a
+pure SourceBlock annotator -- it never edits the CFG (reducibility is decided
+by a single-entry loop test, so no dominator solve and no dead-block removal
+are needed), so it is safe over `no_optimizations` classes.
   )");
 }
 

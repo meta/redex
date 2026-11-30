@@ -30,8 +30,9 @@ class MethodProfiles;
 // per-block EXECUTION COUNT: an estimate of how many times each basic block
 // runs. It lets later passes read a block's SourceBlock `val` as a magnitude
 // ("this block runs ~50000 times") instead of only a yes/no ("this block was
-// seen"), while every existing pass -- all of which only test `val > 0` --
-// keeps behaving exactly as before.
+// seen"). Consumers that read the magnitude of `val`, such as the inliner's
+// `inline_hot_callsite_count_percentile`, see the synthesized counts and can
+// decide differently.
 //
 // The estimate is built from inputs that already exist in the IR and the
 // profile: the method's observed `call_count` (how often the whole method ran),
@@ -39,14 +40,16 @@ class MethodProfiles;
 // CFG shape (branches, loops, exception edges). The full algorithm is written
 // up in the ALGORITHM section at the top of SyntheticBlockCounts.cpp.
 //
-// NO-FUNCTIONAL-CHANGE contract (why enabling the pass is safe):
+// Coverage contract (what enabling the pass leaves unchanged):
 //   - It writes only `SourceBlock::Val.val`, never `appear100`.
 //   - It only ever rewrites a block that is ALREADY covered (`val > 0`); it
 //     never turns a 0 into >0 and never turns a covered block into 0. So the
 //     set of covered blocks is byte-identical before and after, and every
 //     existing `val > 0` decision is unchanged.
-//   - A positive result is floored to a small `epsilon`, so a covered block can
-//     never underflow below a consumer's threshold.
+//   - A positive result is floored to `epsilon` (by default the smallest
+//     positive normal float), which keeps a covered block positive but is not
+//     sized to stay above any non-zero threshold a consumer compares `val`
+//     with.
 // Whether the pass runs is controlled by its entry in the Redex pass list.
 //
 // Two modes, selected by the `intermethod` config knob:

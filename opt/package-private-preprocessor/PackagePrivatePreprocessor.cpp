@@ -36,9 +36,9 @@
  *
  * There are few limitations to this approach:
  * - New virtual scopes might implement interfaces, in which case renaming the
- *   methods might break the interface. We currently just give up, stopping
- *   Redex. (TODO: We could still handle this in some cases, renaming also
- *   interface methods, and possibly introducing some bridge methods.)
+ *   methods might break the interface. (TODO: We could still handle this in
+ *   some cases, renaming also interface methods, and possibly introducing some
+ *   bridge methods.)
  * - Some public methods might override multiple (formerly package private)
  *   virtual roots. We don't currently support this.
  * - Some methods might be marked as do-not-rename.
@@ -47,7 +47,13 @@
  *   method public, as the MakePublicPass does, changes that. We report such
  *   methods as unsupported.
  *
- * We don't currently hit any of those limitations.
+ * The pass logs the cases of these limitations it detects under TRACE PPP and
+ * counts them in `unsupported_*` metrics; a virtual scope with several
+ * package-private roots skips the rename checks, so the counts are not a
+ * census. By default it carries on without resolving them, so Redex may
+ * change the program's semantics there; with `fail_if_unsupported_refs`
+ * (default false) a detected case stops Redex before the pass reports its
+ * metrics.
  *
  * With these transformations, the MakePublicPass should no longer needed for
  * fixing up package private accesses (but it might still be needed to fix up

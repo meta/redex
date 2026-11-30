@@ -46,7 +46,12 @@
  * - DedupStrings pass will prefer to also use the same helper class
  *
  * Safety considerations:
- * - Methods with non-minimum api levels are not outlined from.
+ * - Methods are not filtered by their own API level. `RefChecker` checks the
+ *   resolved methods and fields an instruction names, and the types it names
+ *   that have a class: an external definition must match an entry of the
+ *   min-sdk API file, and none is accepted when that file is missing. A field
+ *   matches by declaring class, name and compatible access flags; its type is
+ *   not compared.
  * - Code involving cross-store refs is not outlined.
  * - Many other technical limitations, similar in effect to inliner's technical
  *   limitations

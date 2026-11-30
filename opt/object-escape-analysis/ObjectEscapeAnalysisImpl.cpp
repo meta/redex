@@ -157,8 +157,6 @@ src_index_t get_param_index(const DexMethod* callee,
   not_reached();
 }
 
-// Collect all allocation and invoke instructions, as well as non-virtual
-// invocation dependencies.
 void analyze_scope(
     const Scope& scope,
     const mog::Graph& method_override_graph,

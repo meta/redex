@@ -278,8 +278,10 @@ void InterDexPass::run_pass(
 
   if (m_reorder_dynamically_dead_classes && !force_single_dex) {
     // If dynamically_dead_classes have been reordered, i.e., emitting to the
-    // last few dexes, record those dexes full of dynamically_dead_classes. This
-    // info will be used in later reshuffle and classmerging pass.
+    // last few dexes, record those dexes full of dynamically_dead_classes, by
+    // root-store dex index, for InterDexReshufflePass to leave alone. Nothing
+    // updates the record: see get_dynamically_dead_dexes for how long it
+    // holds.
     auto& root_store = stores.at(0);
     auto& root_dexen = root_store.get_dexen();
     for (size_t dex_index = 1; dex_index < root_dexen.size(); dex_index++) {

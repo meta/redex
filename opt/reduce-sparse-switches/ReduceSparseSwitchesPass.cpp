@@ -311,8 +311,10 @@ static void expand_switch(
         if (switch_sb != nullptr) {
           auto next_sb = source_blocks::clone_as_synthetic(
               switch_sb, nullptr, SourceBlock::Val(0, 0));
-          // While quadratic, we'll only ever going to "expand" relatively small
-          // switches
+          // Quadratic in the number of cases, and not bounded by a small
+          // count: expand_transformation caps only packed switches (at 6
+          // cases); a sparse switch of any length is expanded when the
+          // chain is estimated to be smaller.
           // This fall-through block carries all traffic that did not match
           // case i, i.e. everyone continuing on to a later case or the
           // default, so its count is the SUM of those targets' counts

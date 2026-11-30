@@ -60,6 +60,13 @@ class InterDexPass : public Pass {
     return m_reorder_dynamically_dead_classes;
   }
 
+  // Indices into the root store's dexen of the dexes this pass emitted with
+  // only dynamically dead classes and canaries (never the primary dex); empty
+  // unless reorder_dynamically_dead_classes and more than one dex. Recorded
+  // once, right after the root store is emitted, and never updated: it
+  // describes the dexen only until a pass moves classes between root-store
+  // dexes or adds or removes dexes. DexRemovalPass can do both, so after it an
+  // index may name a dex holding live classes, or no dex at all.
   const UnorderedSet<size_t>& get_dynamically_dead_dexes() const {
     return m_dynamically_dead_dexes;
   }

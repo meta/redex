@@ -10,6 +10,27 @@
 #include "DexUtil.h"
 #include "Pass.h"
 
+/**
+ * Moves the body of each hot `<clinit>` into a new public static method
+ * `clinit$outlined` of the same class and leaves the `<clinit>` as a single
+ * call to it. The outlined method is marked dont_inline, so the inliner does
+ * not fold it back, and its method-profile stats are derived from the
+ * `<clinit>`'s.
+ *
+ * A `<clinit>` qualifies when the default baseline profile marks it hot and
+ * its estimated size is at least `min_clinit_size` code units. Before that
+ * profile is computed, `interaction_pattern`, if set, filters its configured
+ * interactions, and `interaction_threshold_override`, if nonnegative,
+ * replaces their appearance thresholds. Methods marked no_optimizations or
+ * should_not_outline are skipped.
+ *
+ * The JVM spec allows a final static field to be stored only by its class's
+ * `<clinit>`, so the pass clears ACC_FINAL on each final static field the
+ * outlined body stores, and asserts that each such store's field ref names
+ * the `<clinit>`'s class. Redex assumes its input keeps that rule, and the
+ * pass assumes ResolveRefsPass ran earlier and bound field refs to their
+ * definitions.
+ */
 class ClinitOutlinePass : public Pass {
  public:
   ClinitOutlinePass() : Pass("ClinitOutlinePass") {}

@@ -50,6 +50,13 @@ struct Config {
 
   // Estimated overhead of having a split method and its metadata.
   size_t cost_split_method{16};
+  // In code units, like the block sizes scoring adds them to. A split that
+  // takes several targets of one switch is sized `cost_split_switch` plus
+  // `cost_split_switch_case` per target larger, for the switch it needs to
+  // dispatch among them; the host is sized `cost_split_switch_case` smaller
+  // per target beyond the first. These sizes feed the size floors, the
+  // overhead ratio and the emission order; the net saving sizes switches
+  // itself (switch_dispatch_code_units).
   size_t cost_split_switch{6};
   size_t cost_split_switch_case{4};
 

@@ -108,10 +108,14 @@ void ReduceGotosPass::process_code_switches(cfg::ControlFlowGraph& cfg,
 
   // Optimization #0: Remove switches...
   // - turning them into gotos when all cases branch to the same block
-  // - removing cases that branch to the same block as the "default case"
-  // - this might turn packed switches into sparse switches (but don't worry,
-  //   there's an optimization IRCode that turns them into packed switches at
-  //   the last moment during lowering if that's beneficial for code size)
+  // - removing cases that branch to the same block as the "default case";
+  //   so a payload format or size predicted from the case keys before this
+  //   pass may not be what lowering emits
+  // - the IR switch has no format: lowering picks sparse from the keys left
+  //   alone, when their span exceeds 65535 or span / 2 > count
+  //   (CaseKeysExtent::sufficiently_sparse). So removing cases inside the
+  //   key range can turn a packed switch into a sparse one, and nothing
+  //   turns it back
   // - try turn trivial switches with just one case into ifs; respect the
   //   limitations of the DEX instructions in terms of register and literal
   //   bitness, assuming that this pass runs after register allocation.

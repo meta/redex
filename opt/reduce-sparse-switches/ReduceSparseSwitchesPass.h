@@ -128,7 +128,10 @@ runtime performance:
    that might result in an excessive size regression.)
 
 Finally, less for runtime performance but rather to avoid size-overhead, we can
-expand the remaining small sparse switches to a sequence of if-eq instructions.
+expand a remaining switch to a sequence of if-eq instructions, whenever the
+pass's code-unit estimate of the chain is smaller than that of the switch and
+its payload. Only switches that would lower to a packed switch are capped, at
+6 cases; for a sparse switch, the estimate alone decides.
 The optional arithmetic_switches transformation replaces consecutive integer
 case values that differ from their keys by one fixed delta with bounds checks
 and an arithmetic assignment, preserving the original default.

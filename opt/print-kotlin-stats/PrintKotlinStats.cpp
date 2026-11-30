@@ -184,7 +184,7 @@ void PrintKotlinStats::run_pass(DexStoresVector& stores,
                                 PassManager& mgr) {
   // Run setup here (not in eval_pass) so that wrapper methods created by
   // earlier passes (e.g., $WrCheckParameter_V1_4 from
-  // KotlinNullCheckOptimizationPass) are picked up by get_method() lookups.
+  // RemoveNullcheckStringArgPass) are picked up by get_method() lookups.
   // eval_pass only tags Kotlin classes via source file name, which doesn't
   // depend on anything setup() initializes.
   setup();

@@ -17,7 +17,12 @@
  * At the core is an interprocedural escape analysis with method-level summaries
  * that...
  * - may include results of method invocations as allocations, and
- * - follows arguments to non-true-virtual method invocations.
+ * - follows arguments into invoked methods. An invocation with an unknown
+ *   callee (see `get_or_create_callees`) or a callee without a summary gets
+ *   an empty summary: its arguments escape. With several callees with code,
+ *   their summaries are merged: only the receiver may then stay
+ *   non-escaping, and a returned allocation or parameter survives only where
+ *   all callees agree.
  *
  * This pass is conservative: Any use of an object allocation that isn't fully
  * understood, e.g. an external method invocation, causes that allocation to

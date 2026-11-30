@@ -60,8 +60,10 @@ DexMethod* resolve_invoke_inlinable_callee(
 
 using Locations = std::vector<std::pair<DexMethod*, const IRInstruction*>>;
 
-// Collect all allocation and invoke instructions, as well as non-virtual
-// invocation dependencies.
+// Collect the allocations of internal classes, the invokes whose only callee
+// is one method with code, the callees with code of all other invokes, and
+// dependencies: for each invoke whose callees are all known, every callee with
+// code maps to the invoking method.
 void analyze_scope(
     const Scope& scope,
     const method_override_graph::Graph& method_override_graph,

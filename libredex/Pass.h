@@ -59,6 +59,14 @@ class Pass : public Configurable {
    * without other passes changing the identity of classes. You should NOT
    * change anything in the dex stores in eval_pass. There is no protection
    * against doing so, this is merely a convention.
+   *
+   * eval_pass runs before PassManager builds CFGs for run_pass: code is
+   * normally linear then, but an earlier pass's eval_pass can leave methods
+   * with built CFGs.
+   * run_pass receives every method that has code with its CFG built
+   * (PassManager calls ensure_cfg() right before it) and must leave every
+   * such method with its CFG built, methods it creates included;
+   * PassManager asserts this after the pass. Use code->cfg() directly there.
    */
 
   virtual void eval_pass(DexStoresVector& /* stores */,

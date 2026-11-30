@@ -16,6 +16,12 @@ using LivenessDomain = sparta::PatriciaTreeSetAbstractDomain<reg_t>;
 
 // Backward analysis: requires cfg.calculate_exit_block() to have been called
 // first (see BaseBackwardsIRAnalyzer), else construction/run crashes.
+//
+// Liveness is per register name: a def kills and a use makes live only the
+// register the instruction names; for a wide value that is its low register
+// `vN`, and `vN+1` is not implied. Thus `vN+1` can read as dead while a wide
+// value in `vN` is live; a client that picks a register to write from this
+// result must account for wide pairs itself.
 class LivenessFixpointIterator final
     : public ir_analyzer::BaseBackwardsIRAnalyzer<LivenessDomain> {
  public:

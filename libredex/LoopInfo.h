@@ -118,6 +118,11 @@ class Loop {
   bool contains(Loop* l) const;
   bool contains(cfg::Block* block) const;
   int get_loop_depth() const;
+  // Whether no block of the loop but its header has a predecessor outside the
+  // loop. Every predecessor counts, including one in an unreachable block:
+  // an unreachable block that jumps into the body makes the loop irreducible
+  // (and make_with_preheaders gives it no preheader). The LoopInfo constructor
+  // decides this, so remove unreachable blocks before constructing it.
   bool is_reducible() const { return m_is_reducible; }
   UnorderedSet<cfg::Block*> get_exit_blocks() const;
   std::vector<cfg::Block*> get_blocks() const;

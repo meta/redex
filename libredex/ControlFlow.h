@@ -563,6 +563,9 @@ class ControlFlowGraph {
   Block* exit_block() const { return m_exit_block; }
   void set_entry_block(Block* b) { m_entry_block = b; }
   void set_exit_block(Block* b) { m_exit_block = b; }
+  // Forgets the exit block. If it has an incoming EDGE_GHOST edge (a ghost
+  // exit, see calculate_exit_block()), it is also removed and freed, with its
+  // edges.
   void reset_exit_block();
 
   /*
@@ -589,6 +592,20 @@ class ControlFlowGraph {
   /*
    * Determine where the exit block is. If there is more than one, create a
    * "ghost" block that is the successor to all of them.
+   *
+   * Among the blocks reachable from the entry, each strongly connected
+   * component that no edge leaves contributes one exit: a block without
+   * successors, or one block of a closed loop (an infinite loop), which can
+   * end in any instruction. So a block ending in an if-* or a switch can get
+   * an EDGE_GHOST edge to the ghost block besides its branch and goto edges.
+   * Edge-aware analyzers (BaseEdgeAwareIRAnalyzer's analyze_edge) pass that
+   * edge to analyze_if() or analyze_switch(), so there an edge that is not
+   * EDGE_BRANCH is not necessarily the goto edge.
+   *
+   * The call starts with reset_exit_block(), which frees the exit block of an
+   * earlier call and its edges if it still has an incoming ghost edge, and
+   * may then create a new ghost block. So a blocks() snapshot or an Edge*
+   * taken before the call can hold a freed block or edge.
    *
    * The exit blocks are not computed upon creation. It is left up to the user
    * to call this method if they plan to use the exit block. If you make
@@ -623,7 +640,11 @@ class ControlFlowGraph {
   using EdgeSet = UnorderedSet<Edge*>;
 
   // Make `e` point to a new target block.
-  // The source block is unchanged.
+  // The source block is unchanged, but `e` moves to the end of the source's
+  // succs() as well as of the new target's preds(); set_edge_source() moves
+  // it the same way. Iterate a copy of a list while moving its edges. Default
+  // linearization does not depend on this order: it sorts the successors
+  // itself.
   void set_edge_target(Edge* e, Block* new_target);
 
   // Make `e` come from a new source block
@@ -819,6 +840,14 @@ class ControlFlowGraph {
   //    successor edges will be removed from the block. When inserting a return
   //    or throw, it must be the last in `insns`. This invalidates
   //    iterators into the CFG.
+  //  * A may-throw instruction inserted into a block that has throw edges
+  //    ends its block, which keeps those throw edges, so each handler gains
+  //    an exceptional predecessor; each analysis applies its own transfer
+  //    to that edge. The handlers come from the block the instruction lands
+  //    in, which can be a new block an earlier instruction of the same call
+  //    split off. A block without throw edges gives the instruction none,
+  //    even inside a try region of the input: the CFG keeps a try region only
+  //    as the throw edges of the blocks that may throw.
   //
   // insert insns before position
   // return a boolean:

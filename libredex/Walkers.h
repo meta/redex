@@ -150,6 +150,13 @@ class walk {
   /**
    * Visit sequences of opcodes that satisfy the give matcher.
    *
+   * Matches run over the linear IRList, across block boundaries, so every
+   * visited method must have linear code: IRCode drops its IRList while the
+   * CFG exists. A pass's run_pass starts with every CFG built; there,
+   * matching_opcodes_in_block finds the matches within single blocks (its
+   * callback also receives the block), and a match across blocks needs a
+   * walk along the CFG edges.
+   *
    * Example
    * -------
    *
@@ -707,6 +714,9 @@ class walk {
     // Call `walker` on all matching opcodes (according to `predicate`) in
     // `classes` in parallel.
     // This will match across basic block boundaries. So be careful!
+    // Like walk::matching_opcodes, it walks the linear IRList, so every
+    // visited method must have linear code; on built CFGs (as in run_pass),
+    // matching_opcodes_in_block finds only matches within single blocks.
     template <class Classes,
               typename Predicate,
               size_t N = std::tuple_size<Predicate>::value,

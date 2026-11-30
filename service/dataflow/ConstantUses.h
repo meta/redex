@@ -26,6 +26,14 @@ enum TypeDemand : uint8_t {
   None = (TypeDemand)(~0)
 };
 
+// The uses of each const and const-wide instruction in `cfg`, found by a
+// reaching-definitions analysis, and how those uses constrain its type.
+//
+// A snapshot taken by the constructor: the uses (and the type inference, when
+// run) are keyed by instruction pointers, and nothing updates them when the
+// CFG changes. After an edit, answers can name removed instructions or miss
+// new uses, and a const or const-wide the snapshot never saw reads as one
+// without uses. Build a new ConstantUses after editing.
 class ConstantUses {
  public:
   ConstantUses(const cfg::ControlFlowGraph& cfg,

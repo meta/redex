@@ -26,8 +26,11 @@ class MethodProfiles;
 
 // The never-compile selection of a baseline profile's harvest configuration:
 // methods `ArtProfileWriterPass` drops from a profile whose configuration sets
-// `enable_never_compile`, so that dex2oat leaves them uncompiled. Shared so
-// that a pass predicting what gets compiled cannot drift from it.
+// `enable_never_compile`, so that a profile-guided dex2oat compile leaves them
+// uncompiled. The drop does not stick for a method whose `ReferencedState`
+// forces it hot or startup: the writer applies those forced flags after the
+// drop (`apply_forced_method_flags`), which restores its profile entry.
+// Shared so that a pass predicting what gets compiled cannot drift from it.
 namespace never_compile_analysis {
 
 // The interactions of `baseline_profile_config` matching its

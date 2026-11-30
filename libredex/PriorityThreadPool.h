@@ -27,6 +27,20 @@
  *
  * The thread-pool must be initialized with a positive number of threads to be
  * functional.
+ *
+ * Work items run without the pool mutex held, so a running item may `post`
+ * more items until `join(false)` begins; `wait` returns only once no item is
+ * pending or running, which includes items posted that way. An item's
+ * callable is destroyed after the item counts as done, so its destructor
+ * must not `post`: `wait` may already have returned.
+ *
+ * A work item must not throw. An exception escaping one ends that worker's
+ * loop with the item still counted as running, so `wait` and `join` never
+ * return. On threads this pool starts itself, the exception then terminates
+ * the process; a redex_thread_pool::ThreadPool instance stores it for its
+ * own join. Under redex-all on Linux, a failed assertion on a worker thread
+ * terminates the process instead of throwing (set_abort_if_not_this_thread
+ * in DebugUtils.h).
  */
 class PriorityThreadPool {
  private:

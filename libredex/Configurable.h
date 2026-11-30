@@ -248,6 +248,11 @@ class Configurable {
    * config-value validation (numeric ranges, cross-field invariants, enum
    * parsing) belongs here, NEVER in the bind_config() body, since the body also
    * runs during reflection where the fields are not populated.
+   *
+   * Register at most one function per bind_config() run (asserted below;
+   * parse_config() and reflect() clear it first): a bind_config() that calls
+   * its base class's bind_config() cannot add a second one, so fold both
+   * into one function.
    */
   void after_configuration(std::function<void()> after_configuration_fn) {
     always_assert_log(!m_after_configuration,

@@ -28,6 +28,21 @@ class JsonWrapper {
   JsonWrapper(JsonWrapper&&) noexcept;
   JsonWrapper& operator=(JsonWrapper&&) noexcept;
 
+  // Typed reads of `name`. The scalar reads (integers, strings, bools and
+  // Json::Value) fall back to `dflt` only when `name` is absent: a value
+  // that is present and null reads as null, giving 0, "" or a null
+  // Json::Value, and a bool read throws std::runtime_error. The container
+  // reads (vectors, sets, maps) return `dflt` for an absent or null value,
+  // and add an absent `name` as null, which later scalar reads then see.
+  // Integer reads go through the 32-bit `asInt()` and `asUInt()`, also for
+  // int64_t and size_t, so `dflt` must fit 32 bits too; fractions truncate
+  // toward zero. A bool read accepts true/false, 0/1 and, case-insensitively,
+  // the strings 0/1, false/true, off/on and no/yes. A value the bool and map
+  // reads reject throws std::runtime_error, unless it is an array or object:
+  // formatting that for the message is a jsoncpp conversion failure.
+  // jsoncpp's conversion failures, such as a string read as an integer or a
+  // value outside the 32-bit range, abort or throw Json::LogicError depending
+  // on how jsoncpp was built.
   void get(const char* name, int64_t dflt, int64_t& param) const;
 
   void get(const char* name, size_t dflt, size_t& param) const;

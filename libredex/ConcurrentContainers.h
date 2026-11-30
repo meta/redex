@@ -1910,7 +1910,13 @@ class InsertOnlyConcurrentMap final
   }
 
   /*
-   * This operation is always thread-safe.
+   * Returns a pointer to the value stored for `key`, and whether this call
+   * stored it. On a miss, runs `creator(key, args...)` holding none of the
+   * map's locks, then inserts its result with a lock-free compare-and-swap.
+   * This operation is always thread-safe, but several threads that miss the
+   * same key can each run `creator`: one result is stored, and every other
+   * result must compare equal to it under `ValueEqual` (always_assert) and is
+   * dropped. So `creator` must not do work that has to happen exactly once.
    */
   template <typename ValueEqual = std::equal_to<Value>,
             typename Creator,
@@ -1926,7 +1932,7 @@ class InsertOnlyConcurrentMap final
   }
 
   /*
-   * This operation is always thread-safe.
+   * As the overload above, including its contract on `creator`.
    */
   template <typename ValueEqual = std::equal_to<Value>,
             typename Creator,

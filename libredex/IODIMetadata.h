@@ -67,8 +67,10 @@ class IODIMetadata {
   // called after the last pass and before anything starts to get lowered.
   void mark_methods(DexStoresVector& scope, bool iodi_layers);
 
-  // This is called while lowering to dex to note that a method has been
-  // determined to be too big for a given dex.
+  // Called while DexOutput emits debug info: `method` does not use IODI and
+  // gets its normal debug info, because its overload cluster is too large or
+  // the debug program plan (iodi::plan_programs) left it out. Despite the
+  // name, the method itself need not be big.
   void mark_method_huge(const DexMethod* method);
 
   bool is_huge(const DexMethod* m) const {

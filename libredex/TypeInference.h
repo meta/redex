@@ -68,6 +68,13 @@
  * 32-bit register, we need two mirror sets of distinct types for a pair of
  * registers holding a wide value.
  *
+ * The inference sets DexTypeDomain IS_NULL only for a zero OPCODE_CONST,
+ * IOPCODE_R_CONST or IOPCODE_INJECTION_ID and for the dummy result of
+ * IOPCODE_UNREACHABLE, all of type ZERO; refine_reference lifts ZERO to
+ * REFERENCE without clearing it. So for a ZERO or REFERENCE register, test
+ * nullness with DexTypeDomain::is_null, not with ZERO. if-eqz and if-nez
+ * refine neither domain on their branches.
+ *
  * The SCALAR types are required to handle array access operations properly.
  * Although most aget-* operations are typed, this is not the case for aget (the
  * same holds for aput-* operations). This operation can retrieve either an
@@ -175,7 +182,10 @@ std::optional<const DexType*> get_typedef_anno_from_member(
 /*
  * Checks whether a (joined) type can be safely used in the presence of if-
  * instructions. Note that in the case of REFERENCE, joining of array types
- * might still cause problems with array instructions.
+ * might still cause problems with array instructions. TOP, SCALAR and SCALAR1
+ * answer false. `type` must be the type of a reachable 32-bit register or of
+ * the low half of a register pair: BOTTOM and the high-half types (CONST2,
+ * LONG2, DOUBLE2, SCALAR2) are invalid (not_reached_log).
  */
 bool is_safely_usable_in_ifs(IRType type);
 bool is_safely_usable_in_ifs(IntType type);

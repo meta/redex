@@ -163,14 +163,23 @@ class MethodProfiles {
       const UnorderedMap<dex_member_refs::MethodDescriptorTokens,
                          std::vector<DexMethodRef*>>& map);
 
-  // If there are no observed stats for the target, derive it from the given
-  // sources. Aggregation uses DexSpec method order, independent of source
-  // order; repeated sources contribute repeatedly.
+  // For each interaction in which `target` has no stats, give it stats merged
+  // from those of `sources` that have some: the maximum appear_percent, the
+  // summed call_count, and the minimum order_percent and min_api_level.
+  // Interactions where `target` already has stats are left alone. Aggregation
+  // uses DexSpec method order, independent of source order; repeated sources
+  // contribute repeatedly. Returns the number of interactions given stats.
+  // Touches only the main stats map, which method_stats_for_baseline_config
+  // also reads.
   size_t derive_stats(DexMethod* target,
                       const std::vector<DexMethod*>& sources);
 
-  // Substitute target method's stat with derived stats from given sources,
-  // using the same source ordering and multiplicity as derive_stats.
+  // Replace `target`'s stats in every interaction with stats merged from
+  // `sources` as derive_stats merges them, except that appear_percent is the
+  // SUM of the sources' (not clamped, so it can exceed 100). An interaction in
+  // which no source has stats loses `target`'s stats. Same source ordering and
+  // multiplicity as derive_stats, and likewise only the main stats map.
+  // Returns the number of interactions whose `target` stats changed.
   size_t substitute_stats(DexMethod* target,
                           const std::vector<DexMethod*>& sources);
 

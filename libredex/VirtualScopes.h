@@ -99,17 +99,17 @@ class VirtualScopes {
   // for the lifetime of this object.
   const std::vector<const VirtualScope*>& at(const DexType* type) const;
 
-  // The virtual scope `meth` belongs to -- the scope rooted at the highest
-  // ancestor along `meth`'s superclass chain that introduces its signature --
-  // or nullptr if `meth` belongs to no scope. Reproduces legacy
-  // `TypeSystem::find_virtual_scope`.
+  // Looks up a scope by `meth`'s name and proto: climbs from `meth`'s class
+  // through its superclasses and returns the first scope rooted on the way
+  // whose top def has that signature, or nullptr. A match does not imply
+  // that `meth` is a member (a method removed from its class still finds
+  // its ancestor's scope).
   const VirtualScope* find(const DexMethod* meth) const;
 
   // For each (method name, proto) that has at least one interface-implementing
   // scope, invoke `walker(name, proto, scopes, interfaces)` with all such
   // scopes and the union of the interfaces they implement. Groups are visited
-  // in (name, proto) order (dexstrings/dexprotos comparators). Reproduces
-  // legacy `ClassScopes::walk_all_intf_scopes`.
+  // in (name, proto) order (dexstrings/dexprotos comparators).
   void walk_interface_scopes(
       const std::function<void(const DexString*,
                                const DexProto*,

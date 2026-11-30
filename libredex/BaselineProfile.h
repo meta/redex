@@ -95,8 +95,13 @@ enum class UncompilableReason {
 };
 
 // Code units in the sense of ART's `InsnsSizeInCodeUnits()`, i.e. what the
-// size gates compare against. The CFG contributes branch widening, so a caller
-// outside a pass that has not built it gets the unadjusted estimate.
+// size gates compare against. With the CFG built, it adds one unit per goto
+// the block order needs (`cfg.get_size_adjustment()`), so a caller outside a
+// pass that has not built it gets the unadjusted estimate.
+//
+// Not a pure query: that block ordering first simplifies the CFG (removes
+// unreachable and empty blocks, may shrink the register count). So never
+// call it for a method another thread is reading.
 uint32_t dex2oat_code_units(DexMethod* method);
 
 // The code units UnreachableLoweringPass adds per `unreachable` instruction,

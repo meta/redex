@@ -156,8 +156,14 @@ class IRInstruction final {
 
   /*
    * Estimates the number of 16-bit code units required to encode this
-   * IRInstruction. Since the exact encoding is only determined during
-   * instruction lowering, this is just an estimate.
+   * IRInstruction; lowering and dex layout determine the real encoding. A
+   * dex opcode counts the size of one fixed dex form (opcode::to_dex_opcode),
+   * whatever its registers, literal or branch distance turn out to need. So
+   * a const counts 3 (const, even where const/4 fits), a move 1 (even where
+   * move/16 is needed), a goto 1, a switch 3 (sparse-switch); switch and
+   * fill-array-data payloads are not counted. A write barrier counts as an
+   * invoke-static; r-const, injection-id and unreachable count 3, 2 and 1;
+   * other internal opcodes count 0.
    */
   uint16_t size() const;
 

@@ -548,6 +548,12 @@ class ControlFlowGraph {
   // outgoing edges
   Block* duplicate_block(Block* original);
 
+  // The entry block can have predecessors: when a static method without
+  // parameters starts with a loop header (`for (;;)`, or `do { ... }
+  // while (c);` with nothing before it), the header is the entry block.
+  // Code inserted there then runs once per iteration, not once per call.
+  // The CFG builder never puts load-param instructions in such a block: they
+  // come first, and it ends a block before any branch target.
   Block* entry_block() const { return m_entry_block; }
   // The exit block is NOT computed upon CFG creation; this returns
   // nullptr until `calculate_exit_block()` (below) has been called.
@@ -555,11 +561,14 @@ class ControlFlowGraph {
   // to call `calculate_exit_block()`, your post-dominator query path
   // will see nullptr as the root and produce garbage or crash.
   //
-  // When the method has a SINGLE return point, the returned block IS
-  // the real block containing that return — NOT a synthetic "ghost"
-  // node. Only when there are MULTIPLE return points does
-  // `calculate_exit_block()` synthesize a ghost successor. Don't assume
-  // "exit block == ghost" universally.
+  // When the method has a SINGLE exit, the returned block IS that real
+  // block, NOT a synthetic "ghost" node. With more than one exit,
+  // `calculate_exit_block()` synthesizes a ghost successor of all of them.
+  // The exits are one block of each reachable strongly connected component
+  // without outgoing edges: a block without successors (a return, or a
+  // throw nothing in the method catches), or a loop control never leaves.
+  // So one return plus one throw already gets a ghost. Don't assume "exit
+  // block == ghost" universally.
   Block* exit_block() const { return m_exit_block; }
   void set_entry_block(Block* b) { m_entry_block = b; }
   void set_exit_block(Block* b) { m_exit_block = b; }
@@ -887,7 +896,10 @@ class ControlFlowGraph {
   // insert insns into the entry block, after its load-param instructions
   void insert_after_param_loads(const std::vector<IRInstruction*>& insns);
 
-  // insert insns at the beginning of block b
+  // insert insns before the first instruction of block b, so after any
+  // leading positions and source blocks (at the end of a block without
+  // instructions). In the entry block that is before the load-param
+  // instructions, which must come first (IRTypeChecker's check_load_params).
   bool push_front(Block* b, const std::vector<IRInstruction*>& insns);
 
   template <class ForwardIt>

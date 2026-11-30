@@ -132,7 +132,13 @@ struct SourceBlock {
   //    so ids in assembled test fixtures are stable handles.
   //  - clone helpers stamp kSyntheticId on copies.
   uint32_t id{0};
-  // Float has enough precision.
+  // One interaction's profile data for this block (index `i` of `vals_size`).
+  // `val` is a hit count or an estimate of one; `appear100` is the
+  // percentage (0-100) of profiled runs that reached the block. `add` sums
+  // `val` but keeps the larger `appear100`; apportion::scale_val scales only
+  // `val`. none() (NaN, false as a bool) means no data, as an "x" in the
+  // profile does. default_value() (0, 0) is what get_at returns for a slot
+  // the storage elides. Float has enough precision.
   class Val {
     static constexpr float kNoneVal = std::numeric_limits<float>::quiet_NaN();
 

@@ -234,12 +234,14 @@ plain, same-class, full copy, via `DexMethod::make_method_from`, so debug info
 and the built CFG carry over unchanged) and rewrites only the call sites in a
 profiled-cold block to invoke the clone; call sites in a not-proven-cold block
 keep calling the original, unchanged -- and so does the call instruction's own
-opcode, since the clone keeps the original's exact access flags (virtual or
-not, visibility, `final`-ness). The clone is marked `dont_inline` (Redex's own
-inliner will not touch it), force-H in every materialized baseline profile so
-whichever profile is used asks dex2oat to compile the one shared body, and has
-its own primary `SourceBlock` values zeroed. This is a single whole-program
-structural decision, analogous to profile-guided inlining or outlining: once the
+opcode, since the clone keeps the original's virtual-ness and visibility (it
+gains only `final`, and only if it is virtual and neither the original nor its
+class is final, see below). The clone is marked `dont_inline`, so Redex's own
+inliner does not inline it into its callers, is force-H in every materialized
+baseline profile, and has its own primary `SourceBlock` values zeroed. An
+output profile asks dex2oat to compile the clone only if the clone passes the
+profile writer's own filters. This is a single whole-program structural
+decision, analogous to profile-guided inlining or outlining: once the
 pass creates the clone, every materialized profile describes that transformed
 program instead of independently deciding whether the clone exists.
 `ArtProfileWriterPass` evaluates `@NeverInline` against the pre-overlay profile,
@@ -291,17 +293,14 @@ as exception-construction noise, not a call site, and is skipped the same way
 (`never_inline_analysis::never_inline_eligibility`, in `libredex/`) is the
 exact same function `ArtProfileWriterPass` calls for its own annotation
 decision. Passing these body-shape requirements does not guarantee an
-annotation: the writer still checks the allocated caller frames. Its
-virtual-callee eligibility check is
-narrower than this pass's own (`is_final(method) || is_final(class)`, not the
-broader non-true-virtual notion above), so a clone of a non-final,
-non-true-virtual callee is additionally marked `final`, matching
-`PartialApplicationPass`, purely so that later pass is willing to annotate it
-too. Clone names follow the same generated-name convention: a reserved `$cnic$`
-tag, pass iteration, stable hash of the full callee identity, and deterministic
-hash-collision index keep independently generated helpers distinct. This never
-changes the clone's virtual-ness, visibility, or which existing callers can
-reach it.
+annotation: the writer still checks the allocated caller frames. The writer
+accepts a virtual callee only if it or its class is final, so a clone of a
+virtual callee where neither is final is marked `final`, purely so that later
+pass is willing to annotate it too. Clone names follow the same generated-name
+convention: a reserved `$cnic$` tag, pass iteration, stable hash of the full
+callee identity, and deterministic hash-collision index keep independently
+generated helpers distinct. This never changes the clone's virtual-ness,
+visibility, or which existing callers can reach it.
 
 A shape-eligible mixed-hotness callee is cloned only if it also clears the
 profitability model's thresholds (`min_hot_callsites`, `min_cold_callsites`,

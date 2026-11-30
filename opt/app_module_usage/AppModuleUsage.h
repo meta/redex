@@ -45,20 +45,28 @@ class AppModuleUsagePass : public Pass {
   std::string get_config_doc() override {
     return trim(R"(
 `AppModuleUsagePass` generates a report of violations of unannotated app
-module references. The `@UsesAppModule` annotation should be present and
-contain the name of the module at the entrypoint of an app module, or there
-is a violation. By default the pass crashes on an occurence of a violation.
+module references. A method whose instructions reference a module, or a
+field whose type is in a module, other than its own module and the root
+store needs the name of that module in the configured annotation
+(`@UsesAppModule` by default) on itself, its declaring class or an outer
+class found by cutting `$` suffixes off the class name, or there is a
+violation. Member and module pairs listed in the file at
+`preexisting_violations_filepath`, which has the format of the report below,
+are excused. If the configured annotation descriptor is not a known type, the
+pass warns and does nothing.
 
-When configured to continue with `crash_with_violations` set to false a
-report of all violations is output at
+Otherwise the pass writes a report of all violations to
 "redex-app-module-annotation-violations.csv". Each line of the violation
-report is the full descriptor of the unannotated entrypoint to a module,
-followed by the name of the module.
+report is the full descriptor of a member, followed by the names of the
+modules it references that are neither granted nor excused. With
+`crash_with_violations` set to true (the default is false) the pass then
+fails on any violation.
 
-By enabling `output_module_use` the pass also generates
-"redex-app-module-usage.csv" mapping methods to all the app modules used by
-each method, and "redex-app-module-count.csv" mapping app modules to the
-number of places it's referenced.
+With `output_module_use` (on by default) the pass also generates
+"redex-app-module-usage.txt" listing each method that references other
+modules, as above, with those modules, and "redex-app-module-count.csv"
+giving for each referenced module the number of methods that reference it
+directly and the number that reference it only reflectively.
     )");
   }
 

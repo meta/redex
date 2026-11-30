@@ -19,24 +19,37 @@ class ControlFlowGraph;
  * takes the object and the identifier name which is holding the object
  * (parameter or field) as parameters.
  *
- * This pass modifies calls to these assertions (checkParameterIsNotNull and
- * checkExpressionValueIsNotNull) to a generated wrapper method calls such that
- * it reduces the string usage and code size. For example,
- * checkParameterIsNotNull like below will change from:
+ * This pass rewrites calls to these assertions, both the Kotlin 1.3 builtins
+ * (checkParameterIsNotNull, checkExpressionValueIsNotNull) and the 1.4 ones
+ * (checkNotNullParameter, checkNotNullExpressionValue), into calls of wrapper
+ * methods it adds to the builtins' class, kotlin.jvm.internal.Intrinsics, so
+ * that the rewritten calls no longer pass a name string; the instruction that
+ * loads the string stays. On a null value, the wrapper calls the builtin with
+ * a generated name:
+ * - A parameter check is rewritten only when exactly one parameter load
+ *   reaches the checked value. It calls $WrCheckParameter_V1_3 (or _V1_4)
+ *   with the parameter's index; the wrapper passes
+ *   "param at index = <index>" to the builtin. A check that is the
+ *   parameter's only use, `this` included, is removed: Redex may remove code
+ *   whose only effect is an unchecked exception
+ *   (website/docs/fb/faq/specbreaker.md). Any other check on `this` stays.
+ * - An expression check calls one wrapper per kind of source of the checked
+ *   value (`NullErrSrc`), $WrCheckExpression_V1_3_<SRC> (or _V1_4_<SRC>),
+ *   which passes "<SRC>" to the builtin, e.g. "INVOKE_RETURN". A value with
+ *   several definitions uses the UNKNOWN wrapper.
+ * A call whose wrapper already existed before the pass stays.
+ *
+ * For example, a check of parameter index 1 changes as follows; each method
+ * descriptor string is wrapped after its `:` to fit, but has no line break:
  *
  * (invoke-static (v0 v1)
- * "Lkotlin/jvm/internal/Intrinsics;.checkParameterIsNotNull:(Ljava/lang/Object;Ljava/lang/String;)V")
+ *  "Lkotlin/jvm/internal/Intrinsics;.checkParameterIsNotNull:
+ *   (Ljava/lang/Object;Ljava/lang/String;)V")
  * to:
- * (invoke-static (v0, v1)
- * "Lkotlin/jvm/internal/Intrinsics;.$WrCheckParameter(Ljava/lang/Object;I)V")
- *
- * And, this pass will generate wrapper function called $WrCheckParameter and
- * $WrCheckExpression in the host class. $WrcheckParameter will in turn call
- * checkParameterIsNotNull with a string converted from index or
- * $WrCheckExpression will call checkExpressionValueIsNotNull with an empty
- * string. Inliner will inline checkParameterIsNotNull into the wrapper
- * function.
- *
+ * (const v2 1)
+ * (invoke-static (v0 v2)
+ *  "Lkotlin/jvm/internal/Intrinsics;.$WrCheckParameter_V1_3:
+ *   (Ljava/lang/Object;I)V")
  */
 class RemoveNullcheckStringArg : public Pass {
  public:

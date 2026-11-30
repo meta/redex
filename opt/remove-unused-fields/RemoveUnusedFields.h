@@ -11,20 +11,39 @@
 #include "Pass.h"
 
 /*
- * This pass identifies fields that are never read from and deletes all writes
- * to them. Similarly, all fields that are never written to and do not have
- * a non-zero static value get all of their read instructions replaced by
- * const 0 instructions.
+ * This pass removes or replaces the accesses of fields whose values nothing
+ * can observe. Each accessed field that `can_remove` accepts and is not in
+ * `blocklist_types` or `blocklist_classes` falls into the first of these
+ * enabled categories that it matches:
+ *
+ * - Unread fields (`remove_unread_fields`): a field that is never read can
+ *   still keep the object it references alive. A write to it is removed
+ *   only if the field's type has no lifetime anyone may rely on (primitives,
+ *   String, Class, boxed primitives, enums; `TypeLifetimes`), the type is in
+ *   `allowlist_types`, which waives the lifetime check, or, with
+ *   `remove_vestigial_objects_written_fields`, every potentially non-zero
+ *   value written to the field is a fresh allocation that `FieldWrites`
+ *   finds stored only into unread fields, with no other escape or capture
+ *   that matters for its lifetime.
+ *   Other writes stay and are counted as `unremovable_unread_field_puts`.
+ * - Unwritten fields (`remove_unwritten_fields`): a field that is never
+ *   written and has no non-zero static value gets the result of each read
+ *   replaced by zero.
+ * - Zero-written fields (`remove_zero_written_fields`): a field whose every
+ *   write stores a literal zero (`FieldWrites`) and that has no non-zero
+ *   static value loses its writes and gets the result of each read replaced
+ *   by zero.
+ *
+ * The pass rewrites field instructions, not method handles of the fields; a
+ * rewritten static access can leave an `init-class`. It then shrinks each
+ * method it changed. The code of methods marked `no_optimizations` is left
+ * alone.
  *
  * This pass relies on RemoveUnreachablePass running afterward to remove the
  * definitions of those fields entirely.
  *
  * Possible future work: This could be extended to eliminate fields that are
  * only used in non-escaping contexts.
- *
- * NOTE: Removing writes to fields may affect the life-time of an object, if all
- * other references to it are weak. Thus, this is a somewhat unsafe, or at least
- * potentially behavior altering optimization.
  */
 namespace remove_unused_fields {
 

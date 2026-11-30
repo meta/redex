@@ -19,15 +19,22 @@ class RClassReader;
 } // namespace resources
 
 /**
- * Merge classes vertically. (see below situation)
- * Abstract class A          class C             class E
- *     |                       |                     |
- *  class B                  class D             class F
- * If A only has one child B, then B can be merged into A
- * If C only has one child D, and C is not referenced anywhere in code,
- * then C can be merged into D.
- * If class E only has one child F, and F is not referenced anywhere in code,
- * then F can be merged into E.
+ * Merge classes vertically: when a class P has exactly one child C, the pass
+ * picks the direction in which one of the two may absorb the other. The
+ * don't-merge state that references give each class (`DontMergeState`), not
+ * abstractness, picks the direction (`check_dont_merge_list`):
+ * - P has no state and C is not kStrict: P is merged into C. An abstract P
+ *   merges into a concrete C only if C defines each abstract method of P.
+ * - Otherwise, if C has no state, P is not kStrict, and C is deletable and
+ *   renamable, C is merged into P. An abstract C merges only if none of its
+ *   methods has code.
+ * - Otherwise the pair stays.
+ * Example: for an abstract A with only child B, a `const-class A` whose value
+ * is used other than as an `Array.newInstance` component type (kConditional
+ * on A) makes B the candidate to merge into A, provided nothing references B;
+ * with no reference to A, A is the candidate to merge into B.
+ * `collect_can_merge` lists the remaining conditions on a pair, and later
+ * checks, such as both classes having a `<clinit>`, can still drop it.
  */
 class VerticalMergingPass : public Pass {
  public:

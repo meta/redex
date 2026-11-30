@@ -30,13 +30,24 @@
 #include "Walkers.h"
 
 /**
- * Performs 2 kind of verifications:
+ * Performs these verifications on all classes or, with
+ * `only_verify_primary_dex`, on the classes of the primary dex:
  * 1- no references should be to a DexClass that is "internal"
  * but not in scope (effectively deleted)
- * 2- if a field or method reference is a def the field or method
- * must exist on the class it is defined on
- * Those are 2 relatively common problems we introduce: leave references
- * to deleted types, methods or fields.
+ * 2- if a field or method reference that does not resolve is a def, the
+ * field or method must be a member of its class, if that class is known
+ * 3- in a method whose signature and method annotations pass check 1, no
+ * instruction or method handle reaches a private method, or a private
+ * field, of another class (`has_illegal_access`)
+ * 4- no field, method proto (with `verify_proto_cross_dex`), type, field or
+ * method reference crosses stores illegally (`is_illegal_cross_store`)
+ * Findings of 1, 2 and the private method calls of 3 fail the pass when
+ * `fail` is set (`report_deleted_types`); the private field accesses are only
+ * recorded (`get_methods_with_bad_refs`). Findings of 4 fail it when
+ * `fail_if_illegal_refs` is set (`report_illegal_refs`), except those in
+ * classes whose deobfuscated name the `allowed_violations` file lists in full
+ * or by prefix. With `enforce_allowed_violations_file`, an entry of that file
+ * that `should_allow_violations` never credits fails the pass.
  */
 
 namespace {

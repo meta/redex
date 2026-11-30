@@ -28,10 +28,17 @@ class ResolveProguardAssumeValuesPass : public Pass {
   };
 
  public:
-  // This pass changes the methods that has -assumenosideeffects with values
-  // into that returns specified values - as in the proguard rule.
-  //
-  // We consider static methods and methods that are not external.
+  // This pass replaces the values that Proguard `-assumenosideeffects` and
+  // `-assumevalues` rules assume with constants. Only boolean `return` values
+  // are supported (`apply_assume_field_return_value` and
+  // `apply_assume_method_return_value` record no other kind):
+  // - an `invoke-static` of a method definition that is not external has its
+  //   `move-result`, if any, replaced by a const of the method's assumed
+  //   value;
+  // - an `sget-boolean` gets the field's assumed value written to its
+  //   destination register right after its `move-result-pseudo`.
+  // The invoke or sget itself stays: the pass replaces only the value it
+  // produces.
   //
   // Example:
   // If we have a proguard rule that specifies getASSERTIONS_ENABLED() does not
@@ -43,15 +50,14 @@ class ResolveProguardAssumeValuesPass : public Pass {
   //    INVOKE_STATIC Lkotlinx/coroutines/DebugKt;.getASSERTIONS_ENABLED:()Z
   //    MOVE_RESULT v0
   //  Into:
+  //    INVOKE_STATIC Lkotlinx/coroutines/DebugKt;.getASSERTIONS_ENABLED:()Z
   //    CONST v0, 0
-  //
-  // TODO: Extend this (with Proguard parsing) to support the following:
-  //  We currently support boolean return values only.  This could be extended.
-  //  We also does not support setting field values like
+  //  A field rule such as
   //  -assumenosideeffects class
   //  kotlinx.coroutines.internal.MainDispatcherLoader {
   //      boolean FAST_SERVICE_LOADER_ENABLED return false;
   //  }
+  //  gets a `CONST v0, 0` inserted after the sget's `MOVE_RESULT_PSEUDO v0`.
   //
   ResolveProguardAssumeValuesPass() : Pass("ResolveProguardAssumeValuesPass") {}
 

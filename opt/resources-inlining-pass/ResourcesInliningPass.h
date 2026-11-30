@@ -65,12 +65,17 @@ class ResourcesInliningPass : public Pass {
       const UnorderedSet<std::string>& resource_type_names,
       const UnorderedSet<std::string>& resource_entry_names);
 
-  /* This method finds possible transformations of invoke_virtuals and move
-   * instructions that are also inlinable and are one of the following supported
-   * API calls: android.content.res.Resources.getBoolean(int)
-   * android.content.res.Resources.getColor(int)
-   * android.content.res.Resources.getInteger(int)
-   * android.content.res.Resources.getString(int)
+  /* This method collects, in optimizable methods, the candidate invoke-virtual
+   * instructions whose resource id argument constant propagation knows, of
+   * these supported API calls:
+   * - android.content.res.Resources.getBoolean(int), getColor(int),
+   *   getInteger(int) and getString(int), when the id is one of the given
+   *   inlinable resources; the rewrite later also requires the value's type
+   *   to fit the call;
+   * - android.content.res.Resources.getResourceEntryName(int), when
+   *   `id_to_name` knows the id, and getResourceName(int), which also needs
+   *   `package_name` and an entry of `type_names` for the id's type id
+   *   ("package:type/entry").
    */
   static MethodTransformsMap find_transformations(
       const Scope&,

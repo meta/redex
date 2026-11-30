@@ -33,8 +33,13 @@
 
     Optionally, the pass can also track which libraries are loaded by name.
 
-    Optionally, the pass can also remove classes/fields/methods (except actual
-    native methods) only kept because of blanket native keep rules.
+    Optionally (`sweep`), the pass also removes the classes, fields and
+    methods that are unreachable once blanket native rules are not roots.
+    Unreachable native methods, their in-scope declaring classes and those
+    classes' supertypes stay, as native registration code may reference
+    them; a non-abstract class kept only for that is made abstract and
+    non-final. With `sweep_native_methods`, which requires `sweep`, nothing
+    is kept for that reason, so unreachable native methods are removed too.
 */
 
 class ReachableNativesPass : public Pass {

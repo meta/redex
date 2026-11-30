@@ -209,9 +209,9 @@ class InterDex {
   void load_interdex_types();
 
   /**
-   * Makes sure that classes in the dex end up in the interdex list.
-   * For the classes that aren't already in the list, it adds them at
-   * the beginning.
+   * Inserts all classes of `dex` (the primary dex), in their order, at the
+   * beginning of the interdex list, without removing the entries already in
+   * it; `emit_class` skips a class already emitted.
    */
   void update_interdexorder(const DexClasses& dex,
                             std::vector<const DexType*>* interdex_types);

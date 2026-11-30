@@ -138,11 +138,19 @@ class DelSuper {
    *   - invoke-super, move-result-wide, return-wide (wide prim)
    *   - invoke-super, move-result-object, return-object (obj)
    * - Not static methods
-   * - Method name must match name of super method
-   * - Method proto must match name of super method
-   * - Method vis must match vis of super method
+   * - Method name and proto must match those of the invoked method
    * - Method return src register must match move-result dest register
    * - Method args must all go into invoke without rearrangement
+   * - The invoked method must be a definition, not of an interface (an
+   *   interface default need not be what the class inherits)
+   *
+   * Side effect, also when the pass does not delete: so that redirected calls
+   * can reach it, a non-public invoked method is made public and,
+   * independently, so is a non-public class of the invoked method. The method
+   * is rejected instead when the invoked method is non-public and not
+   * concrete (an external method), or its class is non-public and external;
+   * a rejection at the class check keeps the visibility change of the
+   * invoked method.
    *
    * Returns the super method, or null if this is not a trivial return invoke
    * super.

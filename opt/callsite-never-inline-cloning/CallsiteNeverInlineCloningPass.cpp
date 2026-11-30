@@ -612,13 +612,14 @@ size_t redirect_cold_callsites(
 void CallsiteNeverInlineCloningPass::bind_config() {
   bind("hot_block_appear_threshold", m_config.hot_block_appear_threshold,
        m_config.hot_block_appear_threshold,
-       "A call site's containing block counts as possibly-hot only if its "
-       "SourceBlock reports at least this appear100 (percentage of "
-       "measured runs reaching the block). Defaults to -1, disabling this "
-       "check (any executed block counts), matching ArtProfileWriterPass's "
-       "own global default -- an app enabling this pass should set the same "
-       "value it gives ArtProfileWriterPass's own "
-       "`never_inline_hot_block_appear_threshold`.");
+       "A call site's containing block counts as possibly-hot if its first "
+       "SourceBlock is missing, or if any interaction value is unknown or "
+       "has a positive execution count and at least this appear100. "
+       "A negative value skips this block test; the other hotness checks "
+       "still apply. "
+       "Defaults to -1, matching ArtProfileWriterPass's own global default "
+       "-- an app enabling this pass should set the same value it gives "
+       "ArtProfileWriterPass's own `never_inline_hot_block_appear_threshold`.");
   bind("hot_method_appear_threshold", m_config.hot_method_appear_threshold,
        m_config.hot_method_appear_threshold,
        "A callee counts as possibly-hot on its own only if its entry block's "

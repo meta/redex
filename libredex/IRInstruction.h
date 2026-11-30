@@ -235,10 +235,9 @@ class IRInstruction final {
    * Information about operands.
    */
 
-  // Invoke instructions treat wide registers differently than *-wide
-  // instructions. They explicitly refer to both halves of a pair, rather than
-  // just the lower half. This method returns true on both lower and upper
-  // halves.
+  // Whether source `i` of a normal-form invoke holds a wide value. Each
+  // parameter has one source, even when wide (point 4 above). Source 0 is the
+  // receiver when there is one, and it is never wide.
   bool invoke_src_is_wide(src_index_t i) const;
 
   bool src_is_wide(src_index_t i) const;

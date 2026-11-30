@@ -42,9 +42,11 @@ class IRCode {
   reg_t m_registers_size{0};
   bool m_cfg_serialized_with_custom_strategy = false;
 
-  // Hack: in general the IRCode is not handled as owning instructions, as they
-  //       might be shared. Toggle to true via `set_insn_ownership` to destruct
-  //       instructions on delete.
+  // By default an IRCode deletes the instructions it holds when it is
+  // destroyed (see `set_insn_ownership`), so never let two owning IRCodes hold
+  // one instruction. An instruction that `ControlFlowGraph::remove_insn`
+  // removes stays alive at least until the CFG is cleared or destroyed (see
+  // `release_removed_instructions`).
   bool m_owns_insns{true};
 
   // TODO(jezng): we shouldn't be storing / exposing the DexDebugItem... just

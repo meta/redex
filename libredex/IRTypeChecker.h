@@ -18,15 +18,18 @@ class IRInstruction;
 
 /*
  * This class takes a method, infers the type of all registers and checks that
- * all operations are well typed. The inferred types are available via the
- * `get_type` method and can be used by optimization/analysis passes that
- * require type information. Note that the type checker stops at the first error
- * encountered.
+ * all operations are well typed. It stops at the first error encountered.
+ * Use it, and the types it infers (`get_type`), to check IR, never to decide
+ * whether to transform it: it is a safety net, not a complete verifier (for
+ * example, its access check accepts unresolved members).
  *
- * IMPORTANT: the type checker assumes that invoke-* instructions are in
- * denormalized form, i.e., wide arguments are explicitly represented by a pair
- * of consecutive registers. The type checker doesn't modify the IR and hence,
- * can be used anywhere in Redex.
+ * IMPORTANT: the type checker expects invoke-* instructions in the normal IR
+ * form: one source per parameter, wide ones included, plus the receiver when
+ * there is one (see IRInstruction.h). A different source count can fail an
+ * assertion in type inference rather than come back as a type error.
+ * run() checks the code under a scoped CFG; when the code is linear, building
+ * and clearing that CFG can drop unreachable instructions, so the check is not
+ * read-only.
  */
 class IRTypeChecker final {
 

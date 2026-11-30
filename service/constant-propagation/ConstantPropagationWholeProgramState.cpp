@@ -186,10 +186,12 @@ WholeProgramState::WholeProgramState(
     const interprocedural::FixpointIterator& fp_iter,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const UnorderedSet<const DexType*>& field_blocklist,
+    const method::MethodHandleFields& method_handle_fields,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
     std::shared_ptr<const call_graph::Graph> call_graph)
     : m_call_graph(std::move(call_graph)), m_field_blocklist(field_blocklist) {
-  add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist);
+  add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
+                               method_handle_fields);
   analyze_clinits(scope, fp_iter, &m_field_partition);
   collect(scope, fp_iter, definitely_assigned_ifields);
 }
@@ -199,11 +201,13 @@ std::unique_ptr<WholeProgramState> WholeProgramState::make_field_search_start(
     const interprocedural::FixpointIterator& fp_iter,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const UnorderedSet<const DexType*>& field_blocklist,
+    const method::MethodHandleFields& method_handle_fields,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
     std::shared_ptr<const call_graph::Graph> call_graph) {
   auto wps = std::make_unique<WholeProgramState>(std::move(call_graph));
   wps->m_field_blocklist = field_blocklist;
-  wps->add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist);
+  wps->add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
+                                    method_handle_fields);
   analyze_clinits(scope, fp_iter, &wps->m_field_partition);
   // `collect` would join in the values that other methods write to a static
   // field; without analyzing those methods, the field is unknown.
@@ -221,12 +225,16 @@ std::unique_ptr<WholeProgramState> WholeProgramState::make_field_search_start(
 void WholeProgramState::add_known_fields_and_methods(
     const Scope& scope,
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
-    const UnorderedSet<const DexType*>& field_blocklist) {
+    const UnorderedSet<const DexType*>& field_blocklist,
+    const method::MethodHandleFields& method_handle_fields) {
   walk::fields(scope, [&](DexField* field) {
     // We exclude those marked by keep rules: keep-marked fields may be
-    // written to by non-Dex bytecode.
+    // written to by non-Dex bytecode. Likewise any field that a method handle
+    // names, even a get handle, wherever the handle is held: code outside the
+    // app may use the handle, as through reflection.
     // All fields not in m_known_fields will be bound to Top.
-    if (field_blocklist.count(field->get_class()) != 0u) {
+    if (field_blocklist.count(field->get_class()) != 0u ||
+        method_handle_fields.contains(field)) {
       return;
     }
     const bool is_non_root_static_field = is_static(field) && !root(field);
@@ -353,21 +361,20 @@ void WholeProgramState::collect(
  * visible to other methods if it remains unchanged up until the end of the
  * <clinit>. In that case, analyze_clinits() will record it.
  *
- * A method handle that puts a field can be called anywhere, with any value, so
- * the field may hold any value.
+ * A field that a method handle names is not a known field (see
+ * add_known_fields_and_methods), so get_field_value returns Top for it even
+ * when analyze_clinits() records its <clinit> exit value.
  */
 void WholeProgramState::collect_field_values(
     const IRInstruction* insn,
     const ConstantEnvironment& env,
     const DexType* clinit_cls,
     ConcurrentMap<const DexField*, ConstantValue>* fields_value_tmp) {
-  auto collect = [&](IROpcode op, const DexField* field, bool through_handle,
-                     ConstantValue value) {
+  auto collect = [&](IROpcode op, const DexField* field, ConstantValue value) {
     if (m_known_fields.count(field) == 0u) {
       return;
     }
-    if (!through_handle && opcode::is_an_sput(op) &&
-        field->get_class() == clinit_cls) {
+    if (opcode::is_an_sput(op) && field->get_class() == clinit_cls) {
       return;
     }
     fields_value_tmp->update(

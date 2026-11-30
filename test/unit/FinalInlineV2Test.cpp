@@ -54,8 +54,11 @@ struct FinalInlineTest : public RedexTest {
     int min_sdk = 0;
     constant_propagation::NullCheckMethods state;
     auto method_override_graph = method_override_graph::build_graph(scope);
+    const auto method_handle_fields =
+        method::gather_method_handle_fields(scope);
     FinalInlinePassV2::run(scope, conf, min_sdk, init_classes_with_side_effects,
-                           xstores, state, *method_override_graph);
+                           xstores, state, *method_override_graph,
+                           method_handle_fields);
 
     const auto constructor_only_ifields =
         constant_propagation::gather_constructor_only_ifields(
@@ -1661,6 +1664,63 @@ TEST_F(FinalInlineTest, inheritedInstanceFieldWrittenThroughPutHandle) {
   run(scope, &xstores);
 
   EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+// Tool-generated: Bar, which is not among the classes whose initializers are
+// simplified, writes 7 to Foo.x through a static-put method handle when
+// Foo.<clinit> calls Bar.set(), so Foo.y is not the 5 that Foo.<clinit> wrote
+// to Foo.x before that call.
+TEST_F(FinalInlineTest, putHandleOutsideSimplifiedClassesWritesField) {
+  for (const auto* name : {"LFoo;.x:I", "LFoo;.y:I"}) {
+    create_field_with_zero_value(name, m_cc.get(), ACC_PUBLIC | ACC_STATIC);
+  }
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.x:I")
+      (invoke-static () "LBar;.set:()V")
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.y:I")
+      (return-void)
+     )
+    )
+  )");
+  m_cc->add_method(clinit);
+  auto* cls = m_cc->create();
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBar;.set:()V"
+     (
+      (const-method-handle static-put "LFoo;.x:I")
+      (move-result-pseudo-object v0)
+      (const v1 7)
+      (invoke-polymorphic (v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(I)V")
+      (return-void)
+     )
+    )
+  )"));
+  const Scope scope{cls, bar_creator.create()};
+  auto expected = std::make_unique<IRCode>(*clinit->get_code());
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  constant_propagation::NullCheckMethods null_check_methods;
+  size_t clinit_cycles = 0;
+  size_t deleted_methods = 0;
+
+  final_inline::analyze_and_simplify_clinits(
+      Scope{cls}, init_classes_with_side_effects, /* xstores */ nullptr,
+      /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
+      null_check_methods, *method_override_graph::build_graph(scope),
+      method::gather_method_handle_fields(scope), &clinit_cycles,
+      &deleted_methods);
+
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+  EXPECT_EQ(deleted_methods, 0);
+  EXPECT_CODE_EQ(clinit->get_code(), expected.get());
 }
 
 namespace {

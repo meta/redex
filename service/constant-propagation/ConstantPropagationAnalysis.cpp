@@ -1094,22 +1094,14 @@ UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
     const Scope& scope) {
   InsertOnlyConcurrentSet<const DexField*> written_outside_clinit;
   walk::parallel::opcodes(scope, [&](DexMethod* method, IRInstruction* insn) {
-    for_each_field_access(insn, [&](IROpcode op, DexFieldRef* field_ref,
-                                    const DexMethodHandle* method_handle) {
-      if (!opcode::is_an_sput(op)) {
-        return;
-      }
-      auto* field = method_handle == nullptr
-                        ? resolve_field(field_ref, FieldSearch::Static)
-                        : resolve_field_handle(method_handle);
-      // A method handle can be called anywhere, so a write through one is
-      // never confined to the <clinit>.
-      if (field != nullptr &&
-          (method_handle != nullptr || !method::is_clinit(method) ||
-           field->get_class() != method->get_class())) {
-        written_outside_clinit.insert(field);
-      }
-    });
+    if (!opcode::is_an_sput(insn->opcode())) {
+      return;
+    }
+    auto* field = resolve_field(insn->get_field(), FieldSearch::Static);
+    if (field != nullptr && (!method::is_clinit(method) ||
+                             field->get_class() != method->get_class())) {
+      written_outside_clinit.insert(field);
+    }
   });
   UnorderedSet<const DexField*> fields;
   insert_unordered_iterable(fields, written_outside_clinit);
@@ -1117,14 +1109,19 @@ UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
 }
 
 UnorderedSet<const DexField*> get_clinit_only_written_fields(
-    const Scope& scope) {
+    const Scope& scope,
+    const method::MethodHandleFields& method_handle_fields) {
   const auto written_outside_clinit =
       get_static_fields_written_outside_clinit(scope);
   UnorderedSet<const DexField*> fields;
   for (const auto* cls : scope) {
     for (const auto* field : cls->get_sfields()) {
+      // Like a kept field, a field that a method handle names, even a get
+      // handle, is not confined to the <clinit>: code outside the app may use
+      // the handle, as through reflection.
       if (!is_volatile(field) && field->rstate.can_delete() &&
-          !field->is_external() && written_outside_clinit.count(field) == 0) {
+          !field->is_external() && !method_handle_fields.contains(field) &&
+          written_outside_clinit.count(field) == 0) {
         fields.emplace(field);
       }
     }

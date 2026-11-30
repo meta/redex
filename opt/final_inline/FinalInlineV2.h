@@ -16,6 +16,7 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "InitClassesWithSideEffects.h"
+#include "MethodUtil.h"
 #include "Pass.h"
 
 class FinalInlinePassV2 : public Pass {
@@ -68,6 +69,7 @@ class FinalInlinePassV2 : public Pass {
       const XStoreRefs*,
       const constant_propagation::NullCheckMethods& null_check_methods,
       const method_override_graph::Graph& method_override_graph,
+      const method::MethodHandleFields& method_handle_fields,
       const Config& config = Config(),
       std::optional<DexStoresVector*> stores = std::nullopt);
   static Stats run_inline_ifields(
@@ -91,6 +93,9 @@ class FinalInlinePassV2 : public Pass {
 
 namespace final_inline {
 
+// Simplifies the class initializers of the classes in `scope`.
+// `method_handle_fields` are those of the whole program, also when `scope`
+// holds only some of its classes.
 constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
     const init_classes::InitClassesWithSideEffects&
@@ -100,6 +105,7 @@ constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const UnorderedSet<std::string>& allowed_opaque_callee_names,
     const constant_propagation::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
+    const method::MethodHandleFields& method_handle_fields,
     size_t* clinit_cycles,
     size_t* deleted_methods);
 

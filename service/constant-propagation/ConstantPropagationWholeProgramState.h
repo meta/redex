@@ -19,6 +19,7 @@
 #include "DeterministicContainers.h"
 #include "IRInstruction.h"
 #include "InstructionAnalyzer.h"
+#include "MethodUtil.h"
 #include "Resolver.h"
 
 namespace constant_propagation {
@@ -77,10 +78,13 @@ class WholeProgramState {
       std::shared_ptr<const call_graph::Graph> call_graph)
       : m_call_graph(std::move(call_graph)) {}
 
+  // `method_handle_fields` are those of the whole program; the state tracks
+  // none of the fields that a method handle names.
   WholeProgramState(const Scope&,
                     const interprocedural::FixpointIterator&,
                     const InsertOnlyConcurrentSet<DexMethod*>&,
                     const UnorderedSet<const DexType*>&,
+                    const method::MethodHandleFields& method_handle_fields,
                     const UnorderedSet<const DexField*>&,
                     std::shared_ptr<const call_graph::Graph> call_graph);
 
@@ -116,6 +120,7 @@ class WholeProgramState {
       const interprocedural::FixpointIterator& fp_iter,
       const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
       const UnorderedSet<const DexType*>& field_blocklist,
+      const method::MethodHandleFields& method_handle_fields,
       const UnorderedSet<const DexField*>& definitely_assigned_ifields,
       std::shared_ptr<const call_graph::Graph> call_graph);
 
@@ -138,31 +143,26 @@ class WholeProgramState {
                                 size_t widening_delay);
 
   /*
-   * Calls `f(op, field, through_handle, value)` for every field that `insn`
-   * writes, with the value written; `env` is the environment at `insn`. `op`
-   * is the put instruction whose rules the write follows. A method handle that
-   * puts a field can be called anywhere, with any value, so its write is Top.
+   * Calls `f(op, field, value)` if `insn` is a put instruction, with the field
+   * it writes and the value written; `env` is the environment at `insn`. The
+   * analysis tracks no field that a method handle names (see
+   * add_known_fields_and_methods), so writes through method handles are not
+   * reported.
    */
   template <typename Fn>
   static void for_each_field_write(const IRInstruction* insn,
                                    const ConstantEnvironment& env,
                                    Fn&& f) {
-    for_each_field_access(insn, [&](IROpcode op, DexFieldRef* field_ref,
-                                    const DexMethodHandle* method_handle) {
-      if (!opcode::is_an_sput(op) && !opcode::is_an_iput(op)) {
-        return;
-      }
-      const bool through_handle = method_handle != nullptr;
-      const DexField* field = through_handle
-                                  ? resolve_field_handle(method_handle)
-                                  : resolve_field(field_ref);
-      if (field == nullptr) {
-        return;
-      }
-      // Every iput and sput has its value in src(0).
-      f(op, field, through_handle,
-        through_handle ? ConstantValue::top() : env.get(insn->src(0)));
-    });
+    auto op = insn->opcode();
+    if (!opcode::is_an_sput(op) && !opcode::is_an_iput(op)) {
+      return;
+    }
+    const DexField* field = resolve_field(insn->get_field());
+    if (field == nullptr) {
+      return;
+    }
+    // Every iput and sput has its value in src(0).
+    f(op, field, env.get(insn->src(0)));
   }
 
   void set_methods_to_top() {
@@ -244,7 +244,8 @@ class WholeProgramState {
   void add_known_fields_and_methods(
       const Scope& scope,
       const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
-      const UnorderedSet<const DexType*>& field_blocklist);
+      const UnorderedSet<const DexType*>& field_blocklist,
+      const method::MethodHandleFields& method_handle_fields);
 
   void collect(
       const Scope& scope,

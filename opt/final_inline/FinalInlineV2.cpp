@@ -391,11 +391,13 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     const UnorderedSet<std::string>& allowed_opaque_callee_names,
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
+    const method::MethodHandleFields& method_handle_fields,
     size_t* init_cycles,
     size_t* deleted_methods) {
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   cp::WholeProgramState wps(blocklist_types);
-  const auto clinit_only_fields = cp::get_clinit_only_written_fields(scope);
+  const auto clinit_only_fields =
+      cp::get_clinit_only_written_fields(scope, method_handle_fields);
 
   auto graph =
       call_graph::Graph(ClassInitStrategy(method_override_graph, scope));
@@ -657,14 +659,15 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run(
     const XStoreRefs* xstores,
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
+    const method::MethodHandleFields& method_handle_fields,
     const Config& config,
     std::optional<DexStoresVector*> stores) {
   size_t clinit_cycles = 0;
   size_t deleted_clinits = 0;
   auto wps = final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
-      {}, null_check_methods, method_override_graph, &clinit_cycles,
-      &deleted_clinits);
+      {}, null_check_methods, method_override_graph, method_handle_fields,
+      &clinit_cycles, &deleted_clinits);
   auto res = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
                                config.blocklist_types, cp::FieldType::STATIC);
@@ -711,9 +714,10 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
   // The steps below change method bodies and delete <clinit>s, but never which
   // virtual methods exist, so one graph serves both field analyses.
   auto method_override_graph = method_override_graph::build_graph(scope);
-  auto sfield_stats =
-      run(scope, conf, min_sdk, init_classes_with_side_effects, &xstores,
-          null_check_methods, *method_override_graph, m_config, &stores);
+  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  auto sfield_stats = run(scope, conf, min_sdk, init_classes_with_side_effects,
+                          &xstores, null_check_methods, *method_override_graph,
+                          method_handle_fields, m_config, &stores);
   FinalInlinePassV2::Stats ifield_stats{};
   if (m_config.inline_instance_field) {
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(

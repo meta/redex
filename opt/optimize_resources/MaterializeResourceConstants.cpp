@@ -13,6 +13,7 @@
 #include "FinalInlineV2.h"
 #include "InitClassesWithSideEffects.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "RedexResources.h"
 #include "Resolver.h"
@@ -87,12 +88,13 @@ MaterializeResourceConstantsPass::run_impl(
   }
   size_t clinit_cycles = 0;
   auto null_check_methods = constant_propagation::NullCheckMethods();
+  const auto method_handle_fields = method::gather_method_handle_fields(scope);
   final_inline::analyze_and_simplify_clinits(
       apply_scope, init_classes_with_side_effects,
       /* xstores= */ nullptr,
       /* blocklist_types= */ {}, /* allowed_opaque_callee_names= */ {},
       null_check_methods, *method_override_graph::build_graph(apply_scope),
-      &clinit_cycles, &stats.deleted_clinits);
+      method_handle_fields, &clinit_cycles, &stats.deleted_clinits);
   always_assert_log(clinit_cycles == 0,
                     "Should not have clinit cycles in R classes!");
 

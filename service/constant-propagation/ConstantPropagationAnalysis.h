@@ -261,15 +261,19 @@ struct ClinitFieldAnalyzerState {
 };
 
 // Returns the static fields that code other than their declaring class's
-// <clinit> writes.
+// <clinit> writes. It counts static put instructions only, not writes through
+// method handles: callers exclude the fields that method handles name
+// themselves, as they exclude kept fields.
 UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
     const Scope& scope);
 
 // Returns the static fields that no code other than their declaring class's
-// <clinit> writes, excluding volatile, external and kept fields. The returned
-// set must outlive any analyzer state that refers to it.
+// <clinit> writes, excluding volatile, external and kept fields and the fields
+// that a method handle names (`method::MethodHandleFields::contains`;
+// `method_handle_fields` are those of the whole program). The returned set must
+// outlive any analyzer state that refers to it.
 UnorderedSet<const DexField*> get_clinit_only_written_fields(
-    const Scope& scope);
+    const Scope& scope, const method::MethodHandleFields& method_handle_fields);
 
 class ClinitFieldAnalyzer final
     : public InstructionAnalyzerBase<ClinitFieldAnalyzer,

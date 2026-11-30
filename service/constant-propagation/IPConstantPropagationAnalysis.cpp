@@ -142,7 +142,7 @@ FixpointIterator::compute_method_cache_entry(const DexMethod* method,
       if (m_record_field_writes) {
         WholeProgramState::for_each_field_write(
             insn, state,
-            [&](IROpcode op, const DexField* field, bool /* through_handle */,
+            [&](IROpcode op, const DexField* field,
                 const ConstantValue& value) {
               if (opcode::is_an_iput(op)) {
                 field_writes.update(

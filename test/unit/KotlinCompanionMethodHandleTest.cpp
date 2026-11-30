@@ -13,6 +13,7 @@
 
 #include "ConfigFiles.h"
 #include "Creators.h"
+#include "DexAnnotation.h"
 #include "DexClass.h"
 #include "DexStore.h"
 #include "IRAssembler.h"
@@ -23,9 +24,18 @@
 
 namespace {
 
+// Code that the pass can rewrite: it reads the companion and calls `bar`.
+constexpr const char* kRelocatableUse = R"((
+  (sget-object "LFoo;.Companion:LFoo$Companion;")
+  (move-result-pseudo-object v0)
+  (invoke-virtual (v0) "LFoo$Companion;.bar:()V")
+  (return-void)
+))";
+
 // `LFoo;` holds its companion `LFoo$Companion;` in the static field
 // `Companion`; the companion's method `bar` does not use `this`.
-// `LUser;.use` holds what each test names the companion in.
+// `LUser;` holds what each test names the companion in: the code of `use`, a
+// static field value or an annotation.
 class KotlinCompanionMethodHandleTest : public RedexTest {
  protected:
   void SetUp() override {
@@ -63,6 +73,22 @@ class KotlinCompanionMethodHandleTest : public RedexTest {
     user.add_method(assembler::method_from_string(
         "(method (public static) \"LUser;.use:()V\" " + code + ")"));
     m_user = user.create();
+  }
+
+  // Attaches an annotation of `LUser;` whose `value` is `value`.
+  void annotate_user(std::unique_ptr<DexEncodedValue> value) {
+    auto annotation = std::make_unique<DexAnnotation>(
+        DexType::make_type("LAnno;"), DAV_RUNTIME);
+    annotation->add_element("value", std::move(value));
+    auto annotation_set = std::make_unique<DexAnnotationSet>();
+    annotation_set->add_annotation(std::move(annotation));
+    ASSERT_TRUE(m_user->attach_annotation_set(std::move(annotation_set)));
+  }
+
+  // The prototype `(LFoo$Companion;)V`.
+  DexProto* companion_taking_proto() {
+    return DexProto::make_proto(
+        type::_void(), DexTypeList::make_type_list({m_companion->get_type()}));
   }
 
   // Runs the pass and returns whether it moved `bar` into `LFoo;`.
@@ -178,4 +204,92 @@ TEST_F(KotlinCompanionMethodHandleTest, keepsMethodWithInvokeCustom) {
     (return-void)
   ))");
   EXPECT_FALSE(run_pass_and_check_relocated());
+}
+
+// As in keepsCompanionWhoseMethodHandleCalls, but the initial value of a static
+// field, not code, holds the invoke-instance handle.
+TEST_F(KotlinCompanionMethodHandleTest,
+       keepsCompanionWhoseStaticValueMethodHandleCalls) {
+  make_user(kRelocatableUse);
+  m_user->add_field(
+      DexField::make_field("LUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_INSTANCE,
+                                            "LFoo$Companion;.bar:()V"))));
+  EXPECT_FALSE(run_pass_and_check_relocated());
+  EXPECT_FALSE(is_static(m_bar));
+}
+
+// As in keepsCompanionWhoseMethodHandleCalls, but an annotation, not code,
+// holds the invoke-instance handle, inside an array.
+TEST_F(KotlinCompanionMethodHandleTest,
+       keepsCompanionWhoseAnnotationMethodHandleCalls) {
+  make_user(kRelocatableUse);
+  auto* elements = new DexEncodedValueArray::Storage();
+  elements->push_back(
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INVOKE_INSTANCE, "LFoo$Companion;.bar:()V")));
+  annotate_user(std::make_unique<DexEncodedValueArray>(elements));
+  EXPECT_FALSE(run_pass_and_check_relocated());
+  EXPECT_FALSE(is_static(m_bar));
+}
+
+// As in keepsCompanionWhoseFieldHandleGets, but an annotation, not code, holds
+// the static-get handle.
+TEST_F(KotlinCompanionMethodHandleTest,
+       keepsCompanionWhoseAnnotationFieldHandleGets) {
+  make_user(kRelocatableUse);
+  annotate_user(
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_STATIC_GET, "LFoo;.Companion:LFoo$Companion;")));
+  EXPECT_FALSE(run_pass_and_check_relocated());
+  auto* field = DexField::get_field("LFoo;.Companion:LFoo$Companion;");
+  ASSERT_NE(field, nullptr);
+  const auto& sfields = m_outer->get_sfields();
+  EXPECT_NE(std::find(sfields.begin(), sfields.end(), field), sfields.end());
+}
+
+// As in keepsCompanionThatAMethodTypeNames, but an annotation, not code, holds
+// the method type.
+TEST_F(KotlinCompanionMethodHandleTest,
+       keepsCompanionThatAnAnnotationMethodTypeNames) {
+  make_user(kRelocatableUse);
+  annotate_user(
+      std::make_unique<DexEncodedValueMethodType>(companion_taking_proto()));
+  EXPECT_FALSE(run_pass_and_check_relocated());
+  EXPECT_FALSE(is_static(m_bar));
+}
+
+// As in keepsCompanionThatAMethodTypeNames, but the initial value of a static
+// field, not code, holds the method type.
+TEST_F(KotlinCompanionMethodHandleTest,
+       keepsCompanionThatAStaticValueMethodTypeNames) {
+  make_user(kRelocatableUse);
+  m_user->add_field(
+      DexField::make_field("LUser;.TYPE:Ljava/lang/invoke/MethodType;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+                          std::make_unique<DexEncodedValueMethodType>(
+                              companion_taking_proto())));
+  EXPECT_FALSE(run_pass_and_check_relocated());
+  EXPECT_FALSE(is_static(m_bar));
+}
+
+// Static field values and annotations that hold method handles and method
+// types naming only other types leave the companion relocatable.
+TEST_F(KotlinCompanionMethodHandleTest,
+       relocatesCompanionWhoseStaticValuesAndAnnotationsNameOtherTypes) {
+  make_user(kRelocatableUse);
+  m_user->add_field(
+      DexField::make_field("LUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_STATIC,
+                                            "LUser;.use:()V"))));
+  annotate_user(
+      std::make_unique<DexEncodedValueMethodType>(DexProto::make_proto(
+          type::_void(), DexTypeList::make_type_list({m_user->get_type()}))));
+  EXPECT_TRUE(run_pass_and_check_relocated());
 }

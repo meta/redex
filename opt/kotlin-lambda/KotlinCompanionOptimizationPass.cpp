@@ -660,23 +660,45 @@ void filter_untrackable_usages(
   // Relocation rewrites the invokes of the companion's methods and the reads of
   // its instance, but not what a method handle, call site or method type
   // names: the members of method handles, the prototypes of call sites and
-  // method types, and Class bootstrap arguments.
+  // method types, and Class bootstrap arguments. Rejects and returns the
+  // candidate that `type`, or its array element type, names, unless `skip`
+  // skips it; otherwise returns null.
+  auto reject_indirectly_named = [&](const DexType* type) -> DexClass* {
+    const auto* element_type = type::get_element_type_if_array(type);
+    if (element_type == nullptr) {
+      return nullptr;
+    }
+    auto* from = type_class(element_type);
+    if (skip(from)) {
+      return nullptr;
+    }
+    rejected.insert(from);
+    return from;
+  };
   auto reject_named_in_method_handles_and_types =
       [&](const IRInstruction* insn) {
         for_each_indirectly_named_type(insn, [&](const DexType* type) {
-          const auto* element_type = type::get_element_type_if_array(type);
-          if (element_type == nullptr) {
-            return;
-          }
-          auto* from = type_class(element_type);
-          if (!skip(from)) {
-            rejected.insert(from);
+          if (auto* from = reject_indirectly_named(type)) {
             TRACE(KOTLIN_COMPANION, 2,
                   "Adding cls %s to bad list due to insn %s", SHOW(from),
                   SHOW(insn));
           }
         });
       };
+  // Static field values and annotations can hold method handles and method
+  // types too. Defensive: ART reads neither there, but a tool that does could
+  // find one that no longer matches the companion, such as an invoke-instance
+  // handle of a method that relocation made static.
+  walk::parallel::encoded_values(scope, [&](const Gatherable& value) {
+    for_each_indirectly_named_type(value, [&](const DexType* type) {
+      if (auto* from = reject_indirectly_named(type)) {
+        TRACE(KOTLIN_COMPANION, 2,
+              "Adding cls %s to bad list due to a static field value or "
+              "annotation",
+              SHOW(from));
+      }
+    });
+  });
 
   walk::parallel::methods(scope, [&](DexMethod* method) {
     auto* code = method->get_code();

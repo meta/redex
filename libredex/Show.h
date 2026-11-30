@@ -15,8 +15,9 @@
 #include <vector>
 
 /*
- * Stringification functions for core types.  Definitions are in DexClass.cpp
- * to avoid circular dependencies.
+ * Stringification functions for core types.  The core-type overloads are
+ * defined in Show.cpp; this header forward-declares the types to avoid
+ * circular dependencies and defines the generic show() templates.
  */
 class DexString;
 class DexType;

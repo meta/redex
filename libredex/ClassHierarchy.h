@@ -20,9 +20,11 @@ using TypeSet = std::set<const DexType*, dextypes_comparator>;
 using ClassHierarchy = UnorderedMap<const DexType*, TypeSet>;
 
 /**
- * Given a scope it builds all the parent-children relationships known. Excludes
- * external classes as keys in the returned map, and will have incomplete
- * hierarchies that end in external types.
+ * Given a scope it builds the parent-children relationships of its classes;
+ * interfaces are skipped. The keys are every class of the scope (possibly with
+ * no children) and the direct superclass of each. A superclass outside the
+ * scope, such as java.lang.Object, is a key holding only its children in the
+ * scope; its own superclass is not followed.
  */
 ClassHierarchy build_internal_type_hierarchy(const Scope& scope);
 

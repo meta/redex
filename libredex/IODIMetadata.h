@@ -11,22 +11,28 @@
 #include "DexClass.h"
 #include "DexStore.h"
 
-// This class contains the infra required to use IODI (instruction based
-// debug information). The infra includes the following:
+// Bookkeeping for IODI (instruction offset debug information): a stack trace
+// line holds an instruction offset rather than a source line. Methods can
+// share a debug program that advances the line with the pc; when the layer
+// mode does not require one (IODILayerMode), layer 0 emits none and relies on
+// the runtime printing the pc. Higher layers encode the layer in the line's
+// high bits (DexOutput::kIODILayerShift), and the stack trace name
+// (com.foo.Bar.method) together with the layer identifies the method, since
+// overloads share the name:
 //
-// - Rename any methods whose external name (i.e. com.foo.class.method) collides
-//   with another method's external name as long as said method is not
-//   an initializer.
-// - Keep a mapping of external name to list of dex methods who have said
-//   external name (the above step is to minimize the number of methods that
-//   have more than one entry per external name). For each external name with
-//   multiple methods it will compute a list of callers for it as long as its
-//   a non-virtual method.
-// - Based on the above mapping return whether a method can use IODI
-//   - Right now a method can use IODI if either:
-//     - The method's external name doesn't collide with any other method's
-//     - The method is non-virtual
-// - Write out the mapping specified in the second bullet point to disk
+// - mark_methods() groups each class's methods by stack trace name. A name
+//   shared by several methods forms a cluster with a canonical member
+//   (get_canonical_method, is_in_global_cluster). A cluster with more members
+//   than IODI layers (one without layers) is too large
+//   (get_too_large_cluster_canonical_methods): its methods cannot use IODI.
+// - IODI emission skips methods with no debug item or no instructions. Of the
+//   rest, those in a too-large cluster or excluded by the size plan
+//   (iodi::plan_programs) are marked huge (mark_method_huge, is_huge) and get
+//   normal debug info; a method that uses IODI records its layer
+//   (set_iodi_layer). Use has_iodi_layer, not !is_huge, to find the methods
+//   that use IODI.
+// - write() writes the stack trace name of each method that uses IODI, with
+//   "@<layer>" appended for layers above 0, and its method id.
 class IODIMetadata {
  public:
   uint32_t min_sdk{0};
@@ -109,7 +115,8 @@ class IODIMetadata {
 
   UnorderedMap<const DexMethod*, size_t> m_iodi_method_layers;
 
-  // These exist for can_safely_use_iodi
+  // Methods given normal debug info during IODI emission; see
+  // mark_method_huge.
   UnorderedSet<const DexMethod*> m_huge_methods;
 
   bool m_marked{false};

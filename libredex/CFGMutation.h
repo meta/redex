@@ -191,8 +191,14 @@ class CFGMutation {
   void clear();
 
   /// Apply all the changes that have been added since the last flush or clear
-  /// (or since the mutation was created).  Changes are applied in the order
-  /// they are added to the mutation.
+  /// (or since the mutation was created), then drop them.  At one anchor, the
+  /// instruction lists of insert_before, replace and insert_after combine in
+  /// the sequence shown above insert_before; ChangeSet::apply states which
+  /// combinations with insert_before_var, insert_after_var and replace_mie
+  /// it supports.  Changes at different anchors do not depend on the order
+  /// they were added in.  A change on a move-result whose primary instruction
+  /// is replaced is dropped, and a change whose anchor another change removed
+  /// is not applied.
   void flush();
 
  private:

@@ -257,9 +257,6 @@ struct RedexContext {
   // takes its count from the profile instead of a literal. All three are
   // correct for coverage and wrong once vals carry counts.
   //
-  // Named to pair with `run_count_integrity_after_each_pass`, which checks the
-  // same invariant this maintains.
-  //
   // Global rather than per-pass, following disable_violation_fixes above,
   // because the affected code is shared services with several owners:
   // constant propagation runs in ConstantPropagationPass,

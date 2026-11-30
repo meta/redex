@@ -47,12 +47,12 @@
  * - `unordered_erase_if(collection, ...)` provides the same functionality as
  *   `std::erase_if`, except that it works on (potentially) unordered
  *   collections.
- * - `transform(collection, ...)` provides the same functionality as
- *   `std::transform`, except that it works on (potentially) unordered
- *   collections.
+ * - `unordered_transform(collection, target, unary_op)` provides the same
+ *   functionality as the unary form of `std::transform`, except that it works
+ *   on (potentially) unordered collections.
  * - `unordered_all_of(collection, ...)` / `unordered_any_of` /
- *   `unordered_all_of` / `unordered_for_each` provide the same functionality as
- *   `std::all_of` / `std::any_of` / `std::none_of` / `std::for_each`, except
+ *   `unordered_none_of` / `unordered_for_each` provide the same functionality
+ *   as `std::all_of` / `std::any_of` / `std::none_of` / `std::for_each`, except
  *   that they work on (potentially) unordered collections.
  * - `insert_unordered_iterable(target, source)` allows inserting elements of a
  *   (potentially) unordered source into a target collection.
@@ -101,8 +101,8 @@
  *       with a `auto&& ui`, use
  *       `using iterator = std::remove_reference_t<decltype(ui)>::iterator;`
  * - If you need to sort an unordered collection, see if the
- *   `unordered_to_ordered` or `ordered_order_keys` helper functions work for
- *   you.
+ *   `unordered_to_ordered` or `unordered_to_ordered_keys` helper functions work
+ *   for you.
  */
 
 #pragma once

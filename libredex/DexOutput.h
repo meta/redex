@@ -196,19 +196,30 @@ using cmp_dtypelist = bool (*)(const DexTypeList*, const DexTypeList*);
  * DexClass need to emit more data (for example, methods must emit their code).
  * Fields and methods that are merely referenced by this DexClass (for example,
  * a call into the Android library) only need the types and strings necessary to
- * represent the reference.  To handle these divergent cases, gather_foo gathers
- * all of the data, while gather_foo_shallow gathers only what is needed for
- * references.
+ * represent the reference.  To handle these divergent cases, gather_foo on a
+ * DexField or DexMethod gathers what the definition adds (a static value,
+ * annotations, code), while gather_foo_shallow on a DexFieldRef or
+ * DexMethodRef gathers what the reference needs: its class and name, and the
+ * field's type or the types and shorty of the method's proto.  The proto
+ * itself goes into the proto index from the gathered methods.  A definition
+ * gather need not cover the reference, and the two can overlap:
+ * DexMethod::gather_types calls gather_types_shallow.  For example,
+ * DexField::gather_strings gathers the strings of the static value and the
+ * annotations but not the field's name; DexFieldRef::gather_strings_shallow
+ * appends the name.  gather_components() runs the shallow gather on every field
+ * and method ref it collected, the class's own definitions included: the
+ * complete set needs both.  With exclude_loads set, IRCode::gather_strings is
+ * skipped; the strings of the refs, types and protos the code names are still
+ * gathered.
  *
- * Another subtlety is that gather_foo only follows fields of type foo.  For
- * example, DexField contains both a DexType (m_type) and a DexString (m_name).
- * Even though DexType also contains a string, DexField::gather_strings will
- * only gather m_name; it does not follow m_type to find more strings.  This
- * design simplifies the implementation of the gather methods since it breaks
- * cycles in the reference graph, but it makes finding a "complete" set more
- * involved.  To gather all strings, for instance, one must not only gather all
- * strings at the class level, but also gather strings for all types discovered
- * at the class level.
+ * Another subtlety is that gather_strings does not follow a DexType to its
+ * name: DexFieldRef::gather_strings_shallow appends the field's name, not the
+ * name of the field's type.  This design simplifies the implementation of the
+ * gather methods since it breaks cycles in the reference graph, but it makes
+ * finding a "complete" set more involved.  To gather all strings, for
+ * instance, one must not only gather all strings at the class level, but also
+ * gather strings for all types discovered at the class level, as
+ * gather_components() does last.
  */
 
 class GatheredTypes {

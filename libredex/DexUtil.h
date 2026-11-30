@@ -128,10 +128,14 @@ void sort_unique(std::vector<T>& vec, Cmp cmp = std::less<T>()) {
 }
 
 /**
- * True if this instruction is passing through all the args of its enclosing
- * method.  This predicate simplifies inlining optimizations since otherwise
- * the optimization would have to re-map the input regs.  The N arguments to
- * the invoke should be the last N registers of the frame.
+ * For a nonnegative \p ignore, true if the sources of \p insn are, in order,
+ * the destinations of the first (number of load-params - \p ignore)
+ * load-param instructions of \p code.  It compares register numbers only, not
+ * whether those registers still hold the incoming parameter values.  This
+ * predicate simplifies inlining optimizations since otherwise the
+ * optimization would have to re-map the input regs.  Example:
+ * after `load-param v3; load-param v4`, an invoke with sources {v3} answers
+ * true for ignore = 1, one with {v4} answers false.
  */
 bool passes_args_through(IRInstruction* insn,
                          const IRCode& code,

@@ -30,8 +30,8 @@
  * and interface attribution; the class hierarchy is used only for the two
  * things MOG does not encode: member ORDER (legacy hierarchy pre-order) and
  * ESCAPED (propagation through a branch touching an unresolvable interface).
- * Verified byte-identical to legacy `ClassScopes::get` by test/unit/
- * VirtualScopesDifferentialTest.
+ * For examples of scope membership and member order, see
+ * test/unit/VirtualScopesTest.cpp.
  */
 namespace virtual_scope {
 

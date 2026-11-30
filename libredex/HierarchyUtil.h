@@ -14,9 +14,11 @@
 namespace hierarchy_util {
 
 /*
- * Identifies all non-overridden virtual methods in scope, plus methods from
- * external classes. The external classes will be included even if they are not
- * in the input Scope parameter.
+ * Answers whether a virtual method is known not to be overridden. For an
+ * external method, count(m) is 1 if the method or its class is final. For any
+ * other method, it is 1 if m is a vmethod of a class in the given Scope that
+ * no non-interface method overrides in the override graph (a redeclaration in
+ * a subinterface does not count). It is 0 otherwise.
  */
 class NonOverriddenVirtuals {
  public:

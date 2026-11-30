@@ -20,14 +20,14 @@
 #include "MethodOverrideGraph.h"
 
 /*
- * This is the implementation of a type checker for the IR that aims at
- * detecting errors such as fetching a reference from a register containing an
- * integer, or incorrectly accessing the pair of registers holding a wide value.
- * Our purpose is not to replicate the Android verifier, which performs
+ * This is the type inference for the IR (TypeInference below), which passes
+ * use to learn the type of each register. IRTypeChecker (IRTypeChecker.h) runs
+ * it to detect errors such as fetching a reference from a register containing
+ * an integer, or incorrectly accessing the pair of registers holding a wide
+ * value. Our purpose is not to replicate the Android verifier, which performs
  * fine-grained compatibility checks on scalars of various bitwidths and tracks
- * the precise type of references. This type checker is intended to be used as a
- * sanity check at the end of an optimization pass and it has been designed for
- * high performance. For more information, please see the following link, which
+ * the precise type of references; the inference has been designed for high
+ * performance. For more information, please see the following link, which
  * points to the code of the Android verifier (there is no requirements
  * specification document):
  *
@@ -61,7 +61,7 @@
  *
  * The const-* operations of the Dalvik bytecode are not typed. Until the
  * context provides additional information, a constant (resp. wide constant) can
- * be either a long or a float (resp. a long or a double), hence the need for
+ * be either an int or a float (resp. a long or a double), hence the need for
  * the CONST types. The value of the constant doesn't matter unless it's a
  * 32-bit constant equal to 0. Zero needs to be treated specially because it's
  * also used to represent the null reference. Since a type is attached to a

@@ -11,6 +11,7 @@
 
 #include "ConstantPropagationAnalysis.h"
 #include "ConstantPropagationTransform.h"
+#include "ConstructorAccesses.h"
 #include "IPConstantPropagationAnalysis.h"
 
 #include "MethodUtil.h"
@@ -70,6 +71,10 @@ Transform::Stats ConstantPropagation::run(const Scope& scope,
           return run_method(method, xstores, state, nullptr);
         });
   }
+  // A superclass constructor that keeps `this` leaves the fields of the class
+  // under construction alone, so tracking continues after calling it.
+  const auto constructors_keeping_this =
+      local_pointers::get_constructors_keeping_this(scope);
   // Whether a constructor starts with its fields zero depends on the class's
   // other constructors, so each class is analyzed as a unit, before any of its
   // methods change.
@@ -77,7 +82,8 @@ Transform::Stats ConstantPropagation::run(const Scope& scope,
     const auto& ctors = cls->get_ctors();
     std::optional<ClassConstructorFields> constructor_fields;
     if (std::any_of(ctors.begin(), ctors.end(), method::is_optimizable)) {
-      constructor_fields = ClassConstructorFields::create(cls, {});
+      constructor_fields =
+          ClassConstructorFields::create(cls, constructors_keeping_this);
     }
     Transform::Stats stats;
     for (auto* method : cls->get_all_methods()) {

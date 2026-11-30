@@ -1320,18 +1320,34 @@ ConstructorFieldAnalyzerState ConstructorFieldAnalyzerState::create(
 
 namespace {
 
-// The tracked fields that a constructor may store to `this` before it
-// escapes.
-UnorderedSet<const DexField*> get_stored_before_escape(
-    const ConstructorFieldAnalyzerState& state) {
+// The tracked fields that a constructor may store to `this` before it makes
+// `call`: in the blocks that can reach the call, and earlier in its block.
+UnorderedSet<const DexField*> get_stored_before(
+    const ConstructorFieldAnalyzerState& state,
+    cfg::ControlFlowGraph& cfg,
+    const IRInstruction* call) {
   UnorderedSet<const DexField*> stored;
-  for (const auto& [insn, access] :
-       UnorderedIterable(state.accesses().field_accesses())) {
-    if (opcode::is_an_iput(insn->opcode()) && !access.after_escape &&
-        access.receiver != local_pointers::Receiver::Other &&
-        state.tracked_fields().count(access.field) != 0u) {
-      stored.insert(access.field);
+  const auto add = [&](const IRInstruction* insn) {
+    auto it = state.accesses().field_accesses().find(insn);
+    if (it != state.accesses().field_accesses().end() &&
+        opcode::is_an_iput(insn->opcode()) &&
+        it->second.receiver != local_pointers::Receiver::Other &&
+        state.tracked_fields().count(it->second.field) != 0u) {
+      stored.insert(it->second.field);
     }
+  };
+  auto* call_block = cfg.find_insn(call).block();
+  const auto reaching = cfg::ControlFlowGraph::blocks_reaching({call_block});
+  for (auto* block : UnorderedIterable(reaching)) {
+    for (const auto& mie : InstructionIterable(block)) {
+      add(mie.insn);
+    }
+  }
+  for (const auto& mie : InstructionIterable(call_block)) {
+    if (mie.insn == call) {
+      break;
+    }
+    add(mie.insn);
   }
   return stored;
 }
@@ -1364,7 +1380,6 @@ ClassConstructorFields ClassConstructorFields::create(
     auto& cfg = code->cfg();
     auto state = ConstructorFieldAnalyzerState::create(
         cfg, cls, constructors_keeping_this, constructor_only_fields);
-    const auto stored_before_escape = get_stored_before_escape(state);
     for (const auto& mie : cfg::InstructionIterable(cfg)) {
       const auto* call = state.accesses().get_delegating_call(mie.insn);
       // A constructor that the class does not define, which fails
@@ -1372,10 +1387,10 @@ ClassConstructorFields ClassConstructorFields::create(
       const auto* callee = call != nullptr ? call->callee->as_def() : nullptr;
       if (callee != nullptr) {
         // Once `this` has escaped, any code may have stored to it.
-        own_calls.push_back(OwnConstructorCall{ctor, callee,
-                                               call->after_escape
-                                                   ? state.tracked_fields()
-                                                   : stored_before_escape});
+        own_calls.push_back(OwnConstructorCall{
+            ctor, callee,
+            call->after_escape ? state.tracked_fields()
+                               : get_stored_before(state, cfg, mie.insn)});
       }
     }
     fields.constructors.emplace(ctor, std::move(state));

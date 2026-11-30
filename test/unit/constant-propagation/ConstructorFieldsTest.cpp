@@ -223,20 +223,134 @@ TEST_F(ConstructorFieldsTest, ExcludedSiblingConstructorKeepsStores) {
       << m_last_code;
 }
 
-TEST_F(ConstructorFieldsTest, SuperclassConstructorIsEscape) {
-  // `Base()` does nothing but call Object's constructor; still, the call
-  // passes `this` to other code, after which the store may not be redundant.
-  ClassCreator base(DexType::make_type("LBase;"));
-  base.set_super(type::java_lang_Object());
-  base.add_method(assembler::method_from_string(R"(
-    (method (public constructor) "LBase;.<init>:()V"
-     ((load-param-object v0)
-      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
-      (return-void)))
-  )"));
-  m_extra_classes.push_back(base.create());
+namespace {
+
+// A superclass `LBase;` whose constructor runs `body` after calling Object's.
+DexClass* make_base_class(const std::string& body) {
+  ClassCreator creator(DexType::make_type("LBase;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(assembler::method_from_string(
+      R"((method (public constructor) "LBase;.<init>:()V"
+          ((load-param-object v0)
+           (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V") )" +
+      body + " (return-void)))"));
+  return creator.create();
+}
+
+} // namespace
+
+TEST_F(ConstructorFieldsTest, StoreAfterSuperConstructorKeepingThisIsRemoved) {
+  m_extra_classes.push_back(make_base_class(""));
   m_class->set_super_class(DexType::make_type("LBase;"));
   m_initializer = "LBase;.<init>:()V";
+  const std::string body = R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))";
+  EXPECT_EQ(optimize(body, false), 1);
+  EXPECT_EQ(optimize(body), 0) << m_last_code;
+}
+
+TEST_F(ConstructorFieldsTest, StoreAfterEscapingSuperConstructorRemains) {
+  m_extra_classes.push_back(
+      make_base_class(R"((invoke-static (v0) "LHelper;.use:(LBase;)V"))"));
+  m_class->set_super_class(DexType::make_type("LBase;"));
+  m_initializer = "LBase;.<init>:()V";
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1);
+}
+
+TEST_F(ConstructorFieldsTest, SuperConstructorWritingThisFieldThroughCast) {
+  // `Base()` stores 5 into `((Defaults) this).i`, so the store of 0 after
+  // `super()` is needed.
+  m_extra_classes.push_back(make_base_class(R"(
+    (check-cast v0 "LDefaults;") (move-result-pseudo-object v1)
+    (const v2 5) (iput v2 v1 "LDefaults;.i:I"))"));
+  m_class->set_super_class(DexType::make_type("LBase;"));
+  m_initializer = "LBase;.<init>:()V";
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1);
+}
+
+TEST_F(ConstructorFieldsTest, OwnConstructorKeepingThisStillForgetsFields) {
+  // `Defaults()` keeps `this` but stores 7 into `i`, so the store of 0 after
+  // calling it is needed.
+  m_initializer = "LDefaults;.<init>:()V";
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1);
+}
+
+TEST_F(ConstructorFieldsTest, DelegationAfterStoreOnOneBranchPassesItOn) {
+  auto* caller = DexMethod::get_method("LDefaults;.<init>:()V")->as_def();
+  caller->set_code(assembler::ircode_from_string(R"(
+    ((load-param-object v0)
+     (sget "LDefaults;.observed:I") (move-result-pseudo v1)
+     (if-eqz v1 :skip)
+     (const v1 5) (iput v1 v0 "LDefaults;.i:I")
+     (:skip)
+     (const v1 0) (const v2 0)
+     (invoke-direct (v0 v1 v2) "LDefaults;.<init>:(ILjava/lang/Object;)V")
+     (return-void))
+  )"));
   EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1)
+      << m_last_code;
+}
+
+TEST_F(ConstructorFieldsTest, DelegationAfterStoreInCatchHandlerPassesItOn) {
+  auto* caller = DexMethod::get_method("LDefaults;.<init>:()V")->as_def();
+  caller->set_code(assembler::ircode_from_string(R"(
+    ((load-param-object v0)
+     (.try_start a)
+     (invoke-static () "LHelper;.f:()V")
+     (.try_end a)
+     (:join)
+     (const v1 0) (const v2 0)
+     (invoke-direct (v0 v1 v2) "LDefaults;.<init>:(ILjava/lang/Object;)V")
+     (return-void)
+     (.catch (a))
+     (const v1 5) (iput v1 v0 "LDefaults;.i:I")
+     (goto :join))
+  )"));
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1)
+      << m_last_code;
+}
+
+TEST_F(ConstructorFieldsTest, DelegationRetriedAfterHandlerStorePassesItOn) {
+  auto* caller = DexMethod::get_method("LDefaults;.<init>:()V")->as_def();
+  caller->set_code(assembler::ircode_from_string(R"(
+    ((load-param-object v0)
+     (:retry)
+     (const v1 0) (const v2 0)
+     (.try_start a)
+     (invoke-direct (v0 v1 v2) "LDefaults;.<init>:(ILjava/lang/Object;)V")
+     (.try_end a)
+     (return-void)
+     (.catch (a))
+     (const v1 5) (iput v1 v0 "LDefaults;.i:I")
+     (goto :retry))
+  )"));
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1)
+      << m_last_code;
+}
+
+TEST_F(ConstructorFieldsTest, DelegationInLoopAfterStorePassesItOn) {
+  // Not verifiable bytecode, since the second call runs on an initialized
+  // `this`, but the store reaches the call along the back edge.
+  auto* caller = DexMethod::get_method("LDefaults;.<init>:()V")->as_def();
+  caller->set_code(assembler::ircode_from_string(R"(
+    ((load-param-object v0)
+     (:loop)
+     (const v1 0) (const v2 0)
+     (invoke-direct (v0 v1 v2) "LDefaults;.<init>:(ILjava/lang/Object;)V")
+     (const v1 5) (iput v1 v0 "LDefaults;.i:I")
+     (sget "LDefaults;.observed:I") (move-result-pseudo v1)
+     (if-eqz v1 :loop)
+     (return-void))
+  )"));
+  EXPECT_EQ(optimize(R"((const v3 0) (iput v3 v0 "LDefaults;.i:I"))"), 1)
+      << m_last_code;
+}
+
+TEST_F(ConstructorFieldsTest, CallOfUndefinedOwnConstructorForgetsFields) {
+  // `Defaults(int)` does not exist, so the call fails verification.
+  m_initializer = "";
+  EXPECT_EQ(
+      optimize(R"((const v3 0) (invoke-direct (v0 v3) "LDefaults;.<init>:(I)V")
+                        (iput v3 v0 "LDefaults;.i:I"))"),
+      1)
       << m_last_code;
 }

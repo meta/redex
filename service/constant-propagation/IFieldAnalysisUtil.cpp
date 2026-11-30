@@ -572,7 +572,8 @@ InsertOnlyConcurrentSet<DexField*> get_ifields_read_in_callees(
 namespace constant_propagation {
 
 UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
-    const Scope& scope) {
+    const Scope& scope,
+    const method::MethodHandleFields& method_handle_fields) {
   UnorderedSet<DexField*> ifields_candidates;
   walk::fields(scope, [&](DexField* field) {
     // Collect instance field candidates that are non external,
@@ -589,55 +590,47 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
     // Remove candidate field if it was written in code other than its class'
     // init function, or in an init function excluded from optimization.
     cfg_adapter::iterate_with_iterator(&code, [&](const IRList::iterator& it) {
-      for_each_field_access(
-          it->insn,
-          [&](IROpcode op, DexFieldRef* field_ref,
-              const DexMethodHandle* method_handle) {
-            if (!opcode::is_an_iput(op)) {
-              return;
-            }
-            // A method handle can be called anywhere, on any object.
-            if (method_handle != nullptr) {
-              if (auto* field = resolve_field_handle(method_handle)) {
-                invalid_candidates.insert(field);
-              }
-              return;
-            }
-            auto* field = resolve_field(field_ref, FieldSearch::Instance);
-            if (field == nullptr) {
-              return;
-            }
-            if (method::is_init(method) &&
-                method->get_class() == field->get_class()) {
-              // See `ConstructorAccesses` on constructors excluded from
-              // optimization.
-              if (method->rstate.no_optimizations()) {
-                invalid_candidates.insert(field);
-              }
-              return;
-            }
-            // We assert that final fields are not modified outside of <init>
-            // methods. javac seems to enforce this, but it's unclear if the
-            // JVM spec actually forbids that. Doing the check here simplifies
-            // the constant propagation analysis later -- we can determine the
-            // values of these fields without analyzing any methods invoked
-            // from the <init> methods.
-            always_assert_log(
-                !is_final(field),
-                "FinalInlinePassV2: encountered one final instance "
-                "field been changed outside of its class's <init> "
-                "file, for temporary solution set "
-                "\"inline_instance_field\" in \"FinalInlinePassV2\" "
-                "to be false. Field: %s",
-                SHOW(field));
+      auto* insn = it->insn;
+      auto op = insn->opcode();
+      if (opcode::is_an_iput(op)) {
+        auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
+        if (field == nullptr) {
+          return cfg_adapter::LOOP_CONTINUE;
+        }
+        if (method::is_init(method) &&
+            method->get_class() == field->get_class()) {
+          // See `ConstructorAccesses` on constructors excluded from
+          // optimization.
+          if (method->rstate.no_optimizations()) {
             invalid_candidates.insert(field);
-          });
+          }
+          return cfg_adapter::LOOP_CONTINUE;
+        }
+        // We assert that final fields are not modified outside of <init>
+        // methods. javac seems to enforce this, but it's unclear if the JVM
+        // spec actually forbids that. Doing the check here simplifies the
+        // constant propagation analysis later -- we can determine the
+        // values of these fields without analyzing any methods invoked from
+        // the <init> methods.
+        always_assert_log(!is_final(field),
+                          "FinalInlinePassV2: encountered one final instance "
+                          "field been changed outside of its class's <init> "
+                          "file, for temporary solution set "
+                          "\"inline_instance_field\" in \"FinalInlinePassV2\" "
+                          "to be false. Field: %s",
+                          SHOW(field));
+        invalid_candidates.insert(field);
+      }
       return cfg_adapter::LOOP_CONTINUE;
     });
   });
   UnorderedSet<const DexField*> written_only_by_constructors;
   for (DexField* field : UnorderedIterable(ifields_candidates)) {
-    if (invalid_candidates.count(field) == 0u) {
+    // Code outside the app may get or put a field that a method handle
+    // names, as through reflection, whether code, a static field value or an
+    // annotation holds the handle.
+    if (invalid_candidates.count(field) == 0u &&
+        !method_handle_fields.contains(field)) {
       written_only_by_constructors.emplace(field);
     }
   }
@@ -646,9 +639,10 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
 
 UnorderedSet<const DexField*> gather_constructor_only_ifields(
     const Scope& scope,
-    const local_pointers::ConstructorAccessesMap& constructor_accesses) {
+    const local_pointers::ConstructorAccessesMap& constructor_accesses,
+    const method::MethodHandleFields& method_handle_fields) {
   auto constructor_only_ifields =
-      gather_ifields_written_only_by_constructors(scope);
+      gather_ifields_written_only_by_constructors(scope, method_handle_fields);
   ConcurrentSet<const DexField*> stored_on_other_objects;
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     if (!method::is_init(method) || method->rstate.no_optimizations()) {

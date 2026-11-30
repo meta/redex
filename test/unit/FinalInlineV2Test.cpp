@@ -62,7 +62,8 @@ struct FinalInlineTest : public RedexTest {
 
     const auto constructor_only_ifields =
         constant_propagation::gather_constructor_only_ifields(
-            scope, local_pointers::analyze_constructors(scope, {}));
+            scope, local_pointers::analyze_constructors(scope, {}),
+            method_handle_fields);
     auto eligible_ifields =
         constant_propagation::gather_safely_inferable_ifield_candidates(
             scope, constructor_only_ifields, {}, *method_override_graph);
@@ -99,7 +100,7 @@ TEST_F(FinalInlineTest, finalFieldOfMultiConstructorClassIsEligible) {
       constant_propagation::gather_safely_inferable_ifield_candidates(
           scope,
           constant_propagation::gather_constructor_only_ifields(
-              scope, local_pointers::analyze_constructors(scope, {})),
+              scope, local_pointers::analyze_constructors(scope, {}), {}),
           {}, *method_override_graph::build_graph(scope));
   EXPECT_EQ(eligible.count(count), 1u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
@@ -121,13 +122,13 @@ TEST_F(FinalInlineTest, storeOfExcludedConstructorIsNotConstructorOnly) {
   walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
   const auto analyzed = local_pointers::analyze_constructors(scope, {});
   EXPECT_EQ(
-      constant_propagation::gather_constructor_only_ifields(scope, analyzed)
+      constant_propagation::gather_constructor_only_ifields(scope, analyzed, {})
           .count(count),
       1u);
   // The constructor's code may differ at runtime.
   ctor->rstate.set_no_optimizations();
   EXPECT_EQ(
-      constant_propagation::gather_constructor_only_ifields(scope, analyzed)
+      constant_propagation::gather_constructor_only_ifields(scope, analyzed, {})
           .count(count),
       0u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
@@ -1721,6 +1722,72 @@ TEST_F(FinalInlineTest, putHandleOutsideSimplifiedClassesWritesField) {
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
   EXPECT_EQ(deleted_methods, 0);
   EXPECT_CODE_EQ(clinit->get_code(), expected.get());
+}
+
+// Defensive (ART rejects a method handle as a static field initial value):
+// the static value of Bar.h, not an instruction, holds an instance-put method
+// handle of Foo.x, and set() runs it, so Foo.x is not always the 5 that the
+// constructor writes.
+TEST_F(FinalInlineTest, instanceFieldWrittenThroughPutHandleOfStaticValue) {
+  auto* field = dynamic_cast<DexField*>(DexField::make_field("LFoo;.x:I"));
+  field->make_concrete(ACC_PUBLIC);
+  m_cc->add_field(field);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 5)
+      (iput v1 v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* reader = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.getX:(LFoo;)I"
+     (
+      (load-param-object v0)
+      (iget v0 "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  m_cc->add_method(reader);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.set:(LFoo;)V"
+     (
+      (load-param-object v0)
+      (sget-object "LBar;.h:Ljava/lang/invoke/MethodHandle;")
+      (move-result-pseudo-object v2)
+      (const v1 7)
+      (invoke-polymorphic (v2 v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(LFoo;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  auto* cls = m_cc->create();
+  auto expected = std::make_unique<IRCode>(*reader->get_code());
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_field(
+      DexField::make_field("LBar;.h:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INSTANCE_PUT,
+                                            "LFoo;.x:I"))));
+  auto* bar_cls = bar_creator.create();
+
+  auto store = DexStore("store");
+  store.add_classes({cls, bar_cls});
+  DexStoresVector stores{store};
+  auto scope = build_class_scope(stores);
+  XStoreRefs xstores(stores, true);
+  run(scope, &xstores);
+
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
 }
 
 namespace {

@@ -721,7 +721,8 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
   FinalInlinePassV2::Stats ifield_stats{};
   if (m_config.inline_instance_field) {
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(
-        scope, local_pointers::analyze_constructors(scope, {}));
+        scope, local_pointers::analyze_constructors(scope, {}),
+        method_handle_fields);
     cp::EligibleIfields eligible_ifields =
         cp::gather_safely_inferable_ifield_candidates(
             scope, constructor_only_ifields, m_config.allowlist_method_names,

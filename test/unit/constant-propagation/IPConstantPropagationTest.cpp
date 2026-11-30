@@ -25,6 +25,7 @@
 #include "IPConstantPropagationAnalysis.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Walkers.h"
@@ -6171,4 +6172,55 @@ TEST_F(InterproceduralConstantPropagationTest,
   )",
                                      Scope{}, conf);
   EXPECT_NE(code.find("iget"), std::string::npos) << code;
+}
+
+// The analysis does not track a kept field: its reads see Top, so the
+// constant_fields stat does not count it, although the field partition binds
+// the value that the <clinit> writes.
+TEST_F(InterproceduralConstantPropagationTest,
+       constantFieldsStatSkipsKeptFields) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  auto* kept = DexField::make_field("LFoo;.kept:I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  kept->rstate.set_root();
+  creator.add_field(kept);
+  creator.add_field(DexField::make_field("LFoo;.plain:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  auto* clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 5)
+      (sput v0 "LFoo;.kept:I")
+      (sput v0 "LFoo;.plain:I")
+      (return-void)
+     )
+    )
+  )");
+  clinit->rstate.set_root();
+  creator.add_method(clinit);
+
+  DexStore store("classes");
+  store.add_classes({creator.create()});
+  DexStoresVector stores{store};
+  Json::Value json_conf;
+  json_conf["InterproceduralConstantPropagationPass"]
+           ["max_heap_analysis_iterations"] = 1;
+  ConfigFiles pass_conf(json_conf);
+  pass_conf.parse_global_config();
+  auto tmp_dir = redex::make_tmp_dir("ipcp_constant_fields_%%%%%%%%");
+  pass_conf.set_outdir(tmp_dir.path);
+  InterproceduralConstantPropagationPass pass;
+  PassManager manager({&pass}, pass_conf, RedexOptions{});
+  manager.run_passes(stores, pass_conf);
+
+  int64_t constant_fields = -1;
+  for (const auto& info : manager.get_pass_info()) {
+    if (info.pass == &pass) {
+      auto it = info.metrics.find("constant_fields");
+      ASSERT_NE(it, info.metrics.end());
+      constant_fields = it->second;
+    }
+  }
+  EXPECT_EQ(constant_fields, 1);
 }

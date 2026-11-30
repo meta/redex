@@ -270,7 +270,9 @@ void PassImpl::compute_analysis_stats(
   if (!wps.get_field_partition().is_top()) {
     for (const auto& pair : wps.get_field_partition().bindings()) {
       const auto* field = pair.first;
-      const auto& value = pair.second;
+      // The partition also binds fields whose value the analysis does not
+      // track, such as kept fields; reads see Top.
+      const auto value = wps.get_field_value(field);
       if (value.is_top() || !is_useful(field->get_type(), value)) {
         continue;
       }

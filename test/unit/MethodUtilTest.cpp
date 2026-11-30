@@ -16,6 +16,22 @@
 
 class MethodUtilTest : public RedexTest {};
 
+namespace {
+
+// Makes the class `name` with superclass `super` and the methods `methods`.
+DexClass* make_class_with_methods(const char* name,
+                                  DexType* super,
+                                  const std::vector<const char*>& methods) {
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(super);
+  for (const auto* method : methods) {
+    creator.add_method(assembler::method_from_string(method));
+  }
+  return creator.create();
+}
+
+} // namespace
+
 TEST_F(MethodUtilTest, test_count_opcodes) {
   auto code = assembler::ircode_from_string(R"(
     (
@@ -99,42 +115,33 @@ TEST_F(MethodUtilTest, clinitWithDynamicInvokeMayHaveSideEffects) {
 // invoke-instance handle that names a method by a subclass also names the
 // method that it resolves to.
 TEST_F(MethodUtilTest, gather_methods_named_by_method_handles) {
-  auto make_class = [](const char* name, DexType* super,
-                       const std::vector<const char*>& methods) {
-    ClassCreator creator(DexType::make_type(name));
-    creator.set_super(super);
-    for (const auto* method : methods) {
-      creator.add_method(assembler::method_from_string(method));
-    }
-    return creator.create();
-  };
-  auto* base = make_class("LBase;", type::java_lang_Object(), {R"(
+  auto* base = make_class_with_methods("LBase;", type::java_lang_Object(), {R"(
     (method (public) "LBase;.run:()V" ((load-param-object v0) (return-void)))
   )"});
-  make_class("LSub;", base->get_type(), {});
-  make_class("LBoot;", type::java_lang_Object(), {R"(
+  make_class_with_methods("LSub;", base->get_type(), {});
+  make_class_with_methods("LBoot;", type::java_lang_Object(), {R"(
     (method (public static) "LBoot;.bootstrap:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/CallSite;"
      ((const v0 0) (return-object v0)))
   )"});
-  auto* foo = make_class("LFoo;", type::java_lang_Object(),
-                         {
-                             R"(
+  auto* foo = make_class_with_methods("LFoo;", type::java_lang_Object(),
+                                      {
+                                          R"(
     (method (public static) "LFoo;.compute:(I)I" ((load-param v0) (return v0)))
   )",
-                             R"(
+                                          R"(
     (method (public static) "LFoo;.linked:()V" ((return-void)))
   )",
-                             R"(
+                                          R"(
     (method (public static) "LFoo;.stored:()V" ((return-void)))
   )",
-                             R"(
+                                          R"(
     (method (public static) "LFoo;.annotated:()V" ((return-void)))
   )",
-                             R"(
+                                          R"(
     (method (public static) "LFoo;.unnamed:()V" ((return-void)))
   )",
-                         });
-  auto* user = make_class("LUser;", type::java_lang_Object(), {R"(
+                                      });
+  auto* user = make_class_with_methods("LUser;", type::java_lang_Object(), {R"(
     (method (public static) "LUser;.use:()V"
      (
       (const-method-handle invoke-static "LFoo;.compute:(I)I")
@@ -195,22 +202,13 @@ TEST_F(MethodUtilTest, gather_methods_named_by_method_handles) {
 // An invoke-direct method handle of `LA;.m` in `LC;`, a subclass of `LB;`,
 // which overrides `m`, names `LA;.m` and runs `LB;.m` on Android 9.
 TEST_F(MethodUtilTest, gather_methods_named_by_invoke_direct_method_handle) {
-  auto make_class = [](const char* name, DexType* super,
-                       const std::vector<const char*>& methods) {
-    ClassCreator creator(DexType::make_type(name));
-    creator.set_super(super);
-    for (const auto* method : methods) {
-      creator.add_method(assembler::method_from_string(method));
-    }
-    return creator.create();
-  };
-  auto* a = make_class("LA;", type::java_lang_Object(), {R"(
+  auto* a = make_class_with_methods("LA;", type::java_lang_Object(), {R"(
     (method (public) "LA;.m:()V" ((load-param-object v0) (return-void)))
   )"});
-  auto* b = make_class("LB;", a->get_type(), {R"(
+  auto* b = make_class_with_methods("LB;", a->get_type(), {R"(
     (method (public) "LB;.m:()V" ((load-param-object v0) (return-void)))
   )"});
-  auto* c = make_class("LC;", b->get_type(), {R"(
+  auto* c = make_class_with_methods("LC;", b->get_type(), {R"(
     (method (public static) "LC;.use:()V"
      (
       (const-method-handle invoke-direct "LA;.m:()V")
@@ -225,6 +223,50 @@ TEST_F(MethodUtilTest, gather_methods_named_by_invoke_direct_method_handle) {
   EXPECT_EQ(methods.count(DexMethod::get_method("LA;.m:()V")->as_def()), 1);
   EXPECT_EQ(methods.count(DexMethod::get_method("LB;.m:()V")->as_def()), 1);
   EXPECT_EQ(methods.size(), 2);
+}
+
+// The callees of method handles exclude a named method that calling the handle
+// does not run: here `LA;.m`, which the invoke-direct handle in `LC;` names but
+// which `LB;.m` overrides. A handle in an annotation counts like one in code.
+TEST_F(MethodUtilTest, gather_method_handle_callees) {
+  auto* a = make_class_with_methods("LA;", type::java_lang_Object(), {R"(
+    (method (public) "LA;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* b = make_class_with_methods("LB;", a->get_type(), {R"(
+    (method (public) "LB;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* c = make_class_with_methods("LC;", b->get_type(),
+                                    {R"(
+    (method (public static) "LC;.use:()V"
+     (
+      (const-method-handle invoke-direct "LA;.m:()V")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )",
+                                     R"(
+    (method (public static) "LC;.annotated:()V" ((return-void)))
+  )"});
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LAnno;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value",
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INVOKE_STATIC, "LC;.annotated:()V")));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  ASSERT_TRUE(c->attach_annotation_set(std::move(annotation_set)));
+
+  auto callees = method::gather_method_handle_callees({a, b, c});
+
+  auto called = [&](const char* method) {
+    return callees.count(DexMethod::get_method(method)->as_def()) != 0;
+  };
+  EXPECT_TRUE(called("LB;.m:()V"));
+  EXPECT_TRUE(called("LC;.annotated:()V"));
+  EXPECT_FALSE(called("LA;.m:()V"));
+  EXPECT_EQ(callees.size(), 2);
 }
 
 // A field method handle names its field wherever it is held: in code, in a

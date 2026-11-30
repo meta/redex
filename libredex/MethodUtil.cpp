@@ -608,6 +608,20 @@ gather_methods_named_by_method_handles(const Scope& scope) {
   return methods;
 }
 
+InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
+    const Scope& scope) {
+  InsertOnlyConcurrentSet<const DexMethod*> callees;
+  walk_method_handles(
+      scope,
+      [&](const DexMethodHandle* method_handle, const DexMethod* caller) {
+        for (auto* callee :
+             resolve_method_handle_callees(method_handle, caller)) {
+          callees.insert(callee);
+        }
+      });
+  return callees;
+}
+
 namespace {
 
 // Records in `defined` the field that the field method handle

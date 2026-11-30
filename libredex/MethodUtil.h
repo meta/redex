@@ -98,6 +98,17 @@ InsertOnlyConcurrentSet<const DexMethod*>
 gather_methods_named_by_method_handles(const Scope& scope);
 
 /**
+ * The methods that the method handles in `scope` resolve to: for each handle
+ * that code, a static field value or an annotation holds, every method that
+ * calling it can run as its resolved method on some ART version
+ * (`resolve_method_handle_callees`; a handle outside code resolves without a
+ * caller). Calling an invoke-virtual or invoke-interface handle can also run
+ * an override of that method, which a caller must add itself if it needs it.
+ */
+InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
+    const Scope& scope);
+
+/**
  * The fields that the method handles in `scope` get or put: for every method
  * handle that code, a static field value or an annotation in `scope` holds, the
  * field that it names and the field that it resolves to

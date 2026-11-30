@@ -5497,6 +5497,71 @@ TEST_F(InterproceduralConstantPropagationTest, methodHandleCallerIsUnknown) {
   EXPECT_CODE_EQ(helper->get_code(), expected.get());
 }
 
+TEST_F(InterproceduralConstantPropagationTest,
+       methodHandleOfAnnotationCallerIsUnknown) {
+  // Defensive (ART does not read a method handle in an annotation): every
+  // ordinary call of helper(I)V passes 5, but an annotation of Foo holds an
+  // invoke-static method handle of helper(), and run() calls a handle that it
+  // gets from outside with 0. Like a handle in code, the annotation's handle
+  // makes helper() a root, so helper() is not optimized for the argument 5.
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+
+  auto* main = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.main:()V"
+     (
+      (const v0 5)
+      (invoke-static (v0) "LFoo;.helper:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  main->rstate.set_root();
+  creator.add_method(main);
+  const std::string helper_body = R"(
+     (
+      (load-param v0)
+      (if-eqz v0 :zero)
+      (const v1 1)
+      (:zero)
+      (return-void)
+     )
+  )";
+  auto* helper = assembler::method_from_string(
+      R"((method (public static) "LFoo;.helper:(I)V")" + helper_body + ")");
+  creator.add_method(helper);
+  auto* run = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.run:(Ljava/lang/invoke/MethodHandle;)V"
+     (
+      (load-param-object v1)
+      (const v0 0)
+      (invoke-polymorphic (v1 v0) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(I)V")
+      (return-void)
+     )
+    )
+  )");
+  run->rstate.set_root();
+  creator.add_method(run);
+  auto* cls = creator.create();
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LAnno;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value",
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INVOKE_STATIC, "LFoo;.helper:(I)V")));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  ASSERT_TRUE(cls->attach_annotation_set(std::move(annotation_set)));
+  Scope scope{cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  InterproceduralConstantPropagationPass().run(make_simple_stores(scope), conf);
+
+  auto expected = assembler::ircode_from_string(helper_body);
+  helper->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(helper->get_code(), expected.get());
+}
+
 // Tool-generated: set() writes Foo.qux through a static-put method handle, so
 // Foo.qux does not keep the value that <clinit> gives it.
 TEST_F(InterproceduralConstantPropagationTest, nonConstantFieldDueToPutHandle) {

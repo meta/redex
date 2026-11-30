@@ -24,23 +24,6 @@ namespace {
 
 AccumulatingTimer s_timer("CallGraph");
 
-// The methods that the method handles held by code in `scope` call. Code calls
-// a method handle through invoke-polymorphic or invoke-custom, which do not
-// name the method, so the graph cannot see these calls; such methods are
-// roots, like methods called from outside the app.
-ConcurrentSet<const DexMethod*> get_method_handle_callees(const Scope& scope) {
-  ConcurrentSet<const DexMethod*> callees;
-  walk::parallel::opcodes(scope, [&](DexMethod* method, IRInstruction* insn) {
-    for_each_method_handle(insn, [&](const DexMethodHandle* method_handle) {
-      for (auto* callee :
-           resolve_method_handle_callees(method_handle, method)) {
-        callees.insert(callee);
-      }
-    });
-  });
-  return callees;
-}
-
 } // namespace
 
 namespace call_graph {
@@ -93,10 +76,15 @@ CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
 RootAndDynamic SingleCalleeStrategy::get_roots() const {
   RootAndDynamic root_and_dynamic;
   auto& roots = root_and_dynamic.roots;
-  auto method_handle_callees = get_method_handle_callees(m_scope);
+  // Code calls a method handle through invoke-polymorphic or invoke-custom,
+  // which do not name the method, so the graph cannot see these calls; the
+  // methods that method handles resolve to, whether code, a static field value
+  // or an annotation holds the handle, are roots, like methods called from
+  // outside the app.
+  auto method_handle_callees = method::gather_method_handle_callees(m_scope);
   walk::code(m_scope, [&](DexMethod* method, IRCode& /* code */) {
     if (is_definitely_virtual(method) || root(method) ||
-        method_handle_callees.count_unsafe(method) != 0u ||
+        method_handle_callees.count(method) != 0u ||
         method::is_clinit(method) || method::is_argless_init(method)) {
       roots.insert(method);
     }
@@ -156,7 +144,9 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
     }
     roots.insert(method);
   };
-  auto method_handle_callees = get_method_handle_callees(m_scope);
+  // The methods that method handles resolve to are roots, as in
+  // SingleCalleeStrategy::get_roots.
+  auto method_handle_callees = method::gather_method_handle_callees(m_scope);
   walk::methods(m_scope, [&](DexMethod* method) {
     if (method::is_clinit(method)) {
       roots.insert(method);
@@ -165,7 +155,7 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
     const bool is_method_dynamic =
         method->is_virtual() && is_interface(type_class(method->get_class())) &&
         !can_rename(method);
-    if (!root(method) && method_handle_callees.count_unsafe(method) == 0u &&
+    if (!root(method) && method_handle_callees.count(method) == 0u &&
         !method::is_argless_init(method) && !is_method_dynamic) {
       // For root methods and dynamically added classes, created via
       // Proxy.newProxyInstance, we need to add them and their overrides and
@@ -274,10 +264,12 @@ RootAndDynamic CompleteCallGraphStrategy::get_roots() const {
       roots.insert(method);
     }
   };
-  auto method_handle_callees = get_method_handle_callees(m_scope);
+  // The methods that method handles resolve to are roots, as in
+  // SingleCalleeStrategy::get_roots.
+  auto method_handle_callees = method::gather_method_handle_callees(m_scope);
   walk::methods(m_scope, [&](DexMethod* method) {
     const bool is_method_handle_callee =
-        method_handle_callees.count_unsafe(method) != 0u;
+        method_handle_callees.count(method) != 0u;
     if (root(method) || is_method_handle_callee || method::is_clinit(method) ||
         method::is_argless_init(method)) {
       roots.insert(method);

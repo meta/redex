@@ -104,14 +104,10 @@ class DexClass;
 using DexClasses = std::vector<DexClass*>;
 
 /**
- * Loosen those access modifiers of a class that do not require a corresponding
- * change in opcodes.
- * 0. Direct instance methods will not be changed so we don't
- * need update opcodes.
- * 1. Make the class public.
- * 2. Make protected and package-private virtual methods public properly.
- * 3. Make constructors and static methods public.
- * 4. Make all fields public.
+ * Make the class, all its fields, and its static methods and constructors
+ * public: changes that need no opcode change. Its other direct methods keep
+ * their access, and so do its virtual methods; loosen_access_modifier(classes)
+ * also handles virtual methods.
  */
 void loosen_access_modifier_except_vmethods(DexClass* clazz);
 

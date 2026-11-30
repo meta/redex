@@ -262,7 +262,9 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);
 
 /**
- * Validate if the caller has the permit to call a method or access a field.
+ * Whether the access flags of `accessee`, a method or field, let code in
+ * `accessor`'s class use it. A null `accessee` answers true. Whether the
+ * member's class may be named is a separate check (the DexClass overload).
  *
  * +-------------------------+--------+----------+-----------+-------+
  * | Access Levels Modifier  | Class  | Package  | Subclass  | World |
@@ -272,6 +274,13 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
  * | no modifier             | Y      | Y        | N         | N     |
  * | private                 | Y      | N        | N         | N     |
  * +-------------------------+--------+----------+-----------+-------+
+ *
+ * This helper does not look at the receiver. For a protected member of another
+ * package it checks only that the accessor's class is a subclass of the
+ * member's class, as ART does. The JVM rule that a protected instance member
+ * declared in another package be used only on a receiver of the accessor's
+ * class or a subclass (JVMS 4.10.1.8) holds for Redex's input and must hold for
+ * its output, so a caller that moves code or retypes a receiver must keep it.
  */
 template <typename DexMember>
 bool can_access(const DexMethod* accessor, const DexMember* accessee) {

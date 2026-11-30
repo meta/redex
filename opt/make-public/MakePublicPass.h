@@ -10,9 +10,13 @@
 #include "Pass.h"
 
 /**
- * This pass currently makes things public except direct methods.
- * If we want to make direct methods public, we should make them static first
- * and change the related opcodes from invoke-direct to invoke-static.
+ * Makes every class, field, static method, constructor and virtual method
+ * public, and sets the visibility bits of @InnerClass access flags to public.
+ * Other direct methods keep their access, since invoke-direct calls them.
+ * Virtual methods also keep it when they are a final method with children in
+ * the method override graph (it is then package-private, and the subclass
+ * methods with its signature do not override it) or that method's ancestors in
+ * the graph: making those public would create overrides.
  */
 class MakePublicPass : public Pass {
  public:

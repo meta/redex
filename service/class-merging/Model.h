@@ -215,7 +215,10 @@ struct ModelSpec {
   bool mergeability_checks_use_of_const_class{false};
 
   bool skip_anonymous_classes{false};
-  // By default, we always update method profiles for merged methods.
+  // Whether merging updates the method profile stats of merged methods. Only
+  // a veto: `merge_model` (ClassMerging.cpp) updates them only when this AND
+  // the global `update_method_profiles_stats` option, which defaults to false,
+  // are both set.
   bool update_method_profiles_stats{true};
 };
 

@@ -57,6 +57,15 @@ class RClassReader {
   // fields and the values inside that array. Takes a known state of other
   // classes and returns new information (which presumably would then be used to
   // update the known info).
+  //
+  // Every sput-object to a field of `cls` must target an int[] field and
+  // store an array that the <clinit> either builds with constant elements,
+  // or reads with sget-object from another field. When that other field is
+  // external, the stored field is left out of the result; otherwise the
+  // other field must already be in `known_field_values`. Any other shape
+  // fails an assertion (always_assert_log); it is not skipped.
+  // Requires the <clinit> CFG built, and recomputes its exit block. Empty
+  // for a class without <clinit> code.
   FieldArrayValues analyze_clinit(
       DexClass* cls, const FieldArrayValues& known_field_values) const;
 

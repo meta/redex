@@ -53,7 +53,13 @@ enum MultiMethodInlinerMode {
 };
 
 struct InlinerCostConfig {
-  // The following costs are in terms of code-units (2 bytes).
+  // The costs, savings and penalties here are estimated weights on the scale
+  // of dex code units (2 bytes), not exact encoded sizes, so a callee
+  // instruction's cost (`get_inlined_cost`) need not match its encoded size.
+  // Moves and returns have no instruction cost, assuming register allocation
+  // and the splicing of the callee remove them. The multipliers,
+  // coefficients and thresholds are not costs.
+  //
   // Typical overhead of calling a method, without move-result overhead.
   float cost_invoke;
 
@@ -827,6 +833,18 @@ class MultiMethodInliner {
 
   ConcurrentMethodToMethodOccurrences m_caller_callee;
 
+  // Per-instruction state (`m_caller_virtual_callees`,
+  // `m_inlined_invokes_need_cast`, `m_invoke_call_site_inlined_costs` and the
+  // call-site summarizer's map) is keyed by `IRInstruction*`, describes the
+  // callers' invokes as they are before inlining into them, and keeps an
+  // entry when its instruction is deleted. A caller's removed instructions
+  // get deleted (by `remove_unreachable_blocks` at once, otherwise when its
+  // CFG is cleared, as every shrink does first), and a later allocation can
+  // reuse the address and inherit the entries. So use an entry only for the
+  // same, surviving invoke. Nothing checks this:
+  // `recompute_remaining_callsites` tests only that an address is still in
+  // the caller.
+  //
   // Auxiliary data for a caller that contains true virtual callees
   struct CallerVirtualCallees {
     // Mapping of instructions to representative

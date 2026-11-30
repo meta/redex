@@ -26,6 +26,20 @@ using Environment = sparta::PatriciaTreeMapAbstractEnvironment<reg_t, Domain>;
 
 using Filter = std::function<bool(const IRInstruction*)>;
 
+/*
+ * Reaching definitions per register: the environment maps vN to the
+ * instructions whose write to vN may reach the current point. Registers are
+ * names, not storage: an instruction defines only its dest(). Writing a wide
+ * value to vN:vN+1 records a definition of vN alone, leaving vN+1's earlier
+ * definitions in place; a later write to vN+1 destroys the wide value but
+ * leaves vN's definitions in place.
+ *
+ * FixpointIterator records every instruction with a dest, moves and
+ * move-results included, or the empty set if the filter rejects it.
+ * MoveAwareFixpointIterator looks through moves and move-results without
+ * filtering them: a move copies its source's definitions, and a move-result
+ * takes those of the instruction whose result it reads.
+ */
 class FixpointIterator final : public ir_analyzer::BaseIRAnalyzer<Environment> {
   Filter m_filter;
 

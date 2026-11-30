@@ -293,17 +293,12 @@ void Shrinker::shrink_code(
         traceEnabled(MMINL, kMMINLDataCollectionLevel)) {
       auto timer = m_reg_alloc_timer.scope();
 
-      // It's OK to ensure we have an CFG, the allocator would build
-      // it, too.
       auto before_features = get_features(4);
 
       auto config = regalloc::graph_coloring::Allocator::Config{};
       config.no_overwrite_this = true; // Downstream passes may rely on this.
       regalloc::graph_coloring::allocate(config, code, is_static,
                                          method_describer);
-      // After this, any CFG is gone.
-
-      // Assume that dedup will run, so building CFG is OK.
       auto after_features = get_features(4);
       TRACE(MMINL, 4,
             "Inliner.RegAlloc: %s: (%zu, %zu, %zu) -> (%zu, %zu, %zu)",

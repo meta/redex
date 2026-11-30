@@ -64,6 +64,14 @@ class Shrinker {
       DexTypeList* args,
       std::function<std::string()> method_describer);
 
+  // Runs the configured local optimizations on the code; `shrink_method` does
+  // it for a method's code. Requires the CFG to be built (asserted) and
+  // leaves it built, but first clears and rebuilds it: pointers to the old
+  // CFG's blocks and edges, and its iterators, dangle afterwards, while the
+  // surviving IRInstruction pointers stay valid. Instructions removed before
+  // or during the call may be deleted by it (a CFG owns its removed
+  // instructions by default, and deleting an unreachable block deletes its
+  // instructions at once).
   void shrink_method(DexMethod* method);
   void shrink_code(IRCode* code,
                    bool is_static,

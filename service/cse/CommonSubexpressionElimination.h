@@ -72,6 +72,10 @@ struct BarrierHasher {
 
 class SharedState {
  public:
+  // Copies `pure_methods` but keeps references to `finalish_field_names` and
+  // `finalish_fields`, which `is_finalish()` reads: both must outlive this
+  // SharedState, so passing a temporary such as `{}` leaves them dangling.
+  // Nothing checks this.
   explicit SharedState(
       const UnorderedSet<DexMethodRef*>& pure_methods,
       const UnorderedSet<const DexString*>& finalish_field_names,

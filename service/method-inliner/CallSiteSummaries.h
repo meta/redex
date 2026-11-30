@@ -138,9 +138,19 @@ class CallSiteSummarizer {
   struct InvokeCallSiteSummariesContext;
 
   /**
-   * For all (reachable) invoke instructions in a given method, collect
+   * For the reachable invokes of `callees` in a given method, collect
    * information about their arguments, i.e. whether particular arguments
    * are constants.
+   *
+   * An argument's value is what intraprocedural constant propagation from
+   * `initial_env` computes at the invoke, joined where control-flow paths
+   * merge: a constant that reaches the invoke on only some paths is lost.
+   * Only non-top values (that pass the filter, if any) are recorded, never
+   * the receiver of an instance callee; invokes in unreachable blocks get no
+   * summary. `summarize()` seeds a method's parameters with the join of the
+   * summaries of all its call sites when all of them are known (and skips
+   * the method when none of them is reachable), and with top otherwise;
+   * env_with_params makes an instance method's receiver non-null either way.
    */
   InvokeCallSiteSummariesAndDeadBlocks get_invoke_call_site_summaries(
       DexMethod* caller,

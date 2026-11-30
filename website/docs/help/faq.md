@@ -76,8 +76,8 @@ ReDex, however, optimizes .dex bytecode, while ProGuard optimizes .class
 bytecode before it is lowered to .dex.  Operating on .dex is sometimes an
 advantage: you can consider the number of virtual registers used by a method
 that is an inlining candidate, and you can control the layout of classes within
-a dex file.  But ProGuard has some capabilities that ReDex does not (for
-example, ReDex will not remove unused method parameters, which ProGuard does).
+a dex file.  Like ProGuard, ReDex also removes unused method parameters
+(`RemoveUnusedArgsPass`).
 
 ## How about DexGuard?
 

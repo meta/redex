@@ -13,9 +13,12 @@ Final objects and private methods can be optimized more aggressively than
 virtual objects and public methods.
 
 Devirtualization can result in [NullPointerException]. Two Redex passes perform
-devirtualization of methods: `AccessMarkingPass` devirtualizes methods not using
-`this`. [`MethodInlinePass`](#methodinlinepass) inlines monomorphic virtual
-calls.
+devirtualization of methods:
+[`MethodDevirtualizationPass`](#methoddevirtualizationpass) makes methods not
+using `this` static. [`MethodInlinePass`](#methodinlinepass) inlines
+monomorphic virtual calls. `AccessMarkingPass` makes no method static: it marks
+classes, methods, and fields final, makes methods private, and rewrites calls to
+privatized instance methods as `invoke-direct`.
 
 The [app's config file](config.md) can override `AccessMarkingPass` behavior.
 `finalize_methods`, `finalize_unwritten_fields`, `finalize_classes`, and

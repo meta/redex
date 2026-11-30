@@ -353,15 +353,22 @@ BaselineProfile get_default_baseline_profile(
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
     uint32_t huge_method_max) {
-  auto [baseline_profile, _] = get_baseline_profiles(
-      scope, configs, method_profiles, coldstart_classes, huge_method_max);
+  BaselineProfileConfigMap default_configs;
+  auto it = configs.find(DEFAULT_BASELINE_PROFILE_CONFIG_NAME);
+  if (it != configs.end()) {
+    default_configs.emplace(it->first, it->second);
+  }
+  auto [baseline_profile, _] =
+      get_baseline_profiles(scope, default_configs, method_profiles,
+                            coldstart_classes, huge_method_max);
   return baseline_profile;
 }
 
 BaselineProfile get_default_baseline_profile(const Scope& scope,
                                              ConfigFiles& conf) {
-  auto [baseline_profile, _] = get_baseline_profiles(scope, conf);
-  return baseline_profile;
+  return get_default_baseline_profile(
+      scope, conf.get_baseline_profile_configs(), conf.get_method_profiles(),
+      conf.get_coldstart_classes(), get_huge_method_max(conf));
 }
 
 std::tuple<BaselineProfile, UnorderedMap<std::string, BaselineProfile>>

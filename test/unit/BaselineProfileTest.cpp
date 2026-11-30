@@ -489,6 +489,23 @@ TEST_F(BaselineProfileTest,
 
 namespace {
 
+void expect_same_profile(const bp::BaselineProfile& actual,
+                         const bp::BaselineProfile& expected) {
+  ASSERT_EQ(actual.methods.size(), expected.methods.size());
+  for (const auto& [method, flags] : UnorderedIterable(expected.methods)) {
+    auto it = actual.methods.find(method);
+    ASSERT_NE(it, actual.methods.end()) << show(method);
+    EXPECT_EQ(it->second.hot, flags.hot) << show(method);
+    EXPECT_EQ(it->second.startup, flags.startup) << show(method);
+    EXPECT_EQ(it->second.post_startup, flags.post_startup) << show(method);
+  }
+  EXPECT_EQ(actual.classes, expected.classes);
+  EXPECT_EQ(actual.startup_classes, expected.startup_classes);
+  EXPECT_EQ(actual.startup_class_methods, expected.startup_class_methods);
+  EXPECT_EQ(actual.unmatched_classes, expected.unmatched_classes);
+  EXPECT_EQ(actual.mark, expected.mark);
+}
+
 // Builds the profiles of one config that sets include_all_startup_classes.
 std::tuple<bp::BaselineProfile, UnorderedMap<std::string, bp::BaselineProfile>>
 get_profiles_with_startup_classes(
@@ -508,6 +525,91 @@ get_profiles_with_startup_classes(
 }
 
 } // namespace
+
+TEST_F(BaselineProfileTest, default_accessor_matches_plural_with_many_configs) {
+  auto* profiled = create_method("profiled", ACC_PUBLIC | ACC_STATIC, 3);
+  auto* below_threshold = create_method("below", ACC_PUBLIC | ACC_STATIC, 3);
+  auto* coldstart = create_method("coldstart", ACC_PUBLIC | ACC_STATIC, 3);
+  auto* huge = create_method("huge", ACC_PUBLIC | ACC_STATIC, 11);
+  auto* after_marker = create_method("after", ACC_PUBLIC | ACC_STATIC, 3);
+  auto* forced_hot = create_method("forcedHot", ACC_PUBLIC | ACC_NATIVE, 0);
+  auto* forced_startup =
+      create_method("forcedStartup", ACC_PUBLIC | ACC_STATIC, 3);
+  forced_hot->rstate.set_force_hot_in_baseline_profile();
+  forced_startup->rstate.set_force_startup_in_baseline_profile();
+  auto* missing = DexMethod::make_method("LMissing;.missing:()V");
+  const std::vector<std::string> coldstart_classes{
+      show(profiled->get_class()), show(coldstart->get_class()),
+      show(huge->get_class()),     "LUnknown;",
+      "LColdStart20PctEnd;",       show(after_marker->get_class())};
+
+  for (const auto& interaction_id :
+       {"ColdStart", "manual_hot", "manual_startup", "manual_post_startup"}) {
+    SCOPED_TRACE(interaction_id);
+    auto profiles = method_profiles::MethodProfiles::initialize(
+        interaction_id,
+        {{profiled, method_profiles::Stats{100, 10}},
+         {below_threshold, method_profiles::Stats{50, 10}},
+         {missing, method_profiles::Stats{100, 10}},
+         {forced_hot, method_profiles::Stats{100, 10}}});
+    for (bool use_final : {false, true}) {
+      SCOPED_TRACE(use_final);
+      for (bool include_startup : {false, true}) {
+        SCOPED_TRACE(include_startup);
+        bp::BaselineProfileConfig config{};
+        config.options.use_final_redex_generated_profile = use_final;
+        config.options.include_all_startup_classes = include_startup;
+        config.interaction_configs["ColdStart"].startup = true;
+        bp::BaselineProfileConfigMap configs{
+            {bp::DEFAULT_BASELINE_PROFILE_CONFIG_NAME, config}};
+        config.options.use_final_redex_generated_profile = true;
+        config.options.include_all_startup_classes = true;
+        config.interaction_configs["ColdStart"].threshold = 0;
+        for (size_t i = 0; i < 22; ++i) {
+          configs.emplace("other" + std::to_string(i), config);
+        }
+        auto [expected, final_profiles] = bp::get_baseline_profiles(
+            scope(), configs, profiles, coldstart_classes, 10);
+        auto actual = bp::get_default_baseline_profile(
+            scope(), configs, profiles, coldstart_classes, 10);
+        expect_same_profile(actual, expected);
+        EXPECT_EQ(final_profiles.size(), use_final ? 23 : 22);
+        EXPECT_TRUE(actual.methods.at(forced_hot).hot);
+        EXPECT_TRUE(actual.methods.at(forced_startup).startup);
+        EXPECT_EQ(actual.methods.count(huge), 0);
+        EXPECT_EQ(actual.methods.count(after_marker), 0);
+        EXPECT_EQ(actual.methods.count(coldstart),
+                  use_final && include_startup);
+        if (std::string(interaction_id) == "ColdStart") {
+          EXPECT_EQ(actual.methods.count(below_threshold), 0);
+          EXPECT_EQ(actual.classes.count(type_class(profiled->get_class())), 1);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(BaselineProfileTest,
+       default_accessor_without_default_keeps_forced_flags) {
+  auto* method = create_method("forced", ACC_PUBLIC | ACC_STATIC, 3);
+  method->rstate.set_force_hot_in_baseline_profile();
+  method->rstate.set_force_startup_in_baseline_profile();
+  bp::BaselineProfileConfig config{};
+  config.options.use_final_redex_generated_profile = true;
+  config.options.include_all_startup_classes = true;
+  bp::BaselineProfileConfigMap configs{{"other", config}};
+  method_profiles::MethodProfiles profiles;
+  auto [expected, final_profiles] = bp::get_baseline_profiles(
+      scope(), configs, profiles, {show(method->get_class())}, 10);
+  auto actual = bp::get_default_baseline_profile(
+      scope(), configs, profiles, {show(method->get_class())}, 10);
+  expect_same_profile(actual, expected);
+  EXPECT_EQ(final_profiles.size(), 1);
+  EXPECT_EQ(actual.methods.size(), 1);
+  EXPECT_TRUE(actual.methods.at(method).hot);
+  EXPECT_TRUE(actual.methods.at(method).startup);
+  EXPECT_TRUE(actual.classes.empty());
+}
 
 TEST_F(BaselineProfileTest, startup_classes_up_to_the_marker) {
   auto* first = create_method("first", ACC_PUBLIC | ACC_STATIC, 3);

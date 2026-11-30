@@ -14,9 +14,12 @@
 namespace field_op_tracker {
 
 struct FieldStats {
-  // Number of instructions which read a field in the entire program.
+  // Number of reads of a field in the entire program: instructions, method
+  // handles in static field values and annotations, and other references to
+  // the field in annotations.
   size_t reads{0};
-  // Number of instructions which write a field in the entire program.
+  // Number of writes of a field in the entire program: instructions and method
+  // handles in static field values and annotations.
   size_t writes{0};
   // Number of instructions which write this field inside of a <clinit> or
   // <init> of the same declaring type, where the field is static for <clinit>

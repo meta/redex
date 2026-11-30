@@ -47,17 +47,32 @@ bool operator==(const Escapes& a, const Escapes& b) {
 // order-independent operator==, which matches keys and compares per-key
 // `Escapes` values via the operator== above.
 
+// Calls `f(op, field)` for every field method handle that a static field value
+// or an annotation in `scope` holds, with the get or put instruction whose
+// rules the handle follows and the field that it resolves to. Such a handle
+// reads or writes its field as one in code does.
+template <typename Fn>
+void for_each_field_handle_outside_code(const Scope& scope, const Fn& f) {
+  walk::parallel::encoded_values(scope, [&](const Gatherable& value) {
+    std::vector<DexMethodHandle*> method_handles;
+    value.gather_methodhandles(method_handles);
+    for (const auto* method_handle : method_handles) {
+      if (DexMethodHandle::isInvokeType(method_handle->type())) {
+        continue;
+      }
+      if (auto* field = resolve_field_handle(method_handle)) {
+        f(method_handle_opcode(method_handle), field);
+      }
+    }
+  });
+}
+
 class WritesAnalyzer {
  private:
   const field_op_tracker::TypeLifetimes* m_type_lifetimes;
   const field_op_tracker::FieldStatsMap& m_field_stats;
   mutable InsertOnlyConcurrentMap<const DexMethod*, InstructionEscapes>
       m_method_insn_escapes;
-
-  bool has_lifetime(const DexType* t) const {
-    return m_type_lifetimes == nullptr ? type::is_object(t)
-                                       : m_type_lifetimes->has_lifetime(t);
-  }
 
   const InstructionEscapes& get_insn_escapes(const DexMethod* method) const {
     return *m_method_insn_escapes
@@ -300,6 +315,11 @@ class WritesAnalyzer {
                           const field_op_tracker::TypeLifetimes* type_lifetimes)
       : m_type_lifetimes(type_lifetimes), m_field_stats(field_stats) {}
 
+  bool has_lifetime(const DexType* t) const {
+    return m_type_lifetimes == nullptr ? type::is_object(t)
+                                       : m_type_lifetimes->has_lifetime(t);
+  }
+
   bool any_read(const UnorderedSet<DexField*>& fields) const {
     return unordered_any_of(fields, [&](DexField* field) {
       return m_field_stats.at(field).reads != 0;
@@ -409,6 +429,16 @@ void analyze_writes(const Scope& scope,
         /* other_escapes */ nullptr);
     always_assert(success);
   });
+  // Like a put handle in code, a put handle outside code can put any value.
+  for_each_field_handle_outside_code(scope, [&](IROpcode op, DexField* field) {
+    if (!opcode::is_an_sput(op) && !opcode::is_an_iput(op)) {
+      return;
+    }
+    res->non_zero_written_fields.insert(field);
+    if (analyzer.has_lifetime(field->get_type())) {
+      res->non_vestigial_objects_written_fields.insert(field);
+    }
+  });
 };
 
 FieldStatsMap analyze(const Scope& scope) {
@@ -483,6 +513,17 @@ FieldStatsMap analyze(const Scope& scope) {
     }
   });
 
+  for_each_field_handle_outside_code(scope, [&](IROpcode op, DexField* field) {
+    FieldStats stats;
+    if (opcode::is_an_sget(op) || opcode::is_an_iget(op)) {
+      stats.reads = 1;
+    } else {
+      stats.writes = 1;
+    }
+    concurrent_field_stats.update(
+        field, [&](DexField*, FieldStats& fs, bool) { fs += stats; });
+  });
+
   FieldStatsMap field_stats;
   insert_unordered_iterable(field_stats, concurrent_field_stats);
 
@@ -490,7 +531,23 @@ FieldStatsMap analyze(const Scope& scope) {
   walk::annotations(scope, [&](DexAnnotation* anno) {
     std::vector<DexFieldRef*> fields_in_anno;
     anno->gather_fields(fields_in_anno);
+    // gather_fields also reports the field of each field method handle, once
+    // per handle. Those handles were counted above, by the access that each
+    // makes, so one gathered reference per handle is skipped here.
+    UnorderedMap<const DexFieldRef*, size_t> handle_field_refs;
+    std::vector<DexMethodHandle*> method_handles;
+    anno->gather_methodhandles(method_handles);
+    for (const auto* method_handle : method_handles) {
+      if (!DexMethodHandle::isInvokeType(method_handle->type())) {
+        ++handle_field_refs[method_handle->fieldref()];
+      }
+    }
     for (const auto& field_ref : fields_in_anno) {
+      auto it = handle_field_refs.find(field_ref);
+      if (it != handle_field_refs.end() && it->second > 0) {
+        --it->second;
+        continue;
+      }
       auto* field = resolve_field(field_ref);
       if (field != nullptr) {
         ++field_stats[field].reads;

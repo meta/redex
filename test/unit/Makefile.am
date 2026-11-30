@@ -466,7 +466,7 @@ fbjni_marker_test_SOURCES = FbjniMarkerTest.cpp
 EXTRA_fbjni_marker_test_DEPENDENCIES = fbjni_marker_test.env
 $(eval $(call make_env,fbjni_marker_test,test_fbjni_json=$(srcdir)/example_fbjni.json))
 
-field_op_tracker_method_handle_test_SOURCES = FieldOpTrackerMethodHandleTest.cpp
+field_op_tracker_method_handle_test_SOURCES = FieldOpTrackerMethodHandleTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 field_op_tracker_test_SOURCES = FieldOpTrackerTest.cpp
 

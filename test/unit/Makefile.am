@@ -474,7 +474,7 @@ final_inline_v2_test_SOURCES = FinalInlineV2Test.cpp $(top_srcdir)/test/common/R
 
 fp_ev_test_SOURCES = FpEvTest.cpp
 
-global_type_analysis_test_SOURCES = type-analysis/GlobalTypeAnalysisTest.cpp
+global_type_analysis_test_SOURCES = type-analysis/GlobalTypeAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 graph_util_test_SOURCES = GraphUtilTest.cpp
 

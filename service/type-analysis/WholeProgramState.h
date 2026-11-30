@@ -44,12 +44,15 @@ class WholeProgramState {
   // By default, the field and method partitions are initialized to Bottom.
   WholeProgramState() = default;
 
+  // `method_handle_fields` are those of the whole program; the state tracks
+  // none of the fields that a method handle names.
   WholeProgramState(
       const Scope&,
       const global::GlobalTypeAnalyzer&,
       const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
       const ConcurrentSet<const DexMethod*>& any_init_reachables,
       const EligibleIfields& eligible_ifields,
+      const method::MethodHandleFields& method_handle_fields,
       const bool only_aggregate_safely_inferrable_fields);
 
   WholeProgramState(const Scope&,
@@ -57,6 +60,7 @@ class WholeProgramState {
                     const InsertOnlyConcurrentSet<DexMethod*>&,
                     const ConcurrentSet<const DexMethod*>&,
                     const EligibleIfields&,
+                    const method::MethodHandleFields&,
                     const bool,
                     std::shared_ptr<const call_graph::Graph> call_graph);
 

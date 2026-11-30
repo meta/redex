@@ -9,9 +9,11 @@
 
 #include "CallGraph.h"
 #include "Creators.h"
+#include "DexAnnotation.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "RedexTest.h"
+#include "RedexTestUtils.h"
 #include "Walkers.h"
 
 using namespace type_analyzer;
@@ -1163,4 +1165,51 @@ TEST_F(GlobalTypeAnalysisTest, inheritedFieldWrittenThroughPutHandle) {
                               false);
   auto gta = analysis.analyze(scope);
   EXPECT_TRUE(gta->get_whole_program_state().get_field_type(a_f1).is_top());
+}
+
+// Defensive (ART does not read a method handle in an annotation): an
+// annotation of A holds a static-put method handle of A.f1, which can put any
+// value, so A.f1 does not hold only the O that init() writes.
+TEST_F(GlobalTypeAnalysisTest, fieldWrittenThroughPutHandleOutsideCode) {
+  Scope scope;
+  prepare_scope(scope);
+
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field_1 = DexField::make_field("LA;.f1:LO;")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  creator.add_field(field_1);
+  auto* meth_init = assembler::method_from_string(R"(
+    (method (public static) "LA;.init:()V"
+     (
+      (new-instance "LO;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "LO;.<init>:()V")
+      (sput-object v1 "LA;.f1:LO;")
+      (return-void)
+     )
+    )
+  )");
+  meth_init->rstate.set_root();
+  creator.add_method(meth_init);
+  auto* cls = creator.create();
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LAnno;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value",
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_STATIC_PUT, "LA;.f1:LO;")));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  ASSERT_TRUE(cls->attach_annotation_set(std::move(annotation_set)));
+  scope.push_back(cls);
+
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  GlobalTypeAnalysis analysis(/* max_global_analysis_iteration */ 10,
+                              /* use_multiple_callee_callgraph */ false,
+                              /* only_aggregate_safely_inferrable_fields */
+                              false);
+  auto gta = analysis.analyze(scope);
+  EXPECT_TRUE(gta->get_whole_program_state().get_field_type(field_1).is_top());
 }

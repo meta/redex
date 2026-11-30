@@ -512,15 +512,15 @@ std::unique_ptr<GlobalTypeAnalyzer> GlobalTypeAnalysis::analyze(
   for (size_t i = 0; i < m_max_global_analysis_iteration; ++i) {
     // Build an approximation of all the field values and method return values.
     TRACE(TYPE, 2, "[global] Collecting WholeProgramState");
-    auto wps =
-        m_use_multiple_callee_callgraph
-            ? std::make_unique<WholeProgramState>(
-                  scope, *gta, non_true_virtuals, m_any_init_reachables,
-                  eligible_ifields, m_only_aggregate_safely_inferrable_fields,
-                  cg)
-            : std::make_unique<WholeProgramState>(
-                  scope, *gta, non_true_virtuals, m_any_init_reachables,
-                  eligible_ifields, m_only_aggregate_safely_inferrable_fields);
+    auto wps = m_use_multiple_callee_callgraph
+                   ? std::make_unique<WholeProgramState>(
+                         scope, *gta, non_true_virtuals, m_any_init_reachables,
+                         eligible_ifields, method_handle_fields,
+                         m_only_aggregate_safely_inferrable_fields, cg)
+                   : std::make_unique<WholeProgramState>(
+                         scope, *gta, non_true_virtuals, m_any_init_reachables,
+                         eligible_ifields, method_handle_fields,
+                         m_only_aggregate_safely_inferrable_fields);
     trace_whole_program_state(*wps);
     trace_stats(*wps);
     trace_whole_program_state_diff(gta->get_whole_program_state(), *wps);

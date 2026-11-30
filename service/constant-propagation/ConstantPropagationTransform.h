@@ -35,7 +35,7 @@ bool is_known_non_null(const ConstantValue& val);
  * Optimize the given code by:
  *   - removing dead branches
  *   - converting instructions to `const` when the values are known
- *   - removing field writes if they all write the same constant value
+ *   - removing a field write whose value the field is known to hold already
  */
 class Transform final {
  public:

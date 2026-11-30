@@ -634,8 +634,16 @@ class MultiMethodInliner {
 
   /**
    * should_inline_fast will return true for a subset of methods compared to
-   * should_inline. should_inline_fast can be evaluated much more quickly, as it
-   * doesn't need to peek into the callee code.
+   * should_inline, and is cheaper to evaluate. It accepts every callee in
+   * speed mode and every force-inline callee. Otherwise it accepts a non-root
+   * callee that no pruned recursive call targets, other than an argless
+   * constructor, with exactly one recorded call site, no other true-virtual
+   * call sites, and no crossing from a hot caller into a large cold callee.
+   * This is a profitability shortcut, not an inlining guarantee:
+   * is_inlinable still decides legality. So a pass that
+   * moves code out of a method into a new method with one call site marks the
+   * new method `rstate.set_dont_inline()`, or the inliner can move the code
+   * back.
    */
   bool should_inline_fast(const DexMethod* callee);
 

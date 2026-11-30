@@ -357,8 +357,13 @@ bool can_have_unknown_implementations(const mog::Graph& method_override_graph,
  * call site in true_virtual_callers.
  * A true virtual method can be inlined to its callsite if the callsite can
  * be resolved to only one method implementation deterministically.
- * We are currently ruling out candidates that use the receiver in ways that
- * would require additional casts.
+ * When the callee's code demands more of its receiver than the formal type
+ * of a call site gives (or the demands are unknown), the call site records in
+ * `inlined_invokes_need_cast` the type to cast the receiver to: the callee's
+ * class, or for a same-implementation call site the one demand more specific
+ * than every other demand. Such a same-implementation call site is dropped
+ * when the demands are unknown or no demand is most specific, as are all call
+ * sites of a callee without code or with an invoke-super.
  */
 void gather_true_virtual_methods(
     const mog::Graph& method_override_graph,

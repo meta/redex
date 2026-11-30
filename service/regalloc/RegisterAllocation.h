@@ -14,7 +14,9 @@ class DexMethod;
 namespace regalloc {
 namespace graph_coloring {
 
-// Note: this always destroys any CFG the method might have created.
+// Requires the CFG of the code to be built (asserted) and leaves it built;
+// null code is left alone. If allocation throws a std::exception, it clears
+// any built CFG, prints the code and rethrows.
 Allocator::Stats allocate(const Allocator::Config&, DexMethod*);
 Allocator::Stats allocate(const Allocator::Config&,
                           IRCode*,

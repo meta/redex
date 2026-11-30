@@ -67,54 +67,58 @@ enum TypeLikeStringConfig {
 
 /**
  * A class hierarchy specification to model for erasure.
- * This is normally specified via config entries:
- * // array of models
+ * ClassMergingPass reads one from each entry of its "models" array. Values
+ * marked "default" are what a missing key gets:
  * "models" : [
  *   {
- *     // this field is really not needed as we could remove the whole entry
- *     // but it's here for simplicity
+ *     // default
  *     "enabled" : true,
- *     // this only makes sense when enabled is 'false' and it's intended
- *     // to perform the analysis without the optmization.
- *     // Look at the print comment in the .cpp file to see how to read the
- *     // analysis results
- *     "analysis" : true,
- *     // model name for printing/tracing/debugging purposes
+ *     // Required (asserted): the name for tracing, and the prefix of the
+ *     // merger class names and metrics of the model.
  *     "name" : "Generated Code",
- *     // prefix to every generated class name for this model.
- *     // It's also used for metrics.
- *     // Makes it easy to see what is what
  *     "class_name_prefix" : "GenCode",
- *     // the generated model needs a type tag
- *     "needs_type_tag" : true;
- *     // the model has a type tag predefined and usable
- *     "has_type_tag" : true;
- *     "needs_type_tag" : true;
- *     // build MergerType only for groups that have more than min_count
- *     // classes, ignore others (default to 1)
- *     min_group_count: 100,
- *     // root to the model, the base type to identify all classes
- *     // that are candidate for erasure
- *     "root" : "Lcom/facebook/gencode/BaseType;",
- *     // exclude classes, can be classes or interfaces
+ *     // Required: the merging targets are found below the roots (see
+ *     // load_roots_subtypes_as_merging_targets). Unknown root names are
+ *     // skipped; a known root type without a class definition empties the
+ *     // root set. A model with an empty root set is skipped with only a
+ *     // trace, so a model with a misspelled "roots" merges nothing.
+ *     "roots" : [
+ *       "Lcom/facebook/gencode/BaseType;"
+ *     ],
+ *     // Excludes a defined class with its subclasses, or the implementors
+ *     // of a defined interface. An entry that names no known type excludes
+ *     // the names it prefixes; a known type without a definition is
+ *     // ignored.
  *     "exclude" : [
  *       "Lcom/facebook/gencode/ExcludedBase;"
  *     ],
- *     // a specification for the generated set that is treated specially
- *     // for reference analysis
+ *     // default; also "none", "input-pass-type-tag-to-ctor" or
+ *     // "input-handled", see TypeTagConfig
+ *     "type_tag_config" : "generate",
+ *     // default: shapes and groups with fewer mergeables are not merged
+ *     "min_count" : 2,
+ *     // default; needs a type tag (asserted): with "none", set "disabled"
+ *     "interdex_grouping" : "non-ordered-set",
+ *     // The code of generated types skips the ordinary checks of bytecode
+ *     // references. Its relaxed constructor calls, method handles and
+ *     // instructions depending on their holder class can still make a type
+ *     // non-mergeable. Generated are the merging targets (unless
+ *     // "is_generated_code" is false; it defaults to true for a model
+ *     // without "target_annotations"), the "other_roots" with their
+ *     // subclasses or implementors, and the classes annotated with one of
+ *     // the "annos".
  *     "generated" : {
- *       // Treat types under the same namespace specially.
- *       // Skip type exclusion check under the same namespace.
- *       // Assuming cross referencing under the same namespace are safe.
- *       "namespace" : true,
- *       // other roots from which identify types that have
- *       // to be treated specially
  *       "other_roots" : [
  *         "Lcom/facebook/gencode/OtherBase;"
+ *       ],
+ *       "annos" : [
+ *         "Lcom/facebook/gencode/Generated;"
  *       ]
  *     }
  *   },
  * ]
+ * ClassMergingPass::bind_config() (opt/class-merging/ClassMergingPass.cpp)
+ * reads the other keys and holds their defaults.
  */
 struct ModelSpec {
   // whether the spec is to be used

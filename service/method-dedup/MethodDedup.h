@@ -21,8 +21,6 @@ namespace method_dedup {
  * Group methods that are similar in that they share the same signature and of
  * the same size. It is useful for pre-sorting a method list before a custom
  * deduplication process.
- * Currently the only user of this function is in CleanupGQL. We can remove this
- * interface once that use is cleaned up.
  */
 UnorderedBag<MethodOrderedSet> group_similar_methods(
     const std::vector<DexMethod*>&);

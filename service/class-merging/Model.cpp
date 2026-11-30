@@ -494,11 +494,14 @@ bool Model::is_excluded(const DexType* type) const {
  * Create a merger for every shape and move the mergeable types under
  * that shape.
  * Example:
- * class A { int f1; String f2; }
+ * class A { int f1; List f2; }
  * class B { int f1; Object f2; }
  * class C { int[] f1; int f2; }
  * The 3 classes above have all the same shape:
  * class Shape { Object field0; int field1; }
+ * A String field takes a String slot of its own, so
+ * class D { int f1; String f2; }
+ * has the shape class Shape { String field0; int field1; }
  */
 void Model::shape_model() {
   // sort mergers before creating the shapes.

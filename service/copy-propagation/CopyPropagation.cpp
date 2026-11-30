@@ -45,10 +45,13 @@ using namespace sparta;
 //   iget-object v3, v0, LX/04b;.b:Ljava/lang/String; // field@05d7
 //   iget-object v4, v0, LX/04b;.c:LX/04K; // field@05d8
 //
-// It does so by examinining all the writes to registers in a basic block, if vA
-// is moved into vB, then vA and vB are aliases until one of them is written
-// with a different value. Any move between registers that are already aliased
-// is unnecessary. Eliminate them.
+// It does so by a forward fixpoint over the whole CFG: if vA is moved into vB,
+// then vA and vB are aliases until one of them is written with a different
+// value, or until a throw target of a check-cast breaks the aliases of the
+// check-cast's destination register; where paths join only the aliases of
+// every incoming path hold. Outside catch blocks, a move between registers
+// that are already aliased is unnecessary and eliminated; wide moves are
+// tracked only with `wide_registers`.
 //
 // It can also do the same thing with constant loads, if generally enabled by
 // the config, or if selectively enabled when deemed safe by our own

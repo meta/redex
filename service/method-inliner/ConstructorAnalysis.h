@@ -20,12 +20,20 @@ class IRInstruction;
 
 namespace constructor_analysis {
 
-// Checks that...
-// - there are no assignments to (non-inherited) instance fields before
-//   a constructor call, and
-// - the constructor refers to a method of the same class, and
-// - there are no assignments to any final fields.
-// Under these conditions, a constructor is universally inlinable.
+// Whether constructor `init_method` passes the constructor-specific checks
+// for inlining into any caller, also a non-constructor; the other legality
+// checks of the inliner still apply. `init_method` must be a constructor
+// whose code, if any, has a built CFG. True when it has code and
+// - before `this` is initialized, no iput on a value that may be `this`
+//   writes a field of the declaring class or an unresolvable field, and
+// - every constructor call until then resolves, and the one that initializes
+//   `this` has `this` (not a value that only may be `this`) as receiver and
+//   calls a constructor of the declaring class or, with `relaxed`, of any
+//   super class, and
+// - no iput writes an unresolvable field, or a field of the declaring class
+//   that is final or in `finalizable_fields`. When the first two checks
+//   pass, each field failing this one (nullptr for an unresolvable one) is
+//   added to `written_final_fields`, when given.
 bool can_inline_init(
     const DexMethod* init_method,
     const UnorderedSet<const DexField*>* finalizable_fields = nullptr,

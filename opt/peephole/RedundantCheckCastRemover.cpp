@@ -64,7 +64,13 @@ bool RedundantCheckCastRemover::can_remove_check_cast(
 
   auto* invoke_return = invoke_op->get_method()->get_proto()->get_rtype();
   auto* check_type = check_cast_op->get_type();
+  // Without the cast, ART's verifier sees the narrower return type, which can
+  // change a merge of the value and drop a bound a use relies on. The peephole
+  // sees no merges, so such a cast stays; RemoveRedundantCheckCastsPass
+  // removes it where no merge needs it.
   return move_result_op->dest() == check_cast_op->src(0) &&
          move_result_pseudo->dest() == check_cast_op->src(0) &&
-         type::check_cast(invoke_return, check_type);
+         type::check_cast(invoke_return, check_type) &&
+         (invoke_return == check_type ||
+          !type::merge_can_lose_array_bound(check_type));
 }

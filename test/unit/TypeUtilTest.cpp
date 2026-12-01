@@ -367,6 +367,59 @@ TEST_F(TypeUtilTest, is_instance_of_if_known_shared_interface_ancestors) {
   EXPECT_TRUE(check_cast(c, DexType::make_type("LB40;")));
 }
 
+// An array can lose its bound at a merge unless its innermost element type is
+// a primitive or a class with no interface among its supertypes, all known.
+TEST_F(TypeUtilTest, merge_can_lose_array_bound) {
+  using namespace type;
+  ClassCreator(java_lang_Object()).create();
+  auto make_class = [](const char* name, DexType* super,
+                       DexType* interface = nullptr) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    if (interface != nullptr) {
+      creator.add_interface(interface);
+    }
+    return creator.create()->get_type();
+  };
+  ClassCreator ic(DexType::make_type("LI;"));
+  ic.set_super(java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i = ic.create()->get_type();
+  make_class("LC;", java_lang_Object(), i);
+  auto* p = make_class("LP;", java_lang_Object());
+  make_class("LQ;", p);
+  auto* k = make_class("LK;", java_lang_Object(), i);
+  make_class("LL;", k);
+  make_class("LV;", DexType::make_type("LMissingSuper;"));
+  auto lose = [](const char* name) {
+    return merge_can_lose_array_bound(DexType::make_type(name));
+  };
+  struct Row {
+    const char* type;
+    bool can_lose;
+  };
+  for (const auto& row : std::vector<Row>{
+           {"LC;", false},
+           {"[I", false},
+           {"[[I", false},
+           {"[Ljava/lang/Object;", false},
+           {"[LI;", true},
+           {"[[LI;", true},
+           {"[LC;", true},
+           {"[LP;", false},
+           {"[LQ;", false},
+           {"[LL;", true},
+           {"[LV;", true},
+           {"[LUnknown;", true},
+       }) {
+    EXPECT_EQ(lose(row.type), row.can_lose) << row.type;
+  }
+  // An array type whose element type the input never names.
+  auto* no_element = DexType::make_type("[LNeverNamed;");
+  EXPECT_EQ(DexType::get_type("LNeverNamed;"), nullptr);
+  EXPECT_TRUE(merge_can_lose_array_bound(no_element));
+}
+
 // A method may name a class that is public or in its own package, as on the
 // device; the private flag of a class does not matter.
 TEST_F(TypeUtilTest, can_access_a_class) {

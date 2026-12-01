@@ -473,12 +473,24 @@ CheckCastReplacements CheckCastAnalysis::collect_redundant_checks_replacement()
     cfg::Block* block = it.block();
     IRInstruction* insn = it->insn;
     always_assert(insn->opcode() == OPCODE_CHECK_CAST);
+    // Where ART's verifier merges the cast's result with other values, a
+    // value of another type can change the merge and drop a bound a use
+    // relies on (type::merge_can_lose_array_bound): a wider value, where the
+    // cast is weakened, or a narrower one, where the value the cast passes
+    // meets the demands without it.
+    auto can_lose_bound = [&](const DexType* type) {
+      return type::merge_can_lose_array_bound(type) &&
+             get_chains().reaches_merge(insn, type::get_array_level(type) - 1);
+    };
     const auto* check_type = insn->get_type();
-    if (!can_catch_class_cast_exception(block)) {
+    if (!can_catch_class_cast_exception(block) && !can_lose_bound(check_type)) {
       check_type = weaken_to_demand(insn, check_type,
                                     /* weaken_to_not_interfacy */ false);
     }
-    if (is_check_cast_redundant(insn, check_type)) {
+    // Weakening can lower the rank (Foo[][] to Object[]), so this asks
+    // about merges at the depth of the weakened type, not of the cast's.
+    if (is_check_cast_redundant(insn, check_type) &&
+        !can_lose_bound(check_type)) {
       auto src = insn->src(0);
       auto move = m_cfg.move_result_of(it);
       if (move.is_end()) {
@@ -550,6 +562,13 @@ type_inference::TypeInference* CheckCastAnalysis::get_type_inference() const {
     m_type_inference->run(m_is_static, m_declaring_type, m_args, m_param_anno);
   }
   return m_type_inference.get();
+}
+
+const live_range::MoveAwareChains& CheckCastAnalysis::get_chains() const {
+  if (!m_chains) {
+    m_chains = std::make_unique<live_range::MoveAwareChains>(m_cfg);
+  }
+  return *m_chains;
 }
 
 bool CheckCastAnalysis::can_catch_class_cast_exception(

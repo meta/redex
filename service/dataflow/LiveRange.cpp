@@ -7,6 +7,8 @@
 
 #include "LiveRange.h"
 
+#include <algorithm>
+
 #include <boost/pending/disjoint_sets.hpp>
 #include <boost/property_map/property_map.hpp>
 
@@ -229,6 +231,109 @@ Def get_single_def(const UseDefChains& use_defs,
     return nullptr;
   }
   return *it->second.begin();
+}
+
+namespace {
+
+/*
+ * The one of `defs` that is among `use_defs`, if any. It walks the smaller of
+ * the two, as far as it can tell without counting the larger one, so it does
+ * at most 2 * min(|defs|, |use_defs|) membership tests, which it adds to
+ * `*steps`.
+ */
+Def find_def_among(const UnorderedSet<Def>& defs,
+                   const sparta::PatriciaTreeSet<Def>& use_defs,
+                   size_t* steps) {
+  size_t walked = 0;
+  for (auto* d : use_defs) {
+    if (walked == defs.size()) {
+      // `use_defs` is the larger one: look its elements up from `defs`.
+      auto it = unordered_find_if(defs, [&](Def def) {
+        ++*steps;
+        return use_defs.contains(def);
+      });
+      return it == defs.end() ? nullptr : *it;
+    }
+    ++walked;
+    ++*steps;
+    if (defs.count(d) != 0) {
+      return d;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+const std::vector<Def>& NonNullDefs::find(
+    const sparta::PatriciaTreeSet<Def>& defs, size_t* steps) {
+  auto it = m_cache.find(defs);
+  if (it != m_cache.end()) {
+    return it->second;
+  }
+  std::vector<Def> non_null;
+  for (auto* d : defs) {
+    if (steps != nullptr) {
+      ++*steps;
+    }
+    if (d->opcode() != OPCODE_CONST || d->get_literal() != 0) {
+      non_null.push_back(d);
+      if (non_null.size() == 2) {
+        break;
+      }
+    }
+  }
+  return m_cache.emplace(defs, std::move(non_null)).first->second;
+}
+
+bool MoveAwareChains::reaches_merge(Def def,
+                                    size_t element_depth,
+                                    size_t* steps) const {
+  size_t ignored_steps = 0;
+  if (steps == nullptr) {
+    steps = &ignored_steps;
+  }
+  // The uses of a register mostly share the set of definitions reaching them,
+  // so each set is classified once.
+  NonNullDefs non_null_defs;
+  UnorderedSet<Def> defs{def};
+  while (!defs.empty()) {
+    UnorderedSet<Def> elements;
+    bool merges = false;
+    // The verifier checks only reachable code, and a handler can outlive its
+    // throwing instructions.
+    replay_analysis_with_callback(
+        m_cfg, m_fp_iter, /* ignore_unreachable */ true,
+        [&](const Use& use, const reaching_defs::Domain& use_defs) {
+          if (merges) {
+            return;
+          }
+          const auto& elements_of_use = use_defs.elements();
+          auto* cur = find_def_among(defs, elements_of_use, steps);
+          if (cur == nullptr) {
+            return;
+          }
+          const auto& non_null = non_null_defs.find(elements_of_use, steps);
+          if (non_null.size() == 2 ||
+              (non_null.size() == 1 && non_null.front() != cur)) {
+            merges = true;
+            return;
+          }
+          if (element_depth > 0 && use.insn->opcode() == OPCODE_AGET_OBJECT &&
+              use.src_index == 0) {
+            elements.insert(use.insn);
+          }
+        });
+    if (merges) {
+      return true;
+    }
+    if (element_depth == 0) {
+      return false;
+    }
+    --element_depth;
+    defs = std::move(elements);
+  }
+  return false;
 }
 
 const DexType* get_type_demand(DexType* method_rtype, const Use& use) {

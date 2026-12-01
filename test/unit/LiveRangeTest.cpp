@@ -486,3 +486,142 @@ TEST_F(LiveRangeTest, SingleDef) {
   EXPECT_EQ(live_range::get_single_def(*live_ranges.use_def_chains, add, 1),
             nullptr);
 }
+
+namespace {
+
+// Runs `reaches_merge` on the value the `def_index`-th instruction of `body`
+// defines, and returns whether it found a merge and the steps it counted.
+std::pair<bool, size_t> reaches_merge_in(const std::string& body,
+                                         size_t def_index,
+                                         size_t element_depth) {
+  auto code = assembler::ircode_from_string(body);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  IRInstruction* def = nullptr;
+  size_t index = 0;
+  for (const auto& mie : cfg::InstructionIterable(cfg)) {
+    if (index++ == def_index) {
+      def = mie.insn;
+      break;
+    }
+  }
+  always_assert(def != nullptr);
+  live_range::MoveAwareChains chains(cfg);
+  size_t steps = 0;
+  bool merges = chains.reaches_merge(def, element_depth, &steps);
+  code->clear_cfg();
+  return {merges, steps};
+}
+
+} // namespace
+
+// v0 is an array of arrays; each of 256 elements read from it goes to its own
+// use. No merge, and the steps grow with the reads, not with their square.
+TEST_F(LiveRangeTest, ReachesMergeFanOutOfElements) {
+  constexpr size_t kReads = 256;
+  std::string body = "((load-param-object v0)";
+  for (size_t i = 0; i < kReads; ++i) {
+    body += " (const v1 " + std::to_string(i) +
+            ") (aget-object v0 v1) (move-result-pseudo-object v2)"
+            " (invoke-static (v2) \"LFoo;.consumeRow:([LI;)V\")";
+  }
+  body += " (return-void))";
+  auto [merges, steps] = reaches_merge_in(body, 0, 1);
+  EXPECT_FALSE(merges);
+  EXPECT_LE(steps, 8 * kReads);
+}
+
+// Many definitions of an unrelated register reach many uses; the steps for
+// the one array value stay linear.
+TEST_F(LiveRangeTest, ReachesMergeWithManyUnrelatedDefinitions) {
+  constexpr size_t kArms = 128;
+  std::string body = "((load-param-object v0) (load-param v5)";
+  for (size_t i = 0; i < kArms; ++i) {
+    body += " (const v6 " + std::to_string(i) + ") (if-eqz v5 :join)";
+  }
+  body += " (:join)";
+  for (size_t i = 0; i < kArms; ++i) {
+    body += " (invoke-static (v6) \"LFoo;.consumeInt:(I)V\")";
+  }
+  body += " (invoke-static (v0) \"LFoo;.consumeArray:([LI;)V\") (return-void))";
+  auto [merges, steps] = reaches_merge_in(body, 0, 0);
+  EXPECT_FALSE(merges);
+  EXPECT_LE(steps, 8 * kArms);
+}
+
+// The two definitions of v0 reach one use.
+TEST_F(LiveRangeTest, ReachesMergeFindsMerge) {
+  auto [merges, steps] = reaches_merge_in(R"(
+    (
+      (load-param-object v0)
+      (load-param v5)
+      (if-eqz v5 :join)
+      (sget-object "LFoo;.f:[LI;")
+      (move-result-pseudo-object v0)
+      (:join)
+      (invoke-static (v0) "LFoo;.consumeArray:([LI;)V")
+      (return-void)
+    )
+  )",
+                                          0, 0);
+  EXPECT_TRUE(merges);
+}
+
+// One array and 128 null constants reach each of 128 uses. A null constant
+// merges to the array's own type, and the steps stay linear: each set of
+// definitions is classified once.
+TEST_F(LiveRangeTest, ReachesMergeWithManyNulls) {
+  constexpr size_t kArms = 128;
+  std::string body = "((load-param-object v0) (load-param v5)";
+  for (size_t i = 0; i < kArms; ++i) {
+    body += " (if-eqz v5 :join) (const v0 0)";
+  }
+  body += " (:join)";
+  for (size_t i = 0; i < kArms; ++i) {
+    body += " (invoke-static (v0) \"LFoo;.consumeArray:([LI;)V\")";
+  }
+  body += " (return-void))";
+  auto [merges, steps] = reaches_merge_in(body, 0, 0);
+  EXPECT_FALSE(merges);
+  EXPECT_LE(steps, 8 * kArms);
+}
+
+// An element read from v0 meets another value at one use: a merge one level
+// down, which depth 0 does not look at.
+TEST_F(LiveRangeTest, ReachesMergeFindsMergeOfElement) {
+  const std::string body = R"(
+    (
+      (load-param-object v0)
+      (load-param-object v3)
+      (load-param v5)
+      (const v1 0)
+      (aget-object v0 v1)
+      (move-result-pseudo-object v2)
+      (if-eqz v5 :join)
+      (move-object v2 v3)
+      (:join)
+      (invoke-static (v2) "LFoo;.consumeRow:([LI;)V")
+      (return-void)
+    )
+  )";
+  EXPECT_FALSE(reaches_merge_in(body, 0, 0).first);
+  EXPECT_TRUE(reaches_merge_in(body, 0, 1).first);
+}
+
+// Both definitions reaching the use are copies of v0: no merge.
+TEST_F(LiveRangeTest, ReachesMergeSeesThroughMoves) {
+  EXPECT_FALSE(reaches_merge_in(R"(
+    (
+      (load-param-object v0)
+      (load-param v5)
+      (move-object v1 v0)
+      (if-eqz v5 :join)
+      (move-object v1 v0)
+      (:join)
+      (invoke-static (v1) "LFoo;.consumeArray:([LI;)V")
+      (return-void)
+    )
+  )",
+                                0, 0)
+                   .first);
+}

@@ -9,9 +9,11 @@
 #include <optional>
 
 #include "ControlFlow.h"
+#include "Creators.h"
 #include "Debug.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "ResultPropagation.h"
 #include "Show.h"
@@ -190,4 +192,215 @@ TEST_F(ResultPropagationTest, return_receiver_of_framework_bridge_method) {
     )
   )";
   test_get_return_param_index(code_str, 0);
+}
+
+namespace {
+
+// C and D implement interface I; their only common superclass is Object.
+// Interface J extends interfaces X and Y; class A implements X, and class B
+// extends A and implements Y. Class Q extends P, and neither has interfaces.
+// Returns the move-results left in `body` after ResultPropagation, where
+// LK;.idI, LK;.idC, LK;.idA and LK;.idP return their parameter.
+std::vector<IRInstruction*> remaining_move_results(
+    const std::string& body,
+    const std::function<void(cfg::ControlFlowGraph&)>& edit = nullptr) {
+  auto* i_type = DexType::make_type("LI;");
+  ClassCreator i_creator(i_type);
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.create();
+  for (const auto* name : {"LC;", "LD;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_interface(i_type);
+    creator.create();
+  }
+  auto make_interface = [](const char* name,
+                           const std::vector<DexType*>& supers) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    for (auto* super : supers) {
+      creator.add_interface(super);
+    }
+    return creator.create()->get_type();
+  };
+  auto make_class = [](const char* name, DexType* super, DexType* interface) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    if (interface != nullptr) {
+      creator.add_interface(interface);
+    }
+    return creator.create()->get_type();
+  };
+  auto* x = make_interface("LX;", {});
+  auto* y = make_interface("LY;", {});
+  make_interface("LJ;", {x, y});
+  make_class("LB;", make_class("LA;", type::java_lang_Object(), x), y);
+  make_class("LQ;", make_class("LP;", type::java_lang_Object(), nullptr),
+             nullptr);
+  auto make_id = [](const std::string& type) {
+    return assembler::method_from_string(
+        "(method (public static) \"LK;.id" + type.substr(2, 1) + ":(" + type +
+        ")" + type + "\" ((load-param-object v0) (return-object v0)))");
+  };
+  auto* id = make_id("[LI;");
+  auto* id_c = make_id("[LC;");
+  auto* id_a = make_id("[LA;");
+  auto* id_p = make_id("[LP;");
+  auto code = assembler::ircode_from_string(body);
+  code->build_cfg();
+  if (edit) {
+    edit(code->cfg());
+  }
+  method_override_graph::Graph graph;
+  ReturnParamResolver resolver(graph);
+  UnorderedMap<const DexMethod*, ParamIndex> methods_which_return_parameter{
+      {id, 0}, {id_c, 0}, {id_a, 0}, {id_p, 0}};
+  UnorderedSet<DexMethod*> callee_blocklist;
+  ResultPropagation rp(methods_which_return_parameter, resolver,
+                       callee_blocklist);
+  PassManager mgr({});
+  rp.patch(mgr, code->cfg());
+  std::vector<IRInstruction*> move_results;
+  for (const auto& mie : cfg::InstructionIterable(code->cfg())) {
+    if (opcode::is_a_move_result(mie.insn->opcode())) {
+      move_results.push_back(mie.insn);
+    }
+  }
+  return move_results;
+}
+
+} // namespace
+
+/*
+ * static I[] idI(I[] a) { return a; }
+ * static void call(boolean f, C[] cs, D[] ds) {
+ *   sink(f ? idI(cs) : idI(ds));
+ * }
+ *
+ * Forwarding the arguments would give ART's verifier C[] and D[] to merge,
+ * which it merges to Object[] and does not accept as an I[].
+ */
+TEST_F(ResultPropagationTest, results_merged_with_other_values_stay) {
+  auto move_results = remaining_move_results(R"(
+    (
+      (load-param v5)
+      (load-param-object v6)
+      (load-param-object v7)
+      (if-eqz v5 :other)
+      (invoke-static (v6) "LK;.idI:([LI;)[LI;")
+      (move-result-object v0)
+      (goto :join)
+      (:other)
+      (invoke-static (v7) "LK;.idI:([LI;)[LI;")
+      (move-result-object v0)
+      (:join)
+      (invoke-static (v0) "LK;.sink:([LI;)V")
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(move_results.size(), 2u);
+}
+
+// Without a merge, the argument is forwarded.
+TEST_F(ResultPropagationTest, result_not_merged_is_forwarded) {
+  auto move_results = remaining_move_results(R"(
+    (
+      (load-param-object v6)
+      (invoke-static (v6) "LK;.idI:([LI;)[LI;")
+      (move-result-object v0)
+      (invoke-static (v0) "LK;.sink:([LI;)V")
+      (return-void)
+    )
+  )");
+  EXPECT_TRUE(move_results.empty());
+}
+
+// A handler can stay after its throwing instructions are gone; the analysis
+// of merges skips it.
+TEST_F(ResultPropagationTest, result_merged_in_method_with_dead_handler_stays) {
+  auto move_results = remaining_move_results(
+      R"(
+    (
+      (load-param v5)
+      (load-param-object v6)
+      (load-param-object v7)
+      (.try_start a)
+      (invoke-static () "LK;.empty:()V")
+      (.try_end a)
+      (move-object v0 v7)
+      (if-eqz v5 :join)
+      (invoke-static (v6) "LK;.idI:([LI;)[LI;")
+      (move-result-object v0)
+      (:join)
+      (invoke-static (v0) "LK;.sink:([LI;)V")
+      (return-void)
+      (.catch (a))
+      (move-exception v4)
+      (invoke-static (v4 v0) "LK;.consume:(Ljava/lang/Throwable;[LI;)V")
+      (return-void)
+    )
+  )",
+      [](cfg::ControlFlowGraph& cfg) {
+        for (const auto& mie : cfg::InstructionIterable(cfg)) {
+          if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+              mie.insn->get_method()->get_name()->str() == "empty") {
+            cfg.remove_insn(cfg.find_insn(mie.insn));
+            return;
+          }
+        }
+      });
+  EXPECT_EQ(move_results.size(), 1u);
+}
+
+/*
+ * static A[] idA(A[] a) { return a; }
+ * static void call(boolean f, B[] bs, J[] js) {
+ *   X[] x = f ? idA(bs) : js;
+ *   sinkX(x);
+ * }
+ *
+ * A implements X, so A[] and J[] merge to an array of X. Forwarding `bs`
+ * would merge B[] with J[] instead, and B implements Y too: a verifier that
+ * merges a class and an interface to an interface of the class may pick
+ * Y[], which `sinkX` does not accept. The result stays.
+ */
+TEST_F(ResultPropagationTest, result_of_array_of_class_with_interface_stays) {
+  auto move_results = remaining_move_results(R"(
+    (
+      (load-param v5)
+      (load-param-object v6)
+      (load-param-object v7)
+      (move-object v0 v7)
+      (if-eqz v5 :join)
+      (invoke-static (v6) "LK;.idA:([LA;)[LA;")
+      (move-result-object v0)
+      (:join)
+      (invoke-static (v0) "LK;.sinkX:([LX;)V")
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(move_results.size(), 1u);
+}
+
+// An identity on P[] is forwarded even where its result merges: P and Q have
+// no interfaces, so a Q[] merges to an array of a class as a P[] does.
+TEST_F(ResultPropagationTest,
+       result_of_array_of_class_without_interface_is_forwarded) {
+  auto move_results = remaining_move_results(R"(
+    (
+      (load-param v5)
+      (load-param-object v6)
+      (load-param-object v7)
+      (move-object v0 v7)
+      (if-eqz v5 :join)
+      (invoke-static (v6) "LK;.idP:([LP;)[LP;")
+      (move-result-object v0)
+      (:join)
+      (invoke-static (v0) "LK;.sinkP:([LP;)V")
+      (return-void)
+    )
+  )");
+  EXPECT_TRUE(move_results.empty());
 }

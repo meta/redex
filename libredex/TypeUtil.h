@@ -261,6 +261,21 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
 std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);
 
+/*
+ * Whether replacing a value of array type `type` by one of a narrower or wider
+ * type, as when removing, forwarding past or weakening a cast, can change what
+ * ART's verifier merges it with other values to, so that the merge loses a
+ * type a use relies on. That holds unless the innermost element type is a
+ * primitive or a class with no interface among its supertypes, all known to
+ * Redex: such classes merge to their closest common superclass, a class too.
+ * Any interface can be lost: ART merges two classes to their closest common
+ * superclass, which drops the interfaces both implement, and newer versions
+ * merge a class and an interface to an interface the class implements, picked
+ * by rules Redex does not model. A parameter of an interface type accepts any
+ * reference, but an `I[]` accepts no `Object[]`.
+ */
+bool merge_can_lose_array_bound(const DexType* type);
+
 /**
  * Whether the access flags of `accessee`, a method or field, let code in
  * `accessor`'s class use it. A null `accessee` answers true. Whether the

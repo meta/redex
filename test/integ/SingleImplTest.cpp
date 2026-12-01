@@ -379,3 +379,70 @@ TEST_F(SingleImplTest, ImplDeclaredInLocalInterfaceTakesItsPlace) {
                      .get()));
   EXPECT_NE(find_annotation(impl, "Ldalvik/annotation/InnerClass;"), nullptr);
 }
+
+/*
+ * SingleImplPass removes casts with the analysis of
+ * RemoveRedundantCheckCastsPass, which keeps a cast whose result ART's
+ * verifier merges with other values where a merge can lose a bound
+ * (type::merge_can_lose_array_bound), here for arrays of an interface Two
+ * with two implementations:
+ *
+ *   static Two[] merge(Intf i, boolean b, Two[] x, Two[] y) {
+ *     i.get();
+ *     Two[] r = y;
+ *     if (b) r = (Two[]) x;
+ *     return r;
+ *   }
+ */
+TEST_F(SingleImplTest, CastOfArrayMergedInRewrittenMethodStays) {
+  auto* two = DexType::make_type("Lcom/facebook/redextest/Two;");
+  ClassCreator two_creator(two);
+  two_creator.set_super(type::java_lang_Object());
+  two_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  std::vector<DexClass*> classes{two_creator.create()};
+  for (const auto* name :
+       {"Lcom/facebook/redextest/TwoA;", "Lcom/facebook/redextest/TwoB;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_interface(two);
+    classes.push_back(creator.create());
+  }
+  for (auto* cls : classes) {
+    stores.front().get_dexen().front().push_back(cls);
+  }
+  auto* merge = assembler::method_from_string(R"(
+    (method (public static) "Lcom/facebook/redextest/Helper;.merge:(Lcom/facebook/redextest/Intf;Z[Lcom/facebook/redextest/Two;[Lcom/facebook/redextest/Two;)[Lcom/facebook/redextest/Two;"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (invoke-interface (v0) "Lcom/facebook/redextest/Intf;.get:()I")
+      (move-object v4 v3)
+      (if-eqz v1 :join)
+      (check-cast v2 "[Lcom/facebook/redextest/Two;")
+      (move-result-pseudo-object v4)
+      (:join)
+      (return-object v4)
+     )
+    )
+  )");
+  type_class(DexType::get_type("Lcom/facebook/redextest/Helper;"))
+      ->add_method(merge);
+
+  auto si = std::make_unique<SingleImplPass>();
+  std::vector<Pass*> passes{si.get()};
+  run_passes(passes);
+
+  auto* rewritten = DexMethod::get_method(
+                        "Lcom/facebook/redextest/Helper;.merge:(Lcom/facebook/"
+                        "redextest/Impl;Z[Lcom/facebook/redextest/Two;[Lcom/"
+                        "facebook/redextest/Two;)[Lcom/facebook/redextest/Two;")
+                        ->as_def();
+  ASSERT_NE(rewritten, nullptr);
+  size_t casts = 0;
+  for (const auto& mie : InstructionIterable(*rewritten->get_code())) {
+    casts += mie.insn->opcode() == OPCODE_CHECK_CAST ? 1 : 0;
+  }
+  EXPECT_EQ(casts, 1u);
+}

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <boost/functional/hash.hpp>
 
@@ -90,6 +91,27 @@ class MoveAwareChains {
     return m_fp_iter;
   }
 
+  /*
+   * Whether the value `def` defines reaches a use that another definition's
+   * value reaches too, where the verifier merges their types; or, for
+   * `element_depth` > 0, whether an element `aget-object` reads from it does,
+   * at up to that many levels of array nesting. For a value of array type `t`,
+   * pass `type::get_array_level(t) - 1`: the elements of an `I[][]` are arrays
+   * that can merge too, those of an `I[]` are not. For a value a move-result
+   * receives, `def` is its primary instruction, as these chains see it. A null
+   * constant merges with any reference to that reference, so it does not
+   * count, nor does a use in an unreachable block. This replays the analysis
+   * once per level, visiting every reachable instruction, and processes further
+   * only the uses that the values in question reach, so it builds no chains of
+   * other values. Per use, it does membership tests in the number of the values
+   * in question or of the use's definitions, whichever is smaller; it
+   * classifies each distinct set of reaching definitions once. It adds the
+   * tests and the definitions it classifies to `*steps` if given.
+   */
+  bool reaches_merge(Def def,
+                     size_t element_depth = 0,
+                     size_t* steps = nullptr) const;
+
  private:
   const cfg::ControlFlowGraph& m_cfg;
   reaching_defs::MoveAwareFixpointIterator m_fp_iter;
@@ -113,6 +135,32 @@ struct LazyLiveRanges {
 Def get_single_def(const UseDefChains& use_defs,
                    const IRInstruction* insn,
                    src_index_t src_index);
+
+/*
+ * Up to two definitions in a set of reaching definitions that are not a null
+ * constant, which merges with any reference to that reference. Each distinct
+ * set is classified once; visiting each definition adds to `*steps` if given.
+ */
+class NonNullDefs {
+ public:
+  const std::vector<Def>& find(const sparta::PatriciaTreeSet<Def>& defs,
+                               size_t* steps = nullptr);
+
+ private:
+  struct Hash {
+    size_t operator()(const sparta::PatriciaTreeSet<Def>& set) const {
+      return set.hash();
+    }
+  };
+  struct Equal {
+    bool operator()(const sparta::PatriciaTreeSet<Def>& a,
+                    const sparta::PatriciaTreeSet<Def>& b) const {
+      return a.equals(b);
+    }
+  };
+  UnorderedMap<sparta::PatriciaTreeSet<Def>, std::vector<Def>, Hash, Equal>
+      m_cache;
+};
 
 /*
  * width_aware means that the renumbering process will allocate 2 slots per

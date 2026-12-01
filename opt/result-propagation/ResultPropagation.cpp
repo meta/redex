@@ -18,6 +18,8 @@
 #include "DexUtil.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "Lazy.h"
+#include "LiveRange.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
 #include "Resolver.h"
@@ -437,6 +439,10 @@ void ResultPropagation::patch(PassManager& mgr, cfg::ControlFlowGraph& cfg) {
   // turn move-result-... into move instructions if the called method
   // is known to always return a particular parameter
   std::vector<cfg::InstructionIterator> deletes;
+  // Applied after the loop: `chains`, built once, describe the unpatched code.
+  std::vector<std::pair<IRInstruction*, reg_t>> patches;
+  Lazy<live_range::MoveAwareChains> chains(
+      [&cfg] { return std::make_unique<live_range::MoveAwareChains>(cfg); });
   auto ii = InstructionIterable(cfg);
   for (auto it = ii.begin(); it != ii.end(); it++) {
     // do we have a sequence of invoke + move-result instruction?
@@ -484,6 +490,15 @@ void ResultPropagation::patch(PassManager& mgr, cfg::ControlFlowGraph& cfg) {
         ++m_stats.unverifiable_move_results;
         continue;
       }
+      // Where ART's verifier merges the result with other values, a value of
+      // a narrower type can lose the bound the return type kept.
+      if (type::merge_can_lose_array_bound(rtype)) {
+        if (chains->reaches_merge(primary_insn,
+                                  type::get_array_level(rtype) - 1)) {
+          ++m_stats.unverifiable_move_results;
+          continue;
+        }
+      }
     }
 
     if (m_callee_blocklist.count(
@@ -499,9 +514,12 @@ void ResultPropagation::patch(PassManager& mgr, cfg::ControlFlowGraph& cfg) {
       deletes.push_back(it);
       ++m_stats.erased_move_results;
     } else {
-      patch_move_result_to_move(insn, source_reg);
+      patches.emplace_back(insn, source_reg);
       ++m_stats.patched_move_results;
     }
+  }
+  for (const auto& [move_result, reg] : patches) {
+    patch_move_result_to_move(move_result, reg);
   }
   for (auto const& instr : deletes) {
     cfg.remove_insn(instr);

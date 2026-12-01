@@ -855,3 +855,63 @@ TEST_F(CheckCastAnalysisTest, weaken_array_keeps_its_rank) {
   EXPECT_TRUE(replacements.empty());
   method->get_code()->clear_cfg();
 }
+
+// A handler can stay after its throwing instructions are gone; the analysis
+// of merges skips it.
+TEST_F(CheckCastAnalysisTest, cast_merged_in_method_with_dead_handler) {
+  if (type_class(type::java_lang_Object()) == nullptr) {
+    ClassCreator object_creator(type::java_lang_Object());
+    object_creator.set_external();
+    object_creator.create();
+  }
+  ClassCreator i_creator(DexType::make_type("LDeadI;"));
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.set_super(type::java_lang_Object());
+  auto* i_type = i_creator.create()->get_type();
+  for (const auto* name : {"LDeadC;", "LDeadD;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_interface(i_type);
+    creator.create();
+  }
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.dead:(Z[LDeadC;[LDeadD;)V"
+      (
+        (load-param v5)
+        (load-param-object v6)
+        (load-param-object v7)
+        (.try_start a)
+        (invoke-static () "LFoo;.empty:()V")
+        (.try_end a)
+        (move-object v0 v7)
+        (if-eqz v5 :join)
+        (check-cast v6 "[LDeadI;")
+        (move-result-pseudo-object v0)
+        (:join)
+        (invoke-static (v0) "LFoo;.sink:([LDeadI;)V")
+        (return-void)
+        (.catch (a))
+        (move-exception v4)
+        (invoke-static (v4 v0) "LFoo;.consume:(Ljava/lang/Throwable;[LDeadI;)V")
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  for (const auto& mie : cfg::InstructionIterable(cfg)) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+        mie.insn->get_method()->get_name()->str() == "empty") {
+      cfg.remove_insn(cfg.find_insn(mie.insn));
+      break;
+    }
+  }
+  check_casts::CheckCastConfig config;
+  auto api = create_empty_sdk();
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
+  EXPECT_TRUE(replacements.empty());
+  method->get_code()->clear_cfg();
+}

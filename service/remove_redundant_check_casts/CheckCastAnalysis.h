@@ -13,6 +13,7 @@
 #include "CheckCastConfig.h"
 #include "ControlFlow.h"
 #include "DeterministicContainers.h"
+#include "LiveRange.h"
 #include "TypeInference.h"
 
 namespace api {
@@ -68,6 +69,7 @@ class CheckCastAnalysis {
                                const DexType* check_type) const;
   type_inference::TypeInference* get_type_inference() const;
   bool can_catch_class_cast_exception(cfg::Block* block) const;
+  const live_range::MoveAwareChains& get_chains() const;
 
   const DexType* m_class_cast_exception_type;
   cfg::ControlFlowGraph& m_cfg;
@@ -81,6 +83,7 @@ class CheckCastAnalysis {
   std::unique_ptr<InstructionTypeDemands> m_insn_demands;
   std::vector<cfg::InstructionIterator> m_check_cast_its;
   mutable std::unique_ptr<type_inference::TypeInference> m_type_inference;
+  mutable std::unique_ptr<live_range::MoveAwareChains> m_chains;
   const api::AndroidSDK& m_api;
 };
 

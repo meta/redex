@@ -574,6 +574,28 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
   return std::nullopt;
 }
 
+bool merge_can_lose_array_bound(const DexType* type) {
+  if (!is_array(type)) {
+    return false;
+  }
+  const auto* element_type = get_array_element_type(type);
+  if (element_type == nullptr) {
+    return true;
+  }
+  if (is_primitive(element_type)) {
+    return false;
+  }
+  for (const auto* t = element_type; t != java_lang_Object();) {
+    const auto* cls = type_class(t);
+    if (cls == nullptr || is_interface(cls) ||
+        !cls->get_interfaces()->empty() || cls->get_super_class() == nullptr) {
+      return true;
+    }
+    t = cls->get_super_class();
+  }
+  return false;
+}
+
 std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type) {
   // An interface extends only interfaces and Object, so the superclass chain

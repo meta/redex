@@ -106,6 +106,56 @@ bool invoke_is_followed_by_move_result(DexMethod* host, DexMethod* callee) {
   return ok;
 }
 
+// Cold switch cases that all have the same result register and type: a hot
+// switch on v0 with `n_cases` cold cases, each writing an INT into v1, which
+// their shared continuation reads. The default block also writes v1, so v1 is
+// defined on every path to the continuation. `wide` makes the result a long in
+// the pair v1/v2 instead.
+std::string singleLiveOutSwitchFanCfg(size_t n_cases,
+                                      size_t body_instrs,
+                                      bool wide = false) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "k1Hot") << "  (switch v0 (";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << ":case" << i << (i + 1 < n_cases ? " " : "");
+  }
+  oss << "))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << (wide ? "  (const-wide v1 0)\n" : "  (const v1 0)\n")
+      << "  (goto :rejoin)\n";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + i) << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "fan" + std::to_string(i))
+        << (wide ? "  (int-to-long v1 v0)\n" : "  (add-int v1 v0 v0)\n")
+        << "  (goto :rejoin)\n";
+  }
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + n_cases) << " (1.0 1.0))\n"
+      << (wide ? "  (long-to-int v0 v1)\n" : "  (add-int v0 v1 v1)\n")
+      // The rest of the method, which a suffix taking a case has to copy.
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+bool hasAggregateFanMarkers(const mt::SplitResult& res) {
+  for (auto* split : res.region_splits) {
+    auto names = mt::reachableFieldNames(split);
+    bool saw_first = false;
+    bool saw_second = false;
+    for (const auto& name : names) {
+      saw_first |= name.find("fan0") != std::string::npos;
+      saw_second |= name.find("fan1") != std::string::npos;
+    }
+    if (saw_first && saw_second) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 // =================================================================
@@ -1397,4 +1447,128 @@ TEST_F(MethodSplitterRegionIntLiveOutTest,
   auto* second = res.region_splits.front();
   EXPECT_EQ(mt::countFieldRefs(second, "b"), 20u);
   EXPECT_EQ(show(second->get_proto()), "(C)V");
+}
+
+// =================================================================
+// Switch groups that return one result
+// =================================================================
+
+TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_Agg_AggregatesSwitchFan) {
+  // Cases sharing the switch, the continuation, and the result register, with
+  // the same int type, form a switch group: strictly fewer splits than when
+  // each case is split alone.
+  std::string code =
+      singleLiveOutSwitchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto off = mt::without({"region_aggregation"});
+  auto on = mt::regionTestConfig();
+  auto res_off = mt::runSplitter("(I)V", code, off);
+  auto res_on = mt::runSplitter("(I)V", code, on);
+  EXPECT_GE(res_on.region_splits.size(), 1u);
+  EXPECT_LT(res_on.region_splits.size(), res_off.region_splits.size())
+      << "a fan that returns one value should merge its cases: off="
+      << res_off.region_splits.size() << " on=" << res_on.region_splits.size();
+}
+
+TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_Agg_ReturnsInt) {
+  std::string code =
+      singleLiveOutSwitchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  ASSERT_FALSE(res.region_splits.empty());
+  // The switch group's split returns the shared int.
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(), type::_int());
+}
+
+// One case leaves a `byte` from an `aget-byte` and the other an `int`. The
+// split returns from both, so it returns their join, `int`, as one branched
+// region would; the host holds an `int` there already.
+TEST_F(MethodSplitterRegionIntLiveOutTest,
+       IntLiveOut_Agg_CasesOfDifferentTypesReturnTheirJoin) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "k1Hot") << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (const v1 0)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan0") << "  (sget-object \"LFoo;.bytes:[B\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (aget-byte v2 v0)\n"
+      << "  (move-result-pseudo v1)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan1") << "  (add-int v1 v0 v0)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << "  (add-int v0 v1 v1)\n"
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+  ASSERT_TRUE(hasAggregateFanMarkers(res)) << mt::describeSelection(res);
+  for (auto* split : res.region_splits) {
+    EXPECT_EQ(split->get_proto()->get_rtype(), type::_int());
+  }
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
+TEST_F(MethodSplitterRegionIntLiveOutTest,
+       IntLiveOut_Agg_ChargesUngroupedDefaultConstAsEmitted) {
+  auto cfg = mt::regionTestConfig();
+  // A single 26-sput case takes 54 code units out of the host, including its
+  // producer; the two-case switch group takes 108. Floor 79 removes the cheaper
+  // single cases but keeps the switch group; no suffix may take the cases.
+  cfg.min_region_evicted_code_units = 79;
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  const auto code = singleLiveOutSwitchFanCfg(2, 26);
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  ASSERT_TRUE(hasAggregateFanMarkers(res)) << mt::describeSelection(res);
+  // Both cases end in `add-int v1 v0 v0`, which DedupBlocks moves into one
+  // block holding their `return v1`; the ungrouped default's `const; return`
+  // keeps its own.
+  bool saw_switch = false;
+  for (auto* split : res.region_splits) {
+    auto& split_cfg = split->get_code()->cfg();
+    for (auto* b : split_cfg.blocks()) {
+      auto last = b->get_last_insn();
+      saw_switch |= last != b->end() && opcode::is_switch(last->insn->opcode());
+    }
+  }
+  EXPECT_TRUE(saw_switch) << "no split holds the copied switch, so no fan was "
+                             "emitted";
+  // The default case returns a dummy `const`. The model charges it once, at its
+  // emitted size: `const/4` of 0 for an int, `const-wide/16` of 0 for the long
+  // of the wide twin. Everything else the twins add, such as the host's
+  // `move-result` and the returns, has the same size in both.
+  auto fan_dex_added = [&](const std::string& c) {
+    auto fans = mt::evaluationsOf(mt::runSplitter("(I)V", c, cfg),
+                                  msi::SplitKind::Region,
+                                  msi::CandidateFate::Emitted);
+    EXPECT_EQ(fans.size(), 1u);
+    return fans.empty() ? 0 : fans.front().terms->dex_added;
+  };
+  const auto wide_code = singleLiveOutSwitchFanCfg(2, 26, /*wide=*/true);
+  EXPECT_EQ(fan_dex_added(wide_code) - fan_dex_added(code),
+            static_cast<int64_t>(
+                instruction_lowering::const_code_units(OPCODE_CONST_WIDE, 0) -
+                instruction_lowering::const_code_units(OPCODE_CONST, 0)));
+  auto wide_res = mt::runSplitter("(I)V", wide_code, cfg);
+  ASSERT_TRUE(hasAggregateFanMarkers(wide_res))
+      << mt::describeSelection(wide_res);
+  size_t wide_consts = 0;
+  for (auto* split : wide_res.region_splits) {
+    wide_consts += mt::countOpcode(split, OPCODE_CONST_WIDE);
+  }
+  EXPECT_EQ(wide_consts, 1u)
+      << "the wide split does not return one dummy for the default";
+  size_t consts = 0;
+  for (auto* split : res.region_splits) {
+    consts += mt::countOpcode(split, OPCODE_CONST);
+  }
+  EXPECT_EQ(consts, 1u)
+      << "the split does not return one dummy for the default";
 }

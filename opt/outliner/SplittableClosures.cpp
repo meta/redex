@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include <sparta/PatriciaTreeSet.h>
@@ -477,7 +478,8 @@ std::optional<ScoredClosure> score(const Config& config,
   if (is_region && switch_block != nullptr) {
     // The split gets a return block for each member that leaves the switch
     // group (`RegionMembers::exit_sites`), and one more for the copied
-    // switch's default edge when no member takes it.
+    // switch's default edge when no member takes it, which returns
+    // `return-void` or a dummy value.
     sc.fan_return_sites = RegionMembers(closures).exit_sites().size() +
                           (sc.dispatch->default_grouped ? 0 : 1);
   }
@@ -763,28 +765,38 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
   // `if` arms, which share no switch predecessor, would need a synthetic
   // dispatcher, so its arms stay single regions.
   if (config.region_aggregation) {
-    // Group region closures into switch groups by (switch-pred id, continuation
-    // id). std::map and id keys keep the grouping deterministic.
+    // Group region closures into switch groups (`RegionFan`) by (switch-pred
+    // id, continuation id, result register, if any). With this key, regions
+    // with and without a result never mix: their splits return different
+    // types. The cases of a group with a result all return the same register,
+    // which is the split's one return value. std::map and id keys keep the
+    // grouping deterministic.
     struct RegionFan {
       cfg::Block* switch_pred{nullptr};
       std::vector<const Closure*> closures;
     };
-    std::map<std::pair<size_t, size_t>, RegionFan> region_fans;
+    std::map<std::tuple<size_t, size_t, std::optional<reg_t>>, RegionFan>
+        region_fans;
     for (const auto& c : mcs.closures) {
       if (!c.region.has_value()) {
         continue;
       }
-      // A switch group returns no value, so a region with a result stays a
-      // single region.
-      if (!c.region->live_outs.empty()) {
+      bool has_live_out = !c.region->live_outs.empty();
+      // A switch group is keyed on ONE result register and returns it as its
+      // one return value, so it takes only regions with at most one result. A
+      // region with several results stays a single region; it is not reduced
+      // to `live_outs[0]`.
+      if (c.region->live_outs.size() > 1) {
         continue;
       }
       auto* switch_pred = region_switch_pred(c.srcs);
       if (switch_pred == nullptr) {
         continue; // no switch pred (an `if` arm): stays a single region
       }
-      auto& fan =
-          region_fans[{switch_pred->id(), c.region->rejoin_block()->id()}];
+      auto live_out =
+          has_live_out ? std::optional(c.region->live_outs[0]) : std::nullopt;
+      auto& fan = region_fans[{switch_pred->id(),
+                               c.region->rejoin_block()->id(), live_out}];
       fan.switch_pred = switch_pred;
       fan.closures.push_back(&c);
     }
@@ -958,14 +970,14 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
 // there, as in `reaching_defs::MoveAwareFixpointIterator`. An exception edge
 // carries every register that holds the value anywhere in its block.
 UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
-    const RegionInfo& region, reg_t reg) {
+    const RegionMembers& members, reg_t reg) {
   UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> at_entry;
   // The registers that hold the value where control enters the call block.
   UnorderedSet<reg_t> into_call;
   bool call_changed = true;
   std::vector<cfg::Block*> todo;
   auto flow = [&](cfg::Block* target, const UnorderedSet<reg_t>& regs) {
-    if (region.members.contains(target->id())) {
+    if (members.contains(target->id())) {
       for (auto r : UnorderedIterable(regs)) {
         call_changed |= into_call.insert(r).second;
       }
@@ -985,9 +997,9 @@ UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
       call_changed = false;
       auto out = into_call;
       out.insert(reg);
-      for (auto* b : region.members.blocks()) {
+      for (auto* b : members.blocks()) {
         for (auto* e : b->succs()) {
-          if (!region.members.contains(e->target()->id())) {
+          if (!members.contains(e->target()->id())) {
             flow(e->target(), out);
           }
         }
@@ -1056,7 +1068,8 @@ bool is_unsafe_uninitialized_object(
 // on one path and with a `char` on another.
 const DexType* integral_write_back_type(
     OutlinerTypeAnalysis& ota,
-    const RegionInfo& region,
+    // The blocks that move into the split: the region's, or every case's.
+    const RegionMembers& members,
     // The register the call block stores the result into.
     reg_t reg,
     // The region's producers whose values the result register may hold.
@@ -1101,9 +1114,9 @@ const DexType* integral_write_back_type(
     return nullptr;
   }
   reached.push_back(Reached{*at_rejoin, std::nullopt});
-  const auto holding = registers_holding_write_back(region, reg);
-  for (auto* b : region.members.blocks().front()->cfg().blocks()) {
-    if (region.members.contains(b->id())) {
+  const auto holding = registers_holding_write_back(members, reg);
+  for (auto* b : members.blocks().front()->cfg().blocks()) {
+    if (members.contains(b->id())) {
       continue;
     }
     auto it = b->get_first_insn();
@@ -1473,70 +1486,87 @@ struct LiveOutSupply {
   std::optional<IntegralType> extra_value;
 };
 
-// What each result register in `lo_regs` of the region closure `c` may hold,
-// from one reaching-definitions pass over the region. When that cannot be
-// established for some result, returns nullopt and sets `*why`; the caller must
-// then DROP the candidate.
+// What each result register in `lo_regs` may hold when control reaches the
+// continuation of `cases`: one region closure, or the cases of a switch group,
+// which share their continuation and their result registers. The split
+// returns from every case, so what it may return is what any case may leave,
+// joined the way the arms of one branched region join. It takes one
+// reaching-definitions pass over each case. When that cannot be established
+// for some result, returns nullopt and sets `*why`; the caller must then DROP
+// the candidate.
 std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
     OutlinerTypeAnalysis& ota,
-    const Closure& c,
+    const std::vector<const Closure*>& cases,
     const std::vector<ClosureArgument>& args,
     const std::vector<reg_t>& lo_regs,
     CandidateFate* why) {
-  const auto& blocks = c.region->members.blocks();
   UnorderedSet<reg_t> regs(lo_regs.begin(), lo_regs.end());
   for (const auto& a : args) {
     regs.insert(a.reg);
   }
-  auto rrd = RegionReachingDefs::make(blocks, c.target, regs);
-  if (!rrd) {
-    *why = CandidateFate::Evaluation_LiveOutUntypable;
-    return std::nullopt;
-  }
-  auto* rejoin = c.region->rejoin_block();
-
+  auto* rejoin = cases.front()->region->rejoin_block();
   UnorderedMap<reg_t, LiveOutSupply> supplies;
-  for (auto lo_reg : lo_regs) {
-    LiveOutSupply supply;
-    auto defs = rrd->defs_at(rejoin, lo_reg);
-    supply.writers = std::move(defs.writers);
-    supply.producers = std::move(defs.producers);
+  // The passed-in values the split may return in a result register, over
+  // every case: their types, and the join of their ART types when every one
+  // of them is integral.
+  struct HandedIn {
     UnorderedSet<const DexType*> types;
     std::optional<IntegralType> value;
-    bool all_integral = true;
-    for (const auto& a : args) {
-      if (!defs.handed_in.contains(a.reg)) {
-        continue;
-      }
-      const DexType* t = a.type;
-      std::optional<IntegralType> v;
-      if (t == nullptr) {
-        // A constant argument is rematerialized inside the split rather than
-        // passed, so what can reach the register is the constant itself.
-        always_assert(a.def != nullptr);
-        // A literal const is width- and type-polymorphic (`const v, 0` is
-        // int, float or null depending on its uses), so it is typed by its
-        // uses; a reference const (`const-string`, `const-class`) by its
-        // opcode.
-        t = art::declare_result(
-            ota.value_of_assignments({a.def}, /* incoming */ std::nullopt));
+    bool all_integral{true};
+  };
+  UnorderedMap<reg_t, HandedIn> handed_in_of;
+  for (const auto* c : cases) {
+    always_assert(c->region->rejoin_block() == rejoin);
+    auto rrd =
+        RegionReachingDefs::make(c->region->members.blocks(), c->target, regs);
+    if (!rrd) {
+      *why = CandidateFate::Evaluation_LiveOutUntypable;
+      return std::nullopt;
+    }
+    for (auto lo_reg : lo_regs) {
+      auto& supply = supplies[lo_reg];
+      auto& [types, value, all_integral] = handed_in_of[lo_reg];
+      auto defs = rrd->defs_at(rejoin, lo_reg);
+      insert_unordered_iterable(supply.writers, defs.writers);
+      insert_unordered_iterable(supply.producers, defs.producers);
+      for (const auto& a : args) {
+        if (!defs.handed_in.contains(a.reg)) {
+          continue;
+        }
+        const DexType* t = a.type;
+        std::optional<IntegralType> v;
         if (t == nullptr) {
-          *why = CandidateFate::Evaluation_LiveOutUntypable;
-          return std::nullopt;
+          // A constant argument is rematerialized inside the split rather than
+          // passed, so the value it gives the result is the constant itself.
+          always_assert(a.def != nullptr);
+          // A literal const is width- and type-polymorphic (`const v, 0` is
+          // int, float or null depending on its uses), so it is typed by its
+          // uses; a reference const (`const-string`, `const-class`) by its
+          // opcode.
+          t = art::declare_result(
+              ota.value_of_assignments({a.def}, /* incoming */ std::nullopt));
+          if (t == nullptr) {
+            *why = CandidateFate::Evaluation_LiveOutUntypable;
+            return std::nullopt;
+          }
+          if (a.def->opcode() == OPCODE_CONST && type::is_integral(t)) {
+            v = IntegralType::constant(a.def->get_literal());
+          }
+        } else if (type::is_integral(t)) {
+          v = IntegralType::of(t);
         }
-        if (a.def->opcode() == OPCODE_CONST && type::is_integral(t)) {
-          v = IntegralType::constant(a.def->get_literal());
+        types.insert(t);
+        if (v) {
+          value = IntegralType::join(value, *v);
+        } else {
+          all_integral = false;
         }
-      } else if (type::is_integral(t)) {
-        v = IntegralType::of(t);
-      }
-      types.insert(t);
-      if (v) {
-        value = IntegralType::join(value, *v);
-      } else {
-        all_integral = false;
       }
     }
+  }
+  for (auto lo_reg : lo_regs) {
+    auto& supply = supplies[lo_reg];
+    const auto& [types, value, all_integral] = handed_in_of[lo_reg];
     if (!types.empty()) {
       // Each type is what one path may return in the register: the declared
       // type of a parameter whose value is still there, or the type of a
@@ -1559,7 +1589,6 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
         supply.extra_value = value;
       }
     }
-    supplies.emplace(lo_reg, std::move(supply));
   }
   return supplies;
 }
@@ -1587,6 +1616,9 @@ const DexType* type_region_live_out(
     const RefChecker* ref_checker,
     const UnorderedSet<const ReducedBlock*>& reduced_components,
     const RegionInfo& region,
+    // The blocks that move into the split: `region`'s, or every case's of a
+    // switch group, which shares `region`'s continuation and result.
+    const RegionMembers& members,
     // What the region may leave in the result register at the continuation.
     const LiveOutSupply& supply,
     CandidateFate* why) {
@@ -1719,7 +1751,7 @@ const DexType* type_region_live_out(
     // The call block's `move-result` makes ART type the register as exactly the
     // return type. So choose a return type that widens no register outside the
     // region.
-    t = integral_write_back_type(ota, region, lo_reg, supply.producers, t,
+    t = integral_write_back_type(ota, members, lo_reg, supply.producers, t,
                                  supply.extra, supply.extra_value,
                                  ota.supply_at(it->insn, lo_reg).integral(),
                                  continuation_demand());
@@ -1979,10 +2011,11 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   // gate, because the gate costs the plan.
   if (sc.is_region()) {
     const auto& representative = sc.representative_region();
-    // Only a single region may have a result: a switch group returns no value.
-    always_assert(sc.closures.size() == 1 || representative.live_outs.empty());
     std::vector<TypedLiveOut> typed;
     if (!representative.live_outs.empty()) {
+      // The outcome if result typing fails. Typing sets a more specific one
+      // when it has one; otherwise it stays untypable.
+      CandidateFate why = CandidateFate::Evaluation_LiveOutUntypable;
       // `type_region_live_out` needs a ref checker to type an OBJECT result.
       // The only caller that passes no checker is the top-level-switch path,
       // which produces no regions at all. So a region candidate reaching here
@@ -1992,24 +2025,26 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
                         "region candidate with a live-out but no ref "
                         "checker, in %s",
                         SHOW(ctx.method));
-      // One result: type it with OutlinerTypeAnalysis, as arguments are typed,
-      // and drop the region if it is untypable.
-      const auto& closure = sc.representative_region_closure();
-      auto why = CandidateFate::Evaluation_LiveOutUntypable;
-      auto supply = region_live_out_supply(*ctx.ota, closure, sc.args,
-                                           {representative.live_outs[0]}, &why);
+      // Type the single result once, over every case, the way the arms of one
+      // branched region are typed: the split returns from each case, so its
+      // return type must hold what any case leaves, and the call block stores
+      // that one type back. A single region has one case. The cases of a switch
+      // group share the result's register and the continuation, by how groups
+      // are formed.
+      const auto lo_reg = representative.live_outs[0];
+      auto supply = region_live_out_supply(*ctx.ota, sc.closures, sc.args,
+                                           {lo_reg}, &why);
       if (!supply) {
         return why;
       }
       const auto* lo_type = type_region_live_out(
           *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-          sc.reduced_components, representative,
-          supply->at(representative.live_outs[0]), &why);
+          sc.reduced_components, representative, RegionMembers(sc.closures),
+          supply->at(lo_reg), &why);
       if (lo_type == nullptr) {
         return why;
       }
-      typed.push_back(
-          TypedLiveOut{.reg = representative.live_outs[0], .type = lo_type});
+      typed.push_back(TypedLiveOut{.reg = lo_reg, .type = lo_type});
     }
     auto ret = plan_region_return(ctx.config, typed);
     if (!ret) {

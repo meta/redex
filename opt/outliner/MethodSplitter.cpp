@@ -795,17 +795,21 @@ DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
   return pos == nullptr ? nullptr : skip_fileless(pos);
 }
 
-// A fresh return block in the split, standing in for the region exits that
-// leave one block for the continuation, or for the ungrouped default edge of a
-// switch group's dispatcher, and returning the plan's shape. `pos_from`
-// supplies its line attribution (see `exit_position`) and `sb_donor` its
+// What a region split's return block returns: the plan's shape, or a typed
+// dummy for an edge of a switch group's dispatcher that never executes.
+enum class ReturnKind : uint8_t { Live, Dummy };
+
+// A fresh return block of kind `kind` in the split: for live returns, it stands
+// in for the region exits that leave one block. `pos_from` supplies the
+// return's line attribution (see `exit_position`) and `sb_donor` its
 // SourceBlock, which is recorded in `pending_source_blocks` and applied once
-// the split method exists. For region exits both are the block they leave,
-// which keeps position and hotness together, the way `split_blocks` in
+// the split method exists. For live exits both are the block they leave, which
+// keeps position and hotness together, the way `split_blocks` in
 // `MethodClosures` does.
 cfg::Block* emit_return_block(
     cfg::ControlFlowGraph& split_cfg,
     const RegionPlan& plan,
+    ReturnKind kind,
     cfg::Block* pos_from,
     cfg::Block* sb_donor,
     std::vector<std::pair<cfg::Block*, cfg::Block*>>& pending_source_blocks) {
@@ -815,10 +819,31 @@ cfg::Block* emit_return_block(
                             std::make_unique<DexPosition>(*pos));
   }
   pending_source_blocks.emplace_back(rb, sb_donor);
-  if (std::holds_alternative<ReturnVoid>(plan.ret())) {
+  const auto& ret = plan.ret();
+  if (kind == ReturnKind::Dummy && std::holds_alternative<ReturnDirect>(ret)) {
+    // The default edge of the split's copy of the switch, which never
+    // executes: the host sends only grouped case keys into the call block, but
+    // the copied switch must stay well-formed. The result register is defined
+    // only inside the real case bodies, so returning it here would be a use
+    // without a def. Instead the block returns a fresh `0` or null of the
+    // right type. A wide dummy needs the register pair and `const-wide`: a
+    // narrow `const 0` writes only the low half, so `return-wide` would see
+    // (ZERO, TOP) and fail the type checker.
+    const auto& direct = std::get<ReturnDirect>(ret).value;
+    const bool wide = type::is_wide_type(direct.type);
+    reg_t tmp =
+        wide ? split_cfg.allocate_wide_temp() : split_cfg.allocate_temp();
+    rb->push_back((new IRInstruction(wide ? OPCODE_CONST_WIDE : OPCODE_CONST))
+                      ->set_dest(tmp)
+                      ->set_literal(0));
+    rb->push_back((new IRInstruction(opcode::return_opcode(direct.type)))
+                      ->set_src(0, tmp));
+    return rb;
+  }
+  if (std::holds_alternative<ReturnVoid>(ret)) {
     rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   } else {
-    const auto& direct = std::get<ReturnDirect>(plan.ret()).value;
+    const auto& direct = std::get<ReturnDirect>(ret).value;
     rb->push_back((new IRInstruction(opcode::return_opcode(direct.type)))
                       ->set_src(0, direct.reg));
   }
@@ -946,8 +971,8 @@ SplitMethod SplitMethod::create_region_split(
   // returns.
   for (const auto& site : members.in(split_cfg).exit_sites()) {
     auto* from = site.front()->src();
-    auto* rb =
-        emit_return_block(split_cfg, plan, from, from, pending_source_blocks);
+    auto* rb = emit_return_block(split_cfg, plan, ReturnKind::Live, from, from,
+                                 pending_source_blocks);
     for (auto* e : site) {
       split_cfg.set_edge_target(e, rb);
     }
@@ -973,14 +998,14 @@ SplitMethod SplitMethod::create_region_split(
     // also drops the key from the copied switch's payload table. The payload
     // table is real dex: data on the switch, which DedupBlocks cannot fold.
     dispatcher = make_split_dispatcher(split_cfg, splittable_closure);
-    // An ungrouped default edge goes to a fresh `return-void`, since a switch
-    // group returns no value. That block takes its line from the copied
-    // dispatcher and its SourceBlock from the ORIGINAL switch, since
-    // `strip_dispatcher` removed the copy's.
+    // An ungrouped default edge goes to a block that returns a dummy value.
+    // That block takes its line from the copied dispatcher and its SourceBlock
+    // from the ORIGINAL switch, since `strip_dispatcher` removed the copy's.
     if (dispatcher->ungrouped_default != nullptr) {
       split_cfg.set_edge_target(
           dispatcher->ungrouped_default,
-          emit_return_block(split_cfg, plan, dispatcher->block, switch_block,
+          emit_return_block(split_cfg, plan, ReturnKind::Dummy,
+                            dispatcher->block, switch_block,
                             pending_source_blocks));
     }
     split_cfg.add_edge(split_entry_block, dispatcher->block, cfg::EDGE_GOTO);

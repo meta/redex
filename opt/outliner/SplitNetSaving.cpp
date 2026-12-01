@@ -13,6 +13,7 @@
 #include "Debug.h"
 #include "IRInstruction.h"
 #include "RegionPlan.h"
+#include "TypeUtil.h"
 
 namespace method_splitting_impl {
 
@@ -170,6 +171,16 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
     const auto& partition = input.dispatch->partition;
     dex_only += switch_dispatch_code_units(
         partition.grouped, input.dispatch->selector_live_in_split);
+    if (region != nullptr && !partition.default_grouped) {
+      if (const auto* direct = std::get_if<ReturnDirect>(&region->plan.ret())) {
+        // The copied switch's default returns a dummy value: a `const`, or a
+        // `const-wide`, of 0.
+        dex_only += instruction_lowering::const_code_units(
+            type::is_wide_type(direct->value.type) ? OPCODE_CONST_WIDE
+                                                   : OPCODE_CONST,
+            0);
+      }
+    }
     host_dispatch_shed =
         static_cast<int64_t>(
             host_dispatch_after(partition, HostSwitchEdit::None,

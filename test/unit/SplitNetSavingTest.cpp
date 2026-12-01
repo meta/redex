@@ -303,6 +303,49 @@ TEST_F(SplitNetSavingTest, RegionDirectReturnAddsAMoveResult) {
                3 + 1, 3 + 1 + 1 + metadata() + load_params(2) + 1);
 }
 
+TEST_F(SplitNetSavingTest, RegionFanCopiesTheSwitchOverItsCases) {
+  SwitchFixture f;
+  msi::Config config;
+  auto c0 = region_closure(f.case0, f.dflt);
+  auto c1 = region_closure(f.case1, f.dflt);
+  auto p = f.partition({f.case0, f.case1});
+  auto plan = msi::RegionPlan::make(
+      {&c0, &c1}, msi::ReturnDirect{.value = {.reg = 1, .type = type::_int()}},
+      &p);
+  ASSERT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::Retarget);
+  auto in = region_input(plan, 3);
+  in.dispatch.emplace(
+      msi::NetSavingInput::Dispatch{.partition = p,
+                                    .selector_live_in_split = true,
+                                    .selector_live_in_host_before = true,
+                                    .selector_live_in_host_after = true});
+  // The split's copy of the switch keeps keys 0..1 (3 + 8); its ungrouped
+  // default returns a dummy `const`. The host's switch keeps every key.
+  expect_terms(split_net_saving(in, config, true), 100, 3 + 1,
+               3 + 1 + 1 + metadata() + load_params(2) + 3 + 11 + 1);
+}
+
+TEST_F(SplitNetSavingTest, RegionFanDummyIsSizedByItsConst) {
+  SwitchFixture f;
+  msi::Config config;
+  auto c0 = region_closure(f.case0, f.dflt);
+  auto c1 = region_closure(f.case1, f.dflt);
+  auto p = f.partition({f.case0, f.case1});
+  auto plan = msi::RegionPlan::make(
+      {&c0, &c1}, msi::ReturnDirect{.value = {.reg = 1, .type = type::_long()}},
+      &p);
+  auto in = region_input(plan, 3);
+  in.dispatch.emplace(
+      msi::NetSavingInput::Dispatch{.partition = p,
+                                    .selector_live_in_split = true,
+                                    .selector_live_in_host_before = true,
+                                    .selector_live_in_host_after = true});
+  // As `RegionFanCopiesTheSwitchOverItsCases`, but the ungrouped default
+  // returns a wide dummy, `const-wide/16` (2).
+  expect_terms(split_net_saving(in, config, true), 100, 3 + 1,
+               3 + 1 + 1 + metadata() + load_params(2) + 3 + 11 + 2);
+}
+
 TEST_F(SplitNetSavingTest, RegionFanTakingTheDefaultShedsTheHostKeys) {
   SwitchFixture f;
   msi::Config config;

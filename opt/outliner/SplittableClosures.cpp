@@ -1644,21 +1644,24 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
 }
 
 // The type of the result `lo_reg` of a region, computed with the same
-// `OutlinerTypeAnalysis` functions that type the split's arguments and the
-// instruction outliner's arguments. Returns nullptr, and the region is dropped,
-// when no value can reach the register or it is untypable (for example an
-// object on one path out of the region and an int on another). Called once for
-// each of the region's `live_outs`. Whether a WIDE (long/double) result may be
-// returned is `plan_region_return`'s decision. The register-class scan,
-// including a wide pair's high half, is `reg_class_sound`, run on the registers
-// the planned call block writes.
+// `OutlinerTypeAnalysis` functions that type arguments and the instruction
+// outliner's arguments. Returns nullptr, and the region is dropped, when no
+// value for it reaches the continuation or it is untypable (for example an
+// object on one path out of the region and an int on another). Called once
+// for each of the region's `live_outs`. Whether a WIDE (long/double) result
+// may be returned is `plan_region_return`'s decision. The register-class
+// scan, including a wide pair's high half, is `reg_class_sound`, run on the
+// registers the planned call block stores into.
 //
-// An object result is refused in four more cases:
+// An object result is stored into its register no wider than `t`, the join of
+// the types the region can leave in it. It is refused in four more cases:
 //   - Its type provably fails a class that a use after the region requires.
 //   - Its type fails `ref_checker->check_type`.
 //   - It may hold an object whose constructor has not run (defensive).
 //   - Its type is wider than the register's type at the continuation in the
 //     original method.
+// An array return is also refused when the call block would cast an element
+// to a class `host` may not name (`type::can_name_type`).
 // `ref_checker` is not null.
 // Primitives need no ref check: every primitive type loads.
 const DexType* type_region_live_out(
@@ -1666,12 +1669,17 @@ const DexType* type_region_live_out(
     Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>>& insns,
     const UninitializedObjectEnvironments& uninitialized_objects,
     const RefChecker* ref_checker,
+    // The method being split, where the call block runs.
+    const DexMethod* host,
     const UnorderedSet<const ReducedBlock*>& reduced_components,
     const RegionInfo& region,
     // The blocks that move into the split: `region`'s, or every case's of a
     // switch group, which shares `region`'s continuation and result.
     const RegionMembers& members,
     reg_t lo_reg,
+    // Whether the call block `check-cast`s a reference back to the type, as it
+    // does for an element of an array return.
+    bool object_cast_target,
     // What the region may leave in `lo_reg` at the continuation.
     const LiveOutSupply& supply,
     // Set to every type the call block may give the result when it stores it
@@ -1743,34 +1751,30 @@ const DexType* type_region_live_out(
     return *continuation;
   };
   if (type::is_object(t)) {
-    // The split returns `t` and the call block stores it back with no
-    // `check-cast`, so `t` must satisfy every use after the region.
-    // `art::declare_result` joins the static result types of the in-region
-    // writers, and for objects that join can be wider than such a use requires.
-    // For example, a value from before a `check-cast` joins up to
-    // `java.lang.Object`, which fails verification as the receiver of an
-    // `iget-object` on a narrower class. The flow type at the continuation does
-    // not replace `t`: a `check-cast` in the region, if any, already defines a
-    // narrower value (see `RegionReachingDefs`). Below, that flow type serves
-    // only as an upper bound on `t`.
+    // The call block writes `t`, the join of what the region can leave in the
+    // register, never a wider type. Another region split, judged against the
+    // original method, may take this register as a parameter of the type the
+    // original method holds there. A demanded interface or superclass of `t`
+    // is already met, so it does not widen `t`.
     //
-    // So refuse a provable mismatch with the uses after the region. The walk to
-    // those uses starts from the region's own writers only: a write of the
-    // register on a path that bypasses the region places no requirement on this
-    // value.
+    // Refuse a provable mismatch with the uses after the region, since
+    // `art::declare_result` can join the in-region writers up to a type those
+    // uses reject: `Object` for a value from before a `check-cast`, say. A
+    // `check-cast` in the region already defines a narrower value (see
+    // `RegionReachingDefs`), so this check does not read the flow type at the
+    // continuation; the bound below does.
+    // The walk to the uses starts at the region's own producers: a write on a
+    // path that bypasses the region places no requirement on this value.
     if (art::provably_unassignable(t, continuation_demand().widest())) {
       *why = CandidateFate::Evaluation_LiveOutDemandUnmet;
       return nullptr;
     }
     // The join of the values that can reach the register counts a value passed
     // into the region at its parameter's declared type, which can be wider than
-    // the value the host held. The split would return that wider type, and
-    // storing it back would widen the register past its type at the
-    // continuation in the original method, where a later use or a later region
-    // split's parameter may rely on it. So the register's original type bounds
-    // `t`, and a wider `t` refuses the region. ART treats an interface type
-    // like `Object` where it assigns and merges, so an `Object` or interface
-    // original bounds nothing.
+    // the value the host held. So the register's type at the continuation in
+    // the original method also bounds the stored-back value, and a wider type
+    // refuses the region. ART treats an interface type like `Object` where it
+    // assigns and merges, so an `Object` or interface original bounds nothing.
     // Type inference gives the register no type where it cannot join the
     // classes that reach it, such as a class Redex has no definition for. ART's
     // merge is still at or above every value that reaches the register, so a
@@ -1784,6 +1788,14 @@ const DexType* type_region_live_out(
             : ota.supply_at(exit_anchor, lo_reg).some_reference_holds(t);
     if (!within_original) {
       *why = CandidateFate::Evaluation_LiveOutDemandUnmet;
+      return nullptr;
+    }
+    // ART checks the class of the call block's `check-cast` to `t` for access,
+    // and a cast the host may not name throws IllegalAccessError when it runs.
+    if (object_cast_target && t != type::java_lang_Object() &&
+        !type::can_name_type(host, t,
+                             /* app_classes_made_public_later */ false)) {
+      *why = CandidateFate::Evaluation_CastTargetInaccessible;
       return nullptr;
     }
     // The joined type loads in this store by construction. But a common
@@ -2096,8 +2108,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         }
         const auto* lo_type = type_region_live_out(
             *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-            sc.reduced_components, representative, RegionMembers(sc.closures),
-            lo_reg, supply->at(lo_reg), &write_backs[lo_reg], &why);
+            ctx.method, sc.reduced_components, representative,
+            RegionMembers(sc.closures), lo_reg, /* object_cast_target */ false,
+            supply->at(lo_reg), &write_backs[lo_reg], &why);
         if (lo_type == nullptr) {
           return why;
         }
@@ -2105,7 +2118,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       } else {
         // Several results. Only a single region has them; a switch group never
         // does. Each is typed here, and `plan_region_return` then picks the
-        // array their types call for, if that array's flag is on.
+        // array their types call for, if that array's flag is on. The type kept
+        // per result is the precise one: for a reference, the type to cast back
+        // to.
         always_assert(sc.closures.size() == 1);
         // One reaching-definitions pass for every result of this
         // candidate.
@@ -2117,11 +2132,14 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         for (auto lo : representative.live_outs) {
           const auto* t = type_region_live_out(
               *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-              sc.reduced_components, representative, representative.members, lo,
+              ctx.method, sc.reduced_components, representative,
+              representative.members, lo, /* object_cast_target */ true,
               supply->at(lo), &write_backs[lo], &why);
           if (t == nullptr) {
             return why;
           }
+          // For a reference, `t` is the join of what the region can leave in
+          // the register, which the call block casts the element back to.
           typed.push_back(TypedLiveOut{.reg = lo, .type = t});
         }
       }

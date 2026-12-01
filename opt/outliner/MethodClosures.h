@@ -71,6 +71,8 @@ enum class CandidateFate : uint8_t {
   // A result may be an object whose constructor has not run.
   Evaluation_LiveOutUninitialized,
   Evaluation_LiveOutDemandUnmet,
+  // An array element would be cast back to a class the host may not name.
+  Evaluation_CastTargetInaccessible,
   Evaluation_NoReturnTier,
   Evaluation_RegisterClass,
   Evaluation_NetNotPositive,
@@ -130,6 +132,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_out_uninitialized"},
         {CandidateFate::Evaluation_LiveOutDemandUnmet,
          "evaluation_live_out_demand_unmet"},
+        {CandidateFate::Evaluation_CastTargetInaccessible,
+         "evaluation_cast_target_inaccessible"},
         {CandidateFate::Evaluation_NoReturnTier, "evaluation_no_return_tier"},
         {CandidateFate::Evaluation_RegisterClass, "evaluation_register_class"},
         {CandidateFate::Evaluation_NetNotPositive,

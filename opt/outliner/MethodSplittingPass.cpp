@@ -121,6 +121,11 @@ void MethodSplittingPass::bind_config() {
        m_config.region_multi_primitive_array,
        "Let a region return two or more int values in an int[], or two or more "
        "float values in a float[].");
+  bind("region_multi_object_array", m_config.region_multi_object_array,
+       m_config.region_multi_object_array,
+       "Let a region return two or more object values in an Object[], cast "
+       "back to their types at the launchpad. The net saving charges the "
+       "casts.");
   bind("max_region_outputs", m_config.max_region_outputs,
        m_config.max_region_outputs,
        "The most values a region may return in an array. At least 2 while any "

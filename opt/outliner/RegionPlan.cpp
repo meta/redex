@@ -45,6 +45,13 @@ void assert_region_boundary(const cfg::Block* exit) {
                     exit->id());
 }
 
+// `aget-object` already yields an `Object`, so an `Object[]` element needs a
+// `check-cast` on the way back exactly when its type is more precise than
+// `Object`.
+Unpack object_element_unpack(const DexType* t) {
+  return t != type::java_lang_Object() ? Unpack::Cast : Unpack::Plain;
+}
+
 // The distinct blocks of `by_head`.
 size_t count_distinct(const UnorderedMap<cfg::BlockId, cfg::Block*>& by_head) {
   UnorderedSet<const cfg::Block*> blocks;
@@ -249,20 +256,29 @@ std::optional<ReturnShape> plan_region_return(
     }
     return ReturnDirect{.value = live_outs[0]};
   }
-  if (!is_array_tier_enabled(config, ArrayTier::Primitive)) {
+  auto tier = classify_array_tier(live_outs, may_write_back);
+  if (!tier || !is_array_tier_enabled(config, *tier)) {
     return std::nullopt;
   }
-  const auto* element = primitive_array_element(live_outs, may_write_back);
-  if (element == nullptr) {
-    return std::nullopt;
-  }
-  // The call block stores every result back as the element's type.
-  ReturnArray array{.element = element, .elements = {}};
+  ReturnArray array{.element = nullptr, .elements = {}};
   array.elements.reserve(live_outs.size());
-  for (const auto& lo : live_outs) {
-    array.elements.push_back(
-        ArrayElement{.value = TypedLiveOut{.reg = lo.reg, .type = element},
-                     .unpack = Unpack::Plain});
+  switch (*tier) {
+  case ArrayTier::Primitive:
+    // The call block stores every result as the element's type.
+    array.element = primitive_array_element(live_outs, may_write_back);
+    for (const auto& lo : live_outs) {
+      array.elements.push_back(ArrayElement{
+          .value = TypedLiveOut{.reg = lo.reg, .type = array.element},
+          .unpack = Unpack::Plain});
+    }
+    break;
+  case ArrayTier::Object:
+    array.element = type::java_lang_Object();
+    for (const auto& lo : live_outs) {
+      array.elements.push_back(
+          ArrayElement{.value = lo, .unpack = object_element_unpack(lo.type)});
+    }
+    break;
   }
   return array;
 }

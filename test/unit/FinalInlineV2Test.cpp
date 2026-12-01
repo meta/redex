@@ -3176,3 +3176,331 @@ TEST_F(FinalInlineTest, fieldReadThroughSubclassNotEncoded) {
 
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
+// `LFoo;.<clinit>` calls `touchBar` before it assigns 5 to `x`. Its read of
+// `LBar;.y` initializes `LBar;`, whose initializer copies `x`, still 0, into
+// `z`. So `x` must keep its encoded value 0.
+TEST_F(FinalInlineTest, fieldReadByTriggeredClassInitializerNotEncoded) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.touchBar:()V")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.touchBar:()V"
+      (
+        (sget "LBar;.y:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.y:I", &bar_creator);
+  create_field_with_zero_value("LBar;.z:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LBar;.z:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* bar = bar_creator.create();
+
+  run({foo, bar}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// `LFoo;.<clinit>` calls `helper`, whose call of `LBar;.touch` initializes
+// `LBar;`, and `LBar;.<clinit>` copies `x`, still 0, into `z`. That `touch`
+// is an allowed opaque callee, assumed not to read fields itself, does not
+// stop it from initializing `LBar;`, so `x` must keep its encoded value 0.
+TEST_F(FinalInlineTest, fieldReadByClassInitializerOfOpaqueCalleeNotEncoded) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.helper:()V")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:()V"
+      (
+        (invoke-static () "LBar;.touch:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.z:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LBar;.z:I")
+        (return-void)
+      )
+    )
+  )"));
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBar;.touch:()V"
+      (
+        (return-void)
+      )
+    )
+  )"));
+  auto* bar = bar_creator.create();
+  Scope scope{foo, bar};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  constant_propagation::NullCheckMethods null_check_methods;
+  size_t clinit_cycles = 0;
+  size_t deleted_clinits = 0;
+
+  final_inline::analyze_and_simplify_clinits(
+      scope, init_classes_with_side_effects, /* xstores */ nullptr,
+      /* blocklist_types */ {}, {"LBar;.touch:()V"}, null_check_methods,
+      *method_override_graph::build_graph(scope),
+      method::gather_method_handle_fields(scope), &clinit_cycles,
+      &deleted_clinits);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// `LBase;.<clinit>` calls `LHelper;.run`, which creates an `LSub;` and calls
+// `m` on it, before it assigns 5 to `x`. When initializing `LSub;` starts
+// `LBase;.<clinit>`, its superinterface `LI;`, which declares a default
+// method, is initialized only after `LBase;`, so the read of `LI;.y` in `m`
+// runs `LI;.<clinit>`, which copies `x`, still 0, into `z`. So `x` must keep
+// its encoded value 0.
+TEST_F(FinalInlineTest, fieldReadByUninitializedSuperinterfaceNotEncoded) {
+  ClassCreator helper_creator(DexType::make_type("LHelper;"));
+  helper_creator.set_super(type::java_lang_Object());
+  helper_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LHelper;.run:()V"
+      (
+        (new-instance "LSub;")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) "LSub;.<init>:()V")
+        (invoke-virtual (v0) "LSub;.m:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* helper = helper_creator.create();
+
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  auto* field_x = create_field_with_zero_value("LBase;.x:I", &base_creator);
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LHelper;.run:()V")
+        (const v0 5)
+        (sput v0 "LBase;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+      (
+        (load-param-object v0)
+        (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LI;.y:I", &i_creator);
+  create_field_with_zero_value("LI;.z:I", &i_creator);
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LI;.<clinit>:()V"
+      (
+        (sget "LBase;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LI;.z:I")
+        (return-void)
+      )
+    )
+  )"));
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LI;.defaultMethod:()V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* i_cls = i_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  sub_creator.add_interface(DexType::make_type("LI;"));
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LSub;.<init>:()V"
+      (
+        (load-param-object v0)
+        (invoke-direct (v0) "LBase;.<init>:()V")
+        (return-void)
+      )
+    )
+  )"));
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LSub;.m:()V"
+      (
+        (load-param-object v1)
+        (sget "LI;.y:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+
+  run({helper, base, i_cls, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// `LFoo;.<clinit>` calls `helper`, which calls `LBar;.get`, before it assigns
+// 5 to `x`. `get` is assumed to have no side effects, but such a call may stay,
+// so it initializes `LBar;` like any other static call, and `LBar;.<clinit>`
+// reads `x`, still 0. So `x` must keep its encoded value 0.
+TEST_F(FinalInlineTest,
+       fieldReadByInitializerOfAssumeNoSideEffectsCalleeNotEncoded) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  create_field_with_zero_value("LFoo;.y:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.helper:()I")
+        (move-result v0)
+        (sput v0 "LFoo;.y:I")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:()I"
+      (
+        (invoke-static () "LBar;.get:()I")
+        (move-result v0)
+        (return v0)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.z:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LBar;.z:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* get = assembler::method_from_string(R"(
+    (method (public static) "LBar;.get:()I"
+      (
+        (const v0 1)
+        (return v0)
+      )
+    )
+  )");
+  get->rstate.set_assumenosideeffects();
+  bar_creator.add_method(get);
+  auto* bar = bar_creator.create();
+
+  run({foo, bar}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// `LFoo;.<clinit>` reads `LBar;.y`, which starts `LBar;.<clinit>`, and only
+// `LFoo;` is in the scope that the pass simplifies. `LBar;.<clinit>` calls
+// `helper`, which reads no field of `LFoo;`, so `x` can be encoded.
+TEST_F(FinalInlineTest, fieldNotReadByInitializerOutsideTheScopeEncoded) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (sget "LBar;.y:I")
+        (move-result-pseudo v0)
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.y:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (invoke-static () "LBar;.helper:()V")
+        (return-void)
+      )
+    )
+  )"));
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBar;.helper:()V"
+      (
+        (return-void)
+      )
+    )
+  )"));
+  auto* bar = bar_creator.create();
+  walk::code(Scope{foo, bar},
+             [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  Scope scope{foo};
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  constant_propagation::NullCheckMethods null_check_methods;
+  size_t clinit_cycles = 0;
+  size_t deleted_clinits = 0;
+
+  final_inline::analyze_and_simplify_clinits(
+      scope, init_classes_with_side_effects, /* xstores */ nullptr,
+      /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
+      null_check_methods, *method_override_graph::build_graph(scope),
+      method::gather_method_handle_fields(scope), &clinit_cycles,
+      &deleted_clinits);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+}

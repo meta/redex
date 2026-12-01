@@ -137,6 +137,25 @@ class ClassInitStrategy final : public call_graph::SingleCalleeStrategy {
       const Scope& scope)
       : call_graph::SingleCalleeStrategy(method_override_graph, scope) {}
 
+  // Besides calls, links each instruction to the class initializers it may
+  // start, so that a graph rooted at only some of the class initializers still
+  // holds all the code they may run.
+  call_graph::CallSites get_callsites(const DexMethod* method) const override {
+    auto callsites = SingleCalleeStrategy::get_callsites(method);
+    const auto* code = method->get_code();
+    if (code == nullptr) {
+      return callsites;
+    }
+    cfg_adapter::iterate_with_iterator(
+        const_cast<IRCode*>(code), [&](const IRList::iterator& it) {
+          for (auto* clinit : get_clinits_run_by(method, it->insn)) {
+            callsites.emplace_back(clinit, it->insn);
+          }
+          return cfg_adapter::LOOP_CONTINUE;
+        });
+    return callsites;
+  }
+
   call_graph::RootAndDynamic get_roots() const override {
     call_graph::RootAndDynamic root_and_dynamic;
     auto& roots = root_and_dynamic.roots;
@@ -206,9 +225,8 @@ StaticFieldReadAnalysis::StaticFieldReadAnalysis(
  * that are read in their class' <clinit>.
  *
  * This analysis is an interprocedural analysis that collects all static field
- * reads from the current method. Technically there are other opcodes that
- * triggers more <clinit>s, which can also read from a field. To make this fully
- * sound, we need to account for potential class loads as well.
+ * reads from the current method, the methods it calls and the class
+ * initializers its instructions start.
  */
 
 StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
@@ -301,6 +319,15 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
       callee_pending = false;
       return cfg_adapter::LOOP_BREAK;
     }
+    // The class initializers an instruction starts run whatever else it runs,
+    // even when it calls a method assumed to read nothing.
+    call_graph::MethodSet clinits;
+    for (auto* clinit : get_clinits_run_by(method, insn)) {
+      clinits.insert(clinit);
+    }
+    if (!clinits.empty() && !join_callees(clinits)) {
+      return cfg_adapter::LOOP_BREAK;
+    }
     bool keep_going = true;
     for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
                               const DexMethodHandle* method_handle) {
@@ -355,11 +382,18 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
         return;
       }
       // A call whose target is unknown, and a method handle that dispatches,
-      // have no callees in the graph, so the analysis gives up on them.
-      static const call_graph::MethodSet no_callees;
-      const auto& callees = method_handle == nullptr
-                                ? resolve_callees_in_graph(m_graph, insn)
-                                : no_callees;
+      // have no callees in the graph, so the analysis gives up on them. The
+      // graph also links the call to the class initializers it may start,
+      // which are joined above and are not callees.
+      call_graph::MethodSet callees;
+      if (method_handle == nullptr) {
+        for (const auto* callee :
+             UnorderedIterable(resolve_callees_in_graph(m_graph, insn))) {
+          if (!method::is_clinit(callee)) {
+            callees.insert(callee);
+          }
+        }
+      }
       if (callees.empty()) {
         give_up();
         return;

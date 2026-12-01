@@ -102,3 +102,16 @@ class InitInvokesVirtualRecursion {
     helper.help();
   }
 }
+
+class InitTriggersReader {
+  static int field1 = 1;
+  static {
+    TriggeredReader.touch();
+  }
+}
+
+class TriggeredReader {
+  static int copy = InitTriggersReader.field1;
+
+  static void touch() {}
+}

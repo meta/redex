@@ -29,6 +29,7 @@ TEST_F(FinalInlineAnalysisTest, test_all) {
       {"Lcom/facebook/redextest/InitInvokesMutualRecursion;.<clinit>:()V", 2},
       {"Lcom/facebook/redextest/InitInvokesVirtual;.<clinit>:()V", 1},
       {"Lcom/facebook/redextest/InitInvokesVirtualRecursion;.<clinit>:()V", 2},
+      {"Lcom/facebook/redextest/InitTriggersReader;.<clinit>:()V", 1},
   };
 
   for (const auto& entry : expected_entries) {

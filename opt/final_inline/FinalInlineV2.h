@@ -117,6 +117,8 @@ class StaticFieldReadAnalysis {
       const call_graph::Graph& call_graph,
       const UnorderedSet<std::string>& allowed_opaque_callee_names);
 
+  // The static fields that `method` and the code it runs may read: the
+  // methods it calls and the class initializers it starts.
   Result analyze(const DexMethod* method);
 
  private:

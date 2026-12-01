@@ -364,12 +364,13 @@ struct AnalyzeScopeResult {
 /*
  * A call graph that lets `analyze_scope` summarize methods with code: each
  * method that `is_root` accepts (by default, every method with code) is a root,
- * the graph holds every method a root may call, and a call gets edges only
- * when they reach every method that can run for it. A call that may reach a
- * native method, a method of a class created at runtime, an overridable or
- * unsummarized external method, an abstract method, or one of more than
- * `big_override_threshold` overrides gets none, so `analyze_scope` treats it as
- * a call to unknown code.
+ * as is each method a call with an unknown target may run (see
+ * `BuildStrategy::get_unresolved_call_targets`), the graph holds every method a
+ * root may call, and a call gets edges only when they reach every method that
+ * can run for it. A call that may reach a native method, a method of a class
+ * created at runtime, an overridable or unsummarized external method, an
+ * abstract method, or one of more than `big_override_threshold` overrides gets
+ * none, so `analyze_scope` treats it as a call to unknown code.
  */
 class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  public:

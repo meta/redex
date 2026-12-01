@@ -1270,6 +1270,121 @@ INSTANTIATE_TEST_SUITE_P(InterproceduralConstantPropagationSuperSummaryTests,
                                              : "no_call_graph";
                          });
 
+// `Base` extends a class without a definition, so `Base.m` does not resolve,
+// yet a call to it on a `Sub` runs `Sub.m` with its argument 0. Nothing in the
+// input says `Sub.m` overrides a method, so it was no root, and `callSub`'s 5
+// was its only argument. `Other` is no subclass of `Base`, so the call cannot
+// run `Other.m`, which is still folded.
+class InterproceduralConstantPropagationUnresolvedCallTest
+    : public InterproceduralConstantPropagationTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(InterproceduralConstantPropagationUnresolvedCallTest,
+       unresolvedCallArgumentReachesOverride) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base->get_type());
+  const std::string override_body = R"(
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (if-eqz v1 :zero)
+      (const v2 10)
+      (return v2)
+      (:zero)
+      (const v2 20)
+      (return v2)
+     )
+  )";
+  auto* override_method = assembler::method_from_string(
+      R"((method (public) "LSub;.m:(I)I")" + override_body + ")");
+  sub_creator.add_method(override_method);
+  auto* sub = sub_creator.create();
+
+  ClassCreator other_creator(DexType::make_type("LOther;"));
+  other_creator.set_super(type::java_lang_Object());
+  auto* other_method = assembler::method_from_string(
+      R"((method (public) "LOther;.m:(I)I")" + override_body + ")");
+  other_creator.add_method(other_method);
+  auto* other = other_creator.create();
+
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  for (const auto* caller : {R"(
+    (method (public static) "LUser;.callSub:(LSub;)I"
+     (
+      (load-param-object v0)
+      (const v1 5)
+      (invoke-virtual (v0 v1) "LSub;.m:(I)I")
+      (move-result v2)
+      (return v2)
+     )
+    )
+  )",
+                             R"(
+    (method (public static) "LUser;.callOther:(LOther;)I"
+     (
+      (load-param-object v0)
+      (const v1 5)
+      (invoke-virtual (v0 v1) "LOther;.m:(I)I")
+      (move-result v2)
+      (return v2)
+     )
+    )
+  )",
+                             R"(
+    (method (public static) "LUser;.callBase:(LBase;)I"
+     (
+      (load-param-object v0)
+      (const v1 0)
+      (invoke-virtual (v0 v1) "LBase;.m:(I)I")
+      (move-result v2)
+      (return v2)
+     )
+    )
+  )"}) {
+    auto* method = assembler::method_from_string(caller);
+    method->rstate.set_root();
+    user_creator.add_method(method);
+  }
+  auto* user = user_creator.create();
+
+  Scope scope{base, sub, other, user};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  config.use_multiple_callee_callgraph = GetParam();
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+
+  auto expected_code = assembler::ircode_from_string(override_body);
+  override_method->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(override_method->get_code(), expected_code.get());
+  auto expected_other_code = assembler::ircode_from_string(R"(
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (const v1 5)
+      (const v2 10)
+      (return v2)
+     )
+  )");
+  other_method->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(other_method->get_code(), expected_other_code.get());
+}
+
+INSTANTIATE_TEST_SUITE_P(InterproceduralConstantPropagationUnresolvedCallTests,
+                         InterproceduralConstantPropagationUnresolvedCallTest,
+                         ::testing::Bool(),
+                         [](const auto& info) {
+                           return info.param ? "multiple_callee_call_graph"
+                                             : "single_callee_call_graph";
+                         });
+
 // Per-parameter exit-value summary for a PRIMITIVE (int) parameter: bound(x)
 // throws when x is negative, so on the call's no-throw edge x is known to be
 // >= 0 and the caller's redundant `if (x < 0)` is eliminated -- the primitive

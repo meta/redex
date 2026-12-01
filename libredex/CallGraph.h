@@ -69,10 +69,10 @@ struct RootAndDynamic {
 
 /*
  * This class determines how the call graph is built. The Graph ctor will start
- * from the roots and invoke get_callsites() on each returned method
- * recursively until the graph is fully mapped out. One can think of the
- * BuildStrategy as implicitly encoding the graph structure, with the Graph
- * constructor reifying it.
+ * from the roots (get_roots() and get_unresolved_call_targets()) and invoke
+ * get_callsites() on each returned method recursively until the graph is fully
+ * mapped out. One can think of the BuildStrategy as implicitly encoding the
+ * graph structure, with the Graph constructor reifying it.
  */
 class BuildStrategy {
  public:
@@ -90,8 +90,8 @@ class BuildStrategy {
 
   // The virtual methods with code that may run for the calls that
   // get_unresolved_calls() reports in any method of the scope. No edge carries
-  // those calls' arguments. This includes calls in methods the Graph never
-  // reaches, so it is a superset.
+  // those calls' arguments, so the Graph makes these methods roots. This
+  // includes calls in methods the Graph never reaches, so it is a superset.
   MethodSet get_unresolved_call_targets() const;
 
  protected:

@@ -463,6 +463,10 @@ Graph::Graph(const BuildStrategy& strat)
   Timer t("Graph::Graph");
 
   auto root_and_dynamic = strat.get_roots();
+  // No edge carries the arguments of the calls that may run these methods, so
+  // they are roots, like methods that override an external method.
+  insert_unordered_iterable(root_and_dynamic.roots,
+                            strat.get_unresolved_call_targets());
   m_dynamic_methods = std::move(root_and_dynamic.dynamic_methods);
   UnorderedBag<Node*> root_nodes;
 
@@ -718,7 +722,9 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
       },
       redex_parallel::default_num_threads(),
       /*push_tasks_while_running=*/true);
-  const auto roots = strat.get_roots().roots;
+  // The same roots as the Graph's (see its constructor).
+  auto roots = strat.get_roots().roots;
+  insert_unordered_iterable(roots, strat.get_unresolved_call_targets());
   for (const auto* root : UnorderedIterable(roots)) {
     if (reached.insert(root).second) {
       wq.add_item(root);

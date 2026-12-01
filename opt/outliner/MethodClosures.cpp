@@ -37,8 +37,10 @@ namespace {
 
 using namespace method_splitting_impl;
 
-UnorderedSet<const ReducedBlock*> get_blocks_with_final_field_puts(
-    DexMethod* method, const ReducedControlFlowGraph* rcfg) {
+// The blocks of an initializer that put a final field of the initializer's
+// own class. Such a put must stay in the initializer.
+UnorderedSet<const cfg::Block*> get_blocks_with_final_field_puts(
+    DexMethod* method) {
   if (!method::is_any_init(method)) {
     return {};
   }
@@ -62,10 +64,10 @@ UnorderedSet<const ReducedBlock*> get_blocks_with_final_field_puts(
     }
     return false;
   };
-  UnorderedSet<const ReducedBlock*> res;
-  for (const auto* reduced_block : rcfg->blocks()) {
-    if (unordered_any_of(reduced_block->blocks, has_unsplittable_insn)) {
-      res.insert(reduced_block);
+  UnorderedSet<const cfg::Block*> res;
+  for (const auto* block : method->get_code()->cfg().blocks()) {
+    if (has_unsplittable_insn(block)) {
+      res.insert(block);
     }
   }
   return res;
@@ -141,12 +143,15 @@ void split_blocks(DexMethod* method,
   }
 }
 
-// The cfg blocks that jump into the node `rb` from outside it.
-UnorderedSet<cfg::Block*> closure_srcs(const ReducedBlock* rb) {
+// The cfg blocks outside `region_set` that jump to the region's `entry`. They
+// are read off `entry` itself, which is exact for any set of blocks; the
+// outside predecessors of `entry`'s reduced node are the region's only when
+// the region is a union of whole nodes.
+UnorderedSet<cfg::Block*> region_srcs(
+    cfg::Block* entry, const UnorderedSet<cfg::Block*>& region_set) {
   UnorderedSet<cfg::Block*> srcs;
-  auto expanded_preds = rb->expand_preds();
-  for (const auto* e : UnorderedIterable(expanded_preds)) {
-    if (e->src() != nullptr) {
+  for (const auto* e : entry->preds()) {
+    if (!region_set.contains(e->src())) {
       srcs.insert(e->src());
     }
   }
@@ -156,9 +161,9 @@ UnorderedSet<cfg::Block*> closure_srcs(const ReducedBlock* rb) {
 // The reduced nodes holding a block of `blocks`, once each: with
 // `region_cyclic` a region takes a cold loop whole, so several of its blocks
 // belong to one node.
-UnorderedSet<const ReducedBlock*> nodes_of(
-    const ReducedControlFlowGraph& rcfg,
-    const UnorderedSet<cfg::Block*>& blocks) {
+template <typename Block>
+UnorderedSet<const ReducedBlock*> nodes_of(const ReducedControlFlowGraph& rcfg,
+                                           const UnorderedSet<Block*>& blocks) {
   UnorderedSet<const ReducedBlock*> res;
   for (auto* b : UnorderedIterable(blocks)) {
     res.insert(rcfg.get_reduced_block(b));
@@ -328,7 +333,8 @@ std::vector<Closure> SuffixStrategy::discover(
   Lazy<monitor_count::Analyzer> mca([method] {
     return std::make_unique<monitor_count::Analyzer>(method->get_code()->cfg());
   });
-  auto excluded_blocks = get_blocks_with_final_field_puts(method, &rcfg);
+  auto excluded_blocks =
+      nodes_of(rcfg, get_blocks_with_final_field_puts(method));
   for (const auto* reduced_block : rcfg.blocks()) {
     if (reduced_block == rcfg.entry_block()) {
       continue;
@@ -369,9 +375,21 @@ std::vector<Closure> SuffixStrategy::discover(
                          [&](auto* e) { return reachable.contains(e); })) {
       continue;
     }
+    // A suffix is a union of whole nodes, so its cfg blocks are exactly its
+    // nodes' blocks. `srcs` above holds the cfg preds into the head node from
+    // outside that node. These are also the preds of `target` from outside
+    // this membership: a block reachable from the head that jumped back to
+    // `target` would be in the head's SCC.
+    UnorderedSet<cfg::Block*> cfg_blocks;
+    for (const auto* rb : UnorderedIterable(reachable)) {
+      for (const auto* b : UnorderedIterable(rb->blocks)) {
+        cfg_blocks.insert(const_cast<cfg::Block*>(b));
+      }
+    }
     closures.push_back(Closure{
         .reduced_block = reduced_block,
         .reduced_components = std::move(reachable),
+        .cfg_blocks = std::move(cfg_blocks),
         .srcs = std::move(srcs),
         .target = target,
         .region = std::nullopt,
@@ -404,7 +422,7 @@ std::vector<Closure> RegionStrategy::discover(
   Lazy<monitor_count::Analyzer> mca([method] {
     return std::make_unique<monitor_count::Analyzer>(method->get_code()->cfg());
   });
-  auto excluded_blocks = get_blocks_with_final_field_puts(method, &rcfg);
+  auto excluded_blocks = get_blocks_with_final_field_puts(method);
 
   // Monitors. Extracting code from inside a monitor would split the monitor
   // across the invoke, so a block entered with a monitor held is refused. A
@@ -413,48 +431,47 @@ std::vector<Closure> RegionStrategy::discover(
   // hold an unbalanced monitor, which the verifier rejects. This is
   // conservative: it also refuses a self-contained synchronized block.
   //
-  // The answer is memoized per reduced block: the regions grown from several
-  // heads can reach the same block, and the answer does not depend on the head.
-  UnorderedMap<const ReducedBlock*, bool> monitor_excluded;
-  auto is_monitor_excluded = [&](const ReducedBlock* rb) {
-    auto it = monitor_excluded.find(rb);
+  // The answer is per cfg block; a node is refused when any of its blocks is
+  // (see `region_block_refusal`). It is memoized: the regions grown from
+  // several heads can reach the same block, and the answer does not depend on
+  // the head.
+  UnorderedMap<const cfg::Block*, bool> monitor_excluded;
+  auto is_monitor_excluded = [&](const cfg::Block* b) {
+    auto it = monitor_excluded.find(b);
     if (it != monitor_excluded.end()) {
       return it->second;
     }
-    auto expanded_preds = rb->expand_preds();
-    bool exclude = unordered_any_of(expanded_preds, [&mca](const cfg::Edge* e) {
-      return mca->get_exit_state_at(e->src()) !=
-             sparta::ConstantAbstractDomain<uint32_t>(0);
-    });
+    bool exclude = std::any_of(
+        b->preds().begin(), b->preds().end(), [&mca](const cfg::Edge* e) {
+          return mca->get_exit_state_at(e->src()) !=
+                 sparta::ConstantAbstractDomain<uint32_t>(0);
+        });
     if (!exclude) {
-      exclude = unordered_any_of(rb->blocks, [](const cfg::Block* b) {
-        for (const auto& mie : InstructionIterable(b)) {
-          auto op = mie.insn->opcode();
-          if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
-            return true;
-          }
+      for (const auto& mie : InstructionIterable(b)) {
+        auto op = mie.insn->opcode();
+        if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
+          exclude = true;
+          break;
         }
-        return false;
-      });
+      }
     }
-    monitor_excluded.emplace(rb, exclude);
+    monitor_excluded.emplace(b, exclude);
     return exclude;
   };
 
   const bool try_with_handler = m_config.region_try_with_handler;
-  // Why block `b` of node `rb` may not be part of a region, or nullopt when it
-  // may. The same checks apply to the seed and to every block that growing the
-  // region reaches. Whether a whole node may join is decided by
+  // Why block `b` may not be part of a region, or nullopt when it may. The
+  // same checks apply to the head and to every block that growing the region
+  // reaches. Whether a whole node may join is decided by
   // `RegionUnits::node_admission` from this answer for each of its blocks.
   auto region_block_refusal =
-      [&](const ReducedBlock* rb,
-          cfg::Block* b) -> std::optional<BlockRefusal> {
+      [&](cfg::Block* b) -> std::optional<BlockRefusal> {
     // The synthetic exit block holds no code; growth reaches it from a block
     // that returns or throws, and it is never a head.
     if (is_ghost_exit_block(cfg, b)) {
       return BlockRefusal::GhostExit;
     }
-    if (rb->is_hot) {
+    if (rcfg.get_reduced_block(b)->is_hot) {
       return BlockRefusal::Hot;
     }
     // A block that ends in a return is a suffix, not a region. A block that
@@ -500,10 +517,15 @@ std::vector<Closure> RegionStrategy::discover(
         return BlockRefusal::ThrowEdge;
       }
     }
-    if (is_monitor_excluded(rb)) {
+    // Asked of the block's whole node: a monitor or a final-field put in any
+    // of its blocks refuses every block of the node.
+    const auto& node_blocks = rcfg.get_reduced_block(b)->blocks;
+    if (unordered_any_of(node_blocks, is_monitor_excluded)) {
       return BlockRefusal::Monitor;
     }
-    if (excluded_blocks.contains(rb)) {
+    if (unordered_any_of(node_blocks, [&](const cfg::Block* m) {
+          return excluded_blocks.contains(m);
+        })) {
       return BlockRefusal::FinalFieldPut;
     }
     return std::nullopt;
@@ -612,19 +634,21 @@ std::vector<Closure> RegionStrategy::discover(
     // How many closures this head gave. The head counted as one candidate
     // above; every further closure is a candidate of its own.
     size_t seed_closures = 0;
-    auto add_closure = [&](const UnorderedSet<cfg::Block*>& members,
-                           RegionExits exits, std::vector<reg_t> live_outs) {
+    auto add_closure = [&](UnorderedSet<cfg::Block*> members, RegionExits exits,
+                           std::vector<reg_t> live_outs) {
       if (seed_closures++ > 0) {
         m_stats.region_fates.candidates++;
       }
       // `RegionMembers` keeps the blocks in id order, so consumers iterate
       // deterministically without re-sorting.
       RegionMembers ordered(unordered_to_ordered(members, block_id_less));
+      auto srcs = region_srcs(entry_block, members);
       auto components = nodes_of(rcfg, members);
       closures.push_back(Closure{
           .reduced_block = reduced_block,
           .reduced_components = std::move(components),
-          .srcs = closure_srcs(reduced_block),
+          .cfg_blocks = std::move(members),
+          .srcs = std::move(srcs),
           .target = entry_block,
           .region =
               RegionInfo{
@@ -646,8 +670,8 @@ std::vector<Closure> RegionStrategy::discover(
         std::optional<MultiExitRefusal> refused;
         if (auto targets = select_multi_exit(
                 *grown, *liveness, m_config.max_region_exits, &refused)) {
-          add_closure(grown->members, MultiExit{.targets = std::move(*targets)},
-                      {});
+          add_closure(std::move(grown->members),
+                      MultiExit{.targets = std::move(*targets)}, {});
           m_stats.region_multi_exit_candidates++;
         } else if (refused) {
           m_stats.record_multi_exit_refusal(*refused);
@@ -670,7 +694,8 @@ std::vector<Closure> RegionStrategy::discover(
     // evaluation refuses a farther region, a nearer one still splits, and
     // selection keeps the one that saves more.
     for (auto& region_cut : cuts) {
-      add_closure(region_cut.members, SingleExit{.rejoin = region_cut.rejoin},
+      add_closure(std::move(region_cut.members),
+                  SingleExit{.rejoin = region_cut.rejoin},
                   std::move(region_cut.live_outs));
     }
   }

@@ -173,7 +173,7 @@ std::optional<BlockRefusal> RegionUnits::node_admission(
   // building a vector.
   if (rb->blocks.size() == 1) {
     auto* blk = const_cast<cfg::Block*>(*unordered_any(rb->blocks));
-    return m_admit_block(rb, blk);
+    return m_admit_block(blk);
   }
   auto it = m_loop_admissions.find(rb);
   if (it != m_loop_admissions.end()) {
@@ -181,7 +181,7 @@ std::optional<BlockRefusal> RegionUnits::node_admission(
   }
   std::optional<BlockRefusal> admission;
   for (auto* blk : blocks_in_id_order(rb)) {
-    admission = m_admit_block(rb, blk);
+    admission = m_admit_block(blk);
     if (admission) {
       break;
     }

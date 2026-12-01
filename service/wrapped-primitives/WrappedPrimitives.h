@@ -59,6 +59,19 @@ struct Spec {
   }
 };
 
+// The primitive twin of a configured API. Its prototype differs from the API's
+// exactly at `unboxed_args`: each of those arguments is a wrapper type in the
+// API and that wrapper's primitive in the twin.
+struct PrimitiveTwin {
+  struct UnboxedArg {
+    size_t arg_index;
+    const DexType* wrapper;
+    const DexType* primitive;
+  };
+  DexMethodRef* method{nullptr};
+  std::vector<UnboxedArg> unboxed_args;
+};
+
 struct KnownDef {
   const DexType* wrapper_type;
   IRInstruction* primary_insn;
@@ -86,6 +99,7 @@ class WrappedPrimitives {
         m_all_wrapped_apis.emplace(from);
       }
     }
+    build_primitive_twins();
   }
   void mark_roots();
   void unmark_roots();
@@ -108,14 +122,13 @@ class WrappedPrimitives {
  private:
   void increment_consts();
   void increment_casts();
-  bool is_wrapped_method_ref(const DexType* wrapper_type, DexMethodRef* ref);
-  // Checks what is configured for the given type and wrapped method ref;
-  // asserts there is a primitive version of it.
-  DexMethodRef* unwrapped_method_ref_for(const DexType* wrapper_type,
-                                         DexMethodRef* ref);
+  // Pairs every configured API with its primitive twin; asserts that the twin
+  // differs from the API only by unboxing wrapper arguments.
+  void build_primitive_twins();
   std::vector<Spec> m_wrapper_specs;
   UnorderedMap<DexType*, Spec> m_type_to_spec;
   UnorderedSet<const DexMethodRef*> m_all_wrapped_apis;
+  UnorderedMap<const DexMethodRef*, PrimitiveTwin> m_primitive_twins;
   // Config driven optimization will create inbound references to new methods.
   // These methods need to not be deleted.
   UnorderedSet<DexClass*> m_marked_root_classes;

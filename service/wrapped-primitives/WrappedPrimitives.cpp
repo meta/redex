@@ -8,6 +8,8 @@
 #include "WrappedPrimitives.h"
 
 #include <inttypes.h>
+#include <optional>
+#include <vector>
 
 #include "CFGMutation.h"
 #include "ConstantEnvironment.h"
@@ -111,6 +113,16 @@ extract_object_with_attr_value(const ConstantValue& value) {
   return std::nullopt;
 }
 
+// An argument of a call that its primitive twin takes unboxed, and where its
+// literal comes from: the argument's known value at the call, or else one
+// known value per definition that reaches the call.
+struct Unboxing {
+  src_index_t src_index;
+  bool is_wide;
+  std::optional<int64_t> literal;
+  std::vector<KnownDef> defs;
+};
+
 bool needs_cast(const TypeSystem& type_system,
                 DexMethodRef* from_ref,
                 DexMethodRef* to_ref) {
@@ -158,20 +170,49 @@ std::vector<KnownDef> validate_known_defs(
 }
 } // namespace
 
-bool WrappedPrimitives::is_wrapped_method_ref(const DexType* wrapper_type,
-                                              DexMethodRef* ref) {
-  auto search = m_type_to_spec.find(const_cast<DexType*>(wrapper_type));
-  if (search != m_type_to_spec.end()) {
-    return search->second.allowed_invokes.count(ref) > 0;
+void WrappedPrimitives::build_primitive_twins() {
+  for (const auto& spec : m_wrapper_specs) {
+    for (auto&& [from, to] : spec.allowed_invokes) {
+      auto [it, emplaced] =
+          m_primitive_twins.emplace(from, PrimitiveTwin{to, {}});
+      auto& twin = it->second;
+      if (!emplaced) {
+        always_assert_log(twin.method == to,
+                          "%s has two primitive twins: %s and %s", SHOW(from),
+                          SHOW(twin.method), SHOW(to));
+        continue;
+      }
+      const auto* from_args = from->get_proto()->get_args();
+      const auto* to_args = to->get_proto()->get_args();
+      always_assert_log(from_args->size() == to_args->size(),
+                        "%s and its primitive twin %s take different numbers "
+                        "of arguments",
+                        SHOW(from), SHOW(to));
+      always_assert_log(from->get_proto()->get_rtype() ==
+                            to->get_proto()->get_rtype(),
+                        "%s and its primitive twin %s return different types",
+                        SHOW(from), SHOW(to));
+      for (size_t i = 0; i < from_args->size(); i++) {
+        const auto* from_type = from_args->at(i);
+        const auto* to_type = to_args->at(i);
+        if (from_type == to_type) {
+          continue;
+        }
+        auto search = m_type_to_spec.find(const_cast<DexType*>(from_type));
+        always_assert_log(
+            search != m_type_to_spec.end() &&
+                search->second.primitive == to_type,
+            "Argument %zu of %s is %s, which its primitive twin %s does not "
+            "unbox but replaces with %s",
+            i, SHOW(from), SHOW(from_type), SHOW(to), SHOW(to_type));
+        twin.unboxed_args.push_back({i, from_type, to_type});
+      }
+      always_assert_log(!twin.unboxed_args.empty(),
+                        "%s and its primitive twin %s take the same arguments",
+                        SHOW(from), SHOW(to));
+    }
   }
-  return false;
-};
-
-DexMethodRef* WrappedPrimitives::unwrapped_method_ref_for(
-    const DexType* wrapper_type, DexMethodRef* ref) {
-  auto spec = m_type_to_spec.at(const_cast<DexType*>(wrapper_type));
-  return spec.allowed_invokes.at(ref);
-};
+}
 
 void WrappedPrimitives::increment_consts() { m_consts_inserted++; }
 
@@ -266,129 +307,116 @@ void WrappedPrimitives::optimize_method(
           m_all_wrapped_apis.count(insn->get_method()) > 0) {
         TRACE(WP, 2, "Relevant invoke: %s in B%zu", SHOW(insn), block->id());
         auto* ref = insn->get_method();
-
-        // Inline the wrapped constant value and change method ref, if all
-        // information is known.
-        auto srcs_size = insn->srcs_size();
+        const auto& twin = m_primitive_twins.at(ref);
         const auto& reg_env = env.get_register_environment();
+        src_index_t first_arg = insn->opcode() == OPCODE_INVOKE_STATIC ? 0 : 1;
 
-        bool updated_ref{false};
-        auto updated_insn = std::make_unique<IRInstruction>(*insn);
-        // HELPER FUNCTIONS
-        auto perform_unwrapping = [&](const DexType* wrapper_type,
-                                      src_index_t idx, reg_t literal_reg) {
-          updated_insn->set_src(idx, literal_reg);
-          auto* unwrapped_ref = unwrapped_method_ref_for(wrapper_type, ref);
-          if (!updated_ref) {
-            if (needs_cast(type_system, ref, unwrapped_ref)) {
-              auto* to_type = unwrapped_ref->get_class();
-              auto opcode = is_interface(type_class(to_type))
-                                ? OPCODE_INVOKE_INTERFACE
-                                : OPCODE_INVOKE_VIRTUAL;
-              auto obj_reg = cfg.allocate_temp();
-              auto* cast = (new IRInstruction(OPCODE_CHECK_CAST))
-                               ->set_type(to_type)
-                               ->set_src(0, insn->src(0));
-              auto* move_pseudo =
-                  (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))
-                      ->set_dest(obj_reg);
-              updated_insn->set_method(unwrapped_ref);
-              updated_insn->set_opcode(opcode);
-              updated_insn->set_src(0, obj_reg);
-              mutation.insert_before(cfg_it, {cast, move_pseudo});
-              increment_casts();
-            } else {
-              updated_insn->set_method(unwrapped_ref);
-            }
-            updated_ref = true;
-          }
-        };
-        auto inject_const = [&](const cfg::InstructionIterator& anchor,
-                                int64_t literal, reg_t literal_reg,
-                                bool is_wide) {
-          auto* const_insn =
-              (new IRInstruction(is_wide ? OPCODE_CONST_WIDE : OPCODE_CONST))
-                  ->set_literal(literal)
-                  ->set_dest(literal_reg);
-
-          mutation.insert_before(anchor, {const_insn});
-          increment_consts();
-        };
-
-        for (size_t i = 0; i < srcs_size; i++) {
-          auto current_reg = insn->src(i);
+        // Finds where the literal of an argument the twin takes unboxed comes
+        // from, if it is known.
+        auto find_unboxing = [&](const PrimitiveTwin::UnboxedArg& arg)
+            -> std::optional<Unboxing> {
+          src_index_t idx = first_arg + arg.arg_index;
+          auto current_reg = insn->src(idx);
           TRACE(WP, 2, "  Checking v%u", current_reg);
+          Unboxing unboxing{
+              idx, type::is_wide_type(arg.primitive), std::nullopt, {}};
           const auto& value = reg_env.get(current_reg);
           auto maybe_pair = extract_object_with_attr_value(value);
           if (maybe_pair != std::nullopt) {
-            const auto* wrapper_type = maybe_pair->first;
-            auto literal = maybe_pair->second;
+            if (maybe_pair->first != arg.wrapper) {
+              return std::nullopt;
+            }
             TRACE(WP,
                   2,
                   " ** Instruction %s uses a known object with constant "
                   "value %" PRId64,
                   SHOW(insn),
-                  literal);
-
-            auto search =
-                m_type_to_spec.find(const_cast<DexType*>(wrapper_type));
-            if (search != m_type_to_spec.end()) {
-              auto spec = search->second;
-              if (is_wrapped_method_ref(wrapper_type, ref)) {
-                auto is_wide = type::is_wide_type(spec.primitive);
-                auto literal_reg =
-                    is_wide ? cfg.allocate_wide_temp() : cfg.allocate_temp();
-                inject_const(cfg_it, literal, literal_reg, is_wide);
-                perform_unwrapping(wrapper_type, i, literal_reg);
-              }
-            }
-          } else {
-            // Check if the src idx is a wrapper type in the proto. If so, do a
-            // fallback to check if N known ObjectWithImmutAttr instances are
-            // flowing into this call.
-            TRACE(WP, 2,
-                  "  v%u is not a known object (i = %zu); will fall back and "
-                  "look for "
-                  "multiple incoming definitions",
-                  current_reg, i);
-            live_range::Use use{insn, (src_index_t)i};
-            auto f = live_ranges->use_def_chains->find(use);
-            if (f != live_ranges->use_def_chains->end() &&
-                f->second.size() > 1) {
-              // Only check if there are multiple defs; a single def that was
-              // not understood in the environment will have no value taking
-              // this fallback path.
-              auto valid_defs = validate_known_defs(known_defs, f->second);
-              if (!valid_defs.empty()) {
-                TRACE(WP, 2,
-                      " ** Should be able to patch dataflow to this invoke!!");
-                const auto* wrapper_type =
-                    valid_defs.at(0).wrapper_type; // all types in vec will be
-                                                   // the same, per validation
-                                                   // step
-                auto search =
-                    m_type_to_spec.find(const_cast<DexType*>(wrapper_type));
-                if (search != m_type_to_spec.end()) {
-                  auto spec = search->second;
-                  if (is_wrapped_method_ref(wrapper_type, ref)) {
-                    // Perform unwrapping as above, but with an injected const
-                    // alongside each definition.
-                    auto is_wide = type::is_wide_type(spec.primitive);
-                    auto literal_reg = is_wide ? cfg.allocate_wide_temp()
-                                               : cfg.allocate_temp();
-                    for (auto& kd : valid_defs) {
-                      inject_const(cfg.find_insn(kd.primary_insn),
-                                   kd.primitive_value, literal_reg, is_wide);
-                    }
-                    perform_unwrapping(wrapper_type, i, literal_reg);
-                  }
-                }
-              }
-            }
+                  maybe_pair->second);
+            unboxing.literal = maybe_pair->second;
+            return unboxing;
           }
-        } // END SRCS FOR LOOP
-        if (updated_ref) {
-          std::vector<IRInstruction*> replacements{updated_insn.release()};
+          // Fall back to check if N known ObjectWithImmutAttr instances are
+          // flowing into this call.
+          TRACE(WP, 2,
+                "  v%u is not a known object (i = %u); will fall back and "
+                "look for multiple incoming definitions",
+                current_reg, idx);
+          live_range::Use use{insn, idx};
+          auto f = live_ranges->use_def_chains->find(use);
+          // Only check if there are multiple defs; a single def that was not
+          // understood in the environment will have no value taking this
+          // fallback path.
+          if (f == live_ranges->use_def_chains->end() ||
+              f->second.size() <= 1) {
+            return std::nullopt;
+          }
+          auto valid_defs = validate_known_defs(known_defs, f->second);
+          // All types in valid_defs are the same, per validation step.
+          if (valid_defs.empty() ||
+              valid_defs.at(0).wrapper_type != arg.wrapper) {
+            return std::nullopt;
+          }
+          TRACE(WP, 2, " ** Should be able to patch dataflow to this invoke!!");
+          unboxing.defs = std::move(valid_defs);
+          return unboxing;
+        };
+
+        // Inline the wrapped constant value and change method ref, if all
+        // information is known.
+        std::vector<Unboxing> unboxings;
+        for (const auto& arg : twin.unboxed_args) {
+          auto unboxing = find_unboxing(arg);
+          if (unboxing == std::nullopt) {
+            break;
+          }
+          unboxings.push_back(std::move(*unboxing));
+        }
+        if (unboxings.size() == twin.unboxed_args.size()) {
+          auto inject_const = [&](const cfg::InstructionIterator& anchor,
+                                  int64_t literal, reg_t literal_reg,
+                                  bool is_wide) {
+            auto* const_insn =
+                (new IRInstruction(is_wide ? OPCODE_CONST_WIDE : OPCODE_CONST))
+                    ->set_literal(literal)
+                    ->set_dest(literal_reg);
+            mutation.insert_before(anchor, {const_insn});
+            increment_consts();
+          };
+          auto* updated_insn = new IRInstruction(*insn);
+          for (const auto& unboxing : unboxings) {
+            auto literal_reg = unboxing.is_wide ? cfg.allocate_wide_temp()
+                                                : cfg.allocate_temp();
+            if (unboxing.literal != std::nullopt) {
+              inject_const(cfg_it, *unboxing.literal, literal_reg,
+                           unboxing.is_wide);
+            } else {
+              // Inject a const alongside each definition.
+              for (const auto& kd : unboxing.defs) {
+                inject_const(cfg.find_insn(kd.primary_insn), kd.primitive_value,
+                             literal_reg, unboxing.is_wide);
+              }
+            }
+            updated_insn->set_src(unboxing.src_index, literal_reg);
+          }
+          updated_insn->set_method(twin.method);
+          if (needs_cast(type_system, ref, twin.method)) {
+            auto* to_type = twin.method->get_class();
+            auto opcode = is_interface(type_class(to_type))
+                              ? OPCODE_INVOKE_INTERFACE
+                              : OPCODE_INVOKE_VIRTUAL;
+            auto obj_reg = cfg.allocate_temp();
+            auto* cast = (new IRInstruction(OPCODE_CHECK_CAST))
+                             ->set_type(to_type)
+                             ->set_src(0, insn->src(0));
+            auto* move_pseudo =
+                (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))
+                    ->set_dest(obj_reg);
+            updated_insn->set_opcode(opcode);
+            updated_insn->set_src(0, obj_reg);
+            mutation.insert_before(cfg_it, {cast, move_pseudo});
+            increment_casts();
+          }
+          std::vector<IRInstruction*> replacements{updated_insn};
           if (!move_result_it.is_end()) {
             replacements.push_back(new IRInstruction(*move_result_it->insn));
           }

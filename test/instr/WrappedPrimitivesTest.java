@@ -32,4 +32,14 @@ public class WrappedPrimitivesTest {
     assertThat(results[0]).isEqualTo(1);
     assertThat(results[1]).isEqualTo(1);
   }
+
+  @Test
+  public void testUnboxedOperandsOnly() {
+    long[] results = com.facebook.redex.WrappedPrimitives.Operands.run();
+    assertThat(results.length).isEqualTo(4);
+    assertThat(results[0]).isEqualTo(101);
+    assertThat(results[1]).isEqualTo(1);
+    assertThat(results[2]).isEqualTo(3);
+    assertThat(results[3]).isEqualTo(7);
+  }
 }

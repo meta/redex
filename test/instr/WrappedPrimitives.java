@@ -27,6 +27,14 @@ class MyLong {
     this.value = value;
   }
 
+  public long plus(MyLong other) {
+    return value + other.value;
+  }
+
+  public long plus(long other) {
+    return value + other;
+  }
+
   public static MyLong make(long value) {
     return new MyLong(value);
   }
@@ -110,6 +118,22 @@ class Receiver implements ThingToUse, Safe, Unsafe {
     return l;
   }
 
+  public long describe(Object o, MyLong l) {
+    return (o instanceof MyLong ? 100 : 0) + l.value;
+  }
+
+  public long describe(Object o, long l) {
+    return (o instanceof MyLong ? 100 : 0) + l;
+  }
+
+  public long sum(MyLong a, MyLong b) {
+    return a.value + b.value;
+  }
+
+  public long sum(long a, long b) {
+    return a + b;
+  }
+
   public static class Logger {
     static void markFetched(MyLong l) {
     }
@@ -174,6 +198,42 @@ public class WrappedPrimitives {
       android.util.Log.w(tag, e);
     }
     return results;
+  }
+
+  // Calls of configured APIs whose twin unboxes only some of their operands.
+  // A separate class, so that a call rewritten with a primitive in an object
+  // slot fails verification of this class only.
+  public static class Operands {
+    // describe(Object, MyLong) -> describe(Object, long): the Object operand
+    // keeps the wrapper.
+    public static long wrapperInObjectSlot(Receiver r) {
+      return r.describe(AllValues.L1, AllValues.L1);
+    }
+
+    // sum(MyLong, MyLong) -> sum(long, long), with the value of L5 unknown:
+    // the call stays wrapped.
+    public static long oneUnknownOperand(Receiver r) {
+      return r.sum(AllValues.L1, AllValues.L5);
+    }
+
+    public static long bothKnownOperands(Receiver r) {
+      return r.sum(AllValues.L1, AllValues.L2);
+    }
+
+    // MyLong.plus(MyLong) -> MyLong.plus(long): the receiver stays a MyLong.
+    public static long wrapperReceiver() {
+      return AllValues.L3.plus(AllValues.L4);
+    }
+
+    public static long[] run() {
+      Receiver r = new Receiver();
+      return new long[] {
+        wrapperInObjectSlot(r),
+        oneUnknownOperand(r) - AllValues.L5.value,
+        bothKnownOperands(r),
+        wrapperReceiver(),
+      };
+    }
   }
 
   public static long[] runWithInterface() {

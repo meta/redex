@@ -11,13 +11,16 @@
 // closures.
 
 #include <gtest/gtest.h>
+#include <json/value.h>
 
 #include <memory>
 #include <string>
 #include <string_view>
 
+#include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Creators.h"
+#include "Debug.h"
 #include "DexClass.h"
 #include "DexPosition.h"
 #include "IRAssembler.h"
@@ -108,14 +111,16 @@ msi::SplittableClosure candidate(
 
 // Builds the split of `sc` and applies it to the host, with the continuation
 // read from the live CFG at this point.
-DexMethod* apply_split(const msi::SplittableClosure& sc,
-                       std::string_view name) {
+DexMethod* apply_split(
+    const msi::SplittableClosure& sc,
+    std::string_view name,
+    const IRTypeCheckerConfig& type_checker_config = IRTypeCheckerConfig()) {
   const msi::RegionEmission emission{
       .plan = &*sc.region_plan,
       .continuation = msi::live_continuation(*sc.closures.front())};
   auto split = msi::SplitMethod::create(
       sc, sc.method_closures->method->get_class(), DexString::make_string(name),
-      sc.get_arg_types(), emission);
+      sc.get_arg_types(), type_checker_config, emission);
   split.add_to_target();
   split.apply_code_changes();
   return split.get_new_method();
@@ -243,6 +248,79 @@ TEST_F(MethodSplitterRegionBuilderTest, ColdBlockWithASuperclassInitSplits) {
   auto* split =
       apply_split(candidate(mcs, mcs->closures.front()), "bar$split$test");
   EXPECT_EQ(count_fields(split, "cold_"), 2u) << show(split->get_code()->cfg());
+}
+
+// The type check every region split gets when it is built runs with the
+// build's own type checker settings (`ir_type_checker`), so a build that
+// accepts an `invoke-super` to an interface method also accepts a split that
+// copies it, and a build that rejects it stops at the split.
+TEST_F(MethodSplitterRegionBuilderTest,
+       SplitTypeCheckFollowsTheBuildOnInvokeSuper) {
+  ClassCreator ic(DexType::make_type("LBuilderSuperIface;"));
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  ic.set_super(type::java_lang_Object());
+  auto* iface = ic.create();
+  auto* m_def = DexMethod::make_method("LBuilderSuperIface;.m:()V")
+                    ->make_concrete(ACC_PUBLIC,
+                                    assembler::ircode_from_string(R"(
+      (
+        (load-param-object v0)
+        (return-void)
+      ))"),
+                                    /* is_virtual */ true);
+  iface->add_method(m_def);
+  ClassCreator caller(DexType::make_type("LBuilderSuperCaller;"));
+  caller.set_super(type::java_lang_Object());
+  caller.add_interface(iface->get_type());
+  caller.create();
+  const std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      (new-instance "LBuilderSuperCaller;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "Ljava/lang/Object;.<init>:()V")
+      (invoke-super (v1) "LBuilderSuperIface;.m:()V")
+      (sput v0 "LFoo;.cold_0:I")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )";
+  // Splits the cold block of a new host in a build whose
+  // `ir_type_checker.validate_invoke_super` is `validate_invoke_super`.
+  auto split = [&](bool validate_invoke_super) {
+    Json::Value json_conf;
+    json_conf["ir_type_checker"]["validate_invoke_super"] =
+        validate_invoke_super;
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    auto mcs = discover(make_host(code));
+    always_assert(mcs->closures.size() == 1);
+    return apply_split(
+        candidate(mcs, mcs->closures.front()), "bar$split$test",
+        *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
+            "ir_type_checker"));
+  };
+  auto* built = split(/* validate_invoke_super */ false);
+  size_t invoke_supers = 0;
+  for (const auto& mie : cfg::InstructionIterable(built->get_code()->cfg())) {
+    invoke_supers += mie.insn->opcode() == OPCODE_INVOKE_SUPER ? 1 : 0;
+  }
+  EXPECT_EQ(invoke_supers, 1u) << show(built->get_code()->cfg());
+  try {
+    split(/* validate_invoke_super */ true);
+    ADD_FAILURE() << "the split of an illegal invoke-super was built";
+  } catch (const RedexException& e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find("is not type-consistent at emission"),
+              std::string::npos)
+        << what;
+    EXPECT_NE(what.find("illegal invoke-super"), std::string::npos) << what;
+  }
 }
 
 // Two regions emitted one after the other: `b` jumps to `a`, and `a` is a

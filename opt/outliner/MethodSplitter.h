@@ -16,6 +16,7 @@
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "GlobalConfig.h"
 #include "MethodSplittingConfig.h"
 #include "MethodSplittingStats.h"
 #include "RegionPlan.h"
@@ -45,11 +46,15 @@ class SplitMethod {
   // Creates a new static method according to a splittable closure. A region
   // split takes its plan and its live continuation; a suffix split takes
   // nullopt.
+  // A region split is type-checked as it is built, with `type_checker_config`,
+  // the build's own settings, so the check accepts what the build's checks
+  // between passes accept.
   static SplitMethod create(
       const SplittableClosure& splittable_closure,
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
+      const IRTypeCheckerConfig& type_checker_config,
       std::optional<RegionEmission> region = std::nullopt);
 
   // Adds the new method to its parent class.
@@ -77,6 +82,7 @@ class SplitMethod {
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
+      const IRTypeCheckerConfig& type_checker_config,
       RegionEmission region);
 
   const SplittableClosure& m_splittable_closure;
@@ -88,14 +94,15 @@ class SplitMethod {
 };
 
 // What splitting needs from the pass that runs it: the min-sdk level, a
-// reference checker per store, and the references InterDex reserved in every
-// dex.
+// reference checker per store, the references InterDex reserved in every dex,
+// and the build's type checker settings.
 struct SplitEnvironment {
   int32_t min_sdk;
   StoreRefCheckers store_ref_checkers;
   bool create_init_class_insns;
   size_t reserved_mrefs;
   size_t reserved_trefs;
+  IRTypeCheckerConfig type_checker_config{};
 };
 
 void split_methods_in_stores(

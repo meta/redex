@@ -1905,7 +1905,7 @@ DexMethod* make_source_block_copy(DexClass* cls,
   }
   auto split = method_splitting_impl::SplitMethod::create(
       *sc, cls->get_type(), DexString::make_string("profileCopy"),
-      sc->get_arg_types());
+      sc->get_arg_types(), IRTypeCheckerConfig());
   split.add_to_target();
   split.apply_code_changes();
   return split.get_new_method();
@@ -2230,7 +2230,7 @@ TEST_F(MethodSplitterTest, PreCreatedCopiesPreserveSharedAndEvictedProfiles) {
           splits.push_back(method_splitting_impl::SplitMethod::create(
               closures.back(), cls->get_type(),
               DexString::make_string("copy" + std::to_string(i)),
-              closures.back().get_arg_types()));
+              closures.back().get_arg_types(), IRTypeCheckerConfig()));
           splits.back().add_to_target();
         }
         // All copies exist before any host edges are rewritten.
@@ -2385,7 +2385,7 @@ TEST_F(MethodSplitterTest, TopLevelSwitchCasesWithSourceBlocksKeepTheirValues) {
     auto split = method_splitting_impl::SplitMethod::create(
         sc, cls->get_type(),
         DexString::make_string("outlined$" + std::to_string(index++)),
-        sc.get_arg_types());
+        sc.get_arg_types(), IRTypeCheckerConfig());
     split.apply_code_changes();
   }
   size_t source_blocks = 0;
@@ -2715,7 +2715,7 @@ TEST_F(MethodSplitterTest, TopLevelSwitchCasesSplitWithoutAKind) {
     auto split = method_splitting_impl::SplitMethod::create(
         sc, cls->get_type(),
         DexString::make_string("outlined$" + std::to_string(index++)),
-        sc.get_arg_types());
+        sc.get_arg_types(), IRTypeCheckerConfig());
     split.apply_code_changes();
   }
 }

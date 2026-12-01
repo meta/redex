@@ -846,7 +846,6 @@ InstrumentPass::generate_sharded_analysis_methods(
     always_assert_log(patched, "Failed to patch sMethodStats1 in %s\n",
                       SHOW(new_method));
     method_names.insert(new_name);
-    new_method->get_code()->build_cfg();
     new_analysis_methods[static_cast<int>(i)] = new_method;
     TRACE(INSTRUMENT, 2, "Created %s with %s", SHOW(new_method),
           SHOW(array_fields.at(i)));

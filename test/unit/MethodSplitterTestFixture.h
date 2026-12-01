@@ -32,6 +32,7 @@
 #include <functional>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -149,26 +150,43 @@ method_splitting_impl::Config withoutSuffixSplits(
     method_splitting_impl::Config c);
 
 // One region capability, as a test switches it. `name` is its bound option
-// name.
+// name. `required` lists the capabilities that `Config::validate` requires on
+// while this one is on. `without` keeps every configuration it builds valid:
+// it also turns off every capability that requires a named one.
 struct Capability {
   std::string_view name;
   bool method_splitting_impl::Config::* flag;
+  std::span<const std::string_view> required;
 
   void set(method_splitting_impl::Config& c, bool on) const { c.*flag = on; }
   bool is_on(const method_splitting_impl::Config& c) const { return c.*flag; }
 };
 
+namespace capability_detail {
+
+inline constexpr std::array<std::string_view, 1> kAggregation{
+    "region_aggregation"};
+
+} // namespace capability_detail
+
 // Every region option. A test fails when `MethodSplittingPass` binds a
 // `region_*` option that has no entry here.
 inline constexpr auto kCapabilities = std::to_array<Capability>({
-    {"region_aggregation", &method_splitting_impl::Config::region_aggregation},
-    {"region_wide_result", &method_splitting_impl::Config::region_wide_result},
+    {"region_aggregation",
+     &method_splitting_impl::Config::region_aggregation,
+     {}},
+    {"region_aggregation_different_rejoin",
+     &method_splitting_impl::Config::region_aggregation_different_rejoin,
+     capability_detail::kAggregation},
+    {"region_wide_result",
+     &method_splitting_impl::Config::region_wide_result,
+     {}},
 });
 
 // The entry of `kCapabilities` named `name`.
 const Capability& capability(std::string_view name);
 
-// `regionTestConfig()` with the named capabilities off.
+// `regionTestConfig()` with the named options (and what requires them) off.
 method_splitting_impl::Config without(
     std::initializer_list<std::string_view> names);
 

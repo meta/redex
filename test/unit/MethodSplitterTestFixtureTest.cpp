@@ -274,3 +274,21 @@ TEST_F(MethodSplitterTestFixtureTest, CapabilityRowsSwitchTheirCapability) {
     without.validate();
   }
 }
+
+// Every requirement an entry lists is one `Config::validate` enforces:
+// switching the required option off underneath the entry is refused.
+TEST_F(MethodSplitterTestFixtureTest,
+       DroppingARequiredCapabilityFailsValidation) {
+  size_t requirements = 0;
+  for (const auto& cap : mt::kCapabilities) {
+    for (auto required : cap.required) {
+      requirements++;
+      auto c = mt::regionTestConfig();
+      ASSERT_TRUE(cap.is_on(c)) << cap.name;
+      mt::capability(required).set(c, false);
+      EXPECT_THROW(c.validate(), RedexException)
+          << cap.name << " without " << required;
+    }
+  }
+  EXPECT_GT(requirements, 0u) << "no row lists a requirement to check";
+}

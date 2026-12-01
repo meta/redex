@@ -302,6 +302,84 @@ std::string allDuplicatedSwitchFanCfg() {
   return oss.str();
 }
 
+// Hot switch whose cold cases return no value and each continue at a different
+// hot block (case i -> `rejoin<i>` -> end). `region_aggregation` alone makes a
+// switch group only of cases with the same continuation, so these stay apart;
+// `region_aggregation_different_rejoin` puts them into one switch group, with
+// one call block per continuation.
+std::string switchDiffRejoinCfg(size_t n_cases, size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << ":case" << i << (i + 1 < n_cases ? " " : "");
+  }
+  oss << "))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :end)\n";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + i) << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "") << "  (goto :rejoin" << i << ")\n";
+  }
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:rejoin" << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + n_cases + i)
+        << " (1.0 1.0))\n"
+        // Each `rejoin<i>` writes its own field, so a test can tell which
+        // continuation each call block goes to.
+        << "  (sput v0 \"LFoo;.rejoin" << i << "_0:I\")\n"
+        << "  (goto :end)\n";
+  }
+  oss << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + 2 * n_cases)
+      << " (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      // The rest of the method, which a suffix taking a case has to copy.
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// `switchDiffRejoinCfg` where each case goes through a cold join of its own
+// before its continuation (case i -> join i -> `rejoin<i>` -> end). A region
+// with a case as its head can end at the join or at `rejoin<i>`, so each case
+// gives two regions that return no value.
+std::string switchDiffRejoinColdJoinCfg(size_t n_cases, size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << ":case" << i << (i + 1 < n_cases ? " " : "");
+  }
+  oss << "))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :end)\n";
+  size_t id = 2;
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << id++ << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "case" + std::to_string(i))
+        << "  (goto :join" << i << ")\n"
+        << "  (:join" << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << id++ << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "join" + std::to_string(i))
+        << "  (goto :rejoin" << i << ")\n";
+  }
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:rejoin" << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << id++ << " (1.0 1.0))\n"
+        << "  (sput v0 \"LFoo;.rejoin" << i << "_0:I\")\n"
+        << "  (goto :end)\n";
+  }
+  oss << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" " << id << " (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
 // `farthestBoundaryObjectCfg` where cold1 also computes an int into v3, which
 // cold3 reads:
 //
@@ -2055,6 +2133,371 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
     auto c = mt::regionTestConfig();
     return mt::runSplitter("(I)V", boundaryDiamondCfg(), c, prefix);
+  });
+  EXPECT_TRUE(ok);
+}
+
+// =================================================================
+// Switch groups whose cases have different continuations
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinAggregatesWithFlag) {
+  // With the flag, the cold cases form one switch group by their switch alone,
+  // with one call block per continuation; each case goes back through the call
+  // block for its continuation.
+  auto off = mt::without({"region_aggregation_different_rejoin"});
+  auto on = mt::regionTestConfig();
+  auto res_off = mt::runSplitter("(I)V", switchDiffRejoinCfg(2, 20), off);
+  auto res_on = mt::runSplitter("(I)V", switchDiffRejoinCfg(2, 20), on);
+  EXPECT_EQ(res_off.region_splits.size(), 2u);
+  EXPECT_LT(res_on.region_splits.size(), res_off.region_splits.size())
+      << "different-rejoin merging should merge different-rejoin cases: off="
+      << res_off.region_splits.size() << " on=" << res_on.region_splits.size();
+  EXPECT_GE(res_on.region_splits.size(), 1u);
+}
+
+// Each grouped case key's switch edge enters the call block for that case's
+// continuation, which calls the split and then jumps to that continuation. Here
+// every case has a continuation of its own.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinLaunchpadsGoToTheirOwnRejoin) {
+  // No suffix may take a case's continuation and the code after it.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  auto res = mt::runSplitter("(I)V", switchDiffRejoinCfg(2, 20), cfg);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  auto* sw = findSwitchBlock(res.main_method);
+  ASSERT_NE(sw, nullptr);
+  size_t launchpads = 0;
+  for (auto* e : sw->succs()) {
+    if (!e->case_key()) {
+      continue;
+    }
+    auto* lp = e->target();
+    bool calls_split = false;
+    for (const auto& mie : InstructionIterable(lp)) {
+      calls_split |= mie.insn->has_method() && mie.insn->get_method() == split;
+    }
+    EXPECT_TRUE(calls_split) << "key " << *e->case_key();
+    auto* rejoin = lp->goes_to();
+    ASSERT_NE(rejoin, nullptr);
+    std::vector<std::string> fields;
+    for (const auto& mie : InstructionIterable(rejoin)) {
+      if (mie.insn->has_field()) {
+        fields.push_back(mie.insn->get_field()->get_name()->str_copy());
+      }
+    }
+    EXPECT_EQ(fields,
+              std::vector<std::string>{"rejoin" +
+                                       std::to_string(*e->case_key()) + "_0"})
+        << "key " << *e->case_key();
+    ++launchpads;
+  }
+  EXPECT_EQ(launchpads, 2u);
+}
+
+// Each case gives two regions that return no value, ending at its join and at
+// its continuation. The switch group takes each case once, by the region that
+// ends at its continuation.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinFanTakesEachCaseOnce) {
+  // No suffix may take a case's continuation and the code after it.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  auto res = mt::runSplitter("(I)V", switchDiffRejoinColdJoinCfg(2, 20), cfg);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  for (const char* marker : {"case0", "case1", "join0", "join1"}) {
+    EXPECT_GT(countFieldRefs(split, marker), 0u) << marker;
+    EXPECT_EQ(countFieldRefs(res.main_method, marker), 0u) << marker;
+  }
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinAggregateIsValidRegionSplit) {
+  // The split of a switch group whose cases have different continuations must
+  // pass the IRTypeChecker run before emission (no abort) and be a $region
+  // split that is never Hot.
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", switchDiffRejoinCfg(2, 20), cfg);
+  ASSERT_FALSE(res.region_splits.empty());
+  std::string name(res.region_splits.front()->str());
+  EXPECT_NE(name.find("$region"), std::string::npos) << name;
+  EXPECT_EQ(name.find("$hot$"), std::string::npos) << name;
+}
+
+namespace {
+
+// Two cold switch cases with different continuations, each reading `live_ins`
+// int registers besides the switch selector, so their split takes
+// `live_ins + 1` arguments and has one call block per case.
+std::string diffRejoinFanWithLiveIns(size_t live_ins) {
+  std::ostringstream oss;
+  oss << "(\n";
+  for (size_t r = 0; r <= live_ins; ++r) {
+    oss << "  (load-param v" << r << ")\n";
+  }
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "spillHot") << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :end)\n";
+  for (size_t i = 0; i < 2; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + i) << " (0.0 0.0))\n";
+    for (size_t r = 1; r <= live_ins; ++r) {
+      oss << "  (sput v" << r << " \"LFoo;.spillIn" << i << "_" << r
+          << ":I\")\n";
+    }
+    oss << mt::sputChain(20, i == 0 ? "spillA" : "spillB") << "  (goto :rejoin"
+        << i << ")\n";
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    oss << "  (:rejoin" << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (4 + i) << " (1.0 1.0))\n"
+        << "  (add-int v0 v0 v0)\n"
+        << "  (goto :end)\n";
+  }
+  oss << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 (1.0 1.0))\n"
+      // The rest of the method, which a suffix taking a case has to copy.
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The dex growth `split_net_saving` charges the switch group of
+// `diffRejoinFanWithLiveIns(live_ins)`.
+int64_t diffRejoinFanDexAdded(size_t live_ins,
+                              const method_splitting_impl::Config& cfg) {
+  const auto code = diffRejoinFanWithLiveIns(live_ins);
+  std::string sig = "(";
+  for (size_t r = 0; r <= live_ins; ++r) {
+    sig += "I";
+  }
+  sig += ")V";
+  auto res = mt::runSplitter(sig, code, cfg);
+  for (const auto& fan : mt::fanEvaluations(res)) {
+    if (fan.terms) {
+      return fan.terms->dex_added;
+    }
+  }
+  ADD_FAILURE() << "the fan is never evaluated" << mt::describeSelection(res);
+  return 0;
+}
+
+} // namespace
+
+// Six argument registers need an invoke/range, whose spill moves are paid in
+// every call block, and a switch group whose cases have different continuations
+// has one call block per continuation. Going from five argument registers (no
+// spill) to six costs one more load-param and six spill moves in each of the
+// switch group's two call blocks.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinChargesTheRangeSpillAtEveryLaunchpad) {
+  auto cfg = mt::regionTestConfig();
+  // Above either case alone, below the aggregate.
+  cfg.min_region_evicted_code_units = 59;
+  // No suffix may take the cases.
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  const int64_t no_spill = diffRejoinFanDexAdded(4, cfg);
+  const int64_t spill = diffRejoinFanDexAdded(5, cfg);
+  constexpr int64_t kArgRegs = 6;
+  constexpr int64_t kLaunchpads = 2;
+  EXPECT_EQ(
+      spill - no_spill,
+      static_cast<int64_t>(cfg.net_cu_load_param) + kArgRegs * kLaunchpads);
+}
+
+namespace {
+
+// Two cold switch cases, `a` falling through into `b`: `a` continues at `b`'s
+// head, and `b` at `end`. The continuations differ, so grouping by the switch
+// alone puts both cases in one switch group.
+std::string fallThroughFanCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (switch v0 (:a :b))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(1, "dflt") << "  (goto :end)\n"
+      << "  (:a 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights
+      << ")\n"
+      // No terminator: `a` falls through into `b`. A `goto :b` is not
+      // possible: the IR assembler refuses a label that is both a switch-case
+      // target and a branch target.
+      << mt::sputChain(20, "caseA") << "  (:b 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseB") << "  (goto :end)\n"
+      << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// A case that falls through into another grouped case shares its split. The
+// split runs on from `a` into `b`, and the call block for `a` continues at
+// `end`, where `b` continues, so the host runs neither case again.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinFanTakesACaseThatFallsThrough) {
+  auto res =
+      mt::runSplitter("(I)V", fallThroughFanCfg(), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  EXPECT_GT(countFieldRefs(split, "caseA"), 0u) << show(split);
+  EXPECT_GT(countFieldRefs(split, "caseB"), 0u) << show(split);
+  EXPECT_EQ(countFieldRefs(res.main_method, "caseA"), 0u)
+      << show(res.main_method->get_code()->cfg());
+  EXPECT_EQ(countFieldRefs(res.main_method, "caseB"), 0u)
+      << show(res.main_method->get_code()->cfg());
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "")
+      << show(res.main_method->get_code()->cfg());
+  EXPECT_EQ(mt::typeCheckFailure(split), "") << show(split);
+}
+
+namespace {
+
+// Three cold switch cases: `b` and `c` continue at `end`, and `a` continues
+// elsewhere -- at its own continuation `ra`, or, when `a_falls_through`, at
+// `b`'s head, inside `b`'s region. The cases sort a, b, c by head id, so `b`
+// and `c`, which share a continuation, are not a prefix of the cases.
+std::string mixedRejoinFanCfg(bool a_falls_through) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (switch v0 (:a :b :c))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(1, "dflt") << "  (goto :end)\n"
+      << "  (:a 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseA") << (a_falls_through ? "" : "  (goto :ra)\n")
+      << "  (:b 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseB") << "  (goto :end)\n"
+      << "  (:c 2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseC") << "  (goto :end)\n";
+  if (!a_falls_through) {
+    oss << "  (:ra)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kHotWeights << ")\n"
+        << "  (add-int v0 v0 v0)\n"
+        << "  (goto :end)\n";
+  }
+  oss << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// Whether `res` evaluated a switch group of exactly the cases whose heads write
+// the fields `<cases[0]>_*`, `<cases[1]>_*`, ..., in head order.
+bool evaluatedFanOf(const mt::SplitResult& res,
+                    std::initializer_list<std::string_view> cases) {
+  const auto marks_of = [&](cfg::BlockId head) -> std::string {
+    auto it = res.block_markers.find(head);
+    return it == res.block_markers.end() || it->second.empty()
+               ? std::string()
+               : it->second.front();
+  };
+  for (const auto& fan : mt::fanEvaluations(res)) {
+    if (fan.heads.size() != cases.size()) {
+      continue;
+    }
+    size_t i = 0;
+    bool all = true;
+    for (auto name : cases) {
+      all &= marks_of(fan.heads[i++]).find(name) != std::string::npos;
+    }
+    if (all) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Four cold switch cases: `a` falls through into `b`; `b` and `c` continue at
+// `end`, `d` at its own hot block `rd`.
+std::string fallThroughIntoMixedFanCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (switch v0 (:a :b :c :d))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(1, "dflt") << "  (goto :end)\n"
+      << "  (:a 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseA") << "  (:b 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseB") << "  (goto :end)\n"
+      << "  (:c 2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseC") << "  (goto :end)\n"
+      << "  (:d 3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "caseD") << "  (goto :rd)\n"
+      << "  (:rd)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kHotWeights << ")\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (goto :end)\n"
+      << "  (:end)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 7 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// Grouping cases by their switch alone adds candidates; it must not take away
+// the switch group of cases with one continuation. Here `b` and `c` share
+// `end`, which is all `region_aggregation` needs, and that switch group is
+// still a candidate with `region_aggregation_different_rejoin` on.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinKeepsTheFanOfCasesSharingARejoin) {
+  for (bool a_falls_through : {false, true}) {
+    SCOPED_TRACE(a_falls_through ? "a falls through into b"
+                                 : "a has its own rejoin");
+    const auto code = mixedRejoinFanCfg(a_falls_through);
+    auto off = mt::runSplitter(
+        "(I)V", code, mt::without({"region_aggregation_different_rejoin"}));
+    auto on = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+    ASSERT_TRUE(evaluatedFanOf(off, {"caseB", "caseC"}))
+        << mt::describeSelection(off);
+    EXPECT_TRUE(evaluatedFanOf(on, {"caseB", "caseC"}))
+        << mt::describeSelection(on);
+  }
+}
+
+// A case that falls through into another stays in a switch group whose other
+// cases have different continuations: `a` falls through into `b`, and the
+// switch group of all four cases continues at `end` for `a`, `b` and `c`, and
+// at `rd` for `d`.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinFanKeepsACaseThatFallsThrough) {
+  auto res = mt::runSplitter("(I)V", fallThroughIntoMixedFanCfg(),
+                             mt::regionTestConfig());
+  EXPECT_TRUE(evaluatedFanOf(res, {"caseA", "caseB", "caseC", "caseD"}))
+      << mt::describeSelection(res);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiffRejoinDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    auto cfg = mt::regionTestConfig();
+    return mt::runSplitter("(I)V", switchDiffRejoinCfg(2, 20), cfg, prefix);
   });
   EXPECT_TRUE(ok);
 }

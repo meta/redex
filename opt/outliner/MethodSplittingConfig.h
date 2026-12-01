@@ -93,16 +93,28 @@ struct Config {
   // code outside it reads the high half apart from the pair, or overwrites it
   // before a use of the pair.
   bool region_wide_result{true};
-  // Switch groups. Cold region closures that share a switch predecessor and a
-  // continuation block, and have at most one result, also form one combined
-  // candidate, a switch group. A switch group's split dispatches on a copy of
-  // the switch, so its cases pay for one split method and one call block
-  // instead of `net_cu_method_metadata` plus a call block each. In selection
-  // the group competes with each case's own region, and the larger net saving
-  // wins. Cases with one result return it in the same register, and the split's
-  // return type holds what each case leaves there. Cases sharing only a switch
-  // predecessor, without a common continuation, are not grouped.
+  // Switch group aggregation. Cold region closures that share a switch
+  // predecessor and a continuation block, and have at most one result, also
+  // form one combined candidate, a switch group. Its split dispatches on a
+  // copy of the switch, so its cases pay for one split method and one call
+  // block instead of `net_cu_method_metadata` plus a call block each.
+  // In selection the group competes with each case's own region, and the
+  // larger net saving wins.
+  // Cases with one result return it in the same register, and the split's
+  // return type is the join of what each case leaves there
+  // (`region_live_out_supply`). Cases that share only a switch predecessor,
+  // not a continuation, are handled by `region_aggregation_different_rejoin`.
   bool region_aggregation{true};
+
+  // Aggregate cold switch cases that share a switch predecessor but continue
+  // at different blocks. `region_aggregation` needs one shared continuation so
+  // that one call block serves every case; this flag instead gives each
+  // continuation its own call block (`invoke split(selector); goto` that
+  // block). The dispatch value is the switch's own selector, already live, so
+  // nothing is synthesized (grouping the cold arms of an `if` would need a
+  // synthesized one). Only cases that return no value are grouped this way.
+  // Requires `region_aggregation`.
+  bool region_aggregation_different_rejoin{true};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.
@@ -161,13 +173,20 @@ struct Config {
   float net_oat_weight{5.5f};
 
   // Refuses a configuration no run may use. Config is untrusted input, so the
-  // checks run in opt builds too.
+  // checks run in opt builds too. Region capability rules apply only while
+  // `enable_region_splitting` is on.
   void validate() const {
     // The weight multiplies every net saving: an infinite one makes them NaN or
     // infinite and breaks the ranking.
     always_assert_log(std::isfinite(net_oat_weight) && net_oat_weight > 0,
                       "net_oat_weight must be finite and positive, got %f",
                       static_cast<double>(net_oat_weight));
+    if (!enable_region_splitting) {
+      return;
+    }
+    always_assert_log(
+        !region_aggregation_different_rejoin || region_aggregation,
+        "region_aggregation_different_rejoin requires region_aggregation");
   }
 };
 

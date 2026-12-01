@@ -710,12 +710,14 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
 };
 
 // The region candidates of `mcs`: every region closure on its own, and the
-// switch groups of those that share a switch and a continuation. Each is scored
+// switch groups of those that share a switch and a continuation. With
+// `region_aggregation_different_rejoin`, the cases of a switch that return no
+// value also form switch groups across their continuations. Each is scored
 // once, against the size floors only. The overhead-ratio sweep that selects
 // suffixes does not apply, because the net cost model evaluates regions. A
-// region pays only by moving code out of a compiled host; on any other host its
-// net is `-dex_added`. So on an uncompiled host no region is scored, typed or
-// evaluated.
+// region pays only by moving code out of a compiled host; on any other host
+// its net is `-dex_added`. So on an uncompiled host no region is scored,
+// typed or evaluated.
 std::vector<ScoredClosure> score_region_candidates(const Config& config,
                                                    const MethodClosures& mcs,
                                                    bool host_compiled,
@@ -754,13 +756,15 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
     return scored_closures;
   }
 
-  // Switch groups. Cold region closures that share a switch and a continuation
-  // are each a candidate on their own, above. They ALSO form one switch-group
-  // candidate, whose split dispatches on a copy of the switch. At selection the
-  // group competes with the single regions by net, and whichever pays more
-  // claims the blocks they share. Only switch groups are formed. A group of
-  // `if` arms, which share no switch predecessor, would need a synthetic
-  // dispatcher, so its arms stay single regions.
+  // Switch group aggregation. Cold region closures that share a switch and a
+  // continuation are each a candidate on their own, above. They ALSO form one
+  // switch group candidate, whose split dispatches on a copy of the switch.
+  // With `region_aggregation_different_rejoin`, the cases of a switch that
+  // return no value also form one switch group across their continuations. At
+  // selection the group competes with the single regions by net, and
+  // whichever pays more takes the blocks they share. Only switches form
+  // groups. The cold arms of an `if` share no switch predecessor and would
+  // need a synthetic dispatcher, so they stay single regions.
   if (config.region_aggregation) {
     // Group region closures into switch groups (`RegionFan`) by (switch-pred
     // id, continuation id, result register, if any). With this key, regions
@@ -774,6 +778,13 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
     };
     std::map<std::tuple<size_t, size_t, std::optional<reg_t>>, RegionFan>
         region_fans;
+    // With `region_aggregation_different_rejoin`, the cases of a switch that
+    // return no value also form one group by switch predecessor alone, whose
+    // cases may continue at different blocks, with a call block each. These
+    // groups come in addition to the continuation-keyed ones, which still
+    // compete: cases that share a continuation need not be a prefix of the
+    // switch's cases.
+    std::map<size_t, RegionFan> rejoins_apart_fans;
     for (const auto& c : mcs.closures) {
       if (!c.region.has_value()) {
         continue;
@@ -796,20 +807,52 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
                                c.region->rejoin_block()->id(), live_out}];
       fan.switch_pred = switch_pred;
       fan.closures.push_back(&c);
+      // A case that returns a value is never grouped across continuations:
+      // the cases of a group return through one register, joined at one
+      // continuation.
+      if (config.region_aggregation_different_rejoin && !has_live_out) {
+        auto& apart = rejoins_apart_fans[switch_pred->id()];
+        apart.switch_pred = switch_pred;
+        // A case can give several regions that return no value, one per
+        // continuation (`RegionStrategy`), and they nest. The group takes each
+        // case once, by its farthest region, the one with the most blocks.
+        auto same_case = std::find_if(
+            apart.closures.begin(), apart.closures.end(),
+            [&c](const Closure* other) { return other->target == c.target; });
+        if (same_case == apart.closures.end()) {
+          apart.closures.push_back(&c);
+        } else if (c.region->members.blocks().size() >
+                   (*same_case)->region->members.blocks().size()) {
+          *same_case = &c;
+        }
+      }
     }
-    for (auto& [key, fan] : region_fans) {
+    // Scores `fan`, a switch group, as a candidate of its own, beside its
+    // members': the longest prefix of its id-sorted cases, at least two, that
+    // scoring admits as a switch group (as in `select_prefix`). A group of
+    // `rejoins_apart_fans` scores only prefixes whose cases continue at
+    // different blocks: a prefix whose cases share one continuation is a
+    // continuation-keyed group, scored as one.
+    const auto score_fan = [&](RegionFan& fan, bool rejoins_apart) {
       if (fan.closures.size() < 2) {
-        continue;
+        return;
       }
       std::sort(fan.closures.begin(), fan.closures.end(),
                 [](const Closure* a, const Closure* b) {
                   return a->target->id() < b->target->id();
                 });
-      // The switch-group candidate is the longest prefix of the id-sorted
-      // cases, at least two, that scoring admits as a switch group (as in
-      // `select_prefix`).
+      // A group keyed by switch predecessor alone can hold a case `a` that
+      // falls through into another grouped case `b`, so that `a`'s
+      // continuation is `b`'s head. The split runs `a` on into `b`, and `a`'s
+      // call block jumps to where `b` continues (`fan_continuations`).
       std::vector<const Closure*> agg(fan.closures);
-      while (agg.size() >= 2) {
+      const auto continue_apart = [](const std::vector<const Closure*>& cs) {
+        return std::any_of(cs.begin(), cs.end(), [&](const Closure* c) {
+          return c->region->rejoin_block() !=
+                 cs.front()->region->rejoin_block();
+        });
+      };
+      while (agg.size() >= 2 && (!rejoins_apart || continue_apart(agg))) {
         auto opt_sc = score(config, mcs, host_compiled, fan.switch_pred,
                             /* is_large_packed_switch */ false, agg,
                             /*refused_at=*/nullptr);
@@ -821,6 +864,12 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
         }
         agg.pop_back();
       }
+    };
+    for (auto& [key, fan] : region_fans) {
+      score_fan(fan, /*rejoins_apart=*/false);
+    }
+    for (auto& [key, fan] : rejoins_apart_fans) {
+      score_fan(fan, /*rejoins_apart=*/true);
     }
   }
   return scored_closures;

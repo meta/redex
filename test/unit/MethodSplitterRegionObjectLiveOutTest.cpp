@@ -19,10 +19,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "Creators.h"
 #include "DexClass.h"
 #include "MethodSplitterTestFixture.h"
 #include "RedexTest.h"
+#include "Show.h"
 #include "TypeUtil.h"
 
 namespace mt = method_splitting_test;
@@ -443,12 +446,11 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
 TEST_F(MethodSplitterRegionObjectLiveOutTest,
        ObjectLiveOut_HandedInValueNeverWidensTheWriteBack) {
   // The first cold arm reads v2 as an `LBaseW;` and copies it into v1. Two
-  // definitions of v2 reach that arm, so the split's parameter for v2 is the
-  // `LBaseW;` its use needs, although the host holds an `LImplW;` there. The
-  // split would then return v1 as an `LBaseW;`, wider than the `LImplW;` v1
-  // holds at the continuation in the original method, and the second cold arm
-  // takes v1 as a parameter of that original type. So the first arm is refused,
-  // and the second splits.
+  // definitions of v2 reach that arm, both an `LImplW;`, so the split takes v2
+  // as an `LImplW;` rather than the `LBaseW;` its use needs, and returns v1 as
+  // an `LImplW;`. A return of `LBaseW;` would be wider than the `LImplW;` v1
+  // holds at the arm's continuation in the original method, which the second
+  // cold arm takes as a parameter. Both arms split.
   ClassCreator iface_creator(DexType::make_type("LIfaceH;"));
   iface_creator.set_super(type::java_lang_Object());
   iface_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
@@ -504,13 +506,18 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
     ))";
   auto res =
       mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo", classes);
-  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  ASSERT_EQ(res.region_splits.size(), 2u) << mt::describeSelection(res);
   EXPECT_EQ(
       res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutDemandUnmet],
-      1u)
+      0u)
       << mt::describeSelection(res);
   EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
-  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+  for (auto* split : res.region_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(split), "");
+    if (split->get_proto()->get_rtype() != type::_void()) {
+      EXPECT_EQ(split->get_proto()->get_rtype(), DexType::make_type("LImplW;"));
+    }
+  }
 }
 
 TEST_F(MethodSplitterRegionObjectLiveOutTest,
@@ -647,6 +654,162 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
   ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
   EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
             type::java_lang_Object());
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+}
+
+// =================================================================
+// Object arguments declared at the type the host holds
+// =================================================================
+
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveIn_PassThroughDeclaredAtTheHostsType) {
+  // v1 holds an `LPSub;`. The region uses it only as an `Object` and rewrites
+  // it on one arm, and the code after the region reads an `LPSub;` field from
+  // it. A parameter declared at the `Object` its use in the region accepts
+  // would make the split return `Object`, which that read refuses. Declared at
+  // the `LPSub;` the host holds, it lets the split return `LPSub;`.
+  auto* base = mt::defineInStoreClass("LPBase;");
+  auto* sub = mt::defineInStoreClass("LPSub;", base->get_type());
+  const std::string code = R"(
+    (
+      (load-param v0)
+      (sget-object "LFoo;.s:LPSub;")
+      (move-result-pseudo-object v1)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "") +
+                           R"(
+      (sput-object v1 "LFoo;.o:Ljava/lang/Object;")
+      (if-eqz v0 :skip)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sget-object "LFoo;.t:LPSub;")
+      (move-result-pseudo-object v1)
+      (:skip)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (iget-object v1 "LPSub;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code,
+                             mt::withoutSuffixSplits(mt::regionTestConfig()),
+                             "LFoo", {base, sub});
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  const auto* proto = res.region_splits.front()->get_proto();
+  EXPECT_EQ(proto->get_rtype(), sub->get_type());
+  const auto* args = proto->get_args();
+  EXPECT_NE(std::find(args->begin(), args->end(), sub->get_type()), args->end())
+      << show(res.region_splits.front());
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+}
+
+namespace {
+
+// A region that returns nothing and stores v1 as an `LVBase;`. v1 holds an
+// `LVSub;`, from one definition, or from two when `two_defs` is set.
+std::string baseUseOfSubLiveInFixture(bool two_defs) {
+  std::string second_def = two_defs ? R"(
+      (if-eqz v0 :join)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sget-object "LFoo;.t:LVSub;")
+      (move-result-pseudo-object v1)
+      (:join)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0)))"
+                                    : "";
+  return R"(
+    (
+      (load-param v0)
+      (sget-object "LFoo;.s:LVSub;")
+      (move-result-pseudo-object v1)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0)))" +
+         second_def + R"(
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" +
+         mt::sputChain(20, "") + R"(
+      (sput-object v1 "LFoo;.o:LVBase;")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      )" +
+         mt::nonMergeableRejoin() + R"(
+      (return-void)
+    ))";
+}
+
+// The split's parameter types, as the region declares them for `code`.
+std::vector<const DexType*> regionParameterTypes(const std::string& code) {
+  auto* base = mt::defineInStoreClass("LVBase;");
+  auto* sub = mt::defineInStoreClass("LVSub;", base->get_type());
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+                             {base, sub});
+  if (res.region_splits.size() != 1) {
+    ADD_FAILURE() << mt::describeSelection(res);
+    return {};
+  }
+  const auto* args = res.region_splits.front()->get_proto()->get_args();
+  return {args->begin(), args->end()};
+}
+
+} // namespace
+
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveIn_VoidRegionDeclaresTheHostsType) {
+  // One definition of v1 reaches the region, so the split takes it as the
+  // `LVSub;` the host holds rather than the `LVBase;` its use accepts.
+  EXPECT_EQ(regionParameterTypes(baseUseOfSubLiveInFixture(false)),
+            (std::vector<const DexType*>{type::_int(),
+                                         DexType::make_type("LVSub;")}));
+}
+
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveIn_SeveralDefinitionsDeclareTheHostsType) {
+  // Two definitions of v1 reach the region, and both are an `LVSub;`. The
+  // split takes v1 as the `LVSub;` that holds them both.
+  EXPECT_EQ(regionParameterTypes(baseUseOfSubLiveInFixture(true)),
+            (std::vector<const DexType*>{type::_int(),
+                                         DexType::make_type("LVSub;")}));
+}
+
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveIn_DefinitionsOfTwoClassesDeclareTheirJoin) {
+  // v1 holds an `LJSubA;` or an `LJSubB;`, which join to `LJBase;`. The
+  // region stores v1 as an `Object`, so the split takes it as the `LJBase;`
+  // that holds both.
+  auto* base = mt::defineInStoreClass("LJBase;");
+  auto* sub_a = mt::defineInStoreClass("LJSubA;", base->get_type());
+  auto* sub_b = mt::defineInStoreClass("LJSubB;", base->get_type());
+  const std::string code = R"(
+    (
+      (load-param v0)
+      (sget-object "LFoo;.a:LJSubA;")
+      (move-result-pseudo-object v1)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :join)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sget-object "LFoo;.b:LJSubB;")
+      (move-result-pseudo-object v1)
+      (:join)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "") +
+                           R"(
+      (sput-object v1 "LFoo;.o:Ljava/lang/Object;")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      )" + mt::nonMergeableRejoin() +
+                           R"(
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+                             {base, sub_a, sub_b});
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  const auto* args = res.region_splits.front()->get_proto()->get_args();
+  EXPECT_EQ(std::vector<const DexType*>(args->begin(), args->end()),
+            (std::vector<const DexType*>{type::_int(), base->get_type()}));
   EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
   EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
 }
@@ -962,6 +1125,32 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
           mt::withoutSuffixSplits(mt::regionTestConfig()), "LFoo",
           classes.all());
       expectJoinedResultChecked(res, narrower, produced + " " + use_name);
+    }
+  }
+}
+
+// The region and the host's bypass path copy the object parameter `v3` into
+// the result, and the two paths join before the result is passed as an
+// argument or stored into a field. A parameter that is an `LSub;`, for a use
+// that takes an `LBase;`, splits; one that is an `LBase;`, for a use that takes
+// an `LSub;`, would make the host pass the split's `LBase;` there, so the
+// region is refused.
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveOut_ParameterCopyResultJoinedBeforeAnArgumentOrFieldUse) {
+  auto classes = makeBaseSub();
+  for (bool narrower : {true, false}) {
+    const std::string param = narrower ? "LSub" : "LBase";
+    const std::string demanded = narrower ? "LBase" : "LSub";
+    const std::string sig = "(I" + param + ";)V";
+    for (const auto& [use_name, use] : argumentAndFieldUses(demanded)) {
+      auto res = mt::runSplitter(
+          sig,
+          joinedResultFixture(sig,
+                              "  (load-param v0)\n  (load-param-object v3)\n",
+                              "  (move-object v1 v3)\n", use),
+          mt::withoutSuffixSplits(mt::regionTestConfig()), "LFoo",
+          classes.all());
+      expectJoinedResultChecked(res, narrower, param + " " + use_name);
     }
   }
 }

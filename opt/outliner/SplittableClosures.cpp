@@ -1599,6 +1599,61 @@ const DexType* type_region_live_out(
   return t;
 }
 
+// The type a region split declares for its argument `reg` at the region's entry
+// `entry`; nullopt refuses the candidate. `uses` is what the in-region uses of
+// `reg` need, and `passed` the values the call passes.
+//
+// `art::declare_parameter_preferring_supply` decides the type, with one extra
+// case for objects: when the type the host holds at the entry is a class or
+// array narrower than the widest type the uses accept, the parameter takes that
+// type, provided it holds every value the call passes and it loads. ART treats
+// an interface type like `Object`, so the widest type stays for one.
+//
+// The narrower type matters because a result the split may return unchanged is
+// returned at its parameter's type (see `type_region_live_out`). An `Object`
+// parameter where the host holds a `String` makes the split return `Object`. If
+// a use after the region needs the `String`, or the register is a `String` in
+// the original method, the region is refused.
+//
+// The type the host holds is the join of every value that reaches the entry, so
+// it also holds what a host loop brings back from the call block's store of the
+// split's result. The call block passes the host register to the invoke without
+// a cast, so the parameter must hold each value the host passes, in every order
+// in which ART may merge them (`art::accepts_argument`); each of them is at or
+// below the join, as that rule requires.
+//
+// `type::check_cast` is a proof procedure: false can also mean an unresolved
+// external hierarchy. So a false answer keeps the widest type.
+std::optional<const DexType*> region_parameter_type(
+    OutlinerTypeAnalysis& ota,
+    const art::Demand& uses,
+    const IRInstruction* entry,
+    reg_t reg,
+    // The values the call passes (`PassedDefs::value`).
+    const art::Value& passed,
+    const RefChecker* ref_checker) {
+  // From everything that reaches the entry, not only what the call passes
+  // (`PassedDefs::value`): in the split, the parameter also merges with what
+  // the candidate's own back edges bring to its first block.
+  const auto declared = art::declare_parameter_preferring_supply(
+      uses, [&]() { return ota.supply_at(entry, reg); });
+  if (!declared || !type::is_object(*declared) || uses.is_none()) {
+    return declared;
+  }
+  const auto* widest = *declared;
+  const auto* value = ota.value_at(entry, reg).upper();
+  if (value == nullptr || value == widest ||
+      !art::is_narrower_than_object(value) ||
+      !type::check_cast(value, widest) || ref_checker == nullptr ||
+      !ref_checker->check_type(value)) {
+    return widest;
+  }
+  if (!art::accepts_argument(value, passed)) {
+    return widest;
+  }
+  return value;
+}
+
 // What a split's call block passes for one of the split's arguments, `reg`.
 // The call takes the place of the code from `entry`, the candidate's first
 // instruction, so it passes the definitions that reach `entry` from outside
@@ -1739,14 +1794,14 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     // A suffix declares a parameter at the widest type its uses accept, or else
     // at the type of the value passed. A region never declares an integral
     // parameter wider than the value passed (see
-    // `declare_parameter_preferring_supply`).
+    // `declare_parameter_preferring_supply`). The region declares an object
+    // parameter at the type the host holds if that type provably fits the
+    // uses, holds every value the call passes, and can be referenced (see
+    // `region_parameter_type`).
     const DexType* type{nullptr};
     if (sc.is_region()) {
-      // From everything that reaches the entry, not only what the call passes
-      // (`PassedDefs::value`): in the split, the parameter also merges with
-      // what the candidate's own back edges bring to its first block.
-      auto parameter = art::declare_parameter_preferring_supply(
-          uses, [&]() { return ctx.ota->supply_at(first_insn, reg); });
+      auto parameter = region_parameter_type(*ctx.ota, uses, first_insn, reg,
+                                             passed.value, ctx.ref_checker);
       if (!parameter) {
         return CandidateFate::Evaluation_LiveInDemandUnmet;
       }
@@ -1764,8 +1819,8 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     // the call passes only some of the definitions that reach the entry, as at
     // a loop header whose back edge is among the candidate's blocks, ART
     // merges what it passes differently from what the uses were verified
-    // with. A region's parameter already holds every value that reaches its
-    // entry (`art::declare_parameter_preferring_supply`).
+    // with. `region_parameter_type` checks a region's parameter against what
+    // the call passes.
     if (!sc.is_region() && !art::accepts_argument(type, passed.value)) {
       return CandidateFate::Evaluation_LiveInUntypable;
     }

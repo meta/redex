@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <fstream>
 
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -13,11 +14,14 @@
 #include <gtest/gtest.h>
 
 #include "ApkResources.h"
+#include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexAnnotation.h"
 #include "DexClass.h"
 #include "GlobalConfig.h"
 #include "IRAssembler.h"
+#include "OptimizeResources.h"
+#include "PassManager.h"
 #include "ReachableResources.h"
 #include "RedexMappedFile.h"
 #include "RedexResources.h"
@@ -71,6 +75,24 @@ DexStoresVector make_empty_stores() {
   store.add_classes({});
   stores.emplace_back(store);
   return stores;
+}
+
+// Runs OptimizeResourcesPass, configured by pass_config, on the APK extracted
+// to extract_dir.
+void run_optimize_resources(const std::string& extract_dir,
+                            const Json::Value& pass_config) {
+  auto out_dir = redex::make_tmp_dir("ApkResourcesTestOut%%%%%%%%");
+  create_directories(path(out_dir.path) / "meta");
+  Json::Value json;
+  json["apk_dir"] = extract_dir;
+  json["redex"]["passes"].append("OptimizeResourcesPass");
+  json["OptimizeResourcesPass"] = pass_config;
+  ConfigFiles config(json, out_dir.path);
+  config.parse_global_config();
+  OptimizeResourcesPass pass;
+  PassManager manager({&pass}, config);
+  auto stores = make_empty_stores();
+  manager.run_passes(stores, config);
 }
 
 // Asserts that the given loaded resources.arsc file has an overlayable entry
@@ -563,4 +585,32 @@ TEST_F(ApkResourcesCodeRootsTest, CallSiteArgumentsAreRoots) {
     EXPECT_EQ(roots.count(integer_id), 1);
     EXPECT_EQ(roots.count(long_id), 1);
   });
+}
+
+class ApkResourcesPassTest : public RedexTest {};
+
+// A resource that only a tools:keep list keeps survives every pass that
+// computes resource reachability, not just the first one, whether or not
+// that pass deletes the files of the resources it removes.
+TEST_F(ApkResourcesPassTest, KeepListsHoldAcrossPasses) {
+  for (bool delete_unused_files : {false, true}) {
+    setup_resources_and_run([&](const std::string& extract_dir,
+                                ApkResources* resources) {
+      {
+        std::ofstream keep_file(extract_dir + "/res/raw/keep_resources1.xml");
+        keep_file << "<resources "
+                     "xmlns:tools=\"http://schemas.android.com/tools\" "
+                     "tools:keep=\"@string/unused_str\" />";
+      }
+      Json::Value pass_config;
+      pass_config["delete_unused_files"] = delete_unused_files;
+      run_optimize_resources(extract_dir, pass_config);
+      ASSERT_EQ(resources->load_res_table()->name_to_ids.count("unused_str"),
+                1);
+
+      run_optimize_resources(extract_dir, pass_config);
+      EXPECT_EQ(resources->load_res_table()->name_to_ids.count("unused_str"), 1)
+          << "delete_unused_files=" << delete_unused_files;
+    });
+  }
 }

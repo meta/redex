@@ -241,6 +241,21 @@ UnorderedSet<uint32_t> ReachableResources::get_resource_roots(
   auto assumed_reachable_roots = get_resources_by_prefix_and_name(
       m_options.assume_reachable_prefixes, resources_to_keep,
       m_res_table->name_to_ids);
+  // A raw file that holds a keep list keeps its own resource, so that a later
+  // pass still finds the list.
+  auto raw_types = m_res_table->get_types_by_name_prefixes({"raw"});
+  for (auto id : m_res_table->sorted_res_ids) {
+    if (!raw_types.contains(id & TYPE_MASK_BIT)) {
+      continue;
+    }
+    for (const auto& file :
+         m_res_table->get_files_by_rid(id, ResourcePathType::ZipPath)) {
+      if (file.ends_with(".xml") &&
+          !parse_keep_xml_file(m_zip_dir + "/" + file).empty()) {
+        assumed_reachable_roots.emplace(id);
+      }
+    }
+  }
   // Configured roots by resource type. These should be traversed like any other
   // reachable root.
   auto disallowed_type_ids =

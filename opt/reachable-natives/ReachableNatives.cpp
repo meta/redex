@@ -38,15 +38,43 @@
 using namespace std::string_literals;
 
 void ReachableNativesPass::bind_config() {
-  bind("output_file_name", "redex-reachable-natives.txt", m_output_file_name);
+  bind("output_file_name", "redex-reachable-natives.txt", m_output_file_name,
+       "Metafile listing, for each run of the pass, the native methods "
+       "that are reachable and unreachable once blanket native keep "
+       "rules are ignored; the first run overwrites it and later runs "
+       "append.");
   bind("live_load_library_file_name", "redex-live-load-library.txt",
-       m_live_load_library_file_name);
+       m_live_load_library_file_name,
+       "With `analyze_load_library`, lists library names found in "
+       "reachable load calls plus `additional_load_library_names`, one "
+       "per line. The last run overwrites this report.");
   bind("dead_load_library_file_name", "redex-dead-load-library.txt",
-       m_dead_load_library_file_name);
-  bind("analyze_load_library", false, m_analyze_load_library);
-  bind("additional_load_library_names", {}, m_additional_load_library_names);
-  bind("sweep", false, m_sweep);
-  bind("sweep_native_methods", false, m_sweep_native_methods);
+       m_dead_load_library_file_name,
+       "With `analyze_load_library`, lists library names that no longer "
+       "have a reachable load call, one per line. The last run "
+       "overwrites this report.");
+  bind("analyze_load_library", false, m_analyze_load_library,
+       "Compares library names passed to supported SoLoader and "
+       "NativeLoader `loadLibrary` calls before optimization with those "
+       "still used by reachable code on the last run. Writes separate "
+       "live and dead lists. Recognized calls must use constant library "
+       "names.");
+  bind("additional_load_library_names", {}, m_additional_load_library_names,
+       "Library names to treat as always loaded by reachable code, for "
+       "libraries loaded under computed names (for example through "
+       "`SoLoader.loadLibraryUnsafe`), which the analysis cannot see; "
+       "they always end up in the live list. Requires "
+       "`analyze_load_library`.");
+  bind("sweep", false, m_sweep,
+       "Removes classes, fields and methods that are unreachable after "
+       "ignoring blanket native keep rules. Native method declarations "
+       "and their classes stay by default for native registration; "
+       "`sweep_native_methods` disables that protection.");
+  bind("sweep_native_methods", false, m_sweep_native_methods,
+       "With `sweep`, also removes native method declarations that Redex "
+       "finds unreachable, and classes kept only for them. Enable it "
+       "only if native code does not call or register those "
+       "declarations.");
   after_configuration(
       [this] { always_assert(!m_sweep_native_methods || m_sweep); });
 }

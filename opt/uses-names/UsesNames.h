@@ -23,6 +23,15 @@ class ProcessUsesNamesAnnoPass : public Pass {
 
   ProcessUsesNamesAnnoPass() : Pass("ProcessUsesNamesAnnoPass") {}
 
+  std::string get_config_doc() override {
+    return "Protects the declared class of a parameter marked with "
+           "`uses_names_annotation` or `uses_names_trans_annotation`, along "
+           "with its members and its subclasses or implementors, from "
+           "renaming; the transitive marker also follows instance field "
+           "types. Run it before renaming; it does not make annotated types "
+           "keep roots.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -35,11 +44,19 @@ class ProcessUsesNamesAnnoPass : public Pass {
   void bind_config() override {
     bind("uses_names_annotation",
          DexType::get_type("Lcom/facebook/redex/annotations/UsesNames;"),
-         m_uses_names_annotation);
+         m_uses_names_annotation,
+         "Use this annotation on a method parameter to protect its "
+         "declared class, its members and its subclasses or implementors "
+         "from renaming. This marker does not follow field types.");
     bind("uses_names_trans_annotation",
          DexType::get_type(
              "Lcom/facebook/redex/annotations/UsesNamesTransitive;"),
-         m_uses_names_trans_annotation);
+         m_uses_names_trans_annotation,
+         "Like `uses_names_annotation`, but also protects the classes of "
+         "instance fields from renaming, recursively. The walk stops at "
+         "classes that are already marked, including by "
+         "`uses_names_annotation`, so avoid mixing the two markers on the "
+         "same types.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

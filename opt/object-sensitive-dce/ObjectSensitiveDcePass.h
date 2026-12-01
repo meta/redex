@@ -17,6 +17,13 @@ class ObjectSensitiveDcePass final : public Pass {
  public:
   ObjectSensitiveDcePass() : Pass("ObjectSensitiveDcePass") {}
 
+  std::string get_config_doc() override {
+    return "Removes allocations and the calls or writes that only work on "
+           "objects that are never observed, when it can prove those objects "
+           "do not escape. It preserves allocations with a custom finalizer. "
+           "Run it before `InitClassLoweringPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -36,7 +43,11 @@ class ObjectSensitiveDcePass final : public Pass {
     bind(
         "big_override_threshold",
         local_pointers::EscapeCallGraphStrategy::DEFAULT_BIG_OVERRIDE_THRESHOLD,
-        m_big_override_threshold);
+        m_big_override_threshold,
+        "Limits how many overrides with bytecode Redex will analyze at a "
+        "polymorphic call. Above that limit it assumes unknown effects; "
+        "raising the limit can remove more code at the cost of build "
+        "time.");
 
     if (!m_external_escape_summaries_file ||
         !m_external_side_effect_summaries_file) {

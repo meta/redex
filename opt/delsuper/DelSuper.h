@@ -13,6 +13,16 @@ class DelSuperPass : public Pass {
  public:
   DelSuperPass() : Pass("DelSuperPass") {}
 
+  std::string get_config_doc() override {
+    return "Deletes overriding methods whose whole body calls the same "
+           "method on the superclass with the same arguments and returns its "
+           "result, so the inherited implementation is used directly. Calls "
+           "that named a deleted method are redirected to the superclass "
+           "method, which may be made public along with its class; methods "
+           "kept by keep rules and forwarders to interface default methods "
+           "are left alone.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

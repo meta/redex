@@ -46,6 +46,13 @@ class ReachableNativesPass : public Pass {
  public:
   ReachableNativesPass() : Pass("ReachableNativesPass") {}
 
+  std::string get_config_doc() override {
+    return "Reports which native methods are reachable without the blanket "
+           "keep rules for native methods and their classes. It can also "
+           "remove unreachable code with `sweep` and report which native "
+           "libraries are still loaded with `analyze_load_library`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

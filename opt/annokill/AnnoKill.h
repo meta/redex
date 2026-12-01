@@ -115,6 +115,16 @@ class AnnoKillPass : public Pass {
  public:
   AnnoKillPass() : Pass("AnnoKillPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes build- and runtime-visible annotations from classes, "
+           "methods, parameters and fields, except annotation types "
+           "referenced from code and those protected by `keep_annos` or the "
+           "keep maps, and deletes annotation classes that are not "
+           "referenced or listed in `keep_annos`. ProGuard keep rules do not "
+           "protect annotations in this pass, so list annotations your app "
+           "reads only through reflection in `keep_annos`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -130,13 +140,44 @@ class AnnoKillPass : public Pass {
   explicit AnnoKillPass(const std::string& name) : Pass(name) {}
 
   void bind_config() override {
-    bind("keep_annos", {}, m_keep_annos);
+    bind("keep_annos", {}, m_keep_annos,
+         "Annotation types the pass never removes: their instances stay "
+         "everywhere and their classes are not deleted, taking precedence "
+         "over `kill_annos` and `force_kill_annos`. List annotations that "
+         "are read reflectively without being named in app code, such as "
+         "`Landroid/webkit/JavascriptInterface;`, which the platform looks "
+         "up on app methods.");
     bind("kill_annos", {}, m_kill_annos);
-    bind("force_kill_annos", {}, m_force_kill_annos);
-    bind("kill_bad_signatures", false, m_kill_bad_signatures);
-    bind("class_hierarchy_keep_annos", {}, m_class_hierarchy_keep_annos);
-    bind("annotated_keep_annos", {}, m_annotated_keep_annos);
-    bind("only_force_kill", false, m_only_force_kill);
+    bind("force_kill_annos", {}, m_force_kill_annos,
+         "Removes the listed annotation types even when they are system "
+         "annotations such as `Ldalvik/annotation/InnerClass;` or "
+         "`Ldalvik/annotation/Signature;`, which saves space but breaks "
+         "reflection that relies on them, such as generic type lookups. "
+         "Code references, `keep_annos` and the keep maps still take "
+         "precedence, and with `only_force_kill` these are the only "
+         "annotation classes the pass deletes.");
+    bind("kill_bad_signatures", false, m_kill_bad_signatures,
+         "Removes generic `Signature` annotations that name a class which "
+         "cannot be resolved or which earlier passes removed from the app. "
+         "The keep options and `force_kill_annos` decide first.");
+    bind("class_hierarchy_keep_annos", {}, m_class_hierarchy_keep_annos,
+         "Keeps the listed annotations on a class or interface and on "
+         "every class that extends or implements it, directly or "
+         "indirectly. Annotations on their fields and methods are not "
+         "protected.");
+    bind("annotated_keep_annos", {}, m_annotated_keep_annos,
+         "When a class, method, parameter or field carries the key "
+         "annotation, the listed annotations on that same declaration are "
+         "kept, for example generic `Signature` metadata on fields of a "
+         "JSON model. The key annotation itself is not protected by this "
+         "map.");
+    bind("only_force_kill", false, m_only_force_kill,
+         "Restricts the pass to removing only the annotation types listed "
+         "in `force_kill_annos` and `kill_annos` (plus broken `Signature`s "
+         "with `kill_bad_signatures`) and to deleting only the "
+         "`force_kill_annos` classes, leaving all other annotations in "
+         "place. Use it for an extra instance of the pass that strips "
+         "selected system annotations without the default sweep.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

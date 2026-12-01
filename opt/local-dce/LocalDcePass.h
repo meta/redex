@@ -13,6 +13,14 @@ class LocalDcePass : public Pass {
  public:
   LocalDcePass() : Pass("LocalDcePass") {}
 
+  std::string get_config_doc() override {
+    return "Removes unreachable blocks and instructions whose results are "
+           "unused and whose effects are not needed. It can drop unused "
+           "calls Redex considers side-effect free, including those covered "
+           "by `pure_methods` or `-assumenosideeffects`, while preserving "
+           "required class initialization.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

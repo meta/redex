@@ -436,13 +436,14 @@ void ReachableNativesPass::run_pass(DexStoresVector& stores,
   });
 
   log_line("Native methods reachable from non-native:");
-  for (auto* m : UnorderedIterable(reachable_natives)) {
+  for (auto* m : unordered_to_ordered(reachable_natives, compare_dexmethods)) {
     log_line(SHOW(m));
   }
   log_line("");
 
   log_line("Native methods unreachable from non-native:");
-  for (auto* m : UnorderedIterable(unreachable_natives)) {
+  for (auto* m :
+       unordered_to_ordered(unreachable_natives, compare_dexmethods)) {
     log_line(SHOW(m));
   }
   log_line("");

@@ -332,7 +332,7 @@ void handle_invoke_init(
 /**
  * Collect pairs of parent child classes that are mergeable with the following
  * constraints:
- *   1. Two classes need to be in same store (or primary or secondary dexes).
+ *   1. The parent and child must have the same XStoreRefs store index.
  *   2. Parent class has only one child class.
  *   3. Both classes are not external classes and not interface.
  *   4. Mergeable class is deletable.
@@ -368,8 +368,9 @@ ClassMap collect_can_merge(const Scope& scope,
       }
       if (xstores.get_store_idx(child_type) !=
           xstores.get_store_idx(cls_type)) {
-        // Check if cls_type and child_type is in the same dex, if not then
-        // skip and proceed.
+        // Require the same store index so that both classes have the same
+        // permissions for outgoing references, and a legal reference to
+        // either class remains legal when retargeted.
         continue;
       }
       DexClass* child_cls = type_class_internal(child_type);

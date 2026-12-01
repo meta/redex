@@ -48,9 +48,9 @@ std::unique_ptr<RefChecker> create_ref_checker(const bool per_dex_grouping,
     store_id = 0;
   } else {
     always_assert(xstores != nullptr);
-    // RefChecker store_idx is initialized with `largest_root_store_id()`, so
-    // that it rejects all the references from stores with id larger than the
-    // largest root_store id.
+    // Use the last root-store index as the source: references to classes in
+    // any root-store dex pass the store check; references to module classes do
+    // not.
     store_id = xstores->largest_root_store_id();
   }
   return std::make_unique<RefChecker>(xstores, store_id, min_sdk_api);

@@ -165,10 +165,40 @@ UnorderedSet<const DexType*> get_root_store_types(
     const DexStoresVector& stores, bool include_primary_dex = true);
 
 /**
- * Provide an API to determine whether an illegal cross DexStore
- * reference/dependency is created.
- * TODO: this probably need to rely on metadata to be correct. Right now it
- *       just uses order of DexStores.
+ * XStoreRefs decides legality only: may a referring class reference a target
+ * class? A reference is illegal when the target class may not be loadable
+ * when the referring class's code is verified or runs:
+ * - root-store code may not reference a module class;
+ * - a module may reference its own classes and root-store classes. It may
+ *   reference a class in another module if it transitively depends on that
+ *   module. If the referring module is a Buck shared module identified by
+ *   `m_shared_module_prefix`, the reference is also allowed when every
+ *   direct dependent of the referring module transitively depends on the
+ *   target module;
+ * - within the root store, with `normal_primary_dex` off, primary-dex code
+ *   may not reference a secondary-dex class; when secondary dexes are packed
+ *   outside classesN.dex, the referring class can also fail install-time
+ *   verification.
+ * Module checks use dependencies. Within the root store, XStoreRefs gives the
+ * primary dex one store index and all secondary dexes another.
+ * Resolving an illegal reference can throw NoClassDefFoundError. On Dalvik
+ * with runtime class verification, a reference to a module class can fail
+ * even after that module loads. When the runtime resolves a class, it may
+ * try to load every class that class's code references, so legality belongs
+ * to the referring class: Redex must never give a class an illegal reference
+ * it did not already make, not by inlining, an inserted cast or init-class,
+ * or by moving code into another class. References the input already makes
+ * are the app's own; where an app runs CheckBreadcrumbsPass, it reports the
+ * illegal references in Redex's output that it is configured to check.
+ *
+ * Reject a transformation that would give a class a new illegal reference.
+ * Among legal transformations, use the cost model to weigh code size,
+ * placement (for example module code copied into the root store) and
+ * hot/cold or startup preferences. Do not use store queries to enforce those
+ * preferences.
+ *
+ * Why: https://wiki.internalmeta.com/wiki/Voltron/Safe_static_references and
+ * website/docs/fb/redex_team_internal/technologies/primary_dex/index.md.
  */
 class XStoreRefs {
  private:
@@ -284,11 +314,9 @@ class XStoreRefs {
   }
 
   /**
-   * Verify that a 'type' can be moved in the DexStore where 'location' is
-   * defined.
-   * Use it for one time calls where 'type' is moved either in a method (member
-   * in general) of 'location' or more broadly a reference to 'type' is made
-   * in 'location'.
+   * Return true if the store rules (see the class comment) forbid a reference
+   * from 'location' to 'type'. Use this overload when the referring class is
+   * known.
    */
   bool illegal_ref(const DexType* location, const DexType* type) const {
     return illegal_ref(get_store_idx(location), type);
@@ -301,10 +329,11 @@ class XStoreRefs {
                               const DexClass* cls) const;
 
   /**
-   * Verify that a 'type' can be moved in the DexStore identified by
-   * 'store_idx'.
-   * Use it when an analysis over a given DEX (or instructions in a given
-   * method/class) needs to be performed by an optimization.
+   * Use this overload to check several target types from the same source
+   * store index. For a valid source index, return true if 'type' has an
+   * internal class definition but no store index, or if the store rules (see
+   * the class comment) forbid the reference. Return false for an invalid
+   * source index or a type without an internal class definition.
    */
   bool illegal_ref(size_t store_idx, const DexType* type) const {
     if (type_class_internal(type) == nullptr) {

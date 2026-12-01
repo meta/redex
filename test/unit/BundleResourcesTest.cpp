@@ -690,6 +690,25 @@ TEST_F(BundleResourcesTest, GetOverlayableRootIds) {
   }
 }
 
+// A bundle without resources, such as one holding only code, has no resource
+// types, so every type query finds none.
+TEST(BundleResourcesWithoutResources, TypeQueriesFindNoTypes) {
+  auto tmp_dir = redex::make_tmp_dir("BundleResourcesTest%%%%%%%%");
+  auto manifest_dir = path(tmp_dir.path) / "base/manifest";
+  create_directories(manifest_dir);
+  redex::copy_file(get_env("test_manifest_path"),
+                   manifest_dir.string() + "/AndroidManifest.xml");
+  BundleResources resources(tmp_dir.path);
+  auto res_table = resources.load_res_table();
+
+  EXPECT_THAT(res_table->get_types_by_name(UnorderedSet<std::string>{"raw"}),
+              IsEmpty());
+  EXPECT_THAT(res_table->get_types_by_name_prefixes({"string"}), IsEmpty());
+  std::vector<std::string> type_names;
+  res_table->get_type_names(&type_names);
+  EXPECT_THAT(type_names, IsEmpty());
+}
+
 TEST_F(BundleResourcesTest, TestNames) {
   auto res_table = resources.load_res_table();
   EXPECT_TRUE(res_table->is_type_named(0x1, "array"));

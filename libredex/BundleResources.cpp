@@ -1930,10 +1930,13 @@ void ResourcesPbFile::collect_resource_data_for_file(
 }
 
 void ResourcesPbFile::get_type_names(std::vector<std::string>* type_names) {
-  always_assert(!m_type_id_to_names.empty());
   always_assert_log(type_names->empty(),
                     "Must provide an empty vector, for documented indexing "
                     "scheme to be valid");
+  // A bundle without resources has no types.
+  if (m_type_id_to_names.empty()) {
+    return;
+  }
   auto highest_type_id = m_type_id_to_names.rbegin()->first;
   for (uint32_t i = 1; i <= highest_type_id; i++) {
     auto search = m_type_id_to_names.find(i);
@@ -1947,7 +1950,6 @@ void ResourcesPbFile::get_type_names(std::vector<std::string>* type_names) {
 
 UnorderedSet<uint32_t> ResourcesPbFile::get_types_by_name(
     const UnorderedSet<std::string>& type_names) {
-  always_assert(!m_type_id_to_names.empty());
   UnorderedSet<uint32_t> type_ids;
   for (const auto& pair : m_type_id_to_names) {
     if (type_names.count(pair.second) == 1) {
@@ -1959,7 +1961,6 @@ UnorderedSet<uint32_t> ResourcesPbFile::get_types_by_name(
 
 UnorderedSet<uint32_t> ResourcesPbFile::get_types_by_name_prefixes(
     const UnorderedSet<std::string>& type_name_prefixes) {
-  always_assert(!m_type_id_to_names.empty());
   UnorderedSet<uint32_t> type_ids;
   for (const auto& pair : m_type_id_to_names) {
     const auto& type_name = pair.second;

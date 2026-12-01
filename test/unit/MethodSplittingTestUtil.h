@@ -17,13 +17,13 @@ inline method_splitting_impl::SplitEnvironment split_environment(
     const DexStoresVector& stores,
     bool normal_primary_dex,
     int32_t min_sdk = 0,
-    size_t reserved_mrefs = 0) {
+    size_t reserved_mrefs = 0,
+    size_t reserved_trefs = 0) {
   return method_splitting_impl::SplitEnvironment{
       min_sdk,
       method_splitting_impl::StoreRefCheckers(stores, normal_primary_dex,
                                               /* min_sdk_api */ nullptr),
-      /* create_init_class_insns */ false, reserved_mrefs,
-      /* reserved_trefs */ 0};
+      /* create_init_class_insns */ false, reserved_mrefs, reserved_trefs};
 }
 
 } // namespace method_splitting_test

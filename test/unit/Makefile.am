@@ -153,6 +153,8 @@ check_PROGRAMS = \
     method_splitter_region_builder_test \
     method_splitter_region_multi_block_no_live_out_test \
     method_splitter_region_determinism_test \
+    method_splitter_region_int_live_out_test \
+    method_splitter_region_return_type_ref_budget_test \
     method_splitter_region_supply_set_test \
     method_splitter_suffix_net_gate_test \
     method_dedup_method_handle_test \
@@ -592,6 +594,14 @@ method_splitter_region_multi_block_no_live_out_test_SOURCES = \
 method_splitter_region_determinism_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionDeterminismTest.cpp
+
+method_splitter_region_int_live_out_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionIntLiveOutTest.cpp
+
+method_splitter_region_return_type_ref_budget_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionReturnTypeRefBudgetTest.cpp
 
 method_splitter_region_supply_set_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

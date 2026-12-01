@@ -61,6 +61,8 @@ enum class CandidateFate : uint8_t {
   Evaluation_ArgTypeIllegal,
   Evaluation_LiveInUninitialized,
   Evaluation_ReceiverUninitialized,
+  Evaluation_LiveOutUntypable,
+  Evaluation_RegisterClass,
   Evaluation_NetNotPositive,
   // Selection, emission.
   Selection_Displaced, // an overlapping candidate ranked ahead claimed it
@@ -109,6 +111,9 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_in_uninitialized"},
         {CandidateFate::Evaluation_ReceiverUninitialized,
          "evaluation_receiver_uninitialized"},
+        {CandidateFate::Evaluation_LiveOutUntypable,
+         "evaluation_live_out_untypable"},
+        {CandidateFate::Evaluation_RegisterClass, "evaluation_register_class"},
         {CandidateFate::Evaluation_NetNotPositive,
          "evaluation_net_not_positive"},
         {CandidateFate::Selection_Displaced, "selection_displaced"},
@@ -221,6 +226,12 @@ struct SingleExit {
 struct RegionInfo {
   SingleExit exits;
   RegionMembers members;
+  // The registers of the values the split must return to the host, in
+  // register order. Throughout the region splitter, `k` is their number. `k`
+  // decides how the split returns the values: k=0 returns void and k=1 returns
+  // the value directly. A wide value counts once and is named by its low
+  // register.
+  std::vector<reg_t> live_outs;
 
   cfg::Block* rejoin_block() const { return exits.rejoin; }
 };
@@ -329,14 +340,14 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;
 };
 
-// Discovers cold regions that return no value. A region grows from a cold head
-// block and ends where control from the head goes back to the host: it is
-// entered only at the head and leaves only to the head's immediate
-// post-dominator (the continuation, where the host resumes). Returns one
-// `Closure` per such region. Eligibility includes these checks:
+// Discovers cold regions. A region grows from a cold head block and ends where
+// control from the head goes back to the host: it is entered only at the head
+// and leaves only to the head's immediate post-dominator (the continuation,
+// where the host resumes). Returns one `Closure` per such region. Eligibility
+// includes these checks:
 // - each region block is a node of the reduced CFG on its own;
 // - the continuation is a distinct block that control may land on;
-// - the region defines nothing live at the continuation;
+// - at most one register the region writes is live at the continuation;
 // - no throw edge crosses the boundary of a region block;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.

@@ -77,6 +77,17 @@ std::string sizedChain(size_t code_units,
                        std::string_view field_prefix = "c",
                        std::string_view reg = "v0");
 
+// Hot code at a region's continuation: the rest of the method, which stays in
+// the host. A hot-cold suffix that takes the region's cold code must also copy
+// this code. Without it, the continuation holds only a few instructions, so a
+// suffix could take the same cold code nearly as cheaply, and a fixture's
+// region would not be the better split. The code stores fields `cont_*` from
+// the int register `reg`.
+std::string hotContinuation(size_t code_units, std::string_view reg = "v0");
+
+// A code-unit count at the scale of real cold regions.
+inline constexpr size_t kRealisticCodeUnits = 60;
+
 // Build a hot-cold-hot CFG template: hot prefix -> if-eqz -> (cold body
 // | hot rejoin) -> return-void. The cold body is exactly `cold_body`
 // (an S-expression of instructions); the rejoin contains a
@@ -167,6 +178,10 @@ std::optional<method_splitting_impl::ClosureNetTerms> firstNetSaving(
 int64_t dexAddedCost(const std::string& code,
                      const method_splitting_impl::Config& cfg);
 
+// The region candidates of `res` that were refused when typing their results or
+// the plan built from that typing.
+size_t typingRefusals(const SplitResult& res);
+
 // The region heads discovery passed on to scoring as region closures.
 size_t admittedSeeds(const SplitResult& res);
 
@@ -191,12 +206,22 @@ size_t countFieldRefsIn(const SplitResult& res,
                         std::string_view marker,
                         Where where);
 
+// Instructions with opcode `op` in `m`, in whichever form its code is in: a
+// pass pipeline may have torn the cfg down, and iterating `code->cfg()` then
+// silently visits nothing.
+size_t countOpcode(DexMethod* m, IROpcode op);
+
 // Empty when `m` type-checks; the checker's complaint otherwise. Simplified
 // first: a split is a re-rooted deep copy whose unreachable leftovers never
 // reach the dex. The checker uses PassManager's constructor rule
 // (`relaxed_init_check`): from API 21 on, ART lets a superclass's `<init>`
 // initialize a `new-instance`.
 std::string typeCheckFailure(DexMethod* m);
+
+// `typeCheckFailure` after register allocation, which renumbers `m`'s live
+// ranges and gives each one register class. Simplifies `m` first, as
+// `typeCheckFailure` does.
+std::string allocatedTypeCheckFailure(DexMethod* m);
 
 // Construct a class with a single method `bar` from the given IR
 // S-expression and signature, run `split_methods_in_stores` on it,
@@ -229,6 +254,16 @@ SplitResult runSplitterOnUncompiledHost(
 SplitResult runSplitterOnConstructor(std::string_view sig,
                                      std::string_view code_sexpr,
                                      const method_splitting_impl::Config& cfg);
+
+// `runSplitter` with the dex's type-ref ceiling pinned `type_ref_slack` refs
+// above the type-refs the dex already holds: `DexState` admits a split only
+// while the dex's type-refs stay below that ceiling.
+SplitResult runSplitterWithTypeRefSlack(
+    std::string_view sig,
+    std::string_view code_sexpr,
+    const method_splitting_impl::Config& cfg,
+    std::string_view class_prefix,
+    size_t type_ref_slack);
 
 // The field markers a split can reach, sorted. This is the part of
 // `splitSignature` that discriminates WHERE a split landed.

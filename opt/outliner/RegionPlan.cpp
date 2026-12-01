@@ -8,6 +8,8 @@
 #include "RegionPlan.h"
 
 #include "Debug.h"
+#include "DexClass.h"
+#include "TypeUtil.h"
 
 namespace method_splitting_impl {
 
@@ -42,11 +44,42 @@ void assert_region_boundary(const cfg::Block* exit) {
 
 } // namespace
 
-RegionPlan RegionPlan::make(const std::vector<const Closure*>& members) {
+RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
+                            ReturnShape ret) {
   always_assert(members.size() == 1);
   always_assert(members.front() != nullptr &&
                 members.front()->region.has_value());
-  return RegionPlan(HostSwitchEdit::None);
+  return RegionPlan(ret, HostSwitchEdit::None);
+}
+
+DexType* RegionPlan::split_rtype() const {
+  if (std::holds_alternative<ReturnVoid>(m_ret)) {
+    return type::_void();
+  }
+  return const_cast<DexType*>(std::get<ReturnDirect>(m_ret).value.type);
+}
+
+void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
+  // The return type is a type-ref of the split's proto whatever it is,
+  // primitives and `void` included. The dex dedups it when it is already
+  // present.
+  type_refs.push_back(split_rtype());
+}
+
+std::vector<TypedLiveOut> RegionPlan::written_registers() const {
+  if (const auto* direct = std::get_if<ReturnDirect>(&m_ret)) {
+    return {direct->value};
+  }
+  return {};
+}
+
+ReturnShape plan_region_return(std::span<const TypedLiveOut> live_outs) {
+  if (live_outs.empty()) {
+    return ReturnVoid{};
+  }
+  // Discovery caps a region at one result that the host reads afterwards.
+  always_assert(live_outs.size() == 1);
+  return ReturnDirect{.value = live_outs[0]};
 }
 
 cfg::Block* live_continuation(const Closure& member) {

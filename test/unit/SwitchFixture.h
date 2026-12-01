@@ -8,6 +8,7 @@
 #pragma once
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "ControlFlow.h"
@@ -78,8 +79,8 @@ struct SwitchFixture {
 };
 
 // A region closure of the single block `head`, whose continuation is `rejoin`.
-inline method_splitting_impl::Closure region_closure(cfg::Block* head,
-                                                     cfg::Block* rejoin) {
+inline method_splitting_impl::Closure region_closure(
+    cfg::Block* head, cfg::Block* rejoin, std::vector<reg_t> live_outs = {}) {
   return method_splitting_impl::Closure{
       .reduced_block = nullptr,
       .reduced_components = {},
@@ -90,6 +91,7 @@ inline method_splitting_impl::Closure region_closure(cfg::Block* head,
               .exits = method_splitting_impl::SingleExit{rejoin},
               .members = method_splitting_impl::RegionMembers(
                   std::vector<cfg::Block*>{head}),
+              .live_outs = std::move(live_outs),
           },
   };
 }

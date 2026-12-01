@@ -131,6 +131,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   ASSERT_TRUE(region.has_value());
   ASSERT_EQ(region->members.blocks().size(), 1u);
   EXPECT_EQ(region->members.blocks().front(), closures.front().target);
+  EXPECT_TRUE(region->live_outs.empty());
   // A head that discovery admits is counted as a candidate with no refusal
   // reason.
   EXPECT_EQ(stats.region_fates.candidates.load(), 1u);
@@ -159,26 +160,40 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 }
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
-       NoLiveOut_DiscoveryRejectsABlockWithALiveOut) {
-  // Cold body defines v0 via add-int; v0 is live at the continuation
-  // (`:rejoin`). Only regions with no result the host reads afterwards are
-  // admitted, so this is rejected.
-  const char* code = R"(
+       NoLiveOut_WideLiveOutRejectedAfterDiscovery) {
+  // Cold body produces a WIDE result (int-to-long into v2/v3); v2 is live at
+  // the continuation. A region returns at most one narrow value, so the wide
+  // producer is rejected. The fixture needs two things.
+  //
+  // `v2` is initialised BEFORE the branch. Without that, the `if-eqz` path
+  // skips the only definition of `v2`, and the `add-long` at the continuation
+  // reads an undefined register. That IR is malformed, and the type environment
+  // throws on it rather than answering.
+  //
+  // The cold body is padded past `min_region_evicted_code_units`. Unpadded, it
+  // is one instruction, and `score()` rejects it as below the size floor long
+  // before result typing. A zero split count would then show only the floor,
+  // not the wide-result rejection this test is named for.
+  std::string code = std::string(R"(
     (
       (load-param v0)
       (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const-wide v2 0)
       (if-eqz v0 :rejoin)
       (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
-      (add-int v0 v0 v0)
+      (int-to-long v2 v0)
+)") + mt::sputChain(20, "") +
+                     R"(
       (:rejoin)
       (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
-      (add-int v0 v0 v0)
+      (add-long v2 v2 v2)
       (return-void)
     ))";
-  msi::Stats stats;
-  EXPECT_TRUE(discoverRegions("(I)V", code, stats).empty());
-  EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_TooManyLiveOuts),
-            1u);
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u);
+  // Discovery must have admitted the shape, so the zero above is a downstream
+  // rejection rather than the candidate never being considered.
+  EXPECT_GE(mt::admittedSeeds(res), 1u);
 }
 
 // When constructor inlining inlines a `T.<init>` that only calls `super()`, it

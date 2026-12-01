@@ -76,23 +76,33 @@ class DexState {
 };
 
 bool account_for_added_split_method(
-    const std::vector<const DexType*>& arg_types, DexState* dex_state) {
-  // This charges one method-ref and the type-refs of the argument types
-  // `arg_types`, nothing more. That is exact for the protos splits use: a
-  // region split returns void, and a suffix split reuses the enclosing method's
-  // return type, so neither adds a type-ref beyond its args.
+    const std::vector<const DexType*>& arg_types,
+    const std::vector<const DexType*>& extra_type_refs,
+    DexState* dex_state) {
+  // Charges the dex's ref budget for the new split method: exactly ONE
+  // method-ref, plus every type-ref its proto introduces. Those are the
+  // argument types `arg_types` and the `extra_type_refs` its return needs.
+  //
+  // `DexState` counts every type a proto names, primitives and `void` included
+  // (`DexProto::gather_types`), so a region split's return type is charged
+  // whatever it is: a dex need not reference `char`, say, anywhere else.
+  // Leaving the return type uncharged would let a new type-ref cross the
+  // ceiling that `DexState` promises to keep the dex below.
+  //
+  // A suffix split reuses the enclosing method's return type, which this dex
+  // already references.
   if (!dex_state->can_insert_method_ref()) {
     return false;
   }
 
-  UnorderedSet<const DexType*> arg_types_set(arg_types.begin(),
-                                             arg_types.end());
-  if (!dex_state->can_insert_type_refs(arg_types_set)) {
+  UnorderedSet<const DexType*> type_refs(arg_types.begin(), arg_types.end());
+  type_refs.insert(extra_type_refs.begin(), extra_type_refs.end());
+  if (!dex_state->can_insert_type_refs(type_refs)) {
     return false;
   }
 
   dex_state->insert_method_ref();
-  dex_state->insert_type_refs(arg_types_set);
+  dex_state->insert_type_refs(type_refs);
   return true;
 }
 
@@ -113,13 +123,13 @@ const DexString* get_split_method_name(
                                 subkind + name_infix + std::to_string(index));
 }
 
-// The proto of `splittable_closure`'s split: its arguments, and the host's
-// return type for a suffix, which returns from the host, or void for a region,
-// which hands control back to the host.
+// The proto of `splittable_closure`'s split: its arguments, and as return type
+// the host's own for a suffix, whose split returns from the host, or its
+// plan's for a region, whose split returns to the call block in the host.
 DexProto* get_split_proto(const SplittableClosure& splittable_closure,
                           const std::vector<const DexType*>& arg_types) {
   auto* rtype = splittable_closure.is_region()
-                    ? type::_void()
+                    ? splittable_closure.region_plan->split_rtype()
                     : splittable_closure.method_closures->method->get_proto()
                           ->get_rtype();
   return DexProto::make_proto(
@@ -201,7 +211,15 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
           method->get_class()->str() + "." + method->get_name()->str();
       size_t index = uniquifiers->fetch_add(id, 1);
       auto arg_types = splittable_closure->get_arg_types();
-      if (!account_for_added_split_method(arg_types, dex_state.get())) {
+      // A region split's return type can add a type-ref too. Collect it so
+      // `account_for_added_split_method` charges it, deduped against the
+      // argument types, before the split is admitted.
+      std::vector<const DexType*> extra_type_refs;
+      if (splittable_closure->region_plan.has_value()) {
+        splittable_closure->region_plan->collect_refs(extra_type_refs);
+      }
+      if (!account_for_added_split_method(arg_types, extra_type_refs,
+                                          dex_state.get())) {
         stats->dex_limits_hit++;
         // This candidate and every one ranked after it in the dex.
         for (auto rest = it; rest != ranked_splittable_closures.end(); ++rest) {
@@ -755,13 +773,14 @@ DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
 }
 
 // A fresh return block in the split, standing in for the region exits that
-// leave `from` for the continuation. `from` supplies its line attribution (see
-// `exit_position`) and its SourceBlock, which is recorded in
-// `pending_source_blocks` and applied once the split method exists. Taking both
-// from one block keeps position and hotness together, the way `split_blocks` in
-// `MethodClosures` does.
+// leave `from` for the continuation, and returning the plan's shape. `from`
+// supplies its line attribution (see `exit_position`) and its SourceBlock,
+// which is recorded in `pending_source_blocks` and applied once the split
+// method exists. Taking both from one block keeps position and hotness
+// together, the way `split_blocks` in `MethodClosures` does.
 cfg::Block* emit_return_block(
     cfg::ControlFlowGraph& split_cfg,
+    const RegionPlan& plan,
     cfg::Block* from,
     std::vector<std::pair<cfg::Block*, cfg::Block*>>& pending_source_blocks) {
   auto* rb = split_cfg.create_block();
@@ -770,8 +789,42 @@ cfg::Block* emit_return_block(
                             std::make_unique<DexPosition>(*pos));
   }
   pending_source_blocks.emplace_back(rb, from);
-  rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
+  if (std::holds_alternative<ReturnVoid>(plan.ret())) {
+    rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
+  } else {
+    const auto& direct = std::get<ReturnDirect>(plan.ret()).value;
+    rb->push_back((new IRInstruction(opcode::return_opcode(direct.type)))
+                      ->set_src(0, direct.reg));
+  }
   return rb;
+}
+
+// Stores the split's result back into the host after the call block's invoke:
+// nothing for void, or the single value into its register.
+void emit_unpack(cfg::ControlFlowGraph& cfg,
+                 cfg::Block* launchpad,
+                 const RegionPlan& plan,
+                 DexMethod* split) {
+  const auto* ret = std::get_if<ReturnDirect>(&plan.ret());
+  if (ret == nullptr) {
+    return;
+  }
+  const auto* direct = &ret->value;
+  // A directly returned value is int-family or float, never wide, so it
+  // occupies ONE register. `type_region_live_out` refuses wide values, but
+  // that check is in type analysis, far from here, so assert it in opt builds
+  // too. If that check regressed, this function would emit a narrow
+  // `move-result` for a split with a wide return type, and the first sign
+  // would be a verifier failure on device.
+  always_assert_log(!type::is_wide_type(direct->type),
+                    "wide region live-out %s reached the single-value "
+                    "launchpad in %s",
+                    SHOW(direct->type), SHOW(split));
+  reg_t needed = direct->reg + 1;
+  cfg.set_registers_size(std::max(cfg.get_registers_size(), needed));
+  launchpad->push_back(
+      (new IRInstruction(opcode::move_result_for_invoke(split)))
+          ->set_dest(direct->reg));
 }
 
 // Type-checks a split as soon as it is built, while its CFG is built. A
@@ -825,6 +878,7 @@ SplitMethod SplitMethod::create_region_split(
     const std::vector<const DexType*>& arg_types,
     const std::optional<IRTypeCheckerConfig>& type_checker_config,
     RegionEmission region) {
+  const auto& plan = *region.plan;
   const auto& closures = splittable_closure.closures;
   auto* method = splittable_closure.method_closures->method;
 
@@ -863,7 +917,7 @@ SplitMethod SplitMethod::create_region_split(
   // branch edge that stays in the region is untouched while an exiting one now
   // returns.
   for (const auto& site : members.in(split_cfg).exit_sites()) {
-    auto* rb = emit_return_block(split_cfg, site.front()->src(),
+    auto* rb = emit_return_block(split_cfg, plan, site.front()->src(),
                                  pending_source_blocks);
     for (auto* e : site) {
       split_cfg.set_edge_target(e, rb);
@@ -1024,10 +1078,10 @@ void SplitMethod::apply_code_changes() {
     }
   }
   if (m_region) {
-    // Region call block: instead of returning, hand control back to the
-    // continuation so the original method continues its hot tail. With no
-    // result for the host to read there is nothing to transfer, so the goto
-    // follows the invoke directly. The continuation comes from the live CFG.
+    // Region call block: store the split's result back, then hand control to
+    // the continuation so the original method continues its hot tail. The
+    // continuation comes from the live CFG.
+    emit_unpack(cfg, launchpad, *m_region->plan, m_new_method);
     cfg.add_edge(launchpad, m_region->continuation, cfg::EDGE_GOTO);
   } else if (proto->is_void()) {
     launchpad->push_back(new IRInstruction(OPCODE_RETURN_VOID));

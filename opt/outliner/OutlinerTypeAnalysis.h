@@ -305,6 +305,10 @@ class OutlinerTypeAnalysis {
       const sparta::PatriciaTreeSet<IRInstruction*>& seeds,
       const Membership& scope);
 
+  // The definitions of each register that reach `anchor`, through moves.
+  const reaching_defs::Environment& reaching_defs_at(
+      const IRInstruction* anchor);
+
   // The definitions of `reg` that reach `anchor`, through moves.
   sparta::PatriciaTreeSet<IRInstruction*> defs_at(const IRInstruction* anchor,
                                                   reg_t reg);
@@ -351,6 +355,11 @@ class OutlinerTypeAnalysis {
   // to `I[]`, which ART merges to `Object[]`.
   const DexType* array_type_at(const IRInstruction* insn, reg_t reg);
 
+  // The instructions that produce the values `insns` write. A move or
+  // move-result stands for the definitions that reach it, looking through
+  // moves. Any other instruction is its own definition, including one without
+  // a dest such as `const-string`. Returns nullopt when a reaching-definition
+  // set is unknown.
   std::optional<UnorderedSet<const IRInstruction*>> get_defs(
       const UnorderedSet<const IRInstruction*>& insns);
 

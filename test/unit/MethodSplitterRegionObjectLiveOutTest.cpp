@@ -1005,13 +1005,12 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
 
 // The two arms of a cold region leave an `LArrA;[]` or an `LArrB;[]` in v1,
 // whose classes share only the interface `LArrI;`, and join inside the region,
-// so the split returns v1 from one `return-object`. Redex's type join of the
-// two is `LArrI;[]`, but ART merges them to `Object[]` there, which a declared
-// `LArrI;[]` return type does not hold. A result is declared only at a type
-// that every merge order reaches (`art::declare_result`), and Redex's join is
-// not one, so the region is refused.
+// so the split returns v1 from one `return-object`. ART merges them to
+// `Object[]` there, which a declared `LArrI;[]` return type would not hold.
+// Redex's type join of the two arrays is their closest common superclass's
+// array, `Object[]` too, so the split declares that.
 TEST_F(MethodSplitterRegionObjectLiveOutTest,
-       ObjectLiveOut_RefusesAResultOfInterfaceArraysArtMergesWider) {
+       ObjectLiveOut_ReturnsInterfaceArraysAsTheirMerge) {
   // Joining the arrays needs the definitions of their classes, up to `Object`.
   ClassCreator object_creator(type::java_lang_Object());
   auto* object_cls = object_creator.create();
@@ -1053,16 +1052,11 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
   auto res = mt::runSplitter("(I)V", oss.str(),
                              mt::withoutSuffixSplits(mt::regionTestConfig()),
                              "LFoo", classes);
-  EXPECT_GE(
-      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
-      1u)
-      << mt::describeSelection(res);
-  const auto* i_array = DexType::make_type("[LArrI;");
-  for (auto* split : res.region_splits) {
-    EXPECT_NE(split->get_proto()->get_rtype(), i_array)
-        << mt::describeSelection(res);
-    EXPECT_EQ(mt::typeCheckFailure(split), "");
-  }
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(split->get_proto()->get_rtype(),
+            DexType::make_type("[Ljava/lang/Object;"));
+  EXPECT_EQ(mt::typeCheckFailure(split), "");
   EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
 }
 

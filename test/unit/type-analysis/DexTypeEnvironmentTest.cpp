@@ -742,6 +742,79 @@ TEST_F(DexTypeEnvironmentTest, ArrayJoinTest) {
   EXPECT_FALSE(sub3_nested_array.is_top());
 }
 
+// ImplIf1If2A and ImplIf1Only extend Object and share only If1. Their join
+// is If1, but ART's verifier joins arrays of them by their superclasses, to
+// Object[], which is no If1[].
+TEST_F(DexTypeEnvironmentTest, ArrayOfClassesJoinsBySuperclassTest) {
+  auto value = SingletonDexTypeDomain(m_type_ij1);
+  value.join_with(SingletonDexTypeDomain(m_type_i_only));
+  EXPECT_EQ(value, SingletonDexTypeDomain(m_type_if1));
+
+  auto array = SingletonDexTypeDomain(type::make_array_type(m_type_ij1));
+  array.join_with(SingletonDexTypeDomain(type::make_array_type(m_type_i_only)));
+  EXPECT_EQ(
+      array,
+      SingletonDexTypeDomain(type::make_array_type(type::java_lang_Object())));
+}
+
+// ART's verifier merges an array of an interface with another array to the
+// array of the larger element type, if one is assignable from the other, else
+// to Object[]. For C and D implementing only I, (C[] + D[]) + I[] gives
+// Object[] and C[] + (D[] + I[]) gives I[]: the result depends on the order
+// of the merges, so the join has no answer.
+TEST_F(DexTypeEnvironmentTest, ArrayWithInterfaceJoinsToTopTest) {
+  auto join = [](const DexType* l, const DexType* r) {
+    auto value = SingletonDexTypeDomain(l);
+    value.join_with(SingletonDexTypeDomain(r));
+    return value;
+  };
+  auto* if1_array = type::make_array_type(m_type_if1);
+  auto* if2_array = type::make_array_type(m_type_if2);
+  auto* object_array = type::make_array_type(type::java_lang_Object());
+  // A class and an interface it implements.
+  EXPECT_TRUE(join(type::make_array_type(m_type_i_only), if1_array).is_top());
+  // Two interfaces, and a class and an interface it does not implement.
+  EXPECT_TRUE(join(if1_array, if2_array).is_top());
+  EXPECT_TRUE(join(type::make_array_type(m_type_i_only), if2_array).is_top());
+  // Object and an interface.
+  EXPECT_TRUE(join(object_array, if1_array).is_top());
+  // An interface with itself.
+  EXPECT_EQ(join(if1_array, if1_array), SingletonDexTypeDomain(if1_array));
+}
+
+// Every order of joining three arrays gives the same result.
+TEST_F(DexTypeEnvironmentTest, ArrayJoinOfThreeIsOrderIndependentTest) {
+  // UnknownA and UnknownB extend a class Redex does not know.
+  auto* missing = DexType::make_type("LMissingSuper;");
+  std::vector<DexType*> unknown;
+  for (const auto* name : {"LUnknownA;", "LUnknownB;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(missing);
+    unknown.push_back(creator.create()->get_type());
+  }
+  std::vector<const DexType*> types;
+  for (const auto* t : {m_type_ij1, m_type_ij2, m_type_i_only, m_type_if1,
+                        m_type_if2, m_type_base, m_type_sub1, m_type_sub3,
+                        type::java_lang_Object(), unknown[0], unknown[1]}) {
+    types.push_back(type::make_array_type(t));
+  }
+  for (const auto* a : types) {
+    for (const auto* b : types) {
+      for (const auto* c : types) {
+        auto left = SingletonDexTypeDomain(a);
+        left.join_with(SingletonDexTypeDomain(b));
+        left.join_with(SingletonDexTypeDomain(c));
+        auto right = SingletonDexTypeDomain(b);
+        right.join_with(SingletonDexTypeDomain(c));
+        auto right_all = SingletonDexTypeDomain(a);
+        right_all.join_with(right);
+        EXPECT_EQ(left, right_all)
+            << show(a) << " " << show(b) << " " << show(c);
+      }
+    }
+  }
+}
+
 TEST_F(DexTypeEnvironmentTest, ArrayJoinCreatesNoElementTypeTest) {
   // A dex file can name an array type without its element type, e.g. when
   // the element class is missing from the input and only arrays of it are
@@ -1197,8 +1270,8 @@ TEST_F(DexTypeEnvironmentTest, BaseClassInterfaceJoinTest) {
   auto intf_array = SingletonDexTypeDomain(m_map_entry_array);
   auto im_me_array = SingletonDexTypeDomain(m_im_map_entry_array);
   im_me_array.join_with(intf_array);
-  EXPECT_FALSE(im_me_array.is_top());
-  EXPECT_EQ(im_me_array, SingletonDexTypeDomain(m_map_entry_array));
+  // See ArrayWithInterfaceJoinsToTopTest.
+  EXPECT_TRUE(im_me_array.is_top());
   EXPECT_FALSE(intf_array.is_top());
 }
 
@@ -1433,4 +1506,38 @@ TEST_F(DexTypeEnvironmentTest, JoinOverThreeTypesIsOrderDependent) {
   auto ba = SingletonDexTypeDomain(one_if);
   ba.join_with(SingletonDexTypeDomain(two_if_a));
   EXPECT_EQ(ab, ba);
+}
+
+// Arrays of classes whose superclasses Redex does not know join to no answer:
+// it cannot tell their closest common superclass.
+TEST_F(DexTypeEnvironmentTest, ArrayOfClassesWithUnknownSuperclassTest) {
+  auto* missing = DexType::make_type("LMissingCommon;");
+  std::vector<DexType*> arrays;
+  for (const auto* name : {"LUnknownC;", "LUnknownD;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(missing);
+    arrays.push_back(type::make_array_type(creator.create()->get_type()));
+  }
+  auto array = SingletonDexTypeDomain(arrays[0]);
+  array.join_with(SingletonDexTypeDomain(arrays[1]));
+  EXPECT_TRUE(array.is_top());
+}
+
+// Without a definition of Object, as when Redex runs without the SDK, two
+// classes that extend Object join to Object.
+struct DexTypeJoinWithoutObjectTest : public RedexTest {};
+
+TEST_F(DexTypeJoinWithoutObjectTest, ArrayOfClassesExtendingObject) {
+  ASSERT_EQ(type_class(type::java_lang_Object()), nullptr);
+  std::vector<DexType*> arrays;
+  for (const auto* name : {"LPlainA;", "LPlainB;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    arrays.push_back(type::make_array_type(creator.create()->get_type()));
+  }
+  auto array = SingletonDexTypeDomain(arrays[0]);
+  array.join_with(SingletonDexTypeDomain(arrays[1]));
+  EXPECT_EQ(
+      array,
+      SingletonDexTypeDomain(type::make_array_type(type::java_lang_Object())));
 }

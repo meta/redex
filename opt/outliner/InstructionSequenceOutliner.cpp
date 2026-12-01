@@ -555,10 +555,10 @@ static Candidate normalize(
   // The widest type every use accepts holds every value this call site passes,
   // because the site passes the values ART verified those uses against, merged
   // in the same order. When the uses give no type, the parameter takes the join
-  // of the passed values, which need not hold them: an `A[]` and a `B[]` join
-  // to `I[]`, which ART's merge of them, `Object[]`, does not fit. A parameter
-  // that does not hold them is left untyped, which drops this copy of the
-  // sequence.
+  // of the passed values, which need not hold them: an `I[]`, an `A[]` and a
+  // `B[]` can join to `I[]`, which ART's merge of `A[]` and `B[]`, `Object[]`,
+  // does not fit. A parameter that does not hold them is left untyped, which
+  // drops this copy of the sequence.
   for (auto reg : arg_regs) {
     const auto* type = art::declare_parameter(
         type_analysis.demand_in_candidate(pc, reg, result),

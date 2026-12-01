@@ -12,10 +12,12 @@
 
 #include "Creators.h"
 #include "DexAsm.h"
+#include "EvaluateTypeChecks.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "RedexTest.h"
 #include "ScopeHelper.h"
+#include "Show.h"
 
 namespace {
 
@@ -527,4 +529,189 @@ TEST_F(RemoveRedundantCheckCastsTest, differentTypeInterfaceCheckCast) {
   )";
   auto expected_code = assembler::ircode_from_string(expected_str);
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+namespace {
+
+// C and D extend Object and implement interface I.
+struct CheckCastsAtArrayMergeTest : public RedexTest {
+  std::vector<DexClass*> m_classes;
+
+  CheckCastsAtArrayMergeTest() {
+    if (type_class(type::java_lang_Object()) == nullptr) {
+      ClassCreator object_creator(type::java_lang_Object());
+      object_creator.set_external();
+      object_creator.create();
+    }
+    auto* i_type = DexType::make_type("LI;");
+    m_classes.push_back(create_class(i_type, type::java_lang_Object(), {},
+                                     ACC_PUBLIC | ACC_INTERFACE));
+    for (const auto* name : {"LC;", "LD;"}) {
+      m_classes.push_back(create_class(DexType::make_type(name),
+                                       type::java_lang_Object(), {i_type},
+                                       ACC_PUBLIC));
+    }
+  }
+
+  // The check-casts left in `body`, a static method of the given signature,
+  // after `pass`.
+  std::vector<std::string> remaining_casts(Pass* pass,
+                                           const std::string& sig,
+                                           const std::string& body) {
+    auto* method = assembler::method_from_string("(method (public static) \"" +
+                                                 sig + "\" (" + body + "))");
+    auto* cls = create_class(DexType::make_type("LCaller;"),
+                             type::java_lang_Object(), {}, ACC_PUBLIC);
+    cls->add_method(method);
+    auto classes = m_classes;
+    classes.push_back(cls);
+    run_passes({pass}, classes);
+    std::vector<std::string> casts;
+    for (const auto& mie : InstructionIterable(*method->get_code())) {
+      if (mie.insn->opcode() == OPCODE_CHECK_CAST) {
+        casts.push_back(show(mie.insn->get_type()));
+      }
+    }
+    return casts;
+  }
+};
+
+// static void call(boolean f, C[] cs, D[] ds) {
+//   Object x = f ? cs : ds;  // ART's verifier merges these to Object[]
+//   sink((I[]) x);
+// }
+const char* kCastOfMergedArrays = R"(
+  (load-param v5)
+  (load-param-object v6)
+  (load-param-object v7)
+  (move-object v0 v6)
+  (if-eqz v5 :join)
+  (move-object v0 v7)
+  (:join)
+  (check-cast v0 "[LI;")
+  (move-result-pseudo-object v1)
+  (invoke-static (v1) "LCaller;.sink:([LI;)V")
+  (return-void)
+)";
+
+} // namespace
+
+/*
+ * interface K {}
+ * interface I2 extends K {}
+ * interface J2 extends K {}
+ * static void call(boolean f, I2[] is, J2[] js) {
+ *   Object x = f ? is : js;  // ART's verifier merges these to Object[]
+ *   sinkK((K[]) x);
+ * }
+ */
+const char* kCastOfMergedInterfaceArrays = R"(
+  (load-param v5)
+  (load-param-object v6)
+  (load-param-object v7)
+  (move-object v0 v6)
+  (if-eqz v5 :join)
+  (move-object v0 v7)
+  (:join)
+  (check-cast v0 "[LK;")
+  (move-result-pseudo-object v1)
+  (invoke-static (v1) "LCaller;.sinkK:([LK;)V")
+  (return-void)
+)";
+
+struct CheckCastsAtInterfaceArrayMergeTest : public CheckCastsAtArrayMergeTest {
+  CheckCastsAtInterfaceArrayMergeTest() {
+    auto* k = DexType::make_type("LK;");
+    m_classes.push_back(create_class(k, type::java_lang_Object(), {},
+                                     ACC_PUBLIC | ACC_INTERFACE));
+    for (const auto* name : {"LI2;", "LJ2;"}) {
+      m_classes.push_back(create_class(DexType::make_type(name),
+                                       type::java_lang_Object(), {k},
+                                       ACC_PUBLIC | ACC_INTERFACE));
+    }
+  }
+};
+
+TEST_F(CheckCastsAtInterfaceArrayMergeTest, castStays) {
+  EXPECT_EQ(remaining_casts(new RemoveRedundantCheckCastsPass(),
+                            "LCaller;.call:(Z[LI2;[LJ2;)V",
+                            kCastOfMergedInterfaceArrays),
+            (std::vector<std::string>{"[LK;"}));
+}
+
+TEST_F(CheckCastsAtInterfaceArrayMergeTest, castIsNotEvaluated) {
+  EXPECT_EQ(remaining_casts(new EvaluateTypeChecksPass(),
+                            "LCaller;.call:(Z[LI2;[LJ2;)V",
+                            kCastOfMergedInterfaceArrays),
+            (std::vector<std::string>{"[LK;"}));
+}
+
+/*
+ * static void call(int n, C[] cs, D[] ds, I[] is) {
+ *   Object x = n == 0 ? cs : n == 1 ? ds : is;
+ *   sink((I[]) x);
+ * }
+ *
+ * ART's verifier merges the three arrays to Object[] or to I[], depending on
+ * the order in which it merges them.
+ */
+TEST_F(CheckCastsAtArrayMergeTest, castOfThreeMergedArraysStays) {
+  EXPECT_EQ(remaining_casts(new RemoveRedundantCheckCastsPass(),
+                            "LCaller;.call:(I[LC;[LD;[LI;)V", R"(
+    (load-param v4)
+    (load-param-object v5)
+    (load-param-object v6)
+    (load-param-object v7)
+    (move-object v0 v7)
+    (if-eqz v4 :c)
+    (const v2 1)
+    (if-eq v4 v2 :d)
+    (goto :join)
+    (:c)
+    (move-object v0 v5)
+    (goto :join)
+    (:d)
+    (move-object v0 v6)
+    (:join)
+    (check-cast v0 "[LI;")
+    (move-result-pseudo-object v1)
+    (invoke-static (v1) "LCaller;.sink:([LI;)V")
+    (return-void)
+  )"),
+            (std::vector<std::string>{"[LI;"}));
+}
+
+TEST_F(CheckCastsAtArrayMergeTest, castOfMergedArraysStays) {
+  EXPECT_EQ(remaining_casts(new RemoveRedundantCheckCastsPass(),
+                            "LCaller;.call:(Z[LC;[LD;)V", kCastOfMergedArrays),
+            (std::vector<std::string>{"[LI;"}));
+}
+
+TEST_F(CheckCastsAtArrayMergeTest, castOfMergedArraysIsNotEvaluated) {
+  EXPECT_EQ(remaining_casts(new EvaluateTypeChecksPass(),
+                            "LCaller;.call:(Z[LC;[LD;)V", kCastOfMergedArrays),
+            (std::vector<std::string>{"[LI;"}));
+}
+
+// The same for an element of merged C[][] and D[][], which ART merges to
+// Object[][].
+TEST_F(CheckCastsAtArrayMergeTest, castOfElementOfMergedArraysStays) {
+  EXPECT_EQ(remaining_casts(new RemoveRedundantCheckCastsPass(),
+                            "LCaller;.call:(Z[[LC;[[LD;)V", R"(
+    (load-param v5)
+    (load-param-object v6)
+    (load-param-object v7)
+    (move-object v0 v6)
+    (if-eqz v5 :join)
+    (move-object v0 v7)
+    (:join)
+    (const v2 0)
+    (aget-object v0 v2)
+    (move-result-pseudo-object v3)
+    (check-cast v3 "[LI;")
+    (move-result-pseudo-object v1)
+    (invoke-static (v1) "LCaller;.sink:([LI;)V")
+    (return-void)
+  )"),
+            (std::vector<std::string>{"[LI;"}));
 }

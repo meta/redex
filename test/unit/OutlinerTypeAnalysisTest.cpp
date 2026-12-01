@@ -997,9 +997,9 @@ TEST_F(OutlinerTypeAnalysisTest, accepts_argument) {
   EXPECT_FALSE(art::accepts_argument(nullptr, zero));
 }
 
-// A declared result must hold what ART merges the returned values to. Redex
-// joins an `A[]` and a `B[]` whose classes share only the interface `I` to
-// `I[]`, but ART merges them to `Object[]`, which `I[]` does not hold.
+// A declared result must hold what ART merges the returned values to. ART
+// merges an `A[]` and a `B[]` whose classes share only the interface `I` to
+// `Object[]`, which `I[]` does not hold.
 TEST_F(OutlinerTypeAnalysisTest, declare_result_of_interface_arrays) {
   const auto of = [](const DexType* t) { return art::Value::of_type(t); };
   auto join = [](std::initializer_list<art::Value> values) {
@@ -1028,18 +1028,19 @@ TEST_F(OutlinerTypeAnalysisTest, declare_result_of_interface_arrays) {
   auto* b_array = type::make_array_type(b_type);
 
   const auto both = join({of(a_array), of(b_array)});
-  ASSERT_EQ(both.upper(), i_array);
-  EXPECT_EQ(art::declare_result(both), nullptr);
+  auto* object_array = type::make_array_type(type::java_lang_Object());
+  ASSERT_EQ(both.upper(), object_array);
+  EXPECT_EQ(art::declare_result(both), object_array);
   EXPECT_EQ(art::declare_result(of(i_array)), i_array);
   EXPECT_EQ(art::declare_result(join({of(a_array), of(a_array)})), a_array);
   // ART assigns any reference to an interface, so `I` itself is exact.
   EXPECT_EQ(art::declare_result(join({of(a_type), of(b_type)})), i_type);
 }
 
-// Redex's type inference joins an `A[]` and a `B[]`, whose classes share only
-// the interface `I`, to `I[]`, but ART merges them to `Object[]`, which `I[]`
-// does not hold. So no query on such an array declares `I[]`: not the value of
-// the register, not what an `array-length` on it demands, and not what an
+// ART merges an `A[]` and a `B[]`, whose classes share only the interface `I`,
+// to `Object[]`, which `I[]` does not hold, and so does Redex's type
+// inference. No query on such an array declares `I[]`: not the value of the
+// register, not what an `array-length` on it demands, and not what an
 // `aget-object` reads from an array of such arrays.
 TEST_F(OutlinerTypeAnalysisTest, queries_on_joined_interface_arrays) {
   ClassCreator object_creator(type::java_lang_Object());
@@ -1054,7 +1055,6 @@ TEST_F(OutlinerTypeAnalysisTest, queries_on_joined_interface_arrays) {
     creator.add_interface(i_type);
     creator.create();
   }
-  auto* i_array = type::make_array_type(i_type);
   auto* method = assembler::method_from_string(R"(
       (method (public static) "LFoo;.foo:(I)V" (
         (load-param v0)
@@ -1089,14 +1089,14 @@ TEST_F(OutlinerTypeAnalysisTest, queries_on_joined_interface_arrays) {
     return insn->opcode() == OPCODE_INVOKE_STATIC &&
            insn->get_method()->get_name()->str() == "take";
   });
-  // The join itself, which none of the queries below may declare.
-  ASSERT_EQ(ota.supply_at(mark, 1).upper(), i_array);
-  EXPECT_EQ(art::declare_result(ota.value_at(mark, 1)), nullptr);
+  auto* object_array = type::make_array_type(type::java_lang_Object());
+  ASSERT_EQ(ota.supply_at(mark, 1).upper(), object_array);
+  EXPECT_EQ(art::declare_result(ota.value_at(mark, 1)), object_array);
   auto everywhere = [](IRInstruction*) { return true; };
   EXPECT_EQ(
       ota.demand_of_uses(ota.immediate_defs_at(mark, 1), everywhere).widest(),
-      nullptr);
-  EXPECT_EQ(art::declare_result(ota.value_at(take, 5)), nullptr);
+      object_array);
+  EXPECT_EQ(art::declare_result(ota.value_at(take, 5)), object_array);
 }
 
 // A parameter declared from the value the caller passes is never wider than an
@@ -2579,10 +2579,10 @@ TEST_F(OutlinerTypeAnalysisTest, supply_at) {
   }
 }
 
-// Type inference joins `[LSupplyA;` and `[LSupplyB;` to the array of the
-// interface both classes implement, but ART merges them to `Object[]`. So
-// `supply_at` keeps both arrays, and an array of the interface does not hold
-// them, while `value_at` still gives one type to declare.
+// ART merges `[LSupplyA;` and `[LSupplyB;` to `Object[]`, not to the array of
+// the interface both classes implement. `supply_at` keeps both arrays, and an
+// array of the interface does not hold them, while `value_at` gives one type
+// to declare.
 TEST_F(OutlinerTypeAnalysisTest, supply_at_keeps_each_reference) {
   ClassCreator object_creator(type::java_lang_Object());
   object_creator.create();
@@ -2619,7 +2619,8 @@ TEST_F(OutlinerTypeAnalysisTest, supply_at_keeps_each_reference) {
   EXPECT_FALSE(art::accepts_argument(type::make_array_type(i_type), supply));
   EXPECT_TRUE(art::accepts_argument(
       type::make_array_type(type::java_lang_Object()), supply));
-  EXPECT_EQ(ota.value_at(take, 1).upper(), type::make_array_type(i_type));
+  EXPECT_EQ(ota.value_at(take, 1).upper(),
+            type::make_array_type(type::java_lang_Object()));
 }
 
 namespace {

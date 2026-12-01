@@ -171,6 +171,46 @@ const DexType* find_common_type(const DexType* l, const DexType* r) {
 }
 
 /*
+ * Whether `type` is Object, or a class whose superclasses up to Object Redex
+ * all knows.
+ */
+bool is_class_with_known_superclasses(const DexType* type) {
+  while (type != type::java_lang_Object()) {
+    const auto* cls = type_class(type);
+    if (cls == nullptr || is_interface(cls) ||
+        cls->get_super_class() == nullptr) {
+      return false;
+    }
+    type = cls->get_super_class();
+  }
+  return true;
+}
+
+/*
+ * The element type of the join of two arrays whose element types are the
+ * different reference types `l` and `r`, or nullptr if there is none. ART's
+ * verifier merges two arrays by their element types: to one of them if it is
+ * assignable from the other, and otherwise two classes to their closest
+ * common superclass. For classes, that superclass is the same in every order
+ * of merges, so it is the join where Redex knows the superclasses of both.
+ * Where Redex does not, it cannot tell that superclass, nor that a join with a
+ * third array gives the same one.
+ *
+ * Where an interface is involved, the result depends on that order: for
+ * classes C and D implementing I, merging C[] and D[] first gives Object[],
+ * and Object[] with I[] stays Object[], but merging either with I[] first
+ * gives I[]. No single type is right for every order, so there is none.
+ */
+const DexType* find_common_array_element_type(const DexType* l,
+                                              const DexType* r) {
+  if (!is_class_with_known_superclasses(l) ||
+      !is_class_with_known_superclasses(r)) {
+    return nullptr;
+  }
+  return find_common_super_class(l, r);
+}
+
+/*
  * Only covers the simple cases here:
  * 1. Reference type arrays with the same depth level => common type array with
  * the same level
@@ -192,7 +232,8 @@ const DexType* find_common_array_type(const DexType* l, const DexType* r) {
       type::is_primitive(l_elem_type) || type::is_primitive(r_elem_type)) {
     return nullptr;
   }
-  const auto* common_element_type = find_common_type(l_elem_type, r_elem_type);
+  const auto* common_element_type =
+      find_common_array_element_type(l_elem_type, r_elem_type);
   return common_element_type != nullptr
              ? type::make_array_type(common_element_type, level)
              : nullptr;

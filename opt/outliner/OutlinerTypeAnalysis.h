@@ -376,9 +376,10 @@ class OutlinerTypeAnalysis {
 
   // The type of the array `reg` holds where `insn` reads it: a type that holds
   // every array reaching it in every order ART may merge them
-  // (`art::Value::exact`), or nullptr. Type inference's join can be narrower:
-  // it joins an `A[]` and a `B[]`, whose classes share only the interface `I`,
-  // to `I[]`, which ART merges to `Object[]`.
+  // (`art::Value::exact`), or nullptr. The widest of the reaching types can be
+  // narrower: it is `I[]` for an `I[]`, an `A[]` and a `B[]`, whose classes
+  // share only the interface `I`, while ART may merge `A[]` and `B[]` first,
+  // to `Object[]`.
   const DexType* array_type_at(const IRInstruction* insn, reg_t reg);
 
   // The instructions that produce the values `insns` write. A move or

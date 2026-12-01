@@ -197,6 +197,18 @@ class VirtualMergingPass : public Pass {
  public:
   VirtualMergingPass() : Pass("VirtualMergingPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes overriding virtual methods, trading fewer methods and "
+           "method references for larger methods: small overrides identical "
+           "to the inherited code are deleted, and others are inlined into "
+           "the method they override behind an `instance-of` test on the "
+           "receiver (the first body merged into an abstract method needs no "
+           "test). Virtual scopes involving `invoke-super` or keep rules are "
+           "skipped, and each merge must pass the `inliner` eligibility "
+           "checks. The pass is skipped when instrumentation is enabled, and "
+           "`InsertSourceBlocksPass`, if enabled, must run before it.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

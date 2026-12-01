@@ -37,6 +37,18 @@ enum class FieldSearch;
 class ResolveRefsPass : public ExternalRefsManglingPass {
  public:
   ResolveRefsPass() : ExternalRefsManglingPass("ResolveRefsPass") {}
+
+  std::string get_config_doc() override {
+    return "Rewrites resolvable field and method references to name the "
+           "class that actually defines the member, and uses inferred "
+           "receiver types to refine the targets of virtual and interface "
+           "calls (an interface call whose target is a class method becomes "
+           "`invoke-virtual`). It can also turn eligible `invoke-super` "
+           "calls into `invoke-virtual` and narrow declared method return "
+           "types. Passes that need resolved references, such as "
+           "`RemoveUnusedArgsPass`, must run after it, with no pass in "
+           "between that undoes the resolution.";
+  }
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

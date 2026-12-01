@@ -1540,18 +1540,49 @@ void VirtualMergingPass::bind_config() {
   int64_t default_max_overriding_method_instructions = 1000;
   bind("max_overriding_method_instructions",
        default_max_overriding_method_instructions,
-       m_max_overriding_method_instructions);
+       m_max_overriding_method_instructions,
+       "Overrides whose estimated size exceeds this many code units are "
+       "never merged into the method they override. Raising it lets "
+       "larger overrides reach the inliner's checks, which still apply.");
   std::string strategy;
-  bind("strategy", "call-count", strategy);
+  bind("strategy", "call-count", strategy,
+       "Order of the type tests when several overrides are merged into "
+       "one method, so that calls tend to reach their override early: "
+       "`call-count` (default) favors higher cold-start call counts, "
+       "`appear-buckets` ranks by profile appearance percentage in "
+       "10-point buckets and then by call count, and `lexicographical` "
+       "uses a fixed order without profiles. Other values are rejected.");
   std::string insertion_strategy;
-  bind("insertion_strategy", "jump-to", insertion_strategy);
+  bind("insertion_strategy", "jump-to", insertion_strategy,
+       "Branch layout of the `instance-of` test added for each override "
+       "inlined into a concrete method: `jump-to` uses `if-nez` to "
+       "branch to the new override body and falls through to the "
+       "previous code, while `fallthrough` uses `if-eqz` to branch to "
+       "the previous code and falls through into the override. Other "
+       "values are rejected.");
 
   bind("perf_appear100_threshold", m_perf_config.appear100_threshold,
-       m_perf_config.appear100_threshold);
+       m_perf_config.appear100_threshold,
+       "Keeps a method out of merging, both into the method it overrides "
+       "and as a destination for its own overrides, when in any "
+       "`perf_interactions` interaction its profile appearance "
+       "percentage reaches this value and its average call count reaches "
+       "`perf_call_count_threshold`. The default of 101 is above any "
+       "measured percentage, so it only matches profile entries that "
+       "Redex has summed from several methods.");
   bind("perf_call_count_threshold", m_perf_config.call_count_threshold,
-       m_perf_config.call_count_threshold);
+       m_perf_config.call_count_threshold,
+       "A method is kept out of merging only if, in one interaction "
+       "listed in `perf_interactions`, it reaches both "
+       "`perf_appear100_threshold` and this minimum average number of "
+       "calls per profiled sample.");
   bind("perf_interactions", m_perf_config.interactions,
-       m_perf_config.interactions);
+       m_perf_config.interactions,
+       "Method-profile interactions checked against "
+       "`perf_appear100_threshold` and `perf_call_count_threshold`: a "
+       "method that meets both in any one listed interaction is kept out "
+       "of merging. An empty list disables that check; it does not "
+       "change which profiles `strategy` uses.");
 
   after_configuration([this, strategy, insertion_strategy] {
     always_assert(m_max_overriding_method_instructions >= 0);

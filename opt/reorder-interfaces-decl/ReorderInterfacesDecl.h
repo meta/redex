@@ -13,6 +13,13 @@ class ReorderInterfacesDeclPass : public Pass {
  public:
   ReorderInterfacesDeclPass() : Pass("ReorderInterfacesDeclPass") {}
 
+  std::string get_config_doc() override {
+    return "Sorts each class's declared interfaces so that interfaces whose "
+           "methods are called from more places in the app come first, "
+           "breaking ties by type name. The intent is to shorten runtime "
+           "lookups that scan this list in order.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -93,6 +93,15 @@ void MethodSplittingPass::bind_config() {
        "units a split may spend per compiled code unit it moves out. The "
        "default is about 5.5, because ART emits about 11 OAT bytes per "
        "compiled code unit and a DEX code unit is 2 bytes.");
+  bind("min_region_evicted_code_units",
+       m_config.min_region_evicted_code_units,
+       m_config.min_region_evicted_code_units,
+       "Size floor of a region split: the code units it takes out of the "
+       "host.");
+  bind("min_region_remaining_code_units",
+       m_config.min_region_remaining_code_units,
+       m_config.min_region_remaining_code_units,
+       "The code units a host must keep for a region to be split out of it.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,

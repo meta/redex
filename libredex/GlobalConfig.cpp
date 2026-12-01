@@ -118,17 +118,42 @@ void OptDecisionsConfig::bind_config() {
 }
 
 void IRTypeCheckerConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("verify_moves", verify_moves, verify_moves);
-  bind("validate_invoke_super", validate_invoke_super, validate_invoke_super);
-  bind("run_after_passes", {}, run_after_passes);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "Type-checks the program after each pass so invalid code is "
+       "caught where it first appears. Turning it off saves build time; "
+       "use `run_after_passes` for selected checkpoints. The final check "
+       "still runs.");
+  bind("verify_moves", verify_moves, verify_moves,
+       "Rejects `move` and `move-object` instructions that read an "
+       "undefined or conflicting register. Turn it off to allow those "
+       "reads, as the Android verifier does.");
+  bind("validate_invoke_super", validate_invoke_super, validate_invoke_super,
+       "Rejects `invoke-super` calls to known non-virtual methods or to "
+       "methods on known interfaces. Accessible, non-abstract external "
+       "interface methods are allowed.");
+  bind("run_after_passes", {}, run_after_passes,
+       "With `run_after_each_pass` off, type-check the program after "
+       "these named passes to narrow down where invalid code appeared. "
+       "Use exact names from the pass list, including aliases.");
   bind("check_no_overwrite_this", check_no_overwrite_this,
        check_no_overwrite_this);
-  bind("annotated_cfg_on_error", annotated_cfg_on_error,
-       annotated_cfg_on_error);
+  bind("annotated_cfg_on_error", annotated_cfg_on_error, annotated_cfg_on_error,
+       "In a method type error report, shows inferred register types "
+       "alongside the code. Only the failing method with the fewest "
+       "instructions is dumped.");
   bind("annotated_cfg_on_error_reduced", annotated_cfg_on_error_reduced,
-       annotated_cfg_on_error_reduced);
-  bind("check_classes", check_classes, check_classes);
+       annotated_cfg_on_error_reduced,
+       "With `annotated_cfg_on_error`, shows each instruction's input "
+       "and output register types and marks the failing instruction when "
+       "known. Turn it off to print the full register state before every "
+       "instruction instead.");
+  bind("check_classes", check_classes, check_classes,
+       "Each type check also runs class-level checks first: supertypes "
+       "the runtime would refuse to link (cycles, final superclasses, "
+       "class/interface mismatches), concrete classes with abstract "
+       "methods, and final methods overridden in subclasses. "
+       "`external_check` and `definition_check` only run when this is "
+       "on.");
   bind("armv7_jit_loop_max_score", armv7_jit_loop_max_score,
        armv7_jit_loop_max_score,
        "Fail the build if a method has a loop that would make the Android "
@@ -143,9 +168,18 @@ void IRTypeCheckerConfig::bind_config() {
        armv7_jit_loop_large_frame_weight_divisor,
        armv7_jit_loop_large_frame_weight_divisor,
        "Scale of the large-frame weighting. 0 disables it.");
-  bind("run_on_input", run_on_input, run_on_input);
+  bind("run_on_input", run_on_input, run_on_input,
+       "Type-checks the input before any pass runs and aborts if it is "
+       "invalid, so input defects are not blamed on a pass; "
+       "`run_on_input_ignore_access` can let access-only failures "
+       "through. Turning it off does not affect the later checks.");
   bind("run_on_input_ignore_access", run_on_input_ignore_access,
-       run_on_input_ignore_access);
+       run_on_input_ignore_access,
+       "When the input fails its type check, re-checks it without access "
+       "checks and continues with a warning if that passes, instead of "
+       "aborting. Use it for input whose only problems are inaccessible "
+       "member references, for example when `MakePublicPass` will fix "
+       "them.");
   bind("external_check", external_check, external_check,
        "ON/OFF switch for dex code validation in external class and internal "
        "class hierarchy - no external class should be inheriting internal "
@@ -191,60 +225,151 @@ void IRTypeCheckerConfig::bind_config() {
 }
 
 void HasherConfig::bind_config() {
-  bind("run_after_each_pass", {}, run_after_each_pass);
+  bind("run_after_each_pass", {}, run_after_each_pass,
+       "Records hashes of code, registers, debug positions, and "
+       "signatures before the first pass and after each pass. Compare "
+       "runs to find the first stage with a different hash; "
+       "`--disable-dex-hasher` overrides this setting.");
 }
 
 void AssessorConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("run_initially", run_initially, run_initially);
-  bind("run_finally", run_finally, run_finally);
-  bind("run_sb_consistency", run_sb_consistency, run_sb_consistency);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "Adds `~assessment~` metrics after every pass, including class "
+       "and method counts, estimated code size, and source-block "
+       "coverage. Use them to see what each pass changed, at the cost of "
+       "scanning the program after every pass.");
+  bind("run_initially", run_initially, run_initially,
+       "Measures the input program before the first pass runs and "
+       "records the results as `~PREassessment~` metrics of the first "
+       "pass, giving a baseline to compare the per-pass or final "
+       "assessments against. Source-block coverage is not included.");
+  bind("run_finally", run_finally, run_finally,
+       "Records the `~assessment~` metrics once, after the last pass, "
+       "without measuring every pass. Adds nothing when "
+       "`run_after_each_pass` is already on.");
+  bind("run_sb_consistency", run_sb_consistency, run_sb_consistency,
+       "Reports, in the `~consistency~check~violations` metric, source "
+       "blocks removed in a way that breaks the dominance relationships "
+       "recorded when `InsertSourceBlocksPass` ran. Needs "
+       "`run_after_each_pass` or `run_finally`, which run the check.");
 }
 
 void CheckUniqueDeobfuscatedNamesConfig::bind_config() {
-  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass);
-  bind("run_initially", run_initially, run_initially);
-  bind("run_finally", run_finally, run_finally);
+  bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
+       "After each pass, aborts the build on duplicate deobfuscated "
+       "method or field names and reports which pass just ran.");
+  bind("run_initially", run_initially, run_initially,
+       "Aborts the build before any pass runs if two methods, or two "
+       "fields, of the input share a deobfuscated name.");
+  bind("run_finally", run_finally, run_finally,
+       "Aborts the build if two methods, or two fields, share a "
+       "deobfuscated name in the final program, checked once after all "
+       "passes and the final type check.");
 }
 
 void MethodProfileOrderingConfig::bind_config() {
   bind("method_sorting_allowlisted_substrings",
        method_sorting_allowlisted_substrings,
-       method_sorting_allowlisted_substrings);
-  bind("min_appear_percent", min_appear_percent, min_appear_percent);
+       method_sorting_allowlisted_substrings,
+       "Methods that the profiles leave unranked get a cold-start rank "
+       "if their deobfuscated name contains one of these strings, so "
+       "profile-based orderings place them with the cold-start code.");
+  bind("min_appear_percent", min_appear_percent, min_appear_percent,
+       "A method must appear in at least this percentage of an "
+       "interaction's profiled runs to qualify for primary layout. The "
+       "first qualifying interaction wins, with cold start first; "
+       "lowering the threshold gives more methods priority.");
   bind("second_min_appear_percent", second_min_appear_percent,
-       second_min_appear_percent);
+       second_min_appear_percent,
+       "Methods that meet this percentage but never qualify for primary "
+       "layout are placed after the primary groups. For profile-based "
+       "bytecode ordering, this fallback is inactive unless it is below "
+       "`min_appear_percent`.");
   bind("skip_similarity_reordering", skip_similarity_reordering,
-       skip_similarity_reordering);
+       skip_similarity_reordering,
+       "When code is ordered by method similarity, keeps every method of "
+       "a class that has a profile-placed method (judged by this "
+       "section's thresholds and substrings) at the front in its "
+       "existing order, and reorders only the remaining methods by "
+       "similarity. Has no effect when method profiles are missing.");
 }
 
 void MethodSimilarityOrderingConfig::bind_config() {
   bind("use_class_level_perf_sensitivity", use_class_level_perf_sensitivity,
-       use_class_level_perf_sensitivity);
+       use_class_level_perf_sensitivity,
+       "When code is ordered by method similarity, keeps every method of "
+       "a perf-sensitive class (such as the classes placed by the "
+       "cold-start class ordering) at the front in its existing order, "
+       "and reorders only the remaining methods. Can be combined with "
+       "`method_profile_order.skip_similarity_reordering`.");
   bind("use_compression_conscious_order", use_compression_conscious_order,
-       use_compression_conscious_order);
-  bind("disable", disable, disable);
-  bind("store_name_to_disable", store_name_to_disable, store_name_to_disable);
+       use_compression_conscious_order,
+       "When sorting by method similarity, groups methods using shared "
+       "byte sequences in their encoded code, rather than the default "
+       "greedy instruction comparison. Both aim to improve DEX "
+       "compression.");
+  bind("disable", disable, disable,
+       "While true, `method_similarity_order` in `bytecode_sort_mode` is "
+       "ignored. Set it to false to let that mode place methods with "
+       "similar code next to each other in each dex, to improve "
+       "compression of the APK.");
+  bind("store_name_to_disable", store_name_to_disable, store_name_to_disable,
+       "Skip similarity sorting for this DEX store. Other configured "
+       "sort modes still apply.");
 }
 
 void ProguardConfig::bind_config() {
-  bind("blocklist", blocklist, blocklist);
+  bind("blocklist", blocklist, blocklist,
+       "Removes input keep rules matching the class, member, and "
+       "modifier specifications in this ProGuard rule text. Matching "
+       "ignores spelling differences such as whitespace and can also "
+       "remove an input rule that uses a different keep command with the "
+       "same specifications.");
   bind("disable_default_blocklist", disable_default_blocklist,
-       disable_default_blocklist);
+       disable_default_blocklist,
+       "Stops Redex from automatically removing the broad resource-field "
+       "rule `-keepclassmembers class **.R$* { public static <fields>; "
+       "}` and `-keepnames class *`. Your explicit `blocklist` still "
+       "applies.");
   bind("fail_on_unknown_commands", fail_on_unknown_commands,
-       fail_on_unknown_commands);
+       fail_on_unknown_commands,
+       "Fails on stray text where a ProGuard command is expected, such "
+       "as a class specification with no `-keep` command. Unrecognized "
+       "options and unsupported commands such as `-if` are skipped "
+       "instead.");
   bind("frozen_basedirectory", frozen_basedirectory, frozen_basedirectory,
        "When set, ignore -basedirectory directives in the proguard "
        "configuration file and use the given value instead.");
 }
 
 void PassManagerConfig::bind_config() {
-  bind("pass_aliases", pass_aliases, pass_aliases);
-  bind("jemalloc_full_stats", jemalloc_full_stats, jemalloc_full_stats);
+  bind("pass_aliases", pass_aliases, pass_aliases,
+       "Maps alias names to registered pass names, so a pass can appear "
+       "in `redex.passes` under an alias (for example to run it twice "
+       "with different settings); each alias reads its own config "
+       "section named after the alias. Only passes that support cloning "
+       "can be aliased; others abort at startup.");
+  bind("jemalloc_full_stats", jemalloc_full_stats, jemalloc_full_stats,
+       "In Redex builds that use jemalloc, writes the allocator's full "
+       "statistics as JSON to `jemalloc.<pass>.<run>.json` in the `meta` "
+       "output directory after every pass, in addition to the summary "
+       "memory metrics. Has no effect in builds without jemalloc.");
   bind("check_pass_order_properties", check_pass_order_properties,
-       check_pass_order_properties);
-  bind("check_properties_deep", check_properties_deep, check_properties_deep);
-  bind("dump_mrefs", dump_mrefs, dump_mrefs);
+       check_pass_order_properties,
+       "Checks pass ordering before optimization and fails if a pass "
+       "would run without a required property or the final pipeline "
+       "would violate its declared requirements. This checks pass "
+       "declarations, not bytecode.");
+  bind("check_properties_deep", check_properties_deep, check_properties_deep,
+       "Checks the actual program before the first pass and after each "
+       "pass to verify expected properties, such as DEX reference "
+       "limits. This helps pinpoint violations but can add whole-program "
+       "scans.");
+  bind("dump_mrefs", dump_mrefs, dump_mrefs,
+       "From `InterDexPass` onward, records the distinct method "
+       "references in each main-store DEX and their sum after every "
+       "pass. Use the per-DEX counts to track headroom under the 64K "
+       "limit.");
 
   // This setting moved to its own config. Unbound keys are silently dropped by
   // Configurable, so without this an old config would keep parsing and quietly
@@ -299,9 +424,22 @@ void ViolationsTrackingConfig::bind_config() {
 }
 
 void ResourceConfig::bind_config() {
-  bind("customized_r_classes", {}, customized_r_classes);
-  bind("canonical_entry_types", {}, canonical_entry_types);
-  bind("sort_key_strings", false, sort_key_strings);
+  bind("customized_r_classes", {}, customized_r_classes,
+       "List exact DEX class descriptors, such as "
+       "`Lcom/example/ResourceIds;`, for custom resource ID holders. "
+       "Redex treats them like generated R classes when renumbering "
+       "resources, but allows extra methods.");
+  bind("canonical_entry_types", {}, canonical_entry_types,
+       "With `finalize_resource_table`, identical entry data within each "
+       "named APK resource type and configuration is stored once. For "
+       "app bundles, a non-empty list tells resource obfuscation to "
+       "enable deduplication in `BundleConfig.pb`, if present.");
+  bind("sort_key_strings", false, sort_key_strings,
+       "When the `finalize_resource_table` step rewrites an APK's "
+       "resource table, sorts each package's resource name (key) strings "
+       "in the order the Android runtime's binary search expects and "
+       "marks the pool as sorted, so name lookups can use binary search "
+       "instead of a linear scan. Has no effect on app bundles.");
 }
 
 void DexOutputConfig::bind_config() {
@@ -316,7 +454,11 @@ void DexOutputConfig::bind_config() {
        "complete in dex order.");
   always_assert_log(parallel_dex_writing_max_batch_size > 0,
                     "parallel_dex_writing_max_batch_size must be positive");
-  bind("write_class_sizes", write_class_sizes, write_class_sizes);
+  bind("write_class_sizes", write_class_sizes, write_class_sizes,
+       "Writes `meta/redex-class-sizes.csv` with each class's "
+       "deobfuscated name and the size in bytes of its encoded field and "
+       "method lists, excluding method code. Classes without class data "
+       "are omitted.");
   bind("write_method_sizes", write_method_sizes, write_method_sizes,
        "Record the authoritative post-lowering per-method code_item byte size "
        "into enhanced_dex_stats_t::method_size. Forced on by --emit-dexvt.");
@@ -341,8 +483,17 @@ void Dex2oatConfig::bind_config() {
 }
 
 void JarLoaderConfig::bind_config() {
-  bind("legacy_mode", legacy_mode, legacy_mode);
-  bind("allowed_prefixes", allowed_prefixes, allowed_prefixes);
+  bind("legacy_mode", legacy_mode, legacy_mode,
+       "For library JAR classes that duplicate app DEX classes, legacy "
+       "mode keeps the DEX definition unless the descriptor starts with "
+       "`Landroid` (including `androidx`). Turn it off to use "
+       "`allowed_prefixes` instead; duplicates on Redex's "
+       "duplicate-class allowlist bypass both policies.");
+  bind("allowed_prefixes", allowed_prefixes, allowed_prefixes,
+       "With `legacy_mode` off, allow library JAR classes to duplicate "
+       "app DEX classes whose descriptors start with these prefixes, "
+       "such as `Lcom/example/`. Redex keeps the DEX definition; an "
+       "empty list adds no exceptions to the duplicate check.");
 }
 
 void GlobalConfig::bind_config() {

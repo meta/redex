@@ -44,6 +44,66 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
   }
 }
 
+// The host keeps every block outside the region, its continuation included,
+// although here only the region reaches that continuation. A remaining floor
+// of exactly that amount admits the three-block region; a floor one higher
+// refuses it at that floor.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       HostKeepsEverythingOutsideABranchedRegion) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "prologue") << "  (if-eqz v0 :hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "hota") << "  (goto :colda)\n"
+      << "  (:hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "hotb") << "  (goto :colda)\n"
+      << "  (:colda)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(10, "colda") << "  (if-eqz v0 :coldc)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(10, "coldb") << "  (goto :epi)\n"
+      << "  (:coldc)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(10, "coldc") << "  (goto :epi)\n"
+      << "  (:epi)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "epilogue") << "  " << mt::nonMergeableRejoin()
+      << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  constexpr size_t kKept = size_t{4} * 30 * mt::kSputCodeUnits +
+                           2 /* if-eqz */ + 2 /* add-int */ +
+                           1 /* return-void */;
+  // Suffix floors out of reach, so no suffix takes the cold code.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  cfg.min_suffix_sub_floor_split_size = 1000000;
+  cfg.min_region_remaining_code_units = kKept;
+  auto at = mt::runSplitter("(I)V", oss.str(), cfg);
+  for (const auto* marker : {"colda", "coldb", "coldc"}) {
+    SCOPED_TRACE(marker);
+    EXPECT_EQ(mt::countFieldRefsIn(at, marker, mt::Where::RegionSplits), 10u)
+        << mt::describeSelection(at);
+    EXPECT_EQ(mt::countFieldRefs(at.main_method, marker), 0u);
+  }
+  cfg.min_region_remaining_code_units = kKept + 1;
+  auto above = mt::runSplitter("(I)V", oss.str(), cfg);
+  const auto refused =
+      mt::evaluationsOf(above, msi::SplitKind::Region,
+                        msi::CandidateFate::Scoring_BelowRemainingFloor);
+  EXPECT_TRUE(std::any_of(
+      refused.begin(), refused.end(),
+      [](const msi::CandidateEvaluation& e) { return e.region_blocks == 3; }))
+      << mt::describeSelection(above);
+  EXPECT_EQ(mt::countFieldRefs(above.main_method, "colda"), 10u)
+      << mt::describeSelection(above);
+}
+
 TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
        SplitMethodPassesTypeChecker) {
   // The split of a branched region is built by deep_copy + trim: the `if` in

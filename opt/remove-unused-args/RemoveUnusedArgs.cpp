@@ -22,8 +22,6 @@
 #include "IRCode.h"
 #include "Liveness.h"
 #include "MethodUtil.h"
-#include "OptData.h"
-#include "OptDataDefs.h"
 #include "PassManager.h"
 #include "Purity.h"
 #include "Resolver.h"
@@ -31,8 +29,6 @@
 #include "Trace.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
-
-using namespace opt_metadata;
 
 /**
  * The RemoveUnusedArgsPass finds method arguments that are not live in the
@@ -359,7 +355,6 @@ bool RemoveArgs::update_method_signature(DexMethod* method,
 
   TRACE(ARGS, 3, "Method signature %s updated to %s", tmp.c_str(),
         SHOW(method));
-  log_opt(METHOD_PARAMS_REMOVED, method);
   return true;
 }
 
@@ -876,7 +871,6 @@ std::pair<size_t, LocalDce::Stats> RemoveArgs::update_callsites() {
           if (opcode::is_a_method_invoke(insn->opcode())) {
             size_t insn_args_removed = update_callsite(insn);
             if (insn_args_removed > 0) {
-              log_opt(CALLSITE_ARGS_REMOVED, method, insn);
               callsite_args_removed += insn_args_removed;
             }
           }

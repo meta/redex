@@ -204,7 +204,6 @@ libredex_la_SOURCES = \
 	libredex/NeverInlineEligibility.cpp \
 	libredex/NoOptimizationsMatcher.cpp \
 	libredex/NullnessDomain.cpp \
-	libredex/OptData.cpp \
 	libredex/Pass.cpp \
 	libredex/PassManager.cpp \
 	libredex/PassRegistry.cpp \

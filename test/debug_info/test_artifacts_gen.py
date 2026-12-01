@@ -24,7 +24,6 @@ class TestArtifactsGeneration(ArtifactsTestFixture):
         "redex-class-rename-map.txt",
         "redex-class-method-info-map.txt",
         "redex-class-dependencies.txt.xz",
-        "redex-opt-decisions.json",
         "iodi-metadata",
         "redex-unreachable-removed-symbols.txt",
         "redex-class-method-info-map.txt",
@@ -40,7 +39,6 @@ class TestArtifactsGeneration(ArtifactsTestFixture):
                     "RegAllocPass",
                 ]
             },
-            "opt_decisions": {"enable_logs": True},
             "debug_info_kind": "iodi",
             "emit_class_method_info_map": True,
         }

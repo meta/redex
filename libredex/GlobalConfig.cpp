@@ -215,11 +215,6 @@ void InlinerConfig::bind_config() {
   });
 }
 
-void OptDecisionsConfig::bind_config() {
-  bind("enable_logs", false, enable_logs,
-       "Should we log Redex's optimization decisions?");
-}
-
 void IRTypeCheckerConfig::bind_config() {
   bind("run_after_each_pass", run_after_each_pass, run_after_each_pass,
        "Type-checks the program after each pass so invalid code is "
@@ -1013,7 +1008,6 @@ GlobalConfigRegistry& GlobalConfig::default_registry() {
       register_as<AssessorConfig>("assessor"),
       register_as<CheckUniqueDeobfuscatedNamesConfig>(
           "check_unique_deobfuscated_names"),
-      register_as<OptDecisionsConfig>("opt_decisions"),
       register_as<MethodProfileOrderingConfig>("method_profile_order"),
       register_as<MethodSimilarityOrderingConfig>("method_similarity_order"),
       register_as<ProguardConfig>("proguard"),

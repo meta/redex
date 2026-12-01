@@ -104,18 +104,6 @@ struct CheckUniqueDeobfuscatedNamesConfig : public Configurable {
   bool run_finally{false};
 };
 
-struct OptDecisionsConfig : public Configurable {
- public:
-  void bind_config() override;
-  std::string get_config_name() override { return "OptDecisionsConfig"; }
-  std::string get_config_doc() override {
-    return "This configuration is used to direct Redex about ordering methods "
-           "with profiling data.";
-  }
-
-  bool enable_logs;
-};
-
 struct MethodProfileOrderingConfig : public Configurable {
   void bind_config() override;
 

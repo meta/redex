@@ -21,7 +21,6 @@
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
 #include "Mutators.h"
-#include "OptData.h"
 #include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -1378,7 +1377,6 @@ class EnumTransformer final {
       TRACE(ENUM, 2, "\tcleaning enum %s with num const values %zu",
             SHOW(enum_cls), num_enum_constants);
       clean_generated_methods_fields(enum_cls);
-      opt_metadata::log_opt(ENUM_OPTIMIZED, enum_cls);
       TRACE(ENUM, 2, "\tOptimized %s to %zu Integers", SHOW(enum_cls),
             num_enum_constants);
       if (enum_cls->rstate.is_cls_kotlin()) {

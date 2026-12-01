@@ -66,7 +66,6 @@
 #include "MethodProfiles.h"
 #include "MethodUtil.h"
 #include "NoOptimizationsMatcher.h"
-#include "OptData.h"
 #include "PassRegistry.h"
 #include "ProguardConfiguration.h" // New ProGuard configuration
 #include "ProguardMatcher.h"
@@ -100,7 +99,6 @@ namespace {
 constexpr const char* LINE_NUMBER_MAP = "redex-line-number-map-v2";
 constexpr const char* DEBUG_LINE_MAP = "redex-debug-line-map-v2";
 constexpr const char* IODI_METADATA = "iodi-metadata";
-constexpr const char* OPT_DECISIONS = "redex-opt-decisions.json";
 constexpr const char* CLASS_METHOD_INFO_MAP = "redex-class-method-info-map.txt";
 constexpr const char* STRING_LOCALE_DUMP = "redex-string-locales.txt";
 constexpr const char* CLASS_TO_FILES_MAP = "redex-class-to-files-map.txt";
@@ -1745,7 +1743,6 @@ void redex_backend(ConfigFiles& conf,
   sanitizers::lsan_do_recoverable_leak_check();
 
   TRACE(MAIN, 1, "Writing out new DexClasses...");
-  const JsonWrapper& json_config = conf.get_json_config();
 
   enhanced_dex_stats_t output_totals;
   std::vector<std::pair<std::string, enhanced_dex_stats_t>> output_dexes_stats;
@@ -1870,19 +1867,6 @@ void redex_backend(ConfigFiles& conf,
   }
 
   std::vector<DexMethod*> needs_debug_line_mapping;
-
-  Timer::scope("Writing opt decisions data", [&] {
-    const Json::Value& opt_decisions_args = json_config["opt_decisions"];
-    if (opt_decisions_args.get("enable_logs", false).asBool()) {
-      auto opt_decisions_output_path = conf.metafile(OPT_DECISIONS);
-      auto opt_data =
-          opt_metadata::OptDataMapper::get_instance().serialize_sql();
-      {
-        std::ofstream opt_data_out(opt_decisions_output_path);
-        opt_data_out << opt_data;
-      }
-    }
-  });
 
   Timer::scope("Writing stats", [&] {
     if (needs_addresses) {

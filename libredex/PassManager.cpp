@@ -39,7 +39,6 @@
 #include "JemallocUtil.h"
 #include "MethodProfiles.h"
 #include "Native.h"
-#include "OptData.h"
 #include "Pass.h"
 #include "PrintSeeds.h"
 #include "ProguardPrintConfiguration.h"
@@ -706,15 +705,6 @@ void maybe_print_seeds_outgoing(const ConfigFiles& conf,
   }
 }
 
-void maybe_enable_opt_data(const ConfigFiles& conf) {
-  // Enable opt decision logging if specified in config.
-  const Json::Value& opt_decisions_args =
-      conf.get_json_config()["opt_decisions"];
-  if (opt_decisions_args.get("enable_logs", false).asBool()) {
-    opt_metadata::OptDataMapper::get_instance().enable_logs();
-  }
-}
-
 bool is_run_hasher_after_each_pass(const ConfigFiles& conf,
                                    const RedexOptions& options) {
   if (options.disable_dex_hasher) {
@@ -1324,8 +1314,6 @@ class PassManager::RunPassesContext {
     maybe_write_env_seeds_file(conf, scope);
     maybe_print_seeds_incoming(conf, scope, mgr.m_pg_config);
     maybe_write_hashes_incoming(conf, scope);
-
-    maybe_enable_opt_data(conf);
 
     // Load configurations regarding the scope.
     conf.load(scope, mgr.m_redex_options.arch);

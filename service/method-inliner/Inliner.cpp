@@ -29,7 +29,6 @@
 #include "MethodUtil.h"
 #include "MonitorCount.h"
 #include "Mutators.h"
-#include "OptData.h"
 #include "OutlinedMethods.h"
 #include "PartialInliner.h"
 #include "RecursionPruner.h"
@@ -39,7 +38,6 @@
 #include "Walkers.h"
 #include "WorkQueue.h"
 
-using namespace opt_metadata;
 using namespace outliner;
 
 namespace {
@@ -1249,9 +1247,6 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
   }
   // don't inline cross store references
   if (cross_store_reference(caller, callee, reduced_cfg)) {
-    if (insn != nullptr) {
-      log_nopt(INL_CROSS_STORE_REFS, caller, insn);
-    }
     return InlinableDecision(InlinableDecision::Decision::kCrossStore);
   }
   if (cross_dex_reference(caller, callee, reduced_cfg)) {
@@ -1261,30 +1256,18 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
     return InlinableDecision(InlinableDecision::Decision::kHotCold);
   }
   if (is_blocklisted(callee)) {
-    if (insn != nullptr) {
-      log_nopt(INL_BLOCK_LISTED_CALLEE, callee);
-    }
     return InlinableDecision(InlinableDecision::Decision::kBlocklisted);
   }
   if (caller_is_blocklisted(caller)) {
-    if (insn != nullptr) {
-      log_nopt(INL_BLOCK_LISTED_CALLER, caller);
-    }
     return InlinableDecision(InlinableDecision::Decision::kBlocklisted);
   }
   if (has_external_catch(callee, reduced_cfg)) {
-    if (insn != nullptr) {
-      log_nopt(INL_EXTERN_CATCH, callee);
-    }
     return InlinableDecision(InlinableDecision::Decision::kExternalCatch);
   }
   if (cannot_inline_opcodes(caller, callee, reduced_cfg, insn)) {
     return InlinableDecision(InlinableDecision::Decision::kUninlinableOpcodes);
   }
   auto caller_too_large_decision = [&]() {
-    if (insn != nullptr) {
-      log_nopt(INL_TOO_BIG, caller, insn);
-    }
     if (caller_too_large_ != nullptr) {
       *caller_too_large_ = true;
     }
@@ -1305,9 +1288,6 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
         callee_api > api::LevelChecker::get_method_level(caller)) {
       // check callee_api against the minimum and short-circuit because most
       // methods don't have a required api and we want that to be fast.
-      if (insn != nullptr) {
-        log_nopt(INL_REQUIRES_API, caller, insn);
-      }
       TRACE(MMINL, 4,
             "Refusing to inline %s"
             "              into %s\n because of API boundaries.",
@@ -1318,9 +1298,6 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
     }
 
     if (callee->rstate.dont_inline()) {
-      if (insn != nullptr) {
-        log_nopt(INL_DO_NOT_INLINE, caller, insn);
-      }
       return InlinableDecision(InlinableDecision::Decision::kCalleeDontInline);
     }
 
@@ -1425,11 +1402,7 @@ bool MultiMethodInliner::should_inline_always(const DexMethod* callee) {
                   [&](const auto&) {
                     always_assert(!for_speed());
                     always_assert(!callee->rstate.force_inline());
-                    if (too_many_callers(callee)) {
-                      log_nopt(INL_TOO_MANY_CALLERS, callee);
-                      return false;
-                    }
-                    return true;
+                    return !too_many_callers(callee);
                   })
               .first;
 }
@@ -2278,9 +2251,6 @@ bool MultiMethodInliner::cannot_inline_opcodes(
   for (const auto& mie : InstructionIterable(callee_cfg)) {
     auto* insn = mie.insn;
     if (create_vmethod(insn, callee, caller)) {
-      if (invk_insn != nullptr) {
-        log_nopt(INL_CREATE_VMETH, caller, invk_insn);
-      }
       can_inline = false;
       break;
     }
@@ -2293,23 +2263,14 @@ bool MultiMethodInliner::cannot_inline_opcodes(
     // protected methods will remain accessible
     if (caller->get_class() != callee->get_class()) {
       if (nonrelocatable_invoke_super(insn, callee)) {
-        if (invk_insn != nullptr) {
-          log_nopt(INL_HAS_INVOKE_SUPER, caller, invk_insn);
-        }
         can_inline = false;
         break;
       }
       if (unknown_virtual(insn, caller)) {
-        if (invk_insn != nullptr) {
-          log_nopt(INL_UNKNOWN_VIRTUAL, caller, invk_insn);
-        }
         can_inline = false;
         break;
       }
       if (unknown_field(insn)) {
-        if (invk_insn != nullptr) {
-          log_nopt(INL_UNKNOWN_FIELD, caller, invk_insn);
-        }
         can_inline = false;
         break;
       }
@@ -3014,11 +2975,6 @@ bool inline_with_cfg(DexMethod* caller_method,
         caller_cfg.entry_block()->get_first_non_param_loading_insn(),
         DexPosition::make_synthetic_entry_position(caller_method));
   }
-
-  // Logging before the call to inline_cfg to get the most relevant line
-  // number near callsite before callsite gets replaced. Should be ok as
-  // inline_cfg does not fail to inline.
-  log_opt(INLINED, caller_method, callsite);
 
   cfg::CFGInliner::inline_cfg(&caller_cfg, callsite_it, needs_receiver_cast,
                               needs_init_class, callee_cfg, next_caller_reg,

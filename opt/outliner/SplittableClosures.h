@@ -101,13 +101,18 @@ std::weak_ordering compare_emission_rank(const SelectionRank& a,
                                          const SelectionRank& b);
 
 // The order of two candidates of one method whose ranks are equivalent: a
-// single entry before a switch group, then by id.
+// single entry before a switch group, then by id, then by region size. The
+// regions one head can give share an id (see `RegionStrategy`), and the nearer
+// of two holds fewer blocks.
 template <typename Candidate>
 bool precedes_by_identity(const Candidate& a, const Candidate& b) {
   if (a.is_switch() != b.is_switch()) {
     return a.is_switch() < b.is_switch();
   }
-  return a.id() < b.id();
+  if (a.id() != b.id()) {
+    return a.id() < b.id();
+  }
+  return a.region_block_count() < b.region_block_count();
 }
 
 // The orders candidates are visited in once their ranks are set.
@@ -189,7 +194,8 @@ struct SplittableClosure {
 
   bool is_region() const { return kind == SplitKind::Region; }
 
-  // id is unique among all splittable closures where is_switch() is the same.
+  // id is unique among all splittable closures where is_switch() is the same,
+  // except among the regions grown from one head, which share it.
   size_t id() const {
     if (switch_block != nullptr) {
       return switch_block->id();
@@ -199,6 +205,21 @@ struct SplittableClosure {
 
   // Head-block ids in `closures` order.
   std::vector<cfg::BlockId> head_ids() const { return head_ids(closures); }
+
+  // How many blocks the regions of `closures` hold, the tie-break between the
+  // regions one head can give. 0 for a suffix.
+  size_t region_block_count() const { return region_block_count(closures); }
+
+  static size_t region_block_count(
+      const std::vector<const Closure*>& closures) {
+    size_t n = 0;
+    for (const auto* c : closures) {
+      if (c->region) {
+        n += c->region->members.blocks().size();
+      }
+    }
+    return n;
+  }
 
   // The head-block ids of `closures`, in order, also for a candidate that is
   // not a `SplittableClosure` yet.

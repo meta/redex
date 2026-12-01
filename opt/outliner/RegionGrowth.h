@@ -14,13 +14,13 @@
 #include "ControlFlow.h"
 #include "DeterministicContainers.h"
 #include "Dominators.h"
+#include "Lazy.h"
 #include "Liveness.h"
 #include "MethodClosures.h"
 
 /*
- * Region growth. From a cold head block, `grow_to_rejoin` takes every block
- * that control reaches before the head's immediate post-dominator, where the
- * host resumes.
+ * Region growth. From a cold head, `grow_to_rejoin` takes every block control
+ * reaches before it goes back to the host at a post-dominator of the head.
  */
 namespace method_splitting_impl {
 
@@ -54,19 +54,30 @@ struct GrowthRefusal {
 struct SingleExitRegion {
   cfg::Block* rejoin;
   UnorderedSet<cfg::Block*> members;
+  // The registers a member writes that are live at `rejoin`, the
+  // continuation, in register order.
+  std::vector<reg_t> live_outs;
 };
 
-// The region grown from the head `seed`, which discovery has already accepted
-// as a region head. Its continuation is the head's immediate post-dominator,
-// which must be a distinct block that control may land on. Its members are the
-// blocks reachable from the head without passing the continuation. Each must
-// pass `refusal`, and only the head may be entered from outside the members.
-// The walk stops at the first block that does not pass. Returns nullopt and
-// sets `*why` when no region qualifies.
-std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
-                                               const PostDominators& postdoms,
-                                               const BlockRefusalCheck& refusal,
-                                               GrowthRefusal* why);
+// The region grown from `seed`, which is already admitted as a head: the blocks
+// reachable from it without passing the continuation. Each must pass `refusal`,
+// only `seed` may be entered from outside the region, and at most
+// `max_live_outs` registers a member writes may be live at the continuation.
+// The continuation is normally the head's immediate post-dominator, the first
+// block every path from the head reaches. When that block passes `refusal` too,
+// such as a cold `cleanup()` after a cold if/else, the region may take it and
+// end at a farther post-dominator, looking no further than the first one that
+// does not pass (usually hot code). Each continuation must be a distinct block
+// that control may land on. Returns the region of every continuation that
+// qualifies, farthest first, or none and sets `*why` when none does. `liveness`
+// is computed only once a region reaches its continuation.
+std::vector<SingleExitRegion> grow_to_rejoin(
+    cfg::Block* seed,
+    const PostDominators& postdoms,
+    const BlockRefusalCheck& refusal,
+    Lazy<LivenessFixpointIterator>& liveness,
+    size_t max_live_outs,
+    GrowthRefusal* why);
 
 // The registers a member of `members` writes that are live at `rejoin`, in
 // register order.

@@ -191,7 +191,8 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
                           const DexMethod* split = nullptr) {
       stats->record(
           sc.kind, [&sc] { return sc.head_ids(); }, sc.net_terms, fate,
-          sc.covered_code_units, split);
+          sc.covered_code_units, split, /* reason */ std::nullopt,
+          sc.region_block_count());
     };
     for (auto it = ranked_splittable_closures.begin();
          it != ranked_splittable_closures.end();

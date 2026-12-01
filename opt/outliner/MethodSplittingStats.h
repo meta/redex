@@ -121,12 +121,15 @@ struct FateCounters {
 
 // What became of one candidate, for tests: its kind, its heads, the net saving
 // computed for it, if any, its outcome, the iteration that decided it, and the
-// split emitted for it. For a head refused at discovery, `heads` is that head
-// and `reason` the block refusal behind its outcome, when the outcome names
-// one.
+// split emitted for it. For a region head refused at discovery, `heads` is
+// that head and `reason` the block refusal behind its outcome, when the
+// outcome names one. `region_blocks` is how many blocks a region candidate
+// that discovery passed on holds, 0 otherwise: it tells apart the regions one
+// head can give.
 struct CandidateEvaluation {
   SplitKind kind;
   std::vector<cfg::BlockId> heads;
+  size_t region_blocks{0};
   std::optional<ClosureNetTerms> terms;
   CandidateFate fate;
   std::optional<BlockRefusal> reason;
@@ -229,11 +232,13 @@ struct Stats {
               CandidateFate fate,
               size_t code_units,
               const DexMethod* split = nullptr,
-              std::optional<BlockRefusal> reason = std::nullopt) {
+              std::optional<BlockRefusal> reason = std::nullopt,
+              size_t region_blocks = 0) {
     fates(kind).record(fate, code_units);
     if (evaluations != nullptr) {
       evaluations->add(CandidateEvaluation{.kind = kind,
                                            .heads = head_ids(),
+                                           .region_blocks = region_blocks,
                                            .terms = terms,
                                            .fate = fate,
                                            .reason = reason,

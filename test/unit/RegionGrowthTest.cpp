@@ -19,6 +19,7 @@
 #include "ControlFlow.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "Lazy.h"
 #include "Liveness.h"
 #include "RedexTest.h"
 #include "RegionGrowth.h"
@@ -54,8 +55,6 @@ struct Fixture {
       return std::nullopt;
     };
     postdoms = std::make_unique<msi::PostDominators>(code->cfg());
-    liveness = std::make_unique<LivenessFixpointIterator>(code->cfg());
-    liveness->run({});
   }
 
   // The one block that writes field `name`.
@@ -74,9 +73,23 @@ struct Fixture {
     return found;
   }
 
+  // The region with the farthest end that qualifies.
   std::optional<msi::SingleExitRegion> grow(cfg::Block* seed,
-                                            msi::GrowthRefusal* why) {
-    return msi::grow_to_rejoin(seed, *postdoms, refusal, why);
+                                            msi::GrowthRefusal* why,
+                                            size_t max_live_outs = 1) {
+    auto regions = grow_all(seed, why, max_live_outs);
+    if (regions.empty()) {
+      return std::nullopt;
+    }
+    return std::move(regions.front());
+  }
+
+  // The regions of every end that qualifies, farthest first.
+  std::vector<msi::SingleExitRegion> grow_all(cfg::Block* seed,
+                                              msi::GrowthRefusal* why,
+                                              size_t max_live_outs = 1) {
+    return msi::grow_to_rejoin(seed, *postdoms, refusal, liveness,
+                               max_live_outs, why);
   }
 
   std::unique_ptr<IRCode> code;
@@ -84,7 +97,11 @@ struct Fixture {
   // Every block `refusal` was asked about.
   UnorderedSet<cfg::Block*> queried;
   std::unique_ptr<msi::PostDominators> postdoms;
-  std::unique_ptr<LivenessFixpointIterator> liveness;
+  Lazy<LivenessFixpointIterator> liveness{[this] {
+    auto l = std::make_unique<LivenessFixpointIterator>(code->cfg());
+    l->run({});
+    return l;
+  }};
 };
 
 // A cold `if` whose arms `b` and `c` both reach the same hot continuation. Arm
@@ -123,18 +140,51 @@ TEST_F(RegionGrowthTest, GrowsABranchedRegionToItsRejoin) {
   EXPECT_TRUE(region->members.contains(f.block("c")));
 }
 
-// `v1`, written in arm `b`, is live at the continuation.
+// `v1`, written in arm `b`, is live at the continuation: a region that may
+// return no result is refused, and one that may return one result returns `v1`.
 TEST_F(RegionGrowthTest, LiveOutsAreTheWrittenRegistersLiveAtTheRejoin) {
   Fixture f(kHammock);
   msi::GrowthRefusal why{};
-  auto region = f.grow(f.block("a"), &why);
+  EXPECT_FALSE(f.grow(f.block("a"), &why, /* max_live_outs */ 0).has_value());
+  EXPECT_EQ(why.fate, msi::CandidateFate::Discovery_TooManyLiveOuts);
+  auto region = f.grow(f.block("a"), &why, /* max_live_outs */ 1);
   ASSERT_TRUE(region.has_value());
-  EXPECT_EQ(msi::live_outs_at(region->members, region->rejoin, *f.liveness),
-            std::vector<reg_t>{1});
+  EXPECT_EQ(region->live_outs, std::vector<reg_t>{1});
 }
 
-// Growth asks about no block at or past the continuation: the cold block after
-// it is never queried.
+// The arms of the head's `if` meet again at a cold block, which the region
+// takes too: it ends at the hot block after it. The cold join is an end as
+// well, and gives the nearer region.
+TEST_F(RegionGrowthTest, ColdJoinIsTakenAndTheRegionEndsAtHotCode) {
+  Fixture f(R"(
+    (
+      (load-param v0)
+      (if-eqz v0 :rejoin)
+      (sput v0 "LFoo;.a:I")
+      (if-nez v0 :c)
+      (sput v0 "LFoo;.b:I")
+      (goto :join)
+      (:c)
+      (sput v0 "LFoo;.c:I")
+      (:join)
+      (sput v0 "LFoo;.join:I")
+      (:rejoin)
+      (sput v0 "LFoo;.hot:I")
+      (return-void)
+    )
+  )");
+  msi::GrowthRefusal why{};
+  auto regions = f.grow_all(f.block("a"), &why);
+  ASSERT_EQ(regions.size(), 2u);
+  EXPECT_EQ(regions[0].rejoin, f.block("hot"));
+  EXPECT_EQ(regions[0].members.size(), 4u);
+  EXPECT_TRUE(regions[0].members.contains(f.block("join")));
+  EXPECT_EQ(regions[1].rejoin, f.block("join"));
+  EXPECT_EQ(regions[1].members.size(), 3u);
+}
+
+// Growth asks about no block past the first post-dominator it may not take: the
+// cold block after the continuation is never queried.
 TEST_F(RegionGrowthTest, GrowthStopsAtTheRejoin) {
   Fixture f(R"(
     (
@@ -159,7 +209,6 @@ TEST_F(RegionGrowthTest, GrowthStopsAtTheRejoin) {
   auto region = f.grow(f.block("a"), &why);
   ASSERT_TRUE(region.has_value());
   EXPECT_EQ(region->members.size(), 3u);
-  EXPECT_FALSE(f.queried.contains(f.block("hot")));
   EXPECT_FALSE(f.queried.contains(f.block("past")));
 }
 

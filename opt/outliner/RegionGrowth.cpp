@@ -9,6 +9,8 @@
 
 #include <deque>
 
+#include "Debug.h"
+
 namespace method_splitting_impl {
 
 bool is_legal_boundary(const cfg::ControlFlowGraph& cfg, const cfg::Block* b) {
@@ -32,34 +34,14 @@ bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
 
 namespace {
 
-// The immediate post-dominator of `b`, or null when it has none that is a
-// distinct block control may land on.
-cfg::Block* legal_ipdom(const PostDominators& postdoms, cfg::Block* b) {
-  auto* ipdom = postdoms.has_idom(b)
-                    ? const_cast<cfg::Block*>(postdoms.get_idom(b))
-                    : nullptr;
-  if (ipdom == nullptr || ipdom == b || !is_legal_boundary(b->cfg(), ipdom)) {
-    return nullptr;
-  }
-  return ipdom;
-}
-
-} // namespace
-
-std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
-                                               const PostDominators& postdoms,
-                                               const BlockRefusalCheck& refusal,
-                                               GrowthRefusal* why) {
-  // The continuation is the immediate post-dominator: the first block every
-  // path from the head `seed` passes through. A block that cannot reach the
-  // exit has none. The exit itself has none either: when a method has one exit
-  // block, such as a `throw` that every path ends in, that block is the root
-  // of the post-dominator tree and its own immediate post-dominator.
-  auto* rejoin = legal_ipdom(postdoms, seed);
-  if (rejoin == nullptr) {
-    *why = {CandidateFate::Discovery_NoRejoin, std::nullopt};
-    return std::nullopt;
-  }
+// The blocks reachable from `seed` without passing `rejoin`, if they form a
+// region that ends there: each passes `refusal`, and only `seed` is entered
+// from outside them.
+std::optional<UnorderedSet<cfg::Block*>> walk_to(
+    cfg::Block* seed,
+    cfg::Block* rejoin,
+    const BlockRefusalCheck& refusal,
+    GrowthRefusal* why) {
   UnorderedSet<cfg::Block*> members{seed};
   std::deque<cfg::Block*> work{seed};
   while (!work.empty()) {
@@ -85,7 +67,77 @@ std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
     *why = {CandidateFate::Discovery_SecondEntry, std::nullopt};
     return std::nullopt;
   }
-  return SingleExitRegion{.rejoin = rejoin, .members = std::move(members)};
+  return members;
+}
+
+// The immediate post-dominator of `b`, or null when it has none that is a
+// distinct block control may land on.
+cfg::Block* legal_ipdom(const PostDominators& postdoms, cfg::Block* b) {
+  auto* ipdom = postdoms.has_idom(b)
+                    ? const_cast<cfg::Block*>(postdoms.get_idom(b))
+                    : nullptr;
+  if (ipdom == nullptr || ipdom == b || !is_legal_boundary(b->cfg(), ipdom)) {
+    return nullptr;
+  }
+  return ipdom;
+}
+
+} // namespace
+
+std::vector<SingleExitRegion> grow_to_rejoin(
+    cfg::Block* seed,
+    const PostDominators& postdoms,
+    const BlockRefusalCheck& refusal,
+    Lazy<LivenessFixpointIterator>& liveness,
+    size_t max_live_outs,
+    GrowthRefusal* why) {
+  // A block that cannot reach the exit has no post-dominator. The exit itself
+  // has none either: when a method has one exit block, such as a `throw` that
+  // every path ends in, that block is the root of the post-dominator tree and
+  // its own immediate post-dominator.
+  auto* ipdom = legal_ipdom(postdoms, seed);
+  if (ipdom == nullptr) {
+    *why = {CandidateFate::Discovery_NoRejoin, std::nullopt};
+    return {};
+  }
+  // Where the region may end. Start at the first block that every path from the
+  // head reaches. While that block may join a region too, the next such block
+  // is also a possible end.
+  std::vector<cfg::Block*> rejoins{ipdom};
+  for (cfg::Block* cur = ipdom; !refusal(cur).has_value();) {
+    auto* next = legal_ipdom(postdoms, cur);
+    if (next == nullptr) {
+      break;
+    }
+    // A post-dominator of the head is never the head itself.
+    redex_assert(next != seed);
+    rejoins.push_back(next);
+    cur = next;
+  }
+  // Every end that works gives a region, farthest first. An end works when the
+  // region leaves only through it, the region has no second entry, and the
+  // region returns at most `max_live_outs` values.
+  std::vector<SingleExitRegion> regions;
+  GrowthRefusal refused{};
+  for (size_t idx = rejoins.size(); idx-- > 0;) {
+    auto* rejoin = rejoins[idx];
+    auto members = walk_to(seed, rejoin, refusal, &refused);
+    if (!members) {
+      continue;
+    }
+    auto live_outs = live_outs_at(*members, rejoin, *liveness);
+    if (live_outs.size() <= max_live_outs) {
+      regions.push_back(SingleExitRegion{.rejoin = rejoin,
+                                         .members = std::move(*members),
+                                         .live_outs = std::move(live_outs)});
+      continue;
+    }
+    refused = {CandidateFate::Discovery_TooManyLiveOuts, std::nullopt};
+  }
+  if (regions.empty()) {
+    *why = refused;
+  }
+  return regions;
 }
 
 std::vector<reg_t> live_outs_at(const UnorderedSet<cfg::Block*>& members,

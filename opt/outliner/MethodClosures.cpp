@@ -507,23 +507,21 @@ std::vector<Closure> RegionStrategy::discover(
       refuse(entry_block, *fate, reason, code_units);
       continue;
     }
+    // A region returns at most one value.
     GrowthRefusal why{};
-    auto cut = grow_to_rejoin(entry_block, *postdoms, refusal, &why);
-    if (!cut) {
+    auto cuts = grow_to_rejoin(entry_block, *postdoms, refusal, liveness,
+                               /* max_live_outs */ 1, &why);
+    if (cuts.empty()) {
       refuse(entry_block, why.fate, why.reason, code_units);
       continue;
     }
-    // The region returns at most one value: at most one register a member
-    // writes may be live at the continuation.
-    auto live_outs = live_outs_at(cut->members, cut->rejoin, *liveness);
-    if (live_outs.size() > 1) {
-      refuse(entry_block, CandidateFate::Discovery_TooManyLiveOuts,
-             std::nullopt, code_units);
-      continue;
-    }
-    // Build the Closure with RegionInfo. `RegionMembers` keeps the blocks in
-    // id order, so consumers iterate deterministically without re-sorting.
-    RegionMembers members(unordered_to_ordered(cut->members, block_id_less));
+    // Whether a region can return its value is known only once evaluation types
+    // it, and a nearer region can save more than a farther one. So every end
+    // that qualifies gives a region, and they compete: when evaluation refuses
+    // a farther region, a nearer one still splits, and selection keeps the one
+    // that saves more. The head counted as one candidate above; each further
+    // region is a candidate of its own.
+    m_stats.region_fates.candidates += cuts.size() - 1;
     UnorderedSet<cfg::Block*> srcs;
     for (const auto* pe : UnorderedIterable(reduced_block->preds)) {
       for (const auto* e : UnorderedIterable(pe->edges)) {
@@ -532,25 +530,31 @@ std::vector<Closure> RegionStrategy::discover(
         }
       }
     }
-    // `reduced_components`: the reduced block of every member. A region holds
-    // only blocks that are reduced-CFG nodes on their own, so each member maps
-    // to exactly one reduced block.
-    UnorderedSet<const ReducedBlock*> components;
-    for (auto* b : members.blocks()) {
-      components.insert(rcfg.get_reduced_block(b));
+    for (auto& region_cut : cuts) {
+      // Build the Closure with RegionInfo. `RegionMembers` keeps the blocks in
+      // id order, so consumers iterate deterministically without re-sorting.
+      RegionMembers members(
+          unordered_to_ordered(region_cut.members, block_id_less));
+      // `reduced_components`: the reduced block of every member. A region
+      // holds only blocks that are reduced-CFG nodes on their own, so each
+      // member maps to exactly one reduced block.
+      UnorderedSet<const ReducedBlock*> components;
+      for (auto* b : members.blocks()) {
+        components.insert(rcfg.get_reduced_block(b));
+      }
+      closures.push_back(Closure{
+          .reduced_block = reduced_block,
+          .reduced_components = std::move(components),
+          .srcs = srcs,
+          .target = entry_block,
+          .region =
+              RegionInfo{
+                  .exits = SingleExit{.rejoin = region_cut.rejoin},
+                  .members = std::move(members),
+                  .live_outs = std::move(region_cut.live_outs),
+              },
+      });
     }
-    closures.push_back(Closure{
-        .reduced_block = reduced_block,
-        .reduced_components = std::move(components),
-        .srcs = std::move(srcs),
-        .target = entry_block,
-        .region =
-            RegionInfo{
-                .exits = SingleExit{.rejoin = cut->rejoin},
-                .members = std::move(members),
-                .live_outs = std::move(live_outs),
-            },
-    });
   }
   return closures;
 }

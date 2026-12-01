@@ -162,11 +162,13 @@ struct SplitResult {
   std::vector<method_splitting_impl::CandidateEvaluation> evaluations;
 };
 
-// What became of one head in the first iteration. Either discovery refused it,
-// with a discovery outcome and, when one block decided it, that block's reason;
-// or discovery passed it on as a region closure. It is read off the evaluation
-// records: a head's record is the one region record of the first iteration
-// whose only head it is.
+// What became of one head (`seed` in the code: a cold block with a hot
+// predecessor) in the first iteration. Either discovery refused it, with a
+// discovery outcome and, when one block decided it, that block's reason; or
+// discovery passed it on as a region closure. It is read off the evaluation
+// records: a head's records are the region records of the first iteration whose
+// only head is that block. There are several when the head gave several regions
+// (see `RegionStrategy`), and they agree that discovery passed it on.
 struct SeedDisposition {
   cfg::BlockId seed;
   // nullopt when discovery passed the head on.

@@ -125,16 +125,22 @@ uint64_t verifyStore(const DexStoresVector& stores,
                      FILE* fd) {
   const auto& allowed_stores = getAllowedStores(stores, store, store_map);
   uint64_t dependencies{0};
-  for (const auto& [target, sources] :
-       UnorderedIterable(class_refs.at(&store))) {
+  const auto& store_class_refs = class_refs.at(&store);
+  for (const auto* target :
+       unordered_to_ordered_keys(store_class_refs, compare_dexclasses)) {
+    const auto& sources = store_class_refs.at_unsafe(target);
     always_assert(!sources.empty());
+    // run_pass returns before calling this when it cannot open the file, so fd
+    // is never null and the fprintf loop below always reads ordered_sources.
+    const auto ordered_sources =
+        unordered_to_ordered(sources, compare_dexclasses);
     auto find = map.find(target);
     static const std::string external_store_name = "external";
     const std::string& target_store_name =
         find != map.end() ? find->second->get_name() : external_store_name;
 
     if (allowed_stores.count(target_store_name) == 0u) {
-      for (const auto& source : UnorderedIterable(sources)) {
+      for (const auto* source : ordered_sources) {
         TRACE(VERIFY, 5, "BAD REFERENCE from %s %s to %s %s",
               store.get_name().c_str(), show_deobfuscated(source).c_str(),
               target_store_name.c_str(), show_deobfuscated(target).c_str());
@@ -142,7 +148,7 @@ uint64_t verifyStore(const DexStoresVector& stores,
     }
     if (fd != nullptr) {
       std::string target_deobfuscated = show_deobfuscated(target);
-      for (const auto& source : UnorderedIterable(sources)) {
+      for (const auto* source : ordered_sources) {
         fprintf(fd, "%s:%s->%s:%s\n", store.get_name().c_str(),
                 show_deobfuscated(source).c_str(), target_store_name.c_str(),
                 target_deobfuscated.c_str());

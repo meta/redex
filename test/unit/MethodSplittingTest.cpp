@@ -1603,11 +1603,14 @@ method_splitting_impl::Config loop_config() {
   return config;
 }
 
-// Splits the methods of `cls`, with `extra` in the same store.
+// Splits the methods of `cls`, with `extra` in the same store. With
+// `host_compiled`, the baseline profile compiles them, which a region needs:
+// only then does taking cold code out of a host shrink the OAT.
 void split_with(DexClass* cls,
                 const std::vector<DexClass*>& extra,
                 const method_splitting_impl::Config& config,
-                method_splitting_impl::Stats* stats) {
+                method_splitting_impl::Stats* stats,
+                bool host_compiled = false) {
   DexStoresVector stores;
   stores.emplace_back("test_store");
   DexClasses dex{cls};
@@ -1615,7 +1618,14 @@ void split_with(DexClass* cls,
   stores.front().get_dexen().push_back(std::move(dex));
   auto env = method_splitting_test::split_environment(
       stores, /* normal_primary_dex */ true);
-  method_splitting_impl::split_methods_in_stores(stores, env, config, stats);
+  InsertOnlyConcurrentSet<const DexMethod*> hot_methods;
+  if (host_compiled) {
+    for (auto* m : cls->get_dmethods()) {
+      hot_methods.insert(m);
+    }
+  }
+  method_splitting_impl::split_methods_in_stores(
+      stores, env, config, stats, /* name_infix */ "", &hot_methods);
 }
 
 } // namespace
@@ -1817,6 +1827,97 @@ TEST_F(MethodSplitterTest,
       stats.snapshot().suffix_fates
           [method_splitting_impl::CandidateFate::Evaluation_LiveInUntypable],
       1u);
+}
+
+// A cold region whose arguments reach it from two hot paths: an interface, a
+// class, a `long` and a `float`. ART assigns any reference to the interface
+// parameter, and the others merge to no wider a type than the uses accept, so
+// each parameter takes the type the region's uses accept, and the host and the
+// split type-check.
+TEST_F(MethodSplitterTest, RegionAcceptsReferenceWideAndFloatLiveIns) {
+  auto extra = make_accept_classes();
+  auto [cls, m] = create("(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V", R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (load-param-object v4)
+      (load-param-wide v5)
+      (load-param v7)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 0 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (move-object v8 v1)
+      (move-object v9 v3)
+      (move-wide v10 v5)
+      (move v12 v7)
+      (if-eqz v0 :join)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 1 (1.0 1.0))
+      (move-object v8 v2)
+      (move-object v9 v4)
+      (const-wide v10 7)
+      (const v12 0)
+    (:join)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 2 (1.0 1.0))
+      (if-nez v0 :rejoin)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 3 (0.0 0.0))
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+      (invoke-static (v8) "LFoo;.takeI:(LAcceptI;)V")
+      (invoke-static (v9) "LFoo;.takeBase:(LAcceptBase;)V")
+      (invoke-static (v10) "LFoo;.takeLong:(J)V")
+      (invoke-static (v12) "LFoo;.takeFloat:(F)V")
+    (:rejoin)
+      (.src_block "LFoo;.bar:(ILAcceptA;LAcceptB;LAcceptSub1;LAcceptSub2;JF)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (return-void)
+    ))");
+  m->get_code()->build_cfg();
+  // A suffix through the region's hot continuation would take the region too.
+  auto config = loop_config();
+  config.enable_region_splitting = true;
+  config.min_hot_split_size = 100000;
+  config.min_hot_cold_split_size = 100000;
+  method_splitting_impl::Stats stats;
+  split_with(cls, extra, config, &stats, /* host_compiled */ true);
+  ASSERT_EQ(stats.added_methods.size(), 1u);
+  auto [split, kind] = stats.added_methods.front();
+  EXPECT_EQ(kind, method_splitting_impl::SplitKind::Region);
+  EXPECT_EQ(show(split->get_proto()), "(LAcceptI;LAcceptBase;JF)V");
+  for (auto* method : {m, split}) {
+    method->get_code()->cfg().simplify();
+    IRTypeChecker checker(method);
+    checker.run();
+    EXPECT_TRUE(checker.good()) << show(method) << ": " << checker.what();
+  }
 }
 
 // The host passes only the constant 65, which a `char` parameter holds.

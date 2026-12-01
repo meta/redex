@@ -17,6 +17,7 @@
 #include "IRAssembler.h"
 #include "MethodSplitterTestFixture.h"
 #include "RedexTest.h"
+#include "Show.h"
 #include "SourceBlocks.h"
 
 namespace mt = method_splitting_test;
@@ -115,25 +116,45 @@ TEST_F(MethodSplitterTestFixtureTest,
 }
 
 TEST_F(MethodSplitterTestFixtureTest,
-       FixtureSmoke_RunRegionSplitterEmitsOnlySuffixSplits) {
-  // With region splitting on but no region discovered, every emitted split
-  // must be a suffix split. The fixture is large enough
-  // for the suffix splitter to extract something, so the absence of
-  // SplitKind::Region is meaningful rather than vacuous.
+       FixtureSmoke_RunRegionSplitterReturnsClassifiedResults) {
+  // The harness runs cleanly and the returned splits are classified
+  // by `SplitKind` tag (not by name substring). Per-feature tests
+  // assert on counts; this only verifies the harness wiring and the
+  // typed-tag filter.
   auto res = mt::runSplitter("(I)V",
                              mt::hotColdHotCfg(mt::sputChain(100, "")),
                              mt::regionTestConfig());
-  EXPECT_EQ(res.region_splits.size(), 0u);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the harness classified no region split";
+  // The fixture sorts splits by the `SplitKind` emission recorded, and
+  // emission names a split `$region` from that same `kind`. So matching names
+  // show that the fixture reads the recorded tag; they are not an independent
+  // check of the tag.
+  for (auto* m : res.region_splits) {
+    EXPECT_NE(m->get_name()->str().find("$region"), std::string::npos)
+        << "tagged Region but not named as one: " << show(m);
+  }
+  for (auto* m : res.suffix_splits) {
+    EXPECT_EQ(m->get_name()->str().find("$region"), std::string::npos)
+        << "named as a region split but not tagged Region: " << show(m);
+  }
 }
 
 TEST_F(MethodSplitterTestFixtureTest,
        FixtureSmoke_DeterminismHarnessRunsTwiceCleanly) {
-  // The harness itself should run without crashing on a fixture that
-  // produces no region splits. Both runs see zero region splits, so
-  // the comparison passes vacuously.
+  // The harness runs the same fixture twice and reports whether the two
+  // runs' split signatures (which markers landed in which split) match.
+  // Per-feature determinism tests assert on specific behavior; here we only
+  // verify the harness on a region-shaped fixture that splits.
   bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
-    return mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
-                           mt::regionTestConfig(), prefix);
+    auto res =
+        mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(100, "")),
+                        mt::regionTestConfig(), prefix);
+    // Two runs that split nothing compare equal, so the comparison only says
+    // something about determinism when each run actually splits.
+    EXPECT_FALSE(res.region_splits.empty())
+        << "fixture must produce at least one region split";
+    return res;
   });
   EXPECT_TRUE(ok);
 }

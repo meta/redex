@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -36,18 +37,24 @@ namespace {
 
 std::atomic<size_t> g_class_counter{0};
 
-std::pair<DexClass*, DexMethod*> make_test_class(std::string_view sig,
-                                                 std::string_view code_str,
-                                                 std::string_view name_prefix) {
+std::pair<DexClass*, DexMethod*> make_test_class(
+    std::string_view sig,
+    std::string_view code_str,
+    std::string_view name_prefix,
+    std::string_view method_name = "bar") {
   size_t c = g_class_counter.fetch_add(1);
   std::string name = std::string(name_prefix) + std::to_string(c) + ";";
   ClassCreator cc{DexType::make_type(name)};
   cc.set_super(type::java_lang_Object());
   auto code = assembler::ircode_from_string(std::string(code_str));
   redex_assert(code != nullptr);
-  auto* m = DexMethod::make_method(name + ".bar:" + std::string(sig))
-                ->make_concrete(ACC_PUBLIC | ACC_STATIC, std::move(code),
-                                /* is_virtual */ false);
+  auto* m =
+      DexMethod::make_method(name + "." + std::string(method_name) + ":" +
+                             std::string(sig))
+          ->make_concrete(method_name == "<init>" ? ACC_PUBLIC | ACC_CONSTRUCTOR
+                                                  : ACC_PUBLIC | ACC_STATIC,
+                          std::move(code),
+                          /* is_virtual */ false);
   m->set_deobfuscated_name(show(m));
   m->get_code()->build_cfg();
   cc.add_method(m);
@@ -184,6 +191,15 @@ method_splitting_impl::Config regionTestConfig() {
   return c;
 }
 
+method_splitting_impl::Config withoutSuffixSplits(
+    method_splitting_impl::Config c) {
+  c.min_hot_split_size = std::numeric_limits<uint64_t>::max();
+  c.min_hot_cold_split_size = std::numeric_limits<uint64_t>::max();
+  c.min_cold_split_size = std::numeric_limits<uint64_t>::max();
+  c.min_suffix_sub_floor_split_size = std::numeric_limits<uint64_t>::max();
+  return c;
+}
+
 namespace {
 
 SplitResult run_splitter(std::string_view sig,
@@ -191,9 +207,10 @@ SplitResult run_splitter(std::string_view sig,
                          const method_splitting_impl::Config& cfg,
                          std::string_view class_prefix,
                          const std::function<void(DexMethod*)>& before_split,
-                         bool host_compiled) {
+                         bool host_compiled,
+                         std::string_view method_name = "bar") {
   cfg.validate();
-  auto [cls, m] = make_test_class(sig, code_sexpr, class_prefix);
+  auto [cls, m] = make_test_class(sig, code_sexpr, class_prefix, method_name);
   if (before_split) {
     before_split(m);
   }
@@ -208,6 +225,8 @@ SplitResult run_splitter(std::string_view sig,
   // split takes out of it. Splitting shrinks the OAT only by taking cold code
   // out of an ahead-of-time-compiled method, and on an uncompiled host no
   // suffix is net-evaluated. A test can ask for an uncompiled host instead.
+  // On an uncompiled host, every region candidate is refused at scoring
+  // (`scoring_host_uncompiled`) before it is typed or evaluated.
   InsertOnlyConcurrentSet<const DexMethod*> hot_methods;
   if (host_compiled) {
     hot_methods.insert(m);
@@ -264,6 +283,13 @@ SplitResult runSplitterOnUncompiledHost(
                       /*host_compiled=*/false);
 }
 
+SplitResult runSplitterOnConstructor(std::string_view sig,
+                                     std::string_view code_sexpr,
+                                     const method_splitting_impl::Config& cfg) {
+  return run_splitter(sig, code_sexpr, cfg, "LCtor", {},
+                      /*host_compiled=*/true, "<init>");
+}
+
 std::string describeSelection(const SplitResult& res) {
   std::ostringstream oss;
   auto fates = [&](std::string_view kind,
@@ -276,6 +302,7 @@ std::string describeSelection(const SplitResult& res) {
       }
     }
   };
+  fates("region", res.stats.region_fates);
   fates("suffix", res.stats.suffix_fates);
   oss << "\nall_splits=" << res.stats.split_count
       << " dex_limits_hit=" << res.stats.dex_limits_hit;
@@ -293,6 +320,18 @@ std::vector<method_splitting_impl::CandidateEvaluation> evaluationsOf(
     }
   }
   return out;
+}
+
+size_t admittedSeeds(const SplitResult& res) {
+  const auto& fates = res.stats.region_fates;
+  size_t refused = 0;
+  for (size_t i = 0; i < method_splitting_impl::kCandidateFateCount; ++i) {
+    if (method_splitting_impl::kCandidateFateNames[i].name.starts_with(
+            "discovery_")) {
+      refused += fates.n[i];
+    }
+  }
+  return fates.candidates - refused;
 }
 
 void expectEveryCandidateHasOneFate(
@@ -321,6 +360,7 @@ void expectEveryCandidateHasOneFate(
           fates.n[i]);
     }
   };
+  check(SplitKind::Region, stats.region_fates, "region");
   check(SplitKind::Suffix, stats.suffix_fates, "suffix");
   if (!one_host) {
     return;
@@ -426,8 +466,66 @@ std::string splitSignature(const SplitResult& res) {
 std::pair<std::string, std::string> runTwiceAndSignatures(
     const std::function<SplitResult(std::string_view class_prefix)>&
         builder_fn) {
-  return {splitSignature(builder_fn("LDetA")),
-          splitSignature(builder_fn("LDetB"))};
+  auto first = builder_fn("LDetA");
+  // Two runs that split nothing compare equal, so the comparison says
+  // something about determinism only when the runs split.
+  always_assert_log(!first.region_splits.empty() ||
+                        !first.suffix_splits.empty(),
+                    "the determinism fixture made no split");
+  return {splitSignature(first), splitSignature(builder_fn("LDetB"))};
+}
+
+std::vector<size_t> runSplitterChained(
+    std::string_view sig,
+    std::string_view code_sexpr,
+    size_t n_instances,
+    const method_splitting_impl::Config& cfg) {
+  cfg.validate();
+  auto [cls, m] = make_test_class(sig, code_sexpr, "LFoo");
+  DexStoresVector stores;
+  stores.emplace_back("test_store");
+  stores.front().get_dexen().push_back({cls});
+  std::vector<size_t> per_instance_region_splits;
+  per_instance_region_splits.reserve(n_instances);
+  // Mark the root host compiled so the net saving counts the cold code a split
+  // takes out of it. The cold splits created across re-scans are never added
+  // to the profile, so they stay uncompiled and do not split further.
+  InsertOnlyConcurrentSet<const DexMethod*> hot_methods;
+  hot_methods.insert(m);
+  const ArtTypeCheckOfOutput art_check({m});
+  std::vector<DexMethod*> output{m};
+  for (size_t i = 0; i < n_instances; ++i) {
+    // Rebuild the ref checkers for each instance, as the 3x pass pipeline does
+    // once per `run_pass`. `split_methods_in_stores` adds split methods to
+    // `stores`, so a checker built from the pre-split snapshot would judge a
+    // later instance's candidates without the methods earlier instances added.
+    auto env = method_splitting_test::split_environment(
+        stores, /* normal_primary_dex */ false);
+    // Distinct name_infix per instance mirrors
+    // MethodSplittingPass::m_iteration, avoiding split-method name collisions
+    // across the re-scans.
+    method_splitting_impl::Stats stats;
+    method_splitting_impl::EvaluationLog evaluations;
+    stats.evaluations = &evaluations;
+    method_splitting_impl::split_methods_in_stores(
+        stores, env, cfg, &stats,
+        /* name_infix */ "$" + std::to_string(i) + "$", &hot_methods);
+    // Every split an earlier instance made is a host of this one.
+    const auto snapshot = stats.snapshot();
+    expectEveryCandidateHasOneFate(snapshot, evaluations.records(),
+                                   /* one_host */ false);
+    for (const auto& [out, kind] : stats.added_methods) {
+      (void)kind;
+      output.push_back(out);
+    }
+    per_instance_region_splits.push_back(
+        snapshot.region_fates[method_splitting_impl::CandidateFate::Emitted]);
+  }
+  const auto rejected = art_check.violations(output);
+  always_assert_log(rejected.empty(),
+                    "ART rejects what the splitter emitted from %s:\n%s",
+                    std::string(code_sexpr).c_str(), rejected.c_str());
+  return per_instance_region_splits;
 }
 
 bool runTwiceAndCompare(

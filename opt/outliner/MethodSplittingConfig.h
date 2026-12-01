@@ -64,6 +64,11 @@ struct Config {
 
   // Master switch for cold-region outlining. When false,
   // MethodSplittingPass runs suffix splitting only.
+  // A region is admitted only if its net saving is positive, and regions are
+  // ranked by that net: `net = W*(SAVED - ADDED_ccuc) - dex_added`, with W =
+  // `net_oat_weight` below. A region on a host that is not
+  // baseline-profile-compiled would save no compiled code, so it is refused
+  // (`Scoring_HostUncompiled`) before it is typed or evaluated.
   bool enable_region_splitting{false};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers

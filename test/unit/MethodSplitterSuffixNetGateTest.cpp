@@ -214,6 +214,20 @@ TEST_F(MethodSplitterSuffixNetGateTest,
   EXPECT_EQ(at_one.suffix_splits.size(), probe.suffix_splits.size());
 }
 
+// The cold tail ends in a return, so it is a suffix, not a region: discovery
+// refuses it as a head (`discovery_return`) and leaves it to the suffix
+// splitter. The floors are low enough that no floor is the reason it is not a
+// region.
+TEST_F(MethodSplitterSuffixNetGateTest, RegionsDoNotClaimTheRejoinlessTail) {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1; // don't let the remaining-size gate interfere
+  auto res = mt::runSplitter("(I)V", hotColdTailCfg(25), cfg);
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Discovery_Return], 1u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+  EXPECT_FALSE(res.suffix_splits.empty());
+}
+
 // A suffix split does not always take out what it copies. Emission redirects
 // only the edges into the heads, and `SplitMethod::create` copies the whole
 // host, so a block of the split that the host can still enter from outside

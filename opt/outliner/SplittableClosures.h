@@ -23,6 +23,7 @@
 #include "NeverInlineEligibility.h"
 #include "RefChecker.h"
 #include "RegionPlan.h"
+#include "SplitNetSaving.h"
 
 namespace api {
 class AndroidSDK;
@@ -58,18 +59,20 @@ class StoreRefCheckers {
 };
 
 // Where a candidate ranks in phase-2 selection and in its dex's emission
-// order. Emission ranks suffixes by `key`, the size product `split_size *
+// order. Every region is ranked by its net saving (`net_tier`), ahead of the
+// suffixes. Emission ranks suffixes by `key`, the size product `split_size *
 // original_size / (split_size + remaining_size)`.
 struct SelectionRank {
+  bool net_tier;
   double key;
-  // How many nodes of the reduced CFG (which collapses each loop into one node)
-  // a suffix holds; a suffix that holds another's entry contains it, and so
-  // holds more.
+  // How many nodes of the reduced CFG (which collapses each loop into one
+  // node) a suffix spans; a suffix that holds another's entry contains it,
+  // and so spans more. 0 for a region.
   size_t suffix_nodes;
 };
 
-// The order of two ranks, `less` when `a` goes first: the larger key goes
-// first.
+// The order of two ranks, `less` when `a` goes first: candidates ranked by net
+// saving go ahead of the rest, then the larger key goes first.
 std::weak_ordering compare_rank(const SelectionRank& a, const SelectionRank& b);
 
 // The order of two candidates of one method whose ranks are equivalent: a
@@ -84,9 +87,10 @@ bool precedes_by_identity(const Candidate& a, const Candidate& b) {
 
 // The orders candidates are visited in once their ranks are set.
 enum class CandidateOrder : uint8_t {
-  // Phase-2 selection over one method's candidates. The size keys are not read:
-  // a suffix that holds another's entry contains it and holds more nodes, so
-  // candidates holding more go first.
+  // Phase-2 selection over one method's candidates. When neither candidate is
+  // ranked by net saving, the size keys are not read: a suffix that holds
+  // another's entry contains it and holds more nodes, so candidates holding
+  // more go first. Otherwise candidates go by rank.
   Selection,
   // Emission over one dex's selected candidates: by rank, then by method,
   // then a single entry before a switch group, then by DESCENDING id, which
@@ -99,15 +103,18 @@ enum class CandidateOrder : uint8_t {
 template <CandidateOrder Order, typename Candidate>
 bool precedes(const Candidate& a, const Candidate& b) {
   if constexpr (Order == CandidateOrder::Selection) {
-    if (a.rank.suffix_nodes != b.rank.suffix_nodes) {
-      return a.rank.suffix_nodes > b.rank.suffix_nodes;
+    if (!a.rank.net_tier && !b.rank.net_tier) {
+      if (a.rank.suffix_nodes != b.rank.suffix_nodes) {
+        return a.rank.suffix_nodes > b.rank.suffix_nodes;
+      }
+      return precedes_by_identity(a, b);
     }
-    return precedes_by_identity(a, b);
-  } else {
-    const auto order = compare_rank(a.rank, b.rank);
-    if (std::is_neq(order)) {
-      return std::is_lt(order);
-    }
+  }
+  const auto order = compare_rank(a.rank, b.rank);
+  if (std::is_neq(order)) {
+    return std::is_lt(order);
+  }
+  if constexpr (Order == CandidateOrder::Emission) {
     const auto* a_method = a.method_closures->method;
     const auto* b_method = b.method_closures->method;
     if (a_method != b_method) {
@@ -118,6 +125,7 @@ bool precedes(const Candidate& a, const Candidate& b) {
     }
     return a.id() > b.id();
   }
+  return precedes_by_identity(a, b);
 }
 
 // Represents a single argument to a method closure. It must either have a type,

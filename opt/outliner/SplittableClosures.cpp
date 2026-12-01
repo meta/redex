@@ -83,9 +83,18 @@ struct ScoredClosure {
   bool creates_large_sparse_switch{false};
   bool destroys_large_packed_switch{false};
   std::vector<ClosureArgument> args;
+  SplitKind kind{SplitKind::Suffix};
   // Whether the net saving is read, and what for; decided in `score`.
   NetSavingUse net_saving_use{NetSavingUse::None};
-  // The net saving of a candidate its net gate reads (`split_net_saving`).
+  // The region split's shape, built in phase 1 once its signature is typed.
+  // nullopt for a suffix, and for a region before typing.
+  std::optional<RegionPlan> region_plan{std::nullopt};
+  // The net saving of a net-evaluated candidate (`split_net_saving`). It is
+  // computed in phase 1, once the signature is typed and before phase-2
+  // selection claims blocks. So a candidate the net refuses is dropped before
+  // selection and cannot displace the higher-net candidates it overlaps. Every
+  // region is evaluated, a hot-cold suffix when its net gate applies, and a
+  // sub-floor cold tail when the cold gate applies.
   std::optional<ClosureNetTerms> net_terms{std::nullopt};
   // The compiled copies of the host its net saving counts (`split_net_saving`),
   // and those after the split where it changes them.
@@ -96,6 +105,8 @@ struct ScoredClosure {
   std::optional<SwitchPartition> dispatch{std::nullopt};
   // Set once phase 1 has evaluated the candidate.
   SelectionRank rank{};
+
+  bool is_region() const { return kind == SplitKind::Region; }
 
   int is_switch() const { return switch_block != nullptr ? 1 : 0; }
 
@@ -282,12 +293,17 @@ std::optional<ScoredClosure> score(
     cfg::Block* switch_block,
     bool is_large_packed_switch,
     const std::vector<const Closure*>& closures) {
+  // A region closure is always scored alone, never in a switch group, so the
+  // first closure tells whether this is a region.
+  const bool is_region =
+      !closures.empty() && closures.front()->region.has_value();
   ScoredClosure sc{
       .switch_block = switch_block,
       .closures = closures,
       .grouped_heads = collect_head_ids(closures),
       .reduced_components = {},
       .args = {},
+      .kind = is_region ? SplitKind::Region : SplitKind::Suffix,
   };
   for (const auto* c : closures) {
     insert_unordered_iterable(sc.reduced_components, c->reduced_components);
@@ -304,11 +320,12 @@ std::optional<ScoredClosure> score(
   // A net gate applies to the suffixes of its kind on a compiled host, the
   // only host whose evicted cold code leaves compiled code.
   const bool gate =
-      host_compiled &&
+      !is_region && host_compiled &&
       ((kind == HotSplitKind::HotCold && config.suffix_net_gate) ||
        (kind == HotSplitKind::Cold && config.suffix_net_gate_cold));
   const auto floors = floors_for(config, kind, gate);
-  if (sc.split_size < floors.split) {
+  // A region has no size floors: its net saving alone decides it.
+  if (!is_region && sc.split_size < floors.split) {
     return std::nullopt;
   }
   always_assert(reduced_components_code_size <= mcs.original_size);
@@ -334,11 +351,19 @@ std::optional<ScoredClosure> score(
     }
   }
 
-  const auto remaining_cfg_blocks =
-      host_blocks_kept(mcs.method->get_code()->cfg(), sc);
   size_t raw_remaining = 0;
-  for (const auto* b : UnorderedIterable(remaining_cfg_blocks)) {
-    raw_remaining += b->estimate_code_units();
+  UnorderedSet<cfg::Block*> remaining_cfg_blocks;
+  if (!is_region) {
+    remaining_cfg_blocks = host_blocks_kept(mcs.method->get_code()->cfg(), sc);
+    for (const auto* b : UnorderedIterable(remaining_cfg_blocks)) {
+      raw_remaining += b->estimate_code_units();
+    }
+  } else {
+    // A region is entered only at its head, whose edges the call block takes,
+    // and leaves only to its continuation, where the call block hands control
+    // back. So the host keeps every block but the region's own, and copies
+    // none.
+    raw_remaining = mcs.original_size - reduced_components_code_size;
   }
   // `always_assert`, not `redex_assert`: what stays reachable must be part of
   // the input method, which this function does not establish, so the check
@@ -353,7 +378,7 @@ std::optional<ScoredClosure> score(
                           : raw_remaining - remaining_size_reduction;
   // The host's floor counts what the host keeps, including a block the split
   // copies that the host still reaches.
-  if (sc.remaining_size < floors.remaining) {
+  if (!is_region && sc.remaining_size < floors.remaining) {
     return std::nullopt;
   }
   if (gate) {
@@ -361,11 +386,12 @@ std::optional<ScoredClosure> score(
     sc.below_legacy_floors =
         sc.split_size < legacy.split || sc.remaining_size < legacy.remaining;
   }
-  // The net saving decides whether a suffix is split where its net gate
-  // applies, on a compiled host: every hot-cold suffix under `suffix_net_gate`,
-  // and a cold tail that only the cold gate's lowered floors admit. On an
-  // uncompiled host no suffix split saves compiled code, so none is evaluated.
-  if (sc.below_legacy_floors ||
+  // The net saving decides whether a region is split. It also decides for a
+  // suffix on a compiled host where a net gate applies: every hot-cold suffix
+  // under `suffix_net_gate`, and a cold tail that only the cold gate's lowered
+  // floors admit. On an uncompiled host no suffix split saves compiled code, so
+  // no suffix is evaluated there.
+  if (is_region || sc.below_legacy_floors ||
       (host_compiled && kind == HotSplitKind::HotCold &&
        config.suffix_net_gate)) {
     sc.net_saving_use = NetSavingUse::Gate;
@@ -380,10 +406,12 @@ std::optional<ScoredClosure> score(
 };
 
 // Whether a suffix candidate's estimated growth of the method, (split + what
-// remains) / original - 1, is within `max_overhead_ratio`.
+// remains) / original - 1, is within `max_overhead_ratio`. Regions are not held
+// to this ratio: the net cost model evaluates them.
 bool fits_overhead_ratio(const ScoredClosure& sc,
                          const MethodClosures& mcs,
                          float max_overhead_ratio) {
+  always_assert(!sc.is_region());
   auto overhead_ratio = static_cast<double>(sc.split_size + sc.remaining_size) /
                             static_cast<double>(mcs.original_size) -
                         1.0;
@@ -544,7 +572,8 @@ std::optional<ScoredClosure> aggregate(
                        std::move(aggregated));
 };
 
-// Select closures that meet the configured size thresholds, and score them.
+// Select the suffix closures that meet the configured size thresholds, and
+// score them.
 std::vector<ScoredClosure> get_scored_closures(const Config& config,
                                                const MethodClosures& mcs,
                                                bool host_compiled,
@@ -555,6 +584,9 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
   UnorderedMap<cfg::Block*, std::vector<const Closure*>>
       remaining_switch_case_closures;
   for (const auto& c : mcs.closures) {
+    if (c.region.has_value()) {
+      continue;
+    }
     auto opt_sc = score(config, mcs, host_compiled, /* switch_block */ nullptr,
                         /* is_large_packed_switch */ false, {&c});
     if (opt_sc && fits_overhead_ratio(*opt_sc, mcs, max_overhead_ratio)) {
@@ -597,8 +629,40 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
   return scored_closures;
 };
 
+// The region candidates of `mcs`: every region closure on its own. Each is
+// scored once. The overhead-ratio sweep that
+// selects suffixes does not apply, because the net cost model evaluates
+// regions. A region pays only by moving code out of a compiled host; on any
+// other host its net is `-dex_added`. So on an uncompiled host no region is
+// scored, typed or evaluated.
+std::vector<ScoredClosure> score_region_candidates(const Config& config,
+                                                   const MethodClosures& mcs,
+                                                   bool host_compiled,
+                                                   Stats& stats) {
+  std::vector<ScoredClosure> scored_closures;
+  for (const auto& c : mcs.closures) {
+    if (!c.region.has_value()) {
+      continue;
+    }
+    if (!host_compiled) {
+      stats.record(
+          SplitKind::Region,
+          [&] { return std::vector<cfg::BlockId>{c.target->id()}; },
+          std::nullopt, CandidateFate::Scoring_HostUncompiled,
+          code_size(c.reduced_components));
+      continue;
+    }
+    auto opt_sc = score(config, mcs, host_compiled, /* switch_block */ nullptr,
+                        /* is_large_packed_switch */ false, {&c});
+    // A region has no size floor to fall below, so scoring always measures it.
+    always_assert(opt_sc.has_value());
+    scored_closures.push_back(std::move(*opt_sc));
+  }
+  return scored_closures;
+}
+
 // What `split_net_saving` needs to know about `sc`, once `evaluate_candidate`
-// has resolved its arguments.
+// has resolved its arguments and built a region's plan.
 //
 // A split takes its blocks out of the host except those the host still
 // reaches, which it duplicates (`score()`): emission redirects only the edges
@@ -681,9 +745,15 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
                                  .selector_live_in_host_before = live_before,
                                  .selector_live_in_host_after = live_after});
   }
+  const auto split =
+      sc.is_region()
+          ? decltype(NetSavingInput::split){NetSavingInput::Region{
+                .plan = *sc.region_plan}}
+          : decltype(NetSavingInput::split){NetSavingInput::Suffix{
+                .returns_value =
+                    !type::is_void(method->get_proto()->get_rtype())}};
   return NetSavingInput{
-      .split = NetSavingInput::Suffix{.returns_value = !type::is_void(
-                                          method->get_proto()->get_rtype())},
+      .split = split,
       .dispatch = dispatch,
       // A Hot split is compiled, so its hot code counts like the rest of what
       // it evicts.
@@ -691,7 +761,8 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
                      ? sc.evicted_size
                      : sc.evicted_size - sc.evicted_hot_size,
       .duplicated = sc.duplicated_dex_code_units,
-      .return_sites = 0,
+      // A region's one cold block returns once.
+      .return_sites = sc.is_region() ? size_t{1} : size_t{0},
       .passed_args = passed_args,
       .passed_arg_registers = passed_arg_registers,
       .recreated_defs = recreated_defs,
@@ -768,11 +839,15 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     }
     first_insn = it->insn;
   }
-  // The launchpad returns where the closure started. In a constructor whose
-  // receiver may not be initialized there yet, that is a return ART's
+  // A suffix's call block returns where the closure started. In a constructor
+  // whose receiver may not be initialized there yet, that is a return ART's
   // verifier rejects, e.g. when a check that throws runs before the call of
-  // the superclass constructor.
-  if (method::is_init(ctx.method)) {
+  // the superclass constructor. A region's call block returns nowhere: it
+  // jumps back into the host, which calls the superclass constructor itself.
+  // A region that reads the uninitialized receiver takes it as an argument,
+  // which the argument check below refuses like any other uninitialized
+  // object.
+  if (!sc.is_region() && method::is_init(ctx.method)) {
     if (!ctx.receiver->has_value()) {
       return CandidateFate::Evaluation_ReceiverUninitialized;
     }
@@ -784,6 +859,27 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     }
   }
   std::vector<reg_t> ordered_live_in(live_in.begin(), live_in.end());
+  // At a region's entry, the registers live there also include every register
+  // that the code after the continuation reads and the region does not
+  // redefine. The split never reads those, so keep only the srcs of the copied
+  // region blocks (`members` is exactly the set `create_region_split` copies).
+  // Liveness names a wide value by its low register only, so wide values need
+  // no special case. A suffix keeps every register live at its entry: liveness
+  // there is exact for a tail.
+  if (sc.is_region()) {
+    UnorderedSet<reg_t> needed;
+    for (const auto* c : sc.closures) {
+      for (auto* b : c->region->members.blocks()) {
+        for (const auto& mie : InstructionIterable(b)) {
+          for (size_t i = 0; i < mie.insn->srcs_size(); i++) {
+            needed.insert(mie.insn->src(i));
+          }
+        }
+      }
+    }
+    std::erase_if(ordered_live_in,
+                  [&needed](reg_t r) { return !needed.contains(r); });
+  }
   if (ordered_live_in.size() > static_cast<size_t>(ctx.config.max_live_in)) {
     return CandidateFate::Evaluation_TooManyLiveIns;
   }
@@ -800,11 +896,29 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     }
     // Typed by the uses of what the call passes. The uses of a definition the
     // call does not pass could declare the parameter narrower than the value
-    // the host passes.
+    // the host passes. Like the rest of Redex, this assumes that no use relies
+    // on the type ART's verifier gives a register after an `instance-of`.
     const auto passed = passed_defs(*ctx.ota, in_cover, first_insn, reg);
-    const auto* type = art::declare_parameter(
-        ctx.ota->demand_of_uses(passed.host, in_cover),
-        [&]() { return ctx.ota->value_at(first_insn, reg); });
+    const auto uses = ctx.ota->demand_of_uses(passed.host, in_cover);
+    // A suffix declares a parameter at the widest type its uses accept, or else
+    // at the type of the value passed. A region never declares an integral
+    // parameter wider than the value passed (see
+    // `declare_parameter_preferring_supply`).
+    const DexType* type{nullptr};
+    if (sc.is_region()) {
+      // From everything that reaches the entry, not only what the call passes
+      // (`PassedDefs::value`): in the split, the parameter also merges with
+      // what the candidate's own back edges bring to its first block.
+      auto parameter = art::declare_parameter_preferring_supply(
+          uses, [&]() { return ctx.ota->supply_at(first_insn, reg); });
+      if (!parameter) {
+        return CandidateFate::Evaluation_LiveInDemandUnmet;
+      }
+      type = *parameter;
+    } else {
+      type = art::declare_parameter(
+          uses, [&]() { return ctx.ota->value_at(first_insn, reg); });
+    }
     if (type == nullptr) {
       return CandidateFate::Evaluation_LiveInUntypable;
     }
@@ -814,8 +928,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     // the call passes only some of the definitions that reach the entry, as at
     // a loop header whose back edge is among the candidate's blocks, ART
     // merges what it passes differently from what the uses were verified
-    // with.
-    if (!art::accepts_argument(type, passed.value)) {
+    // with. A region's parameter already holds every value that reaches its
+    // entry (`art::declare_parameter_preferring_supply`).
+    if (!sc.is_region() && !art::accepts_argument(type, passed.value)) {
       return CandidateFate::Evaluation_LiveInUntypable;
     }
     // The type demand is a meet over the uses, so it can name a type that no
@@ -835,6 +950,20 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     }
   }
 
+  // The region's plan. Built before the net gate, which costs the plan.
+  if (sc.is_region()) {
+    sc.region_plan = RegionPlan::make(sc.closures);
+  }
+
+  // Once the signature is typed, evaluate the candidate here, in phase 1, and
+  // drop it if the net model refuses it (net <= 0) before phase-2 selection
+  // runs. A refused candidate must never take blocks in phase 2, where it would
+  // displace a higher-net candidate it overlaps. If the net were checked only
+  // during selection, a large refused candidate could do that, and raising a
+  // cost could then admit more splits instead of fewer. Among the surviving
+  // regions, phase 2 takes blocks in descending net order, so the higher-net
+  // region always wins an overlap.
+  //
   // Without a net gate, a suffix is decided by the size floors and the
   // overhead ratio alone. A candidate its gate covers (see `score()`) is kept
   // only when its net saving (`split_net_saving`, weighted by
@@ -842,21 +971,23 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   // floors admit is split only when it pays. The cold gate is additive: a Cold
   // split the legacy floors admit is not evaluated, because
   // `min_cold_split_size` guards constraints the net saving does not model.
+  // A region is always decided by its net saving.
   if (sc.net_saving_use == NetSavingUse::None) {
     return std::nullopt;
   }
-  // `score` evaluates no candidate on an uncompiled host: every suffix net
-  // saving it reads needs a compiled host.
+  // `score` evaluates no candidate on an uncompiled host: it scores no region
+  // there, and every suffix net saving it reads needs a compiled host.
   redex_assert(ctx.host_compiled);
   const auto& terms = sc.net_terms.emplace(
       split_net_saving(net_saving_input(sc, ctx.method, *ctx.liveness_fp_iter),
                        ctx.config, ctx.host_compiled));
   if (terms.net <= 0) {
     TRACE(MS, 3,
-          "net refused suffix %s at B%zu: saved %" PRId64 " added_ccuc %" PRId64
+          "net refused %s %s at B%zu: saved %" PRId64 " added_ccuc %" PRId64
           " dex_added %" PRId64 " net %f",
-          SHOW(ctx.method), (size_t)sc.closures.front()->target->id(),
-          terms.saved, terms.added_ccuc, terms.dex_added, terms.net);
+          sc.is_region() ? "region" : "suffix", SHOW(ctx.method),
+          (size_t)sc.closures.front()->target->id(), terms.saved,
+          terms.added_ccuc, terms.dex_added, terms.net);
     return CandidateFate::Evaluation_NetNotPositive;
   }
   return std::nullopt;
@@ -917,12 +1048,16 @@ std::vector<SplittableClosure> to_splittable_closures(
     return std::make_unique<std::optional<reg_t>>(receiver_reg);
   });
 
-  // Every scored suffix is a candidate from here on.
-  stats.suffix_fates.candidates += scored_closures.size();
+  // Every scored suffix is a candidate from here on; the regions were counted
+  // when discovery formed them.
+  for (const auto& sc : scored_closures) {
+    if (!sc.is_region()) {
+      stats.suffix_fates.candidates++;
+    }
+  }
   auto record = [&stats](const ScoredClosure& sc, CandidateFate fate) {
     stats.record(
-        SplitKind::Suffix,
-        [&sc] { return SplittableClosure::head_ids(sc.closures); },
+        sc.kind, [&sc] { return SplittableClosure::head_ids(sc.closures); },
         sc.net_terms, fate, sc.covered_code_units);
   };
 
@@ -932,8 +1067,10 @@ std::vector<SplittableClosure> to_splittable_closures(
   // Selection runs in two phases. Phase 1 evaluates each candidate on its own
   // and drops the ones that fail, without looking at overlaps. It checks the
   // arguments, the dex references and the net-saving gates. Phase 2 then keeps,
-  // in order, each candidate none of whose entries is among a kept candidate's
-  // blocks.
+  // best `SelectionRank` first, each candidate whose entries are among no kept
+  // candidate's blocks and whose blocks hold no entry of a kept candidate
+  // ranked by net saving. Overlaps can only be resolved after phase 1, because
+  // phase 1 computes a candidate's net saving, which its rank may depend on.
   std::erase_if(scored_closures, [&ctx, &record](auto& sc) {
     auto fate = evaluate_candidate(sc, ctx);
     if (fate) {
@@ -943,34 +1080,77 @@ std::vector<SplittableClosure> to_splittable_closures(
   });
 
   // Phase 2: order the candidates by `CandidateOrder::Selection`, then keep, in
-  // that order, each candidate none of whose entries is among a kept
-  // candidate's blocks. Selection follows its containment rule rather than the
-  // size keys, so this is not the order their dex emits them in
-  // (`CandidateOrder::Emission`).
+  // that order, each candidate no kept candidate displaces. Regions rank ahead
+  // of the suffixes, and among themselves by descending net saving, so of two
+  // overlapping regions the one that pays more wins. Between two suffixes,
+  // selection follows its overlap rule rather than their size keys, so this is
+  // not the order their dex emits them in (`CandidateOrder::Emission`).
+  //
+  // A region also wins any overlap against a suffix, even a HotSplitKind::Hot
+  // one: this order does not rank suffixes by net saving, not even those with
+  // computed net terms. `--trace MS:3` names each displaced Hot suffix.
   for (auto& sc : scored_closures) {
+    const bool net_tier = sc.is_region();
+    // Phase 1 evaluates every region it keeps.
+    redex_assert(!net_tier || sc.net_terms.has_value());
     sc.rank = SelectionRank{
-        .key = static_cast<double>(sc.split_size) *
-               static_cast<double>(mcs->original_size) /
-               static_cast<double>(sc.split_size + sc.remaining_size),
-        .suffix_nodes = sc.reduced_components.size(),
+        .net_tier = net_tier,
+        .key = net_tier
+                   ? sc.net_terms->net
+                   : static_cast<double>(sc.split_size) *
+                         static_cast<double>(mcs->original_size) /
+                         static_cast<double>(sc.split_size + sc.remaining_size),
+        .suffix_nodes = sc.is_region() ? 0 : sc.reduced_components.size(),
     };
   }
   std::sort(scored_closures.begin(), scored_closures.end(),
             [](const ScoredClosure& a, const ScoredClosure& b) {
               return precedes<CandidateOrder::Selection>(a, b);
             });
+  // Overlap alone is fine and is costed: two suffixes sharing a tail each keep
+  // their own entries, and the tail is copied into both. A candidate whose
+  // blocks hold the entry of a kept net-ranked candidate is displaced, because
+  // it would redirect that entry's predecessors into its own call block and
+  // leave that split with no caller. Among size-ranked suffixes the entry test
+  // alone suffices: they sort by how many reduced nodes they span
+  // (`suffix_nodes`), most first, and a suffix that holds another's entry
+  // contains it.
   UnorderedSet<const ReducedBlock*> covered;
-  // Greedy: the predicate reads this set and then inserts into it, so which
-  // candidates survive depends on the order the sort above left them in. That
-  // sort must be a total order: a tie would make the kept set
+  // The entries of the kept net-ranked candidates.
+  UnorderedSet<const ReducedBlock*> claimed_net_entries;
+  // Greedy: the predicate reads these sets and then inserts into them, so
+  // which candidates survive depends on the order the sort above left them in.
+  // That sort must be a total order: a tie would make the kept set
   // nondeterministic.
-  std::erase_if(scored_closures, [&covered, &record](auto& sc) {
-    for (auto* c : sc.closures) {
-      if (covered.count(c->reduced_block)) {
+  std::erase_if(scored_closures, [&](auto& sc) {
+    auto displaced = [&]() {
+      // A Hot split is the only kind that gets compiled. The net model counts
+      // code units and does not see the loss of a Hot split, so trace each one
+      // displaced.
+      if (!sc.is_region() && sc.hot_split_kind == HotSplitKind::Hot) {
+        TRACE(MS, 3, "hot suffix of %s at B%zu displaced: %zu code units",
+              SHOW(method), (size_t)sc.closures.front()->target->id(),
+              sc.evicted_size);
+      }
+      record(sc, CandidateFate::Selection_Displaced);
+      return true;
+    };
+    for (const auto* c : sc.closures) {
+      if (covered.contains(c->reduced_block)) {
         // We already have this contained closure covered by a valid
         // containing closure
-        record(sc, CandidateFate::Selection_Displaced);
-        return true;
+        return displaced();
+      }
+    }
+    if (unordered_any_of(sc.reduced_components,
+                         [&claimed_net_entries](const auto* rb) {
+                           return claimed_net_entries.contains(rb);
+                         })) {
+      return displaced();
+    }
+    if (sc.rank.net_tier) {
+      for (const auto* c : sc.closures) {
+        claimed_net_entries.insert(c->reduced_block);
       }
     }
     insert_unordered_iterable(covered, sc.reduced_components);
@@ -1018,6 +1198,13 @@ std::vector<SplittableClosure> to_splittable_closures(
     }
     auto added_code_size =
         sc.split_size + sc.remaining_size - mcs->original_size;
+
+    if (sc.is_region()) {
+      // Net was computed and gated in phase 1, before phase-2 selection took
+      // any blocks, so every region reaching phase 2 has a positive net.
+      redex_assert(sc.net_terms->net > 0);
+    }
+
     splittable_closures.push_back((SplittableClosure){
         .method_closures = mcs,
         .switch_block = sc.switch_block,
@@ -1025,12 +1212,13 @@ std::vector<SplittableClosure> to_splittable_closures(
         .grouped_heads = std::move(sc.grouped_heads),
         .args = std::move(sc.args),
         .rank = sc.rank,
+        .kind = sc.kind,
         .added_code_size = added_code_size,
         .hot_split_kind = sc.hot_split_kind,
         .is_large_packed_switch = sc.is_large_packed_switch,
         .creates_large_sparse_switch = sc.creates_large_sparse_switch,
         .destroys_large_packed_switch = sc.destroys_large_packed_switch,
-        .region_plan = std::nullopt,
+        .region_plan = sc.region_plan,
         .net_terms = sc.net_terms,
         .covered_code_units = sc.covered_code_units,
         .below_legacy_floors = sc.below_legacy_floors});
@@ -1119,13 +1307,35 @@ select_splittable_closures_based_on_costs(
       return;
     }
 
-    auto mcs = discover_closures(method, std::move(rcfg));
+    auto mcs = discover_closures(method, rcfg);
+    // Region discovery runs alongside suffix discovery and adds its own
+    // `Closure` candidates. `score_region_candidates` scores them, and phase 2
+    // selects them together with the suffixes, ranking every region by net
+    // ahead of the suffixes (see `compare_rank`).
+    // A method marked `no_optimizations` is never split, so no region is
+    // looked for in it.
+    if (config.enable_region_splitting && !method->rstate.no_optimizations()) {
+      RegionStrategy region_strategy(stats);
+      auto region_closures = region_strategy.discover(method, *rcfg);
+      if (!region_closures.empty()) {
+        if (!mcs) {
+          mcs = std::make_shared<MethodClosures>(MethodClosures{
+              .method = method,
+              .original_size = rcfg->code_size(),
+              .rcfg = rcfg,
+              .closures = {},
+          });
+        }
+        mcs->closures.insert(mcs->closures.end(),
+                             std::make_move_iterator(region_closures.begin()),
+                             std::make_move_iterator(region_closures.end()));
+      }
+    }
     if (!mcs) {
       return;
     }
     auto& cfg = method->get_code()->cfg();
 
-    std::vector<ScoredClosure> scored_closures;
     auto adjustment = cfg.get_size_adjustment(
         /* assume_no_unreachable_blocks */ true);
     bool is_hot = baseline_hot &&
@@ -1138,9 +1348,18 @@ select_splittable_closures_based_on_costs(
     auto end = is_huge  ? config.max_huge_overhead_ratio
                : is_hot ? config.max_hot_overhead_ratio
                         : config.max_overhead_ratio;
-    for (auto r = begin; scored_closures.empty() && r <= end; r *= 2) {
-      scored_closures = get_scored_closures(config, *mcs, baseline_hot, r);
+    // Suffix candidates come from the tightest overhead ratio that yields any,
+    // trying ratios that double up to the method's cap. Region candidates take
+    // no part in this search.
+    std::vector<ScoredClosure> suffixes;
+    for (auto r = begin; suffixes.empty() && r <= end; r *= 2) {
+      suffixes = get_scored_closures(config, *mcs, baseline_hot, r);
     }
+    auto scored_closures =
+        score_region_candidates(config, *mcs, baseline_hot, stats);
+    scored_closures.insert(scored_closures.end(),
+                           std::make_move_iterator(suffixes.begin()),
+                           std::make_move_iterator(suffixes.end()));
     if (scored_closures.empty()) {
       return;
     }
@@ -1561,6 +1780,9 @@ RareSuffixSelection::RareSuffixSelection(
 
 std::weak_ordering compare_rank(const SelectionRank& a,
                                 const SelectionRank& b) {
+  if (a.net_tier != b.net_tier) {
+    return a.net_tier ? std::weak_ordering::less : std::weak_ordering::greater;
+  }
   if (a.key != b.key) {
     return a.key > b.key ? std::weak_ordering::less
                          : std::weak_ordering::greater;

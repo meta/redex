@@ -45,6 +45,14 @@ class ValidateWrappedPrimitivesPass : public Pass {
  public:
   ValidateWrappedPrimitivesPass() : Pass("ValidateWrappedPrimitivesPass") {}
 
+  std::string get_config_doc() override {
+    return "Run after `WrappedPrimitivesPass` to count remaining fields of "
+           "each recognized wrapper type and static fields that are written "
+           "but never read, including how many cannot be deleted. The pass "
+           "only reports metrics and does nothing if `WrappedPrimitivesPass` "
+           "is not enabled.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     return redex_properties::simple::preserves_all();

@@ -29,6 +29,14 @@ class TypedefAnnoCheckerPass : public Pass {
  public:
   TypedefAnnoCheckerPass() : Pass("TypedefAnnoCheckerPass") {}
 
+  std::string get_config_doc() override {
+    return "Checks arguments, return values and field writes against "
+           "`@IntDef`-style and `@StringDef`-style contracts. Redex fills in "
+           "missing annotations in some cases, such as on overrides, then "
+           "fails the build if it finds violations. Set `int_typedef` and "
+           "`str_typedef` and run before stripping those annotations.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     return redex_properties::simple::preserves_all();
@@ -43,8 +51,16 @@ class TypedefAnnoCheckerPass : public Pass {
   };
 
   void bind_config() override {
-    bind("int_typedef", {}, m_config.int_typedef);
-    bind("str_typedef", {}, m_config.str_typedef);
+    bind("int_typedef", {}, m_config.int_typedef,
+         "Dex descriptor of the marker annotation for integer typedefs, "
+         "such as `Lcom/example/annotations/SafeIntDef;`. Redex uses each "
+         "marked interface's static field values when checking arguments, "
+         "returns and field writes. Set `str_typedef` as well.");
+    bind("str_typedef", {}, m_config.str_typedef,
+         "Dex descriptor of the marker annotation for string typedefs, "
+         "such as `Lcom/example/annotations/SafeStringDef;`. Redex checks "
+         "string literals against the marked interface's static string "
+         "constants and also permits null. Set `int_typedef` as well.");
     bind("max_patcher_iteration",
          10,
          m_config.max_patcher_iteration,

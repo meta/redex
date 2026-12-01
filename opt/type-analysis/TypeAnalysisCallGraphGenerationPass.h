@@ -27,6 +27,14 @@ class TypeAnalysisCallGraphGenerationPass : public Pass {
       : Pass("TypeAnalysisCallGraphGenerationPass", Pass::ANALYSIS),
         m_config(config) {}
 
+  std::string get_config_doc() override {
+    return "Builds a call graph that uses inferred receiver types to narrow "
+           "virtual call targets where possible, and reports its node, edge "
+           "and call-site counts without changing bytecode; no built-in pass "
+           "consumes the graph. Run after `GlobalTypeAnalysisPass` with no "
+           "intervening pass that invalidates that analysis.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

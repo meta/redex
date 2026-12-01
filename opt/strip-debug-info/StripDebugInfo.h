@@ -15,6 +15,13 @@ class StripDebugInfoPass : public Pass {
  public:
   StripDebugInfoPass() : Pass("StripDebugInfoPass") {}
 
+  std::string get_config_doc() override {
+    return "Shrinks dex debug metadata. By default it removes local-variable "
+           "entries, prologue and epilogue markers, empty debug tables, and "
+           "class source-file names, but keeps line-number entries. The "
+           "`drop_*` options control what to remove.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -27,17 +34,48 @@ class StripDebugInfoPass : public Pass {
   }
 
   void bind_config() override {
-    bind("drop_all_dbg_info", false, m_config.drop_all_dbg_info);
-    bind("drop_local_variables", true, m_config.drop_local_variables);
-    bind("drop_line_numbers", false, m_config.drop_line_nrs);
-    bind("drop_src_files", true, m_config.drop_src_files);
-    bind("drop_prologue_end", true, m_config.drop_prologue_end);
-    bind("drop_epilogue_begin", true, m_config.drop_epilogue_begin);
+    bind("drop_all_dbg_info", false, m_config.drop_all_dbg_info,
+         "Discards each method's debug table, including line numbers, "
+         "parameter names and local-variable entries, regardless of the "
+         "individual entry settings. `drop_src_files` controls class "
+         "source-file names separately.");
+    bind("drop_local_variables", true, m_config.drop_local_variables,
+         "Saves dex debug space by discarding the entries that tell "
+         "debuggers which names and types belong to local variables. It "
+         "does not strip line-number entries.");
+    bind("drop_line_numbers", false, m_config.drop_line_nrs,
+         "Saves dex space by removing source-line positions, so the "
+         "stripped code no longer has line numbers for stack traces. "
+         "`drop_all_dbg_info` implies this option.");
+    bind("drop_src_files", true, m_config.drop_src_files,
+         "Removes class source-file names from dex metadata. Run passes "
+         "that need those names first, such as checks that use the `.kt` "
+         "extension to recognize Kotlin classes.");
+    bind("drop_prologue_end", true, m_config.drop_prologue_end,
+         "Saves debug metadata by removing the debugger's marker for where "
+         "method setup ends and user code begins, without removing "
+         "line-number entries.");
+    bind("drop_epilogue_begin", true, m_config.drop_epilogue_begin,
+         "Saves debug metadata by removing the debugger's marker for the "
+         "start of a method's exit sequence, without removing line-number "
+         "entries.");
     bind("drop_all_dbg_info_if_empty",
          true,
-         m_config.drop_all_dbg_info_if_empty);
-    bind("drop_synth_aggressive", false, m_config.drop_synth_aggressive);
-    bind("drop_synth_conservative", false, m_config.drop_synth_conservative);
+         m_config.drop_all_dbg_info_if_empty,
+         "Drops a method's entire debug table when no line positions or "
+         "other debug entries remain after stripping, apart from the end "
+         "marker. This saves the table bytes and discards any remaining "
+         "parameter names.");
+    bind("drop_synth_aggressive", false, m_config.drop_synth_aggressive,
+         "Removes the whole debug table, line numbers included, from every "
+         "synthetic or bridge method, a superset of what "
+         "`drop_synth_conservative` removes. Stack frames in "
+         "compiler-generated methods lose their line numbers.");
+    bind("drop_synth_conservative", false, m_config.drop_synth_conservative,
+         "Discards entire debug tables for bridge methods and synthetic "
+         "methods whose names contain `access$`, even if line-number "
+         "stripping is off. Unlike `drop_synth_aggressive`, this option "
+         "leaves other synthetic methods alone.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

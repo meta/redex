@@ -156,6 +156,17 @@ class PrintKotlinStats : public Pass {
 
   PrintKotlinStats() : Pass("PrintKotlinStatsPass") {}
 
+  std::string get_config_doc() override {
+    return "Reports how often Kotlin-specific code shapes occur in the app "
+           "(null-check intrinsic calls, default-argument methods, lambdas, "
+           "companion objects, delegated properties, `FunctionN.invoke` "
+           "calls and more) as pass metrics, to size optimization "
+           "opportunities; it does not change any code. With method profiles "
+           "configured, default-argument methods are also counted separately "
+           "when hot. Classes count as Kotlin when their source file name "
+           "ends in `.kt`.";
+  }
+
   // This pass is read-only (gathers statistics without modifying code),
   // so preserve all existing analysis results.
   void set_analysis_usage(AnalysisUsage& au) const override {

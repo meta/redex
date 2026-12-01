@@ -562,8 +562,12 @@ class MultiMethodInliner {
   bool check_android_os_version(IRInstruction* insn);
 
   /**
-   * Return true if a caller is in a DEX in a store and any opcode in callee
-   * refers to a DexMember in a different store .
+   * Return false when the caller and callee belong to the same class: the
+   * class already makes every reference the callee makes. Otherwise, return
+   * true if an instruction of the callee body being inlined (`reduced_cfg`
+   * when supplied) references a type that XStoreRefs forbids from the
+   * caller's store index. For a constructor, also check its declaring class,
+   * so that the verifier can check the calls on the new object.
    */
   bool cross_store_reference(const DexMethod* caller,
                              const DexMethod* callee,

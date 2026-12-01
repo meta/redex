@@ -5977,3 +5977,116 @@ TEST_F(MethodInlineTest, secondary_implementation_inlined_into_normal_primary) {
       /* root_secondary_implementation */ true));
   EXPECT_EQ(cross_store, 0u);
 }
+
+namespace {
+
+// Builds a static `LCaller;.call:()I` that calls a static `helper:()I`, whose
+// body calls `LTarget;.get:()I`. With `normal_primary_dex` off, the
+// primary-dex fixture puts `LTarget;` in a root-store secondary dex. The
+// other fixture puts the caller in a root-store secondary dex and `LTarget;`
+// in a module. In both fixtures the helper shares the caller's dex, but not
+// necessarily its class. Returns whether the helper was inlined into the
+// caller.
+bool inline_helper_with_illegal_reference(bool helper_in_caller_class,
+                                          bool caller_in_primary_dex,
+                                          size_t* cross_store) {
+  auto* target_cls = assembler::class_from_string(R"(
+    (class (public) "LTarget;"
+      (method (public static) "LTarget;.get:()I"
+        ((const v0 42) (return v0)))
+    )
+  )");
+  DexClass* caller_cls;
+  DexClass* helper_cls = nullptr;
+  if (helper_in_caller_class) {
+    caller_cls = assembler::class_from_string(R"(
+      (class (public) "LCaller;"
+        (method (public static) "LCaller;.call:()I"
+          ((invoke-static () "LCaller;.helper:()I") (move-result v0)
+           (return v0)))
+        (method (public static) "LCaller;.helper:()I"
+          ((invoke-static () "LTarget;.get:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+  } else {
+    caller_cls = assembler::class_from_string(R"(
+      (class (public) "LCaller;"
+        (method (public static) "LCaller;.call:()I"
+          ((invoke-static () "LHelper;.helper:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+    helper_cls = assembler::class_from_string(R"(
+      (class (public) "LHelper;"
+        (method (public static) "LHelper;.helper:()I"
+          ((invoke-static () "LTarget;.get:()I") (move-result v0)
+           (return v0)))
+      )
+    )");
+  }
+  auto* caller = DexMethod::get_method("LCaller;.call:()I")->as_def();
+  auto* helper =
+      DexMethod::get_method(helper_in_caller_class ? "LCaller;.helper:()I"
+                                                   : "LHelper;.helper:()I")
+          ->as_def();
+
+  DexClasses callers{caller_cls};
+  if (helper_cls != nullptr) {
+    callers.push_back(helper_cls);
+  }
+  DexStoresVector stores;
+  DexStore root("classes");
+  if (caller_in_primary_dex) {
+    root.add_classes(std::move(callers));
+    root.add_classes({target_cls});
+    stores.push_back(std::move(root));
+  } else {
+    root.add_classes({});
+    root.add_classes(std::move(callers));
+    stores.push_back(std::move(root));
+    DexStore module("module", {"classes"});
+    module.add_classes({target_cls});
+    stores.push_back(std::move(module));
+  }
+
+  Json::Value config;
+  config["InterDexPass"]["normal_primary_dex"] = false;
+  ConfigFiles conf(config);
+  return run_cross_store_inliner(stores, conf, caller, helper,
+                                 SoleImplementationInlining::Direct,
+                                 cross_store);
+}
+
+} // namespace
+
+// The helper's reference into the secondary dex is already in the caller's
+// class, so inlining adds none.
+TEST_F(MethodInlineTest, same_class_helper_inlined_into_primary) {
+  size_t cross_store = 0;
+  EXPECT_TRUE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ true, /* caller_in_primary_dex */ true,
+      &cross_store));
+  EXPECT_EQ(cross_store, 0u);
+}
+
+// Another primary-dex class would gain the reference into the secondary dex.
+TEST_F(MethodInlineTest, other_primary_class_helper_not_inlined) {
+  size_t cross_store = 0;
+  EXPECT_FALSE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ false, /* caller_in_primary_dex */ true,
+      &cross_store));
+  EXPECT_GT(cross_store, 0u);
+}
+
+// The helper is in another root-store class, and inlining it would give the
+// caller's class a reference to a module class.
+TEST_F(
+    MethodInlineTest,
+    other_root_class_helper_not_inlined_when_caller_would_gain_module_reference) {
+  size_t cross_store = 0;
+  EXPECT_FALSE(inline_helper_with_illegal_reference(
+      /* helper_in_caller_class */ false, /* caller_in_primary_dex */ false,
+      &cross_store));
+  EXPECT_GT(cross_store, 0u);
+}

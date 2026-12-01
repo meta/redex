@@ -2650,6 +2650,11 @@ bool MultiMethodInliner::cross_store_reference(
     const DexMethod* caller,
     const DexMethod* callee,
     const cfg::ControlFlowGraph* reduced_cfg) {
+  // Within one class, inlining adds no reference the class does not already
+  // make; `problematic_refs` likewise checks only calls between classes.
+  if (caller->get_class() == callee->get_class()) {
+    return false;
+  }
   auto callee_type_refs = get_callee_type_refs(callee, reduced_cfg);
   always_assert(callee_type_refs);
   const auto& xstores = m_shrinker.get_xstores();

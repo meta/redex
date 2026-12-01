@@ -69,7 +69,9 @@ class Locator {
   // We use a base-62 encoding for global class indices.
   constexpr static const uint32_t global_class_index_digits_base = 62;
   // Encoded global class indices are of the form "LX/000000;" with at most
-  // six digits.
+  // six digits. A class loader that picks dexes by recognizing renamed names
+  // must accept this many digits, so raising it needs a matching loader
+  // change.
   constexpr static const uint32_t global_class_index_digits_max = 6;
   constexpr static const uint32_t encoded_global_class_index_max =
       3 + global_class_index_digits_max + 1 + 1;

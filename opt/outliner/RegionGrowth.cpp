@@ -92,6 +92,25 @@ std::vector<std::vector<reg_t>> live_outs_at(
   return out;
 }
 
+// Whether a throw edge connects `b` with a block outside `members`, in either
+// direction. A throw out of a region would have the host's handler read
+// registers the split wrote in its own frame; a throw into it would need the
+// host to throw into the split.
+bool throw_edge_crosses(const cfg::Block* b,
+                        const UnorderedSet<cfg::Block*>& members) {
+  for (const auto* e : b->succs()) {
+    if (e->type() == cfg::EDGE_THROW && !members.contains(e->target())) {
+      return true;
+    }
+  }
+  for (const auto* e : b->preds()) {
+    if (e->type() == cfg::EDGE_THROW && !members.contains(e->src())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 std::vector<cfg::Block*> blocks_in_id_order(const ReducedBlock* rb) {
@@ -183,7 +202,8 @@ std::optional<BlockRefusal> RegionUnits::admission(cfg::Block* b) const {
   return node_admission(m_rcfg.get_reduced_block(b));
 }
 
-GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
+std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
+                                               const RegionUnits& units) {
   UnorderedSet<cfg::Block*> members;
   // The blocks growth reached and could not take, each asked about once.
   UnorderedSet<cfg::Block*> refused;
@@ -215,21 +235,33 @@ GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
       absorb(b);
     }
   }
-  // Shrink to the largest subset that only the entry enters: while a
-  // non-entry member has a predecessor outside the region, that member's
-  // whole unit leaves, since it would be a second way in. A block after a
-  // refused one is often also reached through it (the join of a diamond with
-  // one refused arm), so evicting only such blocks keeps the rest.
+  // Shrink to the largest subset that only the entry enters and that no throw
+  // edge crosses. A block after a refused one is often also reached through it
+  // (the join of a diamond with one refused arm), so evicting only such blocks
+  // keeps the rest. It applies two rules, and each evicts a whole unit
+  // (`RegionUnits`), never part of one:
+  //
+  //   1. if any non-entry member has a predecessor outside the region, its
+  //      whole unit leaves (it would be a second way in);
+  //   2. if any member has a throw edge that crosses the region boundary, its
+  //      whole unit leaves.
+  //
+  // Rule 2 is checked before the entry exemption: an entry whose throw edge
+  // crosses leaves, and no region remains.
   //
   // No separate reachability rule is needed. Growth reached every member
   // along a path from the entry. Once no non-entry member has a predecessor
   // outside the region, walking that path backward from any member stays
-  // inside the region until it reaches the entry. The rule is monotone: a
-  // member that breaks it keeps breaking it as the region shrinks. So the
-  // fixpoint is the maximal single-entry subgraph that does not cut a unit,
-  // whatever the eviction order. An eviction can only give its successors a
-  // predecessor outside the region, so only those are checked again.
+  // inside the region until it reaches the entry. Both rules are monotone: a
+  // member that breaks one keeps breaking it as the region shrinks. So the
+  // fixpoint is the maximal single-entry subgraph that no throw edge crosses
+  // and that does not cut a unit, whatever the eviction order. An eviction can
+  // only make the members next to it break the rules, so only those are
+  // checked again.
   auto must_leave = [&](cfg::Block* b) {
+    if (throw_edge_crosses(b, members)) {
+      return true;
+    }
     if (b == entry) {
       return false;
     }
@@ -251,9 +283,17 @@ GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
       if (members.erase(member) == 0) {
         continue;
       }
+      if (member == entry) {
+        return std::nullopt;
+      }
       for (const auto* e : member->succs()) {
         if (members.contains(e->target())) {
           recheck.push_back(e->target());
+        }
+      }
+      for (const auto* e : member->preds()) {
+        if (members.contains(e->src())) {
+          recheck.push_back(e->src());
         }
       }
     }
@@ -268,11 +308,14 @@ GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
       }
     }
   }
-  // The head's own unit never breaks the rule. The rule exempts the entry, and
+  // The head's own unit never breaks rule 1. The rule exempts the entry, and
   // the unit's other blocks have predecessors only inside the unit, because a
   // head's unit is entered only at the head.
   redex_assert(members.contains(entry));
   always_assert(has_single_entry(members, entry));
+  always_assert(unordered_none_of(members, [&](const cfg::Block* b) {
+    return throw_edge_crosses(b, members);
+  }));
   return GrownRegion{.entry = entry,
                      .members = std::move(members),
                      .exits = unordered_to_ordered(exits, block_id_less)};
@@ -319,15 +362,17 @@ std::optional<std::vector<cfg::Block*>> select_multi_exit(
 
 namespace {
 
-// The units reachable from `seed` without passing `rejoin`, if they form a
-// region that ends there: `units` admits each, none holds `rejoin`, and only
-// `seed` is entered from outside them.
+// The units reachable from `seed`, the region head, without passing `rejoin`,
+// if they form a region that continues there: `units` admits each, none holds
+// `rejoin`, only the head is entered from outside them, and no throw edge
+// crosses their boundary.
 std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
                                                  cfg::Block* rejoin,
                                                  const RegionUnits& units,
                                                  GrowthRefusal* why) {
   UnorderedSet<cfg::Block*> members;
-  std::deque<cfg::Block*> work;
+  // The edges by which control leaves the members found so far.
+  std::deque<const cfg::Edge*> work;
   // A unit enters the region whole. A unit that holds the continuation cannot
   // enter: the region would end inside it.
   auto absorb = [&](cfg::Block* b) {
@@ -341,7 +386,7 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
       }
       for (const auto* e : blk->succs()) {
         if (e->target() != rejoin && !members.contains(e->target())) {
-          work.push_back(e->target());
+          work.push_back(e);
         }
       }
     }
@@ -355,14 +400,20 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
   const bool seed_absorbed = absorb(seed);
   redex_assert(seed_absorbed);
   while (!work.empty()) {
-    auto* b = work.front();
+    const auto* e = work.front();
     work.pop_front();
+    auto* b = e->target();
     if (members.contains(b)) {
       continue;
     }
-    // The region reaches a block it may not take before it reaches `rejoin`.
+    // Before the continuation, the region reaches a block it may not take.
+    // Reaching it by a throw edge is a throw out of the region.
     if (auto reason = units.admission(b)) {
-      *why = {CandidateFate::Discovery_LeavesBeforeRejoin, reason};
+      *why = e->type() == cfg::EDGE_THROW
+                 ? GrowthRefusal{CandidateFate::Discovery_ThrowEscapes,
+                                 BlockRefusal::ThrowEdge}
+                 : GrowthRefusal{CandidateFate::Discovery_LeavesBeforeRejoin,
+                                 reason};
       return std::nullopt;
     }
     if (!absorb(b)) {
@@ -374,6 +425,12 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
   // from the continuation leads back to, is a second way in.
   if (!has_single_entry(members, seed)) {
     *why = {CandidateFate::Discovery_SecondEntry, std::nullopt};
+    return std::nullopt;
+  }
+  if (unordered_any_of(members, [&](const cfg::Block* b) {
+        return throw_edge_crosses(b, members);
+      })) {
+    *why = {CandidateFate::Discovery_ThrowEscapes, BlockRefusal::ThrowEdge};
     return std::nullopt;
   }
   return members;

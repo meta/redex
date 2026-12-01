@@ -212,6 +212,9 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_multiple_exits",
      &method_splitting_impl::Config::region_multiple_exits,
      {}},
+    {"region_try_with_handler",
+     &method_splitting_impl::Config::region_try_with_handler,
+     {}},
     {"region_cyclic", &method_splitting_impl::Config::region_cyclic, {}},
 });
 

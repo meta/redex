@@ -487,9 +487,11 @@ namespace {
 
 // Region discovery alone, on the CFG the splitter hands it: normalized, then
 // reduced. `stats` receives the outcome recorded for each candidate head.
-std::vector<msi::Closure> discoverRegions(std::string_view sig,
-                                          const std::string& code,
-                                          msi::Stats& stats) {
+std::vector<msi::Closure> discoverRegions(
+    std::string_view sig,
+    const std::string& code,
+    msi::Stats& stats,
+    const msi::Config& config = mt::regionTestConfig()) {
   static size_t methods = 0;
   auto* method =
       DexMethod::make_method("LDiscover" + std::to_string(methods++) +
@@ -500,7 +502,6 @@ std::vector<msi::Closure> discoverRegions(std::string_view sig,
   method->get_code()->build_cfg();
   msi::normalize_cfg_for_splitting(method);
   auto rcfg = msi::reduce_cfg(method);
-  const auto config = mt::regionTestConfig();
   return msi::RegionStrategy(config, stats).discover(method, *rcfg);
 }
 
@@ -783,8 +784,10 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 }
 
 TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DiscoveryRejectsThrowEdge) {
-  // A cold block inside a try: an exception thrown in the split would reach the
-  // host's handler without the register writes the split made before it.
+  // A cold block inside a try, with `region_try_with_handler` off: an exception
+  // thrown in the split would reach the host's handler without the register
+  // writes the split made before it, so the per-block check refuses any block
+  // with a throw edge.
   const char* code = R"(
     (
       (load-param v0)
@@ -804,7 +807,9 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DiscoveryRejectsThrowEdge) {
       (goto :rejoin)
     ))";
   msi::Stats stats;
-  EXPECT_TRUE(discoverRegions("(I)V", code, stats).empty());
+  EXPECT_TRUE(discoverRegions("(I)V", code, stats,
+                              mt::without({"region_try_with_handler"}))
+                  .empty());
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_ThrowEdge), 1u);
 }
 

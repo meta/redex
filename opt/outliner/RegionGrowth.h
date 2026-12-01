@@ -117,8 +117,9 @@ struct GrowthRefusal {
 };
 
 // Every unit reachable from `entry` through units that may be part of a
-// region, shrunk to the largest subset that only `entry` enters. `members`
-// therefore has a single entry by construction.
+// region, shrunk to the largest subset that only `entry` enters and that no
+// throw edge crosses. `members` therefore has a single entry and no crossing
+// throw edge by construction.
 struct GrownRegion {
   cfg::Block* entry;
   UnorderedSet<cfg::Block*> members;
@@ -127,11 +128,14 @@ struct GrownRegion {
   std::vector<cfg::Block*> exits;
 };
 
-// Grows a region from `entry`, which is already admitted as a head. Every unit
-// it reaches that `units` admits joins the region. The region then shrinks to
-// the largest subset that only `entry` enters, evicting whole units. A block
-// outside it that a member branches or falls to is an exit.
-GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units);
+// Grows a region from `entry`, which is already admitted as a region head.
+// Every unit it reaches that `units` admits joins the region. The region then
+// shrinks to the largest subset that only `entry` enters and that no throw
+// edge crosses, evicting whole units. A block outside it that a member
+// branches or falls to is an exit. nullopt when a throw edge into or out of
+// the unit of `entry` crosses the boundary, so that `entry` itself cannot stay.
+std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
+                                               const RegionUnits& units);
 
 // The continuations of a region with several exits, for a selector-return
 // split: nullopt unless the grown region has 2..`max_exits` exits, has only
@@ -155,16 +159,16 @@ struct SingleExitRegion {
 // The region grown from `seed`, which is already admitted as a head: the units
 // reachable from it without passing the continuation. `units` must admit each,
 // no unit may hold the continuation, only `seed` may be entered from outside
-// the region, and at most `max_live_outs` registers a member writes may be live
-// at the continuation. The continuation is normally the nearest post-dominator
-// of the head outside its unit. When `units` admits that block too, such as a
-// cold `cleanup()` after a cold if/else, the region may take it and end at a
-// farther post-dominator, looking no further than the first one that `units`
-// refuses (usually hot code). Each must be a block that control may land on,
-// and none may lie inside a loop the region takes. Returns the region of every
-// continuation that qualifies, farthest first, or none and sets `*why` when
-// none does. `liveness` is computed only once a region reaches its
-// continuation.
+// the region, no throw edge may cross its boundary, and at most `max_live_outs`
+// registers a member writes may be live at the continuation. The continuation
+// is normally the nearest post-dominator of the head outside its unit. When
+// `units` admits that block too, such as a cold `cleanup()` after a cold
+// if/else, the region may take it and end at a farther post-dominator, looking
+// no further than the first one that `units` refuses (usually hot code). Each
+// must be a block that control may land on, and none may lie inside a loop the
+// region takes. Returns the region of every continuation that qualifies,
+// farthest first, or none and sets `*why` when none does. `liveness` is
+// computed only once a region reaches its continuation.
 std::vector<SingleExitRegion> grow_to_rejoin(
     cfg::Block* seed,
     const RegionUnits& units,

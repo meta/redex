@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 #include <string_view>
 
@@ -619,6 +620,155 @@ TEST_F(MethodSplitterRegionLoopTest, ColdPrefixSurvivesAnInadmissibleLoop) {
       << "the inadmissible loop was pulled into a region split. Its member "
          "holds monitor ops; the cycle must stay behind."
       << mt::describePlacement(res, {"prefix", "loopa", "loopb"});
+}
+
+// A retry loop whose only way out is the fall-through of a call inside a `try`.
+// The handler loops back to the call, so every path from the loop head leaves
+// through the block holding the call's `move-result`, and that block is the
+// loop's immediate post-dominator. It cannot be the continuation: moving the
+// loop moves the call into the split, so the call block would jump to a
+// `move-result` that no longer follows its call. The region is refused instead,
+// and the host still type-checks.
+TEST_F(MethodSplitterRegionLoopTest, RetryLoopDoesNotRejoinAtMoveResult) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf")
+      << "  (if-eqz v0 :retry)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 1 " << mt::kHotWeights << ")\n"
+      << "  (return v0)\n"
+      << "  (:retry)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "retry", "v0")
+      << "  (.try_start t)\n"
+      << "  (invoke-static (v0) \"LFoo;.callee:(I)I\")\n"
+      << "  (.try_end t)\n"
+      << "  (move-result v3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 3 " << mt::kHotWeights << ")\n"
+      << "  (sput v3 \"LFoo;.res:I\")\n"
+      << "  (return v3)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 4 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v2)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v0")
+      << "  (goto :retry)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)I", oss.str(), cfg);
+
+  auto retry = mt::dispositionOfSeedWith(res, "retry");
+  ASSERT_TRUE(retry.has_value())
+      << "the retry loop was never considered as a seed"
+      << mt::describeSeeds(res);
+  // Checked before the host is type-checked: a host whose `move-result` has
+  // lost its call trips an assertion inside `IRTypeChecker`.
+  ASSERT_EQ(retry->refused, msi::CandidateFate::Discovery_NoRejoin)
+      << mt::describeSeeds(res);
+  ASSERT_EQ(res.region_splits.size(), 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
+// A cold prelude in front of a retry loop around a call in a `try`. The prelude
+// continues at the loop head. The farthest end would cross the whole loop to
+// the next post-dominator, the block holding the call's `move-result`, but it
+// must stop before that block: a region ending there would take the call into
+// the split. So the prelude splits on its own, continuing at the loop head, and
+// nothing of the loop leaves the host.
+TEST_F(MethodSplitterRegionLoopTest, FarthestBoundaryStopsBeforeMoveResult) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf")
+      << "  (if-eqz v0 :prelude)\n"
+      // A hot path into the retry loop, so a suffix from the prelude copies
+      // the loop rather than taking it.
+      << "  (.src_block \"LFoo;.bar:(I)I\" 1 " << mt::kHotWeights << ")\n"
+      << "  (if-ltz v0 :retry)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 6 " << mt::kHotWeights << ")\n"
+      << "  (return v0)\n"
+      << "  (:prelude)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "prelude", "v0")
+      << "  (:retry)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "retry", "v0")
+      << "  (.try_start t)\n"
+      << "  (invoke-static (v0) \"LFoo;.callee:(I)I\")\n"
+      << "  (.try_end t)\n"
+      << "  (move-result v3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 4 " << mt::kHotWeights << ")\n"
+      << "  (sput v3 \"LFoo;.res:I\")\n"
+      << "  (return v3)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 5 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v2)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v0")
+      << "  (goto :retry)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)I", oss.str(), cfg);
+
+  auto prelude = mt::dispositionOfSeedWith(res, "prelude");
+  ASSERT_TRUE(prelude.has_value()) << mt::describeSeeds(res);
+  ASSERT_TRUE(prelude->admitted()) << mt::describeSeeds(res);
+  const size_t prelude_in_splits =
+      mt::countFieldRefsIn(res, "prelude", mt::Where::RegionSplits);
+  const size_t loop_in_splits =
+      mt::countFieldRefsIn(res, "retry", mt::Where::RegionSplits) +
+      mt::countFieldRefsIn(res, "handler", mt::Where::RegionSplits);
+  EXPECT_GT(prelude_in_splits, 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(loop_in_splits, 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
+// The same retry loop entered only from the cold prelude. Then no second way
+// into the loop refuses the farther region first, so only the boundary check
+// keeps it from ending at the `move-result` block. Suffixes are disabled so
+// that none competes with the prelude's region.
+TEST_F(MethodSplitterRegionLoopTest,
+       FarthestBoundaryStopsBeforeMoveResultOfALoopOnlyThePreludeEnters) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf")
+      << "  (if-eqz v0 :prelude)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 1 " << mt::kHotWeights << ")\n"
+      << "  (return v0)\n"
+      << "  (:prelude)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "prelude", "v0")
+      << "  (:retry)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "retry", "v0")
+      << "  (.try_start t)\n"
+      << "  (invoke-static (v0) \"LFoo;.callee:(I)I\")\n"
+      << "  (.try_end t)\n"
+      << "  (move-result v3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 4 " << mt::kHotWeights << ")\n"
+      << "  (sput v3 \"LFoo;.res:I\")\n"
+      << "  (return v3)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 5 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v2)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v0")
+      << "  (goto :retry)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  auto res = mt::runSplitter("(I)I", oss.str(), cfg);
+
+  const size_t prelude_in_splits =
+      mt::countFieldRefsIn(res, "prelude", mt::Where::RegionSplits);
+  const size_t loop_in_splits =
+      mt::countFieldRefsIn(res, "retry", mt::Where::RegionSplits) +
+      mt::countFieldRefsIn(res, "handler", mt::Where::RegionSplits);
+  EXPECT_GT(prelude_in_splits, 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(loop_in_splits, 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
 }
 
 // An irreducible cold cycle after a cold block that branches into both of its

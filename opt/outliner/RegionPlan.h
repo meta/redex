@@ -38,10 +38,20 @@ struct ReturnVoid {};
 struct ReturnDirect {
   TypedLiveOut value;
 };
+// How the call block turns one element of a returned array back into its
+// result. `Plain` uses the loaded value as stored, the only choice for a
+// primitive array. `Cast` casts an `Object[]` element to a reference type more
+// precise than `Object`.
+enum class Unpack : uint8_t { Plain, Cast };
+
+struct ArrayElement {
+  TypedLiveOut value;
+  Unpack unpack;
+};
 // Two or more results packed into one `element[]`, in register order.
 struct ReturnArray {
   const DexType* element;
-  std::vector<TypedLiveOut> elements;
+  std::vector<ArrayElement> elements;
 };
 using ReturnShape = std::variant<ReturnVoid, ReturnDirect, ReturnArray>;
 
@@ -104,6 +114,12 @@ using MayWriteBack =
 // results, or nullptr when there is none.
 const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
                                        const MayWriteBack& may_write_back);
+
+// The kind of array that can return two or more typed results, chosen by the
+// category of each value, or nullopt when no array can carry them.
+std::optional<ArrayTier> classify_array_tier(
+    std::span<const TypedLiveOut> live_outs,
+    const MayWriteBack& may_write_back);
 
 // The return shape for a region's typed results, or nullopt when no enabled
 // return form can carry them.

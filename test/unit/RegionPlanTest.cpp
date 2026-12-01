@@ -5,9 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// The region plan on its own: which typed results a primitive array carries,
-// what `RegionPlan::make` derives from a candidate's members, the shapes it
-// refuses, and the live exits `resolve_live_exits` finds for them.
+// The region plan on its own: which kind of array a set of typed results calls
+// for, what `RegionPlan::make` derives from a candidate's members, the shapes
+// it refuses, and the exits `resolve_live_exits` finds for them in the current
+// CFG.
 
 #include <gtest/gtest.h>
 
@@ -56,6 +57,17 @@ const DexType* element(
   return msi::primitive_array_element(live_outs, may_write_back);
 }
 
+std::optional<msi::ArrayTier> tier_of(
+    std::initializer_list<const DexType*> types) {
+  std::vector<msi::TypedLiveOut> live_outs;
+  reg_t reg = 0;
+  for (const auto* t : types) {
+    live_outs.push_back({.reg = reg, .type = t});
+    reg += 2;
+  }
+  return msi::classify_array_tier(live_outs, only_its_own_type);
+}
+
 } // namespace
 
 TEST_F(RegionPlanTest, PrimitiveArrayElement_IntOrFloat) {
@@ -99,7 +111,7 @@ TEST_F(RegionPlanTest, PlanRegionReturnWritesBackTheArrayElementType) {
   EXPECT_EQ(array->element, type::_int());
   ASSERT_EQ(array->elements.size(), 2u);
   for (const auto& e : array->elements) {
-    EXPECT_EQ(e.type, type::_int());
+    EXPECT_EQ(e.value.type, type::_int());
   }
 }
 
@@ -107,6 +119,26 @@ TEST_F(RegionPlanTest, PrimitiveArrayElement_RequiresTwoLiveOuts) {
   // An array return carries at least two values.
   EXPECT_THROW(element({}), RedexException);
   EXPECT_THROW(element({type::_int()}), RedexException);
+}
+
+TEST_F(RegionPlanTest, ClassifyArrayTier_Primitive) {
+  EXPECT_EQ(tier_of({type::_int(), type::_int()}), msi::ArrayTier::Primitive);
+}
+
+TEST_F(RegionPlanTest, ClassifyArrayTier_RefusesWhatAPlainArrayLoses) {
+  // A narrow value would come back from `aget` as an `int`.
+  EXPECT_EQ(tier_of({type::_short(), type::_short()}), std::nullopt);
+  EXPECT_EQ(tier_of({type::_boolean(), type::_boolean()}), std::nullopt);
+  EXPECT_EQ(tier_of({type::_byte(), type::_char()}), std::nullopt);
+  // One array holds one element type.
+  EXPECT_EQ(tier_of({type::_int(), type::_float()}), std::nullopt);
+  // A wide value fits neither an `int[]` nor a `float[]`.
+  EXPECT_EQ(tier_of({type::_long(), type::_long()}), std::nullopt);
+}
+
+TEST_F(RegionPlanTest, ClassifyArrayTier_Object) {
+  EXPECT_EQ(tier_of({type::java_lang_String(), type::java_lang_Object()}),
+            msi::ArrayTier::Object);
 }
 
 TEST_F(RegionPlanTest, MakeSoloRegionSharesItsRejoin) {
@@ -129,6 +161,36 @@ TEST_F(RegionPlanTest, MakeWritesBackWhatItReturns) {
   ASSERT_EQ(direct.written_registers().size(), 1u);
   EXPECT_EQ(direct.written_registers()[0].reg, 1u);
   EXPECT_EQ(direct.written_registers()[0].type, type::_int());
+}
+
+// An `Object[]` return gives each element back at its own type, and brings the
+// class of each cast into the dex besides `Object[]` itself.
+TEST_F(RegionPlanTest, MakeObjectArrayWritesBackAndReferencesItsCasts) {
+  SwitchFixture f;
+  auto member =
+      region_closure(f.case0, SwitchFixture::rejoin_of(f.case0), {1, 2});
+  const msi::TypedLiveOut v1{.reg = 1, .type = type::java_lang_Object()};
+  const msi::TypedLiveOut v2{.reg = 2, .type = type::java_lang_String()};
+  auto plan = msi::RegionPlan::make(
+      {&member},
+      msi::ReturnArray{
+          .element = type::java_lang_Object(),
+          .elements = {{.value = v1, .unpack = msi::Unpack::Plain},
+                       {.value = v2, .unpack = msi::Unpack::Cast}}},
+      nullptr);
+  auto* object_array = type::make_array_type(type::java_lang_Object());
+  EXPECT_EQ(plan.split_rtype(), object_array);
+  const auto written = plan.written_registers();
+  ASSERT_EQ(written.size(), 2u);
+  EXPECT_EQ(written[0].reg, 1u);
+  EXPECT_EQ(written[0].type, type::java_lang_Object());
+  EXPECT_EQ(written[1].reg, 2u);
+  EXPECT_EQ(written[1].type, type::java_lang_String());
+  std::vector<const DexType*> refs;
+  plan.collect_refs(refs);
+  EXPECT_EQ(
+      refs,
+      (std::vector<const DexType*>{object_array, type::java_lang_String()}));
 }
 
 TEST_F(RegionPlanTest, MakeFanRetargetsWhenTheDefaultStays) {
@@ -193,7 +255,10 @@ TEST_F(RegionPlanTest, MakeRefusesAnArrayFromAFan) {
   auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case0), {1, 2});
   const msi::TypedLiveOut v1{.reg = 1, .type = type::_int()};
   const msi::TypedLiveOut v2{.reg = 2, .type = type::_int()};
-  msi::ReturnArray array{.element = type::_int(), .elements = {v1, v2}};
+  msi::ReturnArray array{
+      .element = type::_int(),
+      .elements = {{.value = v1, .unpack = msi::Unpack::Plain},
+                   {.value = v2, .unpack = msi::Unpack::Plain}}};
   const auto fan = f.partition({c0.target, c1.target});
   EXPECT_THROW(msi::RegionPlan::make({&c0, &c1}, array, &fan), RedexException);
 }

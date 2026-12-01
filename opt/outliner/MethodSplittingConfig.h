@@ -203,6 +203,10 @@ struct Config {
   }
 };
 
+// The ways a region can return two or more values. Each packs the values into
+// one array.
+enum class ArrayTier : uint8_t { Primitive, Object };
+
 // The most results a region may return to its host: one when no array return
 // is enabled, else `max_region_outputs`, which `validate` requires to be at
 // least 2.

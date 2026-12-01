@@ -172,16 +172,31 @@ void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
   // primitives and `void` included. The dex dedups it when it is already
   // present.
   type_refs.push_back(split_rtype());
+  if (const auto* array = std::get_if<ReturnArray>(&m_ret)) {
+    for (const auto& e : array->elements) {
+      switch (e.unpack) {
+      case Unpack::Plain:
+        break;
+      case Unpack::Cast:
+        type_refs.push_back(e.value.type); // check-cast target
+        break;
+      }
+    }
+  }
 }
 
 std::vector<TypedLiveOut> RegionPlan::written_registers() const {
   if (const auto* direct = std::get_if<ReturnDirect>(&m_ret)) {
     return {direct->value};
   }
+  std::vector<TypedLiveOut> out;
   if (const auto* array = std::get_if<ReturnArray>(&m_ret)) {
-    return array->elements;
+    out.reserve(array->elements.size());
+    for (const auto& e : array->elements) {
+      out.push_back(e.value);
+    }
   }
-  return {};
+  return out;
 }
 
 // A primitive array holds only `int` values or only `float` values, stored
@@ -202,6 +217,23 @@ const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
     }
   }
   return nullptr;
+}
+
+// An `Object[]` takes references only. Wide values and mixtures get no array.
+std::optional<ArrayTier> classify_array_tier(
+    std::span<const TypedLiveOut> live_outs,
+    const MayWriteBack& may_write_back) {
+  // An array return carries at least two results.
+  always_assert(live_outs.size() >= 2);
+  if (std::all_of(
+          live_outs.begin(), live_outs.end(),
+          [](const TypedLiveOut& lo) { return type::is_object(lo.type); })) {
+    return ArrayTier::Object;
+  }
+  if (primitive_array_element(live_outs, may_write_back) != nullptr) {
+    return ArrayTier::Primitive;
+  }
+  return std::nullopt;
 }
 
 std::optional<ReturnShape> plan_region_return(
@@ -228,7 +260,9 @@ std::optional<ReturnShape> plan_region_return(
   ReturnArray array{.element = element, .elements = {}};
   array.elements.reserve(live_outs.size());
   for (const auto& lo : live_outs) {
-    array.elements.push_back(TypedLiveOut{.reg = lo.reg, .type = element});
+    array.elements.push_back(
+        ArrayElement{.value = TypedLiveOut{.reg = lo.reg, .type = element},
+                     .unpack = Unpack::Plain});
   }
   return array;
 }

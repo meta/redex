@@ -30,6 +30,7 @@
 #include "Trace.h"
 
 std::atomic<size_t> build_cfg_counter{0};
+std::atomic<size_t> linearize_counter{0};
 namespace {
 
 bool edge_type_structural_equals(const cfg::CompactEdgeVector& e1,
@@ -2217,6 +2218,7 @@ void ControlFlowGraph::remove_try_catch_markers() {
 
 std::unique_ptr<IRList> ControlFlowGraph::linearize(
     LinearizationStrategy* custom_strategy) {
+  linearize_counter++;
   sanity_check();
   auto result = std::make_unique<IRList>();
 

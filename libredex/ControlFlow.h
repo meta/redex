@@ -73,6 +73,7 @@
  */
 
 extern std::atomic<size_t> build_cfg_counter;
+extern std::atomic<size_t> linearize_counter;
 /*
  * An index into the list of load-param instructions.
  */

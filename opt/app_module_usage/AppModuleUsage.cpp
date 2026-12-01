@@ -28,6 +28,12 @@
 #include "Walkers.h"
 
 namespace {
+// Store names are unique, so they give the output files a stable order.
+constexpr auto compare_store_entries_by_name = [](const auto& a,
+                                                  const auto& b) {
+  return a.first->get_name() < b.first->get_name();
+};
+
 constexpr const char* APP_MODULE_USAGE_OUTPUT_FILENAME =
     "redex-app-module-usage.txt";
 constexpr const char* APP_MODULE_COUNT_OUTPUT_FILENAME =
@@ -55,8 +61,9 @@ void write_method_module_usages_to_file(
 
   TRACE(APP_MOD_USE, 4, "Outputting module usages at %s", path.c_str());
   std::ofstream ofs(path, std::ofstream::out | std::ofstream::trunc);
-  for (const auto& [method, store_refs] :
-       UnorderedIterable(method_store_refs)) {
+  for (auto* method :
+       unordered_to_ordered_keys(method_store_refs, compare_dexmethods)) {
+    const auto& store_refs = method_store_refs.at(method);
     if (store_refs.empty()) {
       continue;
     }
@@ -65,7 +72,8 @@ void write_method_module_usages_to_file(
       ofs << "(" << it->second->get_name() << ") ";
     }
     ofs << show(method);
-    for (const auto& [store, refl_only] : UnorderedIterable(store_refs)) {
+    for (const auto& [store, refl_only] :
+         unordered_to_ordered(store_refs, compare_store_entries_by_name)) {
       ofs << ", ";
       if (refl_only) {
         ofs << "(reflection) ";
@@ -102,7 +110,8 @@ void write_app_module_use_stats(
 
   TRACE(APP_MOD_USE, 4, "Outputting module use count at %s", path.c_str());
   std::ofstream ofs(path, std::ofstream::out | std::ofstream::trunc);
-  for (const auto& [module, use_count] : UnorderedIterable(counts)) {
+  for (const auto& [module, use_count] :
+       unordered_to_ordered(counts, compare_store_entries_by_name)) {
     ofs << module->get_name() << ", " << use_count.direct_count << ", "
         << use_count.reflective_count << '\n';
   }

@@ -668,9 +668,11 @@ void ModelMethodMerger::merge_ctors() {
           SHOW(target_type),
           proto_to_ctors.size());
     UnorderedSet<DexMethod*> dispatches;
-    for (const auto& ctors_pair : UnorderedIterable(proto_to_ctors)) {
-      const auto& ctors = ctors_pair.second;
-      auto* ctor_proto = ctors_pair.first;
+    // Dispatches are created, and their dedup map entries appended, in this
+    // order, so visit the protos in a stable order, not by address.
+    for (auto* ctor_proto :
+         unordered_to_ordered_keys(proto_to_ctors, compare_dexprotos)) {
+      const auto& ctors = proto_to_ctors.at(ctor_proto);
       UnorderedMap<const DexType*, std::string> ctor_signatures;
       for (auto* const ctor : ctors) {
         ctor_signatures[ctor->get_class()] =
@@ -826,13 +828,15 @@ void ModelMethodMerger::dedup_non_ctor_non_virt_methods() {
       relocate_method(m, merger_type);
     }
 
-    // Update method dedup map
-    for (auto& pair : UnorderedIterable(*new_to_old)) {
-      auto old_list = pair.second;
+    // Update method dedup map. Its entries are written out in insertion order,
+    // so visit the replacements in a stable order, not by address.
+    for (auto* new_meth :
+         unordered_to_ordered_keys(*new_to_old, compare_dexmethods)) {
+      const auto& old_list = new_to_old->at(new_meth);
       if (m_method_profiles != std::nullopt) {
         std::vector<DexMethod*> old_list_vec{old_list.begin(), old_list.end()};
         m_stats.m_updated_profile_method +=
-            (*m_method_profiles)->substitute_stats(pair.first, old_list_vec);
+            (*m_method_profiles)->substitute_stats(new_meth, old_list_vec);
       }
       for (auto* old_meth : old_list) {
         auto* type = old_meth->get_class();
@@ -840,14 +844,14 @@ void ModelMethodMerger::dedup_non_ctor_non_virt_methods() {
           continue;
         }
         auto sig = get_method_signature_string(old_meth);
-        auto map = std::make_pair(sig, pair.first);
+        auto map = std::make_pair(sig, new_meth);
         m_method_dedup_map[type].emplace_back(map);
         TRACE(CLMG,
               9,
               "dedup: adding dedup map type %s %s -> %s",
               SHOW(type),
               SHOW(old_meth),
-              SHOW(pair.first));
+              SHOW(new_meth));
       }
     }
 

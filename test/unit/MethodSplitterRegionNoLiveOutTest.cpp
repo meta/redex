@@ -2165,10 +2165,11 @@ std::string boundaryDiamondMixedCfg(size_t body = 30) {
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        FarthestUnpackableBoundaryKeepsNearerRegion) {
-  // The farther end returns a float and an int, which no array return packs.
-  // The nearer end returns the float alone, so that region still splits.
+  // The farther end returns a float and an int. No typed array packs them,
+  // and with boxing off no array return does. The nearer end returns the float
+  // alone, so that region still splits.
   auto res = mt::runSplitter("(I)V", boundaryDiamondMixedCfg(),
-                             mt::regionTestConfig());
+                             mt::without({"region_multi_boxed_array"}));
   ASSERT_EQ(res.region_splits.size(), 1u);
   auto* split = res.region_splits.front();
   EXPECT_GT(countFieldRefs(split, "bd1"), 0u);

@@ -125,15 +125,10 @@ TEST_F(RegionPlanTest, ClassifyArrayTier_Primitive) {
   EXPECT_EQ(tier_of({type::_int(), type::_int()}), msi::ArrayTier::Primitive);
 }
 
-TEST_F(RegionPlanTest, ClassifyArrayTier_RefusesWhatAPlainArrayLoses) {
-  // A narrow value would come back from `aget` as an `int`.
-  EXPECT_EQ(tier_of({type::_short(), type::_short()}), std::nullopt);
-  EXPECT_EQ(tier_of({type::_boolean(), type::_boolean()}), std::nullopt);
-  EXPECT_EQ(tier_of({type::_byte(), type::_char()}), std::nullopt);
-  // One array holds one element type.
-  EXPECT_EQ(tier_of({type::_int(), type::_float()}), std::nullopt);
-  // A wide value fits neither an `int[]` nor a `float[]`.
+TEST_F(RegionPlanTest, ClassifyArrayTier_RefusesWideValues) {
+  // A wide value fits neither an `int[]` nor a `float[]`, and is not boxed.
   EXPECT_EQ(tier_of({type::_long(), type::_long()}), std::nullopt);
+  EXPECT_EQ(tier_of({type::_long(), type::_int()}), std::nullopt);
 }
 
 TEST_F(RegionPlanTest, ClassifyArrayTier_Object) {
@@ -367,4 +362,41 @@ TEST_F(RegionPlanTest, CollectRefsChargesOnlyTheRefsTheSplitEmits) {
       (std::vector<DexMethodRef*>{
           type::make_value_of_method_for_type(type::java_lang_Integer()),
           type::make_unboxing_method_for_type(type::java_lang_Integer())}));
+}
+
+// A boxed `Object[]` is the array return of last resort: every set of results
+// that an `int[]`, a `float[]` or a plain `Object[]` can carry gets that array.
+TEST_F(RegionPlanTest, ClassifyArrayTier_BoxesOnlyWhatNoTypedArrayCarries) {
+  const std::vector<const DexType*> types{type::_boolean(),
+                                          type::_byte(),
+                                          type::_char(),
+                                          type::_short(),
+                                          type::_int(),
+                                          type::_float(),
+                                          type::java_lang_Object(),
+                                          type::java_lang_String()};
+  for (const auto* a : types) {
+    for (const auto* b : types) {
+      const auto tier = tier_of({a, b});
+      ASSERT_TRUE(tier.has_value()) << show(a) << " " << show(b);
+      const bool same_primitive =
+          a == b && (a == type::_int() || a == type::_float());
+      const bool references = type::is_object(a) && type::is_object(b);
+      if (same_primitive) {
+        EXPECT_EQ(*tier, msi::ArrayTier::Primitive) << show(a);
+      } else if (references) {
+        EXPECT_EQ(*tier, msi::ArrayTier::Object) << show(a) << " " << show(b);
+      } else {
+        EXPECT_EQ(*tier, msi::ArrayTier::Boxed) << show(a) << " " << show(b);
+      }
+    }
+  }
+  // A single value is returned directly, whatever its type.
+  for (const auto* t : types) {
+    const std::vector<msi::TypedLiveOut> one{{.reg = 0, .type = t}};
+    const auto ret =
+        msi::plan_region_return(msi::Config{}, one, only_its_own_type);
+    ASSERT_TRUE(ret.has_value()) << show(t);
+    EXPECT_TRUE(std::holds_alternative<msi::ReturnDirect>(*ret)) << show(t);
+  }
 }

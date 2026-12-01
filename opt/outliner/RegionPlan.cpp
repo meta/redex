@@ -45,10 +45,14 @@ void assert_region_boundary(const cfg::Block* exit) {
                     exit->id());
 }
 
-// `aget-object` already yields an `Object`, so an `Object[]` element needs a
+// A primitive goes into an `Object[]` boxed and comes back unboxed. For a
+// reference, `aget-object` already yields an `Object`, so the element needs a
 // `check-cast` on the way back exactly when its type is more precise than
 // `Object`.
 Unpack object_element_unpack(const DexType* t) {
+  if (!type::is_object(t)) {
+    return Unpack::Box;
+  }
   return t != type::java_lang_Object() ? Unpack::Cast : Unpack::Plain;
 }
 
@@ -235,21 +239,32 @@ const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
   return nullptr;
 }
 
-// An `Object[]` takes references only. Wide values and mixtures get no array.
+// A primitive array takes only `int`s or only `float`s. Its plain `aget` stores
+// back the element type, so a `Z`/`B`/`C`/`S` result goes into an `int[]` only
+// where an `int` may take its place; elsewhere such values are boxed instead,
+// and the unbox stores back their own type. A plain `Object[]` takes references
+// only, and any other mixture is boxed. Wide values get no array. A set that a
+// primitive array or a plain `Object[]` can carry is never boxed instead, even
+// with that array's flag off.
 std::optional<ArrayTier> classify_array_tier(
     std::span<const TypedLiveOut> live_outs,
     const MayWriteBack& may_write_back) {
   // An array return carries at least two results.
   always_assert(live_outs.size() >= 2);
-  if (std::all_of(
-          live_outs.begin(), live_outs.end(),
-          [](const TypedLiveOut& lo) { return type::is_object(lo.type); })) {
-    return ArrayTier::Object;
+  auto every = [&](auto pred) {
+    return std::all_of(live_outs.begin(), live_outs.end(),
+                       [&](const TypedLiveOut& lo) { return pred(lo.type); });
+  };
+  if (!every([](const DexType* t) { return !type::is_wide_type(t); })) {
+    return std::nullopt;
   }
   if (primitive_array_element(live_outs, may_write_back) != nullptr) {
     return ArrayTier::Primitive;
   }
-  return std::nullopt;
+  if (every([](const DexType* t) { return type::is_object(t); })) {
+    return ArrayTier::Object;
+  }
+  return ArrayTier::Boxed;
 }
 
 std::optional<ReturnShape> plan_region_return(
@@ -282,6 +297,7 @@ std::optional<ReturnShape> plan_region_return(
     }
     break;
   case ArrayTier::Object:
+  case ArrayTier::Boxed:
     array.element = type::java_lang_Object();
     for (const auto& lo : live_outs) {
       array.elements.push_back(

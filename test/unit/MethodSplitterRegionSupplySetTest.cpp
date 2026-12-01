@@ -615,12 +615,51 @@ TEST_F(MethodSplitterRegionSupplySetTest, NarrowParam_ByteAndShortJoinToShort) {
   expectSplitReturns(res, type::_short());
 }
 
+// An `int[]` return stores and loads with plain `aput`/`aget`, which erases a
+// narrow category, so a `C` result must never go through an `int[]`. It could
+// reach one only if its parameter were widened to `I` first. Kept narrow, the
+// `char` beside the `int` makes a mixed pair, which goes into a boxed
+// `Object[]` that boxes the `char` as a `Character`.
+TEST_F(MethodSplitterRegionSupplySetTest,
+       NarrowParam_CharBesideIntIsBoxedNotIntArray) {
+  auto cfg = mt::regionTestConfig();
+  // A cold body large enough that boxing the results pays.
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(C)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v4 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(C)V" 1 (0.0 0.0))
+      )" + mt::sputChain(200, "", "v1") +
+                     R"(
+      (add-int v2 v0 v0)
+      (sget "LFoo;.value:I")
+      (move-result-pseudo v4)
+      (if-eqz v1 :skip)
+      (.src_block "LFoo;.bar:(C)V" 3 (0.0 0.0))
+      (int-to-char v0 v2)
+      (:skip)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(C)V" 2 (1.0 1.0))
+      (invoke-static (v0) "Ljava/lang/Character;.valueOf:(C)Ljava/lang/Character;")
+      (move-result-object v3)
+      (add-int v5 v4 v4)
+      )" + mt::hotContinuation(3 * mt::kRealisticCodeUnits) +
+                     R"(
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(C)V", code, cfg, "LSupNarrowK2");
+  expectSplitReturns(res, type::make_array_type(type::java_lang_Object()));
+}
+
 // ---------------------------------------------------------------------------
-// The integral merge with several results. Each result is typed by the join of
-// the values that can reach its register, and the array is chosen from the
-// joined types: two `I` results share an `int[]`. The row joins one result from
-// two narrow parameters on different paths, and checks the host and split
-// against ART's integral rules.
+// The integral merge with several results. Each is typed by the join of the
+// types that reach it, and the array is chosen from the joined types: two `I`
+// results share an `int[]`, while a narrow one beside an `I` goes into a boxed
+// `Object[]`. Both tests below join a result from two narrow parameters on
+// different paths, and check the host and split against ART's integral rules.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -678,6 +717,17 @@ TEST_F(MethodSplitterRegionSupplySetTest,
       "(BC)V", twoLiveOutsJoinedFromParams("(BC)V", "LFoo;.takeInt:(I)V"),
       mt::regionTestConfig(), "LSupJoinBC");
   expectSplitReturns(res, type::make_array_type(type::_int()));
+}
+
+// `boolean` with `char` merges to `char`, which never shares an `int[]` with
+// the `int` beside it: the pair is boxed, and the continuation's `(C)V` call
+// still receives a `char`.
+TEST_F(MethodSplitterRegionSupplySetTest,
+       NarrowParams_BooleanAndCharJoinToCharAreBoxed) {
+  auto res = mt::runSplitter(
+      "(ZC)V", twoLiveOutsJoinedFromParams("(ZC)V", "LFoo;.takeChar:(C)V"),
+      mt::regionTestConfig(), "LSupJoinZC");
+  expectSplitReturns(res, type::make_array_type(type::java_lang_Object()));
 }
 
 // ---------------------------------------------------------------------------

@@ -262,15 +262,17 @@ DexClass* defineInStoreClass(std::string_view name, const DexType* super) {
 
 namespace {
 
-SplitResult run_splitter(std::string_view sig,
-                         std::string_view code_sexpr,
-                         const method_splitting_impl::Config& cfg,
-                         std::string_view class_prefix,
-                         const std::vector<DexClass*>& extra_classes,
-                         const std::function<void(DexMethod*)>& before_split,
-                         bool host_compiled,
-                         std::string_view method_name = "bar",
-                         std::optional<size_t> type_ref_slack = std::nullopt) {
+SplitResult run_splitter(
+    std::string_view sig,
+    std::string_view code_sexpr,
+    const method_splitting_impl::Config& cfg,
+    std::string_view class_prefix,
+    const std::vector<DexClass*>& extra_classes,
+    const std::function<void(DexMethod*)>& before_split,
+    bool host_compiled,
+    std::string_view method_name = "bar",
+    std::optional<size_t> type_ref_slack = std::nullopt,
+    std::optional<size_t> method_ref_slack = std::nullopt) {
   cfg.validate();
   auto [cls, m] = make_test_class(sig, code_sexpr, class_prefix, method_name);
   if (before_split) {
@@ -328,11 +330,22 @@ SplitResult run_splitter(std::string_view sig,
     reserved_trefs = get_max_type_refs(/* min_sdk */ 0) -
                      (type_refs.size() + *type_ref_slack);
   }
+  // Method-refs may reach their ceiling, so reserving all but
+  // `method_ref_slack` above the dex's method-refs leaves room for exactly that
+  // many more.
+  size_t reserved_mrefs = 0;
+  if (method_ref_slack) {
+    UnorderedSet<DexMethodRef*> method_refs;
+    for (auto* c : stores.front().get_dexen().front()) {
+      c->gather_methods(method_refs);
+    }
+    reserved_mrefs = kMaxMethodRefs - (method_refs.size() + *method_ref_slack);
+  }
   // A null `min_sdk_api` leaves every EXTERNAL type failing the loadability
   // check, which is the conservative default the harness wants.
   auto env = method_splitting_test::split_environment(
-      stores, /* normal_primary_dex */ false, /* min_sdk */ 0,
-      /* reserved_mrefs */ 0, reserved_trefs);
+      stores, /* normal_primary_dex */ false, /* min_sdk */ 0, reserved_mrefs,
+      reserved_trefs);
   const ArtTypeCheckOfOutput art_check({m});
   method_splitting_impl::split_methods_in_stores(stores, env, cfg, &stats,
                                                  /* name_infix */ "",
@@ -389,6 +402,17 @@ SplitResult runSplitterOnConstructor(std::string_view sig,
                                      const method_splitting_impl::Config& cfg) {
   return run_splitter(sig, code_sexpr, cfg, "LCtor", {}, {},
                       /*host_compiled=*/true, "<init>");
+}
+
+SplitResult runSplitterWithRefSlack(std::string_view sig,
+                                    std::string_view code_sexpr,
+                                    const method_splitting_impl::Config& cfg,
+                                    std::string_view class_prefix,
+                                    size_t type_ref_slack,
+                                    size_t method_ref_slack) {
+  return run_splitter(sig, code_sexpr, cfg, class_prefix, {}, {},
+                      /*host_compiled=*/true, "bar", type_ref_slack,
+                      method_ref_slack);
 }
 
 SplitResult runSplitterWithTypeRefSlack(

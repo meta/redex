@@ -1268,28 +1268,53 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> remove_leaf_by_key(
   return upsert_leaf_by_key(key, nullptr, tree);
 }
 
+// A disengaged result keeps the original subtree; an engaged null pointer
+// removes it. Unchanged branches need not acquire temporary owning pointers.
+template <typename IntegerType, typename Value, typename Predicate>
+inline boost::optional<intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>>
+filter_tree_changes(
+    Predicate&& predicate,
+    const intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>& tree) {
+  if (tree == nullptr) {
+    return boost::none;
+  }
+  if (const auto* leaf = tree->as_leaf()) {
+    if (predicate(leaf->key(), leaf->value())) {
+      return boost::none;
+    }
+    return intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>{};
+  }
+  const auto* branch = tree->as_branch();
+  const auto& left = branch->left_tree();
+  const auto& right = branch->right_tree();
+  auto new_left = filter_tree_changes(predicate, left);
+  auto new_right = filter_tree_changes(predicate, right);
+  if (!new_left && !new_right) {
+    return boost::none;
+  }
+  using NodePtr = intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>;
+  auto take_or_copy = [](boost::optional<NodePtr>& update,
+                         const NodePtr& original) -> NodePtr {
+    if (update) {
+      return std::move(*update);
+    }
+    return original;
+  };
+  return make_branch(branch->prefix(),
+                     branch->branching_bit(),
+                     take_or_copy(new_left, left),
+                     take_or_copy(new_right, right));
+}
+
 template <typename IntegerType, typename Value, typename Predicate>
 inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> filter_tree(
     Predicate&& predicate,
     const intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>& tree) {
-  if (tree == nullptr) {
-    return nullptr;
+  auto filtered = filter_tree_changes(std::forward<Predicate>(predicate), tree);
+  if (filtered) {
+    return std::move(*filtered);
   }
-  if (const auto* leaf = tree->as_leaf()) {
-    return predicate(leaf->key(), leaf->value()) ? tree : nullptr;
-  }
-  const auto* branch = tree->as_branch();
-  auto new_left_tree = filter_tree(predicate, branch->left_tree());
-  auto new_right_tree = filter_tree(predicate, branch->right_tree());
-  if (new_left_tree == branch->left_tree() &&
-      new_right_tree == branch->right_tree()) {
-    return tree;
-  } else {
-    return make_branch(branch->prefix(),
-                       branch->branching_bit(),
-                       std::move(new_left_tree),
-                       std::move(new_right_tree));
-  }
+  return tree;
 }
 
 template <typename IntegerType, typename Value>

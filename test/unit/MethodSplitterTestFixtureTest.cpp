@@ -269,6 +269,10 @@ TEST_F(MethodSplitterTestFixtureTest, CapabilityRowsSwitchTheirCapability) {
     EXPECT_EQ(cap.is_on(mt::regionTestConfig()),
               cap.is_on(method_splitting_impl::Config{}))
         << cap.name;
+    EXPECT_FALSE(cap.is_on(mt::allCapabilitiesOff())) << cap.name;
+    auto only = mt::only({cap.name});
+    EXPECT_TRUE(cap.is_on(only)) << mt::describeCapabilities(only);
+    only.validate();
     auto without = mt::without({cap.name});
     EXPECT_FALSE(cap.is_on(without)) << cap.name;
     without.validate();

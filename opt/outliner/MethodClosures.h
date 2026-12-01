@@ -34,7 +34,7 @@ enum class CandidateFate : uint8_t {
   // Region discovery, at the head's own node.
   Discovery_Cycle, // the region would hold a cycle
   Discovery_Return, // ends in a return
-  Discovery_Branch, // ends in an `if` or a `switch`
+  Discovery_Branch, // ends in a `switch`
   Discovery_ResultReadingHead, // starts with `move-result*`/`move-exception`
   Discovery_ThrowEdge, // a block with a throw edge
   Discovery_Monitor, // entered with a monitor held, or holds a monitor op
@@ -140,7 +140,7 @@ enum class BlockRefusal : uint8_t {
   Hot, // a hot block, which stays in the host
   GhostExit, // the synthetic exit, which holds no code
   Return, // ends in a return
-  Branch, // ends in an `if` or a `switch`
+  Branch, // ends in a `switch`
   ResultReadingHead, // starts with `move-result*` or `move-exception`
   ThrowEdge, // a throw edge enters or leaves it
   Monitor, // entered with a monitor held, or holds a monitor op
@@ -192,7 +192,23 @@ class RegionMembers {
   const UnorderedSet<cfg::BlockId>& ids() const { return m_ids; }
   bool contains(cfg::BlockId id) const { return m_ids.contains(id); }
 
+  // Every edge from a member block to a block outside the region: grouped by
+  // member, in member order, and within a member sorted by target id, then by
+  // edge type.
+  std::vector<cfg::Edge*> exit_edges() const;
+
+  // `exit_edges`, grouped by return site: the edges from one member to one
+  // block outside the region, in `exit_edges` order. A split gives each site
+  // one return block, which all of the site's edges reach.
+  std::vector<std::vector<cfg::Edge*>> exit_sites() const;
+
+  // The same blocks, looked up by id in `cfg`, which must be a copy of the cfg
+  // these blocks were collected from.
+  RegionMembers in(cfg::ControlFlowGraph& cfg) const;
+
  private:
+  RegionMembers() = default;
+
   std::vector<cfg::Block*> m_blocks;
   UnorderedSet<cfg::BlockId> m_ids;
 };
@@ -318,15 +334,17 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;
 };
 
-// Discovers cold regions of a single block that return no value. Returns one
-// `Closure` per eligible cold block. Eligibility includes these checks:
-// - it is a node of the reduced CFG on its own;
-// - its immediate post-dominator (the continuation, where the host resumes) is
-//   a distinct block that control may land on;
-// - it defines nothing live at the continuation;
-// - no throw edge crosses its boundary;
-// - it is entered with no monitor held;
-// - it is not in the final-field-put exclusion set.
+// Discovers cold regions that return no value. A region grows from a cold head
+// block and ends where control from the head goes back to the host: it is
+// entered only at the head and leaves only to the head's immediate
+// post-dominator (the continuation, where the host resumes). Returns one
+// `Closure` per such region. Eligibility includes these checks:
+// - each region block is a node of the reduced CFG on its own;
+// - the continuation is a distinct block that control may land on;
+// - the region defines nothing live at the continuation;
+// - no throw edge crosses the boundary of a region block;
+// - each region block is entered with no monitor held;
+// - no region block is in the final-field-put exclusion set.
 class RegionStrategy : public ClosureDiscoveryStrategy {
  public:
   // `stats` receives the outcome of every head discovery refuses and a

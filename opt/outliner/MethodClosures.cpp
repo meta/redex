@@ -149,6 +149,52 @@ RegionMembers::RegionMembers(std::vector<cfg::Block*> blocks)
   }
 }
 
+std::vector<cfg::Edge*> RegionMembers::exit_edges() const {
+  std::vector<cfg::Edge*> out;
+  for (auto* b : m_blocks) {
+    const auto first = out.size();
+    for (auto* e : b->succs()) {
+      if (!m_ids.contains(e->target()->id())) {
+        out.push_back(e);
+      }
+    }
+    // An `if` whose arms both go to one block leaves by two edges to it, and
+    // the raw successor list follows the order of earlier CFG edits. So edges
+    // to one block are ordered by type too.
+    std::sort(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+              [](const cfg::Edge* a, const cfg::Edge* b) {
+                if (a->target()->id() != b->target()->id()) {
+                  return a->target()->id() < b->target()->id();
+                }
+                return a->type() < b->type();
+              });
+  }
+  return out;
+}
+
+std::vector<std::vector<cfg::Edge*>> RegionMembers::exit_sites() const {
+  std::vector<std::vector<cfg::Edge*>> sites;
+  for (auto* e : exit_edges()) {
+    // `exit_edges` keeps a member's edges to one block next to each other.
+    if (sites.empty() || sites.back().front()->src() != e->src() ||
+        sites.back().front()->target() != e->target()) {
+      sites.emplace_back();
+    }
+    sites.back().push_back(e);
+  }
+  return sites;
+}
+
+RegionMembers RegionMembers::in(cfg::ControlFlowGraph& cfg) const {
+  RegionMembers copy;
+  copy.m_ids = m_ids;
+  copy.m_blocks.reserve(m_blocks.size());
+  for (auto* b : m_blocks) {
+    copy.m_blocks.push_back(cfg.get_block(b->id()));
+  }
+  return copy;
+}
+
 void normalize_cfg_for_splitting(DexMethod* method,
                                  std::optional<uint64_t> split_block_size) {
   auto* code = method->get_code();
@@ -318,11 +364,19 @@ std::vector<Closure> RegionStrategy::discover(
 
   // Monitors. Extracting code from inside a monitor would split the monitor
   // across the invoke, so a block entered with a monitor held is refused. A
-  // block that itself holds a `monitor-enter` or `monitor-exit` is refused
-  // too: when the matching op stays outside the block, the split and the host
-  // each hold an unbalanced monitor, which the verifier rejects. This is
+  // block that itself holds a `monitor-enter` or `monitor-exit` is refused too:
+  // when the matching op stays outside the block, the split and the host each
+  // hold an unbalanced monitor, which the verifier rejects. This is
   // conservative: it also refuses a self-contained synchronized block.
+  //
+  // The answer is memoized per reduced block: the regions grown from several
+  // heads can reach the same block, and the answer does not depend on the head.
+  UnorderedMap<const ReducedBlock*, bool> monitor_excluded;
   auto is_monitor_excluded = [&](const ReducedBlock* rb) {
+    auto it = monitor_excluded.find(rb);
+    if (it != monitor_excluded.end()) {
+      return it->second;
+    }
     auto expanded_preds = rb->expand_preds();
     bool exclude = unordered_any_of(expanded_preds, [&mca](const cfg::Edge* e) {
       return mca->get_exit_state_at(e->src()) !=
@@ -339,6 +393,7 @@ std::vector<Closure> RegionStrategy::discover(
         return false;
       });
     }
+    monitor_excluded.emplace(rb, exclude);
     return exclude;
   };
 
@@ -360,14 +415,17 @@ std::vector<Closure> RegionStrategy::discover(
       // A node of several blocks is a loop, which a region may not hold.
       return BlockRefusal::Cycle;
     }
-    // A block that ends in a return is a suffix, not a region.
+    // A block that ends in a return is a suffix, not a region. A block that
+    // ends in an `if` may join a region: emission copies the branch with both
+    // its edges, and growth follows every successor that is not the
+    // continuation, so each arm goes through this check itself and either joins
+    // the region or the candidate is dropped.
     auto branch = b->branchingness();
     if (branch == opcode::BRANCH_RETURN) {
       return BlockRefusal::Return;
     }
-    // A block that ends in an `if` or a `switch` leaves by more than one edge,
-    // and a region here leaves by one, to its continuation.
-    if (branch == opcode::BRANCH_SWITCH || branch == opcode::BRANCH_IF) {
+    // A block that ends in a `switch` is refused.
+    if (branch == opcode::BRANCH_SWITCH) {
       return BlockRefusal::Branch;
     }
     // A block that starts with move-result-* / move-exception cannot

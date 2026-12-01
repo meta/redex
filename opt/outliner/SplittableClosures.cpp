@@ -702,6 +702,14 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
   return scored_closures;
 }
 
+// The return blocks the split of the region `closure` gets: one for each
+// member that leaves the region, shared by that member's exit edges
+// (`RegionMembers::exit_sites`). Later passes may fold some of them or copy one
+// into a block that jumps to it; the count does not predict them.
+size_t count_region_return_sites(const Closure& closure) {
+  return closure.region->members.exit_sites().size();
+}
+
 // What `split_net_saving` needs to know about `sc`, once `evaluate_candidate`
 // has resolved its arguments and built a region's plan.
 //
@@ -793,6 +801,12 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
           : decltype(NetSavingInput::split){NetSavingInput::Suffix{
                 .returns_value =
                     !type::is_void(method->get_proto()->get_rtype())}};
+  size_t return_sites = 0;
+  if (sc.is_region()) {
+    always_assert(sc.closures.size() == 1);
+    return_sites = count_region_return_sites(*sc.closures.front());
+    always_assert(return_sites > 0);
+  }
   return NetSavingInput{
       .split = split,
       .dispatch = dispatch,
@@ -802,8 +816,7 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
                      ? sc.evicted_size
                      : sc.evicted_size - sc.evicted_hot_size,
       .duplicated = sc.duplicated_dex_code_units,
-      // A region's one cold block returns once.
-      .return_sites = sc.is_region() ? size_t{1} : size_t{0},
+      .return_sites = return_sites,
       .passed_args = passed_args,
       .passed_arg_registers = passed_arg_registers,
       .recreated_defs = recreated_defs,

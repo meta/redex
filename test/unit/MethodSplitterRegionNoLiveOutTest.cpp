@@ -485,8 +485,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        NoLiveOut_DiscoveryRejectsSwitchEntry) {
-  // A cold block that ends in a switch is refused: it leaves by more than one
-  // edge, and a region here leaves by one, to its continuation (`:rejoin`).
+  // A cold block that ends in a switch is refused.
   const char* code = R"(
     (
       (load-param v0)
@@ -630,7 +629,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_NoOutliningMethodSkipped) {
   EXPECT_EQ(unmarked.region_splits.size(), 1u)
       << mt::describeSelection(unmarked);
   auto marked =
-      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo", {},
                       [](DexMethod* m) { m->rstate.set_no_outlining(); });
   EXPECT_EQ(marked.region_splits.size(), 0u) << mt::describeSelection(marked);
   EXPECT_EQ(marked.suffix_splits.size(), 0u) << mt::describeSelection(marked);
@@ -648,7 +647,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(unmarked.region_splits.size(), 1u)
       << mt::describeSelection(unmarked);
   auto marked =
-      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo", {},
                       [](DexMethod* m) { m->rstate.set_no_optimizations(); });
   EXPECT_EQ(marked.stats.region_fates.candidates, 0u)
       << mt::describeSelection(marked);
@@ -1500,4 +1499,115 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_TRUE(
       discoverRegions("(ILjava/lang/RuntimeException;)V", code, stats).empty());
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_NoRejoin), 1u);
+}
+
+// =================================================================
+// Regions with a back edge among their blocks
+//
+// A self-looping cold block is a `ReducedBlock` of its own, because the WTO
+// successor function in `ReducedControlFlowGraph` drops self-edges. It
+// therefore passes the rule that a region block be a node on its own, which
+// refuses only cycles of several blocks. This fixture pins the two things that
+// must hold when one is emitted.
+// =================================================================
+
+namespace {
+
+// A cold `do {} while` as a single block: the hot entry branches in, the block
+// branches back to itself, and falls through to its continuation. `v0` is only
+// read, never defined, so the region returns no value.
+std::string selfLoopColdCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(30, "selfloop") << "  (if-nez v0 :loop)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A real hierarchy, so `type::check_cast(LSpkB;, LSpkA;)` is answerable from
+// the scope. Without it the parameter type cannot be computed (nullptr) and
+// the candidate is dropped for a test-environment reason rather than the one
+// under test.
+std::vector<DexClass*> make_back_edge_hierarchy() {
+  ClassCreator a(DexType::make_type("LSpkA;"));
+  a.set_super(type::java_lang_Object());
+  auto* ca = a.create();
+  ClassCreator b(DexType::make_type("LSpkB;"));
+  b.set_super(DexType::make_type("LSpkA;"));
+  auto* cb = b.create();
+  // Returned for the caller to pass as `extra_classes`: the argument-type
+  // `RefChecker` sees only classes in the stores, not every class that
+  // `type_class` can find.
+  return {ca, cb};
+}
+
+// `v0` enters the loop as an `LSpkA;`, and the loop reads it as one. The loop
+// then overwrites it with an `LSpkB;`, reads that as an `LSpkB;`, and carries
+// it back to its start on the back edge. The continuation reads only `v1`: an
+// integer instruction on `v0` would refuse the region for an unrelated type
+// conflict.
+std::string selfLoopLiveInTypingCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param-object v0)\n"
+      << "  (.src_block \"LFoo;.bar:(LSpkA;)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (const v1 0)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(LSpkA;)V\" 1 " << mt::kColdWeights << ")\n"
+      << "  (invoke-static (v0) \"LFoo;.useA:(LSpkA;)V\")\n"
+      << mt::sputChain(30, "", "v1")
+      << "  (invoke-static () \"LFoo;.mkB:()LSpkB;\")\n"
+      << "  (move-result-object v0)\n"
+      << "  (invoke-virtual (v0) \"LSpkB;.useB:()V\")\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(LSpkA;)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (add-int v1 v1 v1)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// The split takes the loop whole, its back edge included. The call block takes
+// over every predecessor of the loop's head, so the host's copy of the loop is
+// left unreachable and removed with the rest of the unreachable code.
+TEST_F(MethodSplitterRegionNoLiveOutTest, BackEdge_SelfLoopRegionIsEmitted) {
+  auto res = mt::runSplitter("(I)V", selfLoopColdCfg(), mt::regionTestConfig(),
+                             "LBackEdgeK0");
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  // The whole loop moved into the split: all 30 of its instructions are in the
+  // split and none is left in the host, which keeps only the call. Both sides
+  // are counted because "the split has some of the body" would also hold if the
+  // loop had been torn in half.
+  EXPECT_EQ(countFieldRefs(res.region_splits.front(), "selfloop"), 30u);
+  EXPECT_EQ(countFieldRefs(res.main_method, "selfloop"), 0u);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+}
+
+// A region parameter's type must describe the value the host passes in, not a
+// value the region computes for itself. With a back edge, a definition inside
+// the region also reaches its entry; letting that value's uses narrow the
+// parameter type below the incoming value gives a split that verifies alone but
+// a call the host's verifier rejects.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       BackEdge_LiveInTypedByIncomingValueNotInLoopDef) {
+  auto hierarchy = make_back_edge_hierarchy();
+  auto res =
+      mt::runSplitter("(LSpkA;)V", selfLoopLiveInTypingCfg(),
+                      mt::regionTestConfig(), "LBackEdgeTyping", hierarchy);
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  const auto* args = res.region_splits.front()->get_proto()->get_args();
+  ASSERT_EQ(args->size(), 1u);
+  // `LSpkB;` here would be the defect: the host holds an `LSpkA;` in that
+  // register on entry to the loop.
+  EXPECT_EQ(*args->begin(), DexType::make_type("LSpkA;"));
 }

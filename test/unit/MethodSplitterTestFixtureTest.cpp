@@ -177,7 +177,7 @@ TEST_F(MethodSplitterTestFixtureTest, FixtureSmoke_BeforeSplitSeesTheHost) {
   ASSERT_FALSE(unmarked.suffix_splits.empty());
   DexMethod* seen = nullptr;
   auto marked = mt::runSplitter("(I)V", code, mt::splitterTestConfig(), "LFoo",
-                                [&seen](DexMethod* m) {
+                                {}, [&seen](DexMethod* m) {
                                   seen = m;
                                   m->rstate.set_no_outlining();
                                 });

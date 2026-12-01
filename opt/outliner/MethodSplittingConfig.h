@@ -142,6 +142,13 @@ struct Config {
   // the split. `split_net_saving` charges both, and a region is taken only
   // when its eviction pays for them.
   bool region_multi_boxed_array{true};
+  // Lets a region whose two or more results are all `long` return them in a
+  // `long[]`, and one whose results are all `double` in a `double[]`. The
+  // split stores them with `aput-wide`, and the call block loads them back
+  // with `aget-wide`. A mixture holding a wide value is refused, because
+  // boxing has no wide path. Independent of `region_wide_result`: each way of
+  // returning values has its own flag.
+  bool region_multi_wide_array{true};
   // The most values a region may return through an array. A region with more
   // results is refused. Within the cap, the net saving decides whether a
   // region pays. Must be at least 2 while any array return is enabled.
@@ -212,7 +219,7 @@ struct Config {
 // The ways a region can return two or more values. Each packs the values into
 // one array and has its own flag. With every flag off, a region returns at most
 // one value.
-enum class ArrayTier : uint8_t { Primitive, Object, Boxed };
+enum class ArrayTier : uint8_t { Primitive, Object, Boxed, Wide };
 
 struct ArrayTierFlag {
   ArrayTier tier;
@@ -225,6 +232,7 @@ inline constexpr auto kArrayTierFlags = std::to_array<ArrayTierFlag>({
     {ArrayTier::Primitive, &Config::region_multi_primitive_array},
     {ArrayTier::Object, &Config::region_multi_object_array},
     {ArrayTier::Boxed, &Config::region_multi_boxed_array},
+    {ArrayTier::Wide, &Config::region_multi_wide_array},
 });
 
 inline bool is_array_tier_enabled(const Config& config, ArrayTier tier) {

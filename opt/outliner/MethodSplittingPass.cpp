@@ -132,6 +132,10 @@ void MethodSplittingPass::bind_config() {
        "or plain Object[] can carry (mixed kinds, or boolean, byte, char or "
        "short values) in an Object[], boxing each primitive and unboxing it at "
        "the launchpad. The net saving charges the boxing, unboxing and casts.");
+  bind("region_multi_wide_array", m_config.region_multi_wide_array,
+       m_config.region_multi_wide_array,
+       "Let a region return two or more long values in a long[], or two or "
+       "more double values in a double[].");
   bind("max_region_outputs", m_config.max_region_outputs,
        m_config.max_region_outputs,
        "The most values a region may return in an array. At least 2 while any "

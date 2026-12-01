@@ -7,8 +7,9 @@
 
 // Returning two or more values from a region in an `int[]` or `float[]`
 // (`region_multi_primitive_array`), in an `Object[]` of references
-// (`region_multi_object_array`) or boxed into an `Object[]`
-// (`region_multi_boxed_array`), and how such a region ranks against a suffix
+// (`region_multi_object_array`), boxed into an `Object[]`
+// (`region_multi_boxed_array`) or in a `long[]` or `double[]`
+// (`region_multi_wide_array`), and how such a region ranks against a suffix
 // taking the same cold code.
 
 #include <gtest/gtest.h>
@@ -1439,6 +1440,141 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, BoxDeterminismRunTwice) {
                            mt::regionTestConfig(), prefix);
   });
   EXPECT_TRUE(ok);
+}
+
+namespace {
+// A hot-cold-hot method whose region has `n_lo` wide results of the type `op`
+// produces, each in its own register pair (v1:v2, v3:v4, ...). Each is defined
+// on the hot prefix, redefined in the cold region, and read in the
+// continuation.
+std::string wideArrayFixture(size_t n_lo,
+                             size_t body_instrs = 60,
+                             std::string_view op = "add-long") {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto reg = [](size_t i) { return 1 + 2 * i; }; // v1, v3, v5, ...
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (const-wide v" << reg(i) << " 0)\n";
+  }
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (" << op << " v" << reg(i) << " v" << reg(i) << " v" << reg(i)
+        << ")\n";
+  }
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  size_t sink = reg(n_lo); // fresh wide pair above the results
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (" << op << " v" << sink << " v" << reg(i) << " v" << reg(i)
+        << ")\n";
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, WideRejectedWithoutWideFlag) {
+  auto c = mt::without({"region_multi_wide_array"});
+  auto res = mt::runSplitter("(I)V", wideArrayFixture(2), c);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       WideAdmitsTwoLongReturnsLongArray) {
+  auto res =
+      mt::runSplitter("(I)V", wideArrayFixture(2), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(split->get_proto()->get_rtype(),
+            type::make_array_type(type::_long()));
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_APUT_WIDE), 2u);
+  EXPECT_EQ(mt::countOpcode(res.main_method, OPCODE_AGET_WIDE), 2u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, WideAdmitsThreeDouble) {
+  auto res = mt::runSplitter("(I)V", wideArrayFixture(3, 60, "add-double"),
+                             mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::_double()));
+  EXPECT_EQ(mt::countOpcode(res.region_splits.front(), OPCODE_APUT_WIDE), 3u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, WideDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    return mt::runSplitter("(I)V", wideArrayFixture(2), mt::regionTestConfig(),
+                           prefix);
+  });
+  EXPECT_TRUE(ok);
+}
+
+namespace {
+// The same hot-cold-hot shape as `wideArrayFixture(2)`, with the second
+// result's category chosen by the caller: a long (uniform), a double (wide
+// mixture) or an int (wide/narrow mixture). Only a boxed `Object[]` takes mixed
+// categories, and boxing has no wide path, so a mixture holding a wide value
+// has to be turned down rather than boxed.
+std::string secondCategoryFixture(std::string_view second_op,
+                                  bool second_wide) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (const-wide v1 0)\n"
+      << (second_wide ? "  (const-wide v3 0)\n" : "  (const v3 0)\n")
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "") << "  (add-long v1 v1 v1)\n"
+      << "  (" << second_op << " v3 v3 v3)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n"
+      << "  (add-long v5 v1 v1)\n"
+      << "  (" << second_op << " v7 v3 v3)\n"
+      << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// The control for the two tests below: the same shape with two longs is
+// admitted, so their refusals come from the mixture.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       UniformLongPairOfTheMixtureShapeIsAdmitted) {
+  auto res = mt::runSplitter(
+      "(I)V", secondCategoryFixture("add-long", /*second_wide=*/true),
+      mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::_long()));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       MixedLongDoubleRejectedWithEveryTierOn) {
+  auto res = mt::runSplitter(
+      "(I)V", secondCategoryFixture("add-double", /*second_wide=*/true),
+      mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u)
+      << "a long+double region reached a tier: neither wide array nor boxed "
+         "Object[] can carry two different wide categories";
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Evaluation_NoReturnTier],
+            1u)
+      << mt::describeSelection(res);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       MixedWideNarrowRejectedWithEveryTierOn) {
+  auto res = mt::runSplitter(
+      "(I)V", secondCategoryFixture("add-int", /*second_wide=*/false),
+      mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u)
+      << "a long+int region reached the boxed tier, which has no "
+         "Long.valueOf path for the wide live-out";
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Evaluation_NoReturnTier],
+            1u)
+      << mt::describeSelection(res);
 }
 
 // The register-class scan of a region returning several values must refuse a

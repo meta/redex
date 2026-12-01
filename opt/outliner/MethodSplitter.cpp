@@ -776,6 +776,26 @@ DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
   return pos == nullptr ? nullptr : skip_fileless(pos);
 }
 
+// The `aput`, the `aget` and the `move-result-pseudo` after that `aget` for an
+// array of `element`.
+struct ArrayAccess {
+  IROpcode put;
+  IROpcode get;
+  IROpcode get_result;
+};
+
+ArrayAccess array_access(const DexType* element) {
+  if (type::is_object(element)) {
+    return {OPCODE_APUT_OBJECT, OPCODE_AGET_OBJECT,
+            IOPCODE_MOVE_RESULT_PSEUDO_OBJECT};
+  }
+  if (type::is_wide_type(element)) {
+    return {OPCODE_APUT_WIDE, OPCODE_AGET_WIDE,
+            IOPCODE_MOVE_RESULT_PSEUDO_WIDE};
+  }
+  return {OPCODE_APUT, OPCODE_AGET, IOPCODE_MOVE_RESULT_PSEUDO};
+}
+
 // What a region split's return block returns: the plan's shape, or a typed
 // dummy for an edge of a switch group's dispatcher that never executes.
 enum class ReturnKind : uint8_t { Live, Dummy };
@@ -835,9 +855,8 @@ cfg::Block* emit_return_block(
     // one shape serves every array. A reference goes into an `Object[]` as is;
     // an element the call block unboxes is boxed into its wrapper first.
     const auto& array = std::get<ReturnArray>(ret);
+    const auto access = array_access(array.element);
     auto* array_type = type::make_array_type(array.element);
-    const IROpcode aput_op =
-        type::is_object(array.element) ? OPCODE_APUT_OBJECT : OPCODE_APUT;
     reg_t sz = split_cfg.allocate_temp();
     reg_t arr = split_cfg.allocate_temp();
     rb->push_back(
@@ -861,7 +880,7 @@ cfg::Block* emit_return_block(
       rb->push_back((new IRInstruction(OPCODE_CONST))
                         ->set_dest(idx)
                         ->set_literal(static_cast<int32_t>(i)));
-      rb->push_back((new IRInstruction(aput_op))
+      rb->push_back((new IRInstruction(access.put))
                         ->set_src(0, val)
                         ->set_src(1, arr)
                         ->set_src(2, idx));
@@ -896,7 +915,8 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     return;
   }
   const auto& array = std::get<ReturnArray>(ret);
-  const bool obj = type::is_object(array.element);
+  const auto access = array_access(array.element);
+  const bool wide_array = type::is_wide_type(array.element);
   reg_t arr = cfg.allocate_temp();
   launchpad->push_back(
       (new IRInstruction(OPCODE_MOVE_RESULT_OBJECT))->set_dest(arr));
@@ -911,14 +931,15 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     launchpad->push_back((new IRInstruction(OPCODE_CONST))
                              ->set_dest(idx)
                              ->set_literal(static_cast<int32_t>(j)));
+    if (wide_array) {
+      // aget-wide into the result register PAIR; the high half must be within
+      // registers_size.
+      cfg.set_registers_size(std::max(cfg.get_registers_size(), dst + 2));
+    }
     launchpad->push_back(
-        (new IRInstruction(obj ? OPCODE_AGET_OBJECT : OPCODE_AGET))
-            ->set_src(0, arr)
-            ->set_src(1, idx));
+        (new IRInstruction(access.get))->set_src(0, arr)->set_src(1, idx));
     launchpad->push_back(
-        (new IRInstruction(obj ? IOPCODE_MOVE_RESULT_PSEUDO_OBJECT
-                               : IOPCODE_MOVE_RESULT_PSEUDO))
-            ->set_dest(loaded));
+        (new IRInstruction(access.get_result))->set_dest(loaded));
     if (array.elements[j].unpack == Unpack::Cast) {
       launchpad->push_back(
           (new IRInstruction(OPCODE_CHECK_CAST))

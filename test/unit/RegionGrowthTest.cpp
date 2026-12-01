@@ -75,7 +75,7 @@ struct Fixture {
   }
 
   std::optional<msi::SingleExitRegion> grow(cfg::Block* seed,
-                                            msi::CandidateFate* why) {
+                                            msi::GrowthRefusal* why) {
     return msi::grow_to_rejoin(seed, *postdoms, refusal, why);
   }
 
@@ -114,7 +114,7 @@ class RegionGrowthTest : public RedexTest {};
 // Growth takes both arms of the `if` and stops at the continuation.
 TEST_F(RegionGrowthTest, GrowsABranchedRegionToItsRejoin) {
   Fixture f(kHammock);
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   auto region = f.grow(f.block("a"), &why);
   ASSERT_TRUE(region.has_value());
   EXPECT_EQ(region->rejoin, f.block("hot"));
@@ -126,7 +126,7 @@ TEST_F(RegionGrowthTest, GrowsABranchedRegionToItsRejoin) {
 // `v1`, written in arm `b`, is live at the continuation.
 TEST_F(RegionGrowthTest, LiveOutsAreTheWrittenRegistersLiveAtTheRejoin) {
   Fixture f(kHammock);
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   auto region = f.grow(f.block("a"), &why);
   ASSERT_TRUE(region.has_value());
   EXPECT_EQ(msi::live_outs_at(region->members, region->rejoin, *f.liveness),
@@ -155,7 +155,7 @@ TEST_F(RegionGrowthTest, GrowthStopsAtTheRejoin) {
       (return-void)
     )
   )");
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   auto region = f.grow(f.block("a"), &why);
   ASSERT_TRUE(region.has_value());
   EXPECT_EQ(region->members.size(), 3u);
@@ -182,9 +182,10 @@ TEST_F(RegionGrowthTest, ArmThroughHotCodeLeavesBeforeTheRejoin) {
       (return-void)
     )
   )");
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   EXPECT_FALSE(f.grow(f.block("a"), &why).has_value());
-  EXPECT_EQ(why, msi::CandidateFate::Discovery_LeavesBeforeRejoin);
+  EXPECT_EQ(why.fate, msi::CandidateFate::Discovery_LeavesBeforeRejoin);
+  EXPECT_EQ(why.reason, msi::BlockRefusal::Hot);
 }
 
 // The head's arms return separately, so its immediate post-dominator is the
@@ -206,9 +207,9 @@ TEST_F(RegionGrowthTest, GhostExitIsNoRejoin) {
       (return-void)
     )
   )");
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   EXPECT_FALSE(f.grow(f.block("a"), &why).has_value());
-  EXPECT_EQ(why, msi::CandidateFate::Discovery_NoRejoin);
+  EXPECT_EQ(why.fate, msi::CandidateFate::Discovery_NoRejoin);
 }
 
 // A hot block jumps into the cold region past its head, at `b`. Growth takes
@@ -232,9 +233,9 @@ TEST_F(RegionGrowthTest, JumpPastTheSeedIsASecondEntry) {
       (return-void)
     )
   )");
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   EXPECT_FALSE(f.grow(f.block("a"), &why).has_value());
-  EXPECT_EQ(why, msi::CandidateFate::Discovery_SecondEntry);
+  EXPECT_EQ(why.fate, msi::CandidateFate::Discovery_SecondEntry);
 }
 
 // A region of thousands of cold blocks before its continuation is taken whole.
@@ -263,9 +264,9 @@ TEST_F(RegionGrowthTest, LargeRegionIsTakenWhole) {
   emit(emit, 0);
   oss << "  (:rejoin)\n  (sput v0 \"LFoo;.hot:I\")\n  (return-void)\n)\n";
   Fixture f(oss.str());
-  msi::CandidateFate why{};
+  msi::GrowthRefusal why{};
   auto region = f.grow(f.block("n0"), &why);
-  ASSERT_TRUE(region.has_value()) << msi::describe(why);
+  ASSERT_TRUE(region.has_value()) << msi::describe(why.fate);
   EXPECT_EQ(region->rejoin, f.block("hot"));
   EXPECT_EQ(region->members.size(), kTreeBlocks);
 }

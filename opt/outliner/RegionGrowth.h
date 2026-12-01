@@ -44,6 +44,13 @@ bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
 using BlockRefusalCheck =
     std::function<std::optional<BlockRefusal>(cfg::Block* b)>;
 
+// Why a region head yielded no region: its outcome and, when one block decided
+// it, that block's refusal reason.
+struct GrowthRefusal {
+  CandidateFate fate;
+  std::optional<BlockRefusal> reason;
+};
+
 struct SingleExitRegion {
   cfg::Block* rejoin;
   UnorderedSet<cfg::Block*> members;
@@ -59,7 +66,7 @@ struct SingleExitRegion {
 std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
                                                const PostDominators& postdoms,
                                                const BlockRefusalCheck& refusal,
-                                               CandidateFate* why);
+                                               GrowthRefusal* why);
 
 // The registers a member of `members` writes that are live at `rejoin`, in
 // register order.

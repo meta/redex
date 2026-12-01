@@ -27,6 +27,7 @@
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "Trace.h"
 
 namespace {
 
@@ -455,6 +456,26 @@ std::vector<Closure> RegionStrategy::discover(
     return region_block_refusal(rcfg.get_reduced_block(b), b);
   };
 
+  // Records the outcome of a head that discovery refuses. A head that
+  // discovery accepts is recorded later, at its final outcome, as the region
+  // closure it became.
+  auto refuse = [&](const cfg::Block* seed,
+                    CandidateFate fate,
+                    std::optional<BlockRefusal> reason,
+                    size_t code_units) {
+    m_stats.record(
+        SplitKind::Region,
+        [&] { return std::vector<cfg::BlockId>{seed->id()}; }, std::nullopt,
+        fate, code_units, /* split */ nullptr, reason);
+    // Names the method of each refused head, under `--trace MS:5`. The `%.*s`
+    // formats pass an explicit length because a string_view need not be
+    // NUL-terminated.
+    TRACE(MS, 5, "region seed %s block %zu -> %.*s%s%.*s", SHOW(method),
+          (size_t)seed->id(), (int)describe(fate).size(), describe(fate).data(),
+          reason ? " reason=" : "", reason ? (int)describe(*reason).size() : 0,
+          reason ? describe(*reason).data() : "");
+  };
+
   // Region heads: every cold node with a hot predecessor. Only these are
   // candidates: the call block that replaces the head and calls the split is
   // entered from a hot predecessor.
@@ -478,30 +499,26 @@ std::vector<Closure> RegionStrategy::discover(
       continue;
     }
     m_stats.region_fates.candidates++;
-    auto refuse = [&](CandidateFate fate) {
-      m_stats.record(
-          SplitKind::Region,
-          [&] { return std::vector<cfg::BlockId>{entry_block->id()}; },
-          std::nullopt, fate, reduced_block->code_size);
-    };
+    const auto code_units = reduced_block->code_size;
     if (auto reason = region_block_refusal(reduced_block, entry_block)) {
       const auto fate = seed_refusal_fate(*reason);
       always_assert_log(fate.has_value(), "seed %zu in %s is no candidate",
                         (size_t)entry_block->id(), SHOW(method));
-      refuse(*fate);
+      refuse(entry_block, *fate, reason, code_units);
       continue;
     }
-    CandidateFate why{};
+    GrowthRefusal why{};
     auto cut = grow_to_rejoin(entry_block, *postdoms, refusal, &why);
     if (!cut) {
-      refuse(why);
+      refuse(entry_block, why.fate, why.reason, code_units);
       continue;
     }
     // The region returns at most one value: at most one register a member
     // writes may be live at the continuation.
     auto live_outs = live_outs_at(cut->members, cut->rejoin, *liveness);
     if (live_outs.size() > 1) {
-      refuse(CandidateFate::Discovery_TooManyLiveOuts);
+      refuse(entry_block, CandidateFate::Discovery_TooManyLiveOuts,
+             std::nullopt, code_units);
       continue;
     }
     // Build the Closure with RegionInfo. `RegionMembers` keeps the blocks in

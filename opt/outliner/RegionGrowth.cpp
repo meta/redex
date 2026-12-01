@@ -49,7 +49,7 @@ cfg::Block* legal_ipdom(const PostDominators& postdoms, cfg::Block* b) {
 std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
                                                const PostDominators& postdoms,
                                                const BlockRefusalCheck& refusal,
-                                               CandidateFate* why) {
+                                               GrowthRefusal* why) {
   // The continuation is the immediate post-dominator: the first block every
   // path from the head `seed` passes through. A block that cannot reach the
   // exit has none. The exit itself has none either: when a method has one exit
@@ -57,7 +57,7 @@ std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
   // of the post-dominator tree and its own immediate post-dominator.
   auto* rejoin = legal_ipdom(postdoms, seed);
   if (rejoin == nullptr) {
-    *why = CandidateFate::Discovery_NoRejoin;
+    *why = {CandidateFate::Discovery_NoRejoin, std::nullopt};
     return std::nullopt;
   }
   UnorderedSet<cfg::Block*> members{seed};
@@ -71,8 +71,8 @@ std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
         continue;
       }
       // Before the continuation, the region reaches a block it may not take.
-      if (refusal(next).has_value()) {
-        *why = CandidateFate::Discovery_LeavesBeforeRejoin;
+      if (auto reason = refusal(next)) {
+        *why = {CandidateFate::Discovery_LeavesBeforeRejoin, reason};
         return std::nullopt;
       }
       members.insert(next);
@@ -82,7 +82,7 @@ std::optional<SingleExitRegion> grow_to_rejoin(cfg::Block* seed,
   // A member with a predecessor outside the region, such as one that a loop
   // from the continuation leads back to, is a second way in.
   if (!has_single_entry(members, seed)) {
-    *why = CandidateFate::Discovery_SecondEntry;
+    *why = {CandidateFate::Discovery_SecondEntry, std::nullopt};
     return std::nullopt;
   }
   return SingleExitRegion{.rejoin = rejoin, .members = std::move(members)};

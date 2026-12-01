@@ -1298,6 +1298,62 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(per_instance[2], 0u); // converged
 }
 
+// hot -> cold A -> cold B -> hot. A region's head must be a cold block with a
+// hot predecessor, so A can be a head and B, which only A feeds, cannot. B
+// still leaves the host: the region grown from A takes it along.
+namespace {
+std::string coldFedChainCfg() {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(size_t{400}, "hf") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(size_t{400}, "colda", "v0") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(size_t{400}, "coldb", "v0") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  return oss.str();
+}
+} // namespace
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       ColdBlockFedOnlyByColdCodeIsNoSeedButLeavesWithTheRegion) {
+  auto res = mt::runSplitter("(I)V", coldFedChainCfg(), mt::regionTestConfig());
+  const std::vector<std::string> markers{"colda", "coldb"};
+
+  auto colda = mt::dispositionOfSeedWith(res, "colda");
+  ASSERT_TRUE(colda.has_value()) << mt::describeSeeds(res);
+  // Check that A is admitted, not only that it is not refused for one reason:
+  // that weaker check would pass if A were refused for another reason, and the
+  // checks below would then test a region that is never split.
+  EXPECT_TRUE(colda->admitted())
+      << "the hot-fed block should still be an admitted seed"
+      << mt::describeSeeds(res);
+
+  // No hot block feeds B, so it is no candidate head: no record, no outcome.
+  EXPECT_FALSE(mt::dispositionOfSeedWith(res, "coldb").has_value())
+      << mt::describeSeeds(res);
+
+  // B is no head, yet it leaves the host inside A's region: having no record of
+  // its own does not keep a block in the host.
+  const size_t colda_in_split =
+      mt::countFieldRefsIn(res, "colda", mt::Where::RegionSplits);
+  const size_t coldb_in_split =
+      mt::countFieldRefsIn(res, "coldb", mt::Where::RegionSplits);
+  EXPECT_GT(colda_in_split, 0u)
+      << "the hot-fed seed's own code did not reach a split"
+      << mt::describeSeeds(res) << mt::describePlacement(res, markers);
+  EXPECT_GT(coldb_in_split, 0u)
+      << "the cold-fed block, which is no seed, was left in the host, so "
+         "growth does not carry it out with the region"
+      << mt::describeSeeds(res) << mt::describePlacement(res, markers);
+}
+
 // A value the region passes to a `(B)V` and to a `(C)V` call. On the hot side
 // it holds the constant 5 or 7, which ART accepts for both, but no parameter
 // type is accepted by both calls: `I` by neither, `Z` would not take the

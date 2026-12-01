@@ -150,6 +150,24 @@ inline std::string_view describe(CandidateFate fate) {
   return kCandidateFateNames[static_cast<size_t>(fate)].name;
 }
 
+// Whether `fate` refuses a region at discovery, before it is scored. The
+// discovery outcomes open the enum, end with `Discovery_TooManyLiveOuts`, and
+// are each named `discovery_...`.
+constexpr bool is_discovery_fate(CandidateFate fate) {
+  return fate <= CandidateFate::Discovery_TooManyLiveOuts;
+}
+static_assert(
+    [] {
+      for (size_t i = 0; i < kCandidateFateCount; ++i) {
+        if (is_discovery_fate(static_cast<CandidateFate>(i)) !=
+            kCandidateFateNames[i].name.starts_with("discovery_")) {
+          return false;
+        }
+      }
+      return true;
+    }(),
+    "the discovery fates are exactly the ones named discovery_...");
+
 // Why a block may not be part of a region. Region discovery's per-block check
 // returns it, or nullopt for a block that may be.
 enum class BlockRefusal : uint8_t {
@@ -162,6 +180,40 @@ enum class BlockRefusal : uint8_t {
   Monitor, // entered with a monitor held, or holds a monitor op
   FinalFieldPut, // in an initializer, writes a final field of its class
 };
+
+inline constexpr size_t kBlockRefusalCount =
+    static_cast<size_t>(BlockRefusal::FinalFieldPut) + 1;
+
+struct BlockRefusalName {
+  BlockRefusal refusal;
+  std::string_view name;
+};
+inline constexpr std::array<BlockRefusalName, kBlockRefusalCount>
+    kBlockRefusalNames{{
+        {BlockRefusal::Cycle, "cycle"},
+        {BlockRefusal::Hot, "hot"},
+        {BlockRefusal::GhostExit, "ghost_exit"},
+        {BlockRefusal::Return, "return"},
+        {BlockRefusal::ResultReadingHead, "result_reading_head"},
+        {BlockRefusal::ThrowEdge, "throw_edge"},
+        {BlockRefusal::Monitor, "monitor"},
+        {BlockRefusal::FinalFieldPut, "final_field_put"},
+    }};
+static_assert(
+    [] {
+      for (size_t i = 0; i < kBlockRefusalCount; ++i) {
+        if (kBlockRefusalNames[i].refusal != static_cast<BlockRefusal>(i) ||
+            kBlockRefusalNames[i].name.empty()) {
+          return false;
+        }
+      }
+      return true;
+    }(),
+    "one name per BlockRefusal, in enum order");
+
+inline std::string_view describe(BlockRefusal refusal) {
+  return kBlockRefusalNames[static_cast<size_t>(refusal)].name;
+}
 
 // The outcome recorded for a region head whose own block is refused for
 // `refusal`. A hot block and the ghost exit are never region heads, so neither

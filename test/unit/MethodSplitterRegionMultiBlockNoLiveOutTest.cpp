@@ -104,8 +104,12 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
   auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
   // There is no real continuation to jump back to, and the candidate is
   // refused.
+  auto rec = mt::dispositionOfSeedWith(res, "colda");
+  ASSERT_TRUE(rec.has_value()) << mt::describeSeeds(res);
+  EXPECT_EQ(rec->refused, msi::CandidateFate::Discovery_NoRejoin)
+      << mt::describeSeeds(res);
   EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Discovery_NoRejoin], 1u)
-      << mt::describeSelection(res);
+      << mt::describeSeeds(res);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 
@@ -136,10 +140,15 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       (return-void)
     ))";
   auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  auto rec = mt::dispositionOfSeedWith(res, "colda");
+  ASSERT_TRUE(rec.has_value()) << mt::describeSeeds(res);
+  EXPECT_EQ(rec->refused, msi::CandidateFate::Discovery_LeavesBeforeRejoin)
+      << mt::describeSeeds(res);
+  EXPECT_EQ(rec->reason, msi::BlockRefusal::Hot) << mt::describeSeeds(res);
   EXPECT_EQ(
       res.stats.region_fates[msi::CandidateFate::Discovery_LeavesBeforeRejoin],
       1u)
-      << mt::describeSelection(res);
+      << mt::describeSeeds(res);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 
@@ -402,9 +411,13 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       << "  (return-void)\n"
       << ")\n";
   auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+  const auto seed = mt::dispositionOfSeedWith(res, "e");
+  ASSERT_TRUE(seed.has_value()) << mt::describeSeeds(res);
+  EXPECT_EQ(seed->refused, msi::CandidateFate::Discovery_SecondEntry)
+      << mt::describeSeeds(res);
   EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Discovery_SecondEntry],
             1u)
-      << mt::describeSelection(res);
+      << mt::describeSeeds(res);
 }
 
 // An `if` arm that leaves the region by its branch edge gets a return block of

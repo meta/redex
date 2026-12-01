@@ -13,6 +13,15 @@ class InsertDebugInfoPass : public Pass {
  public:
   InsertDebugInfoPass() : Pass("InsertDebugInfoPass") {}
 
+  std::string get_config_doc() override {
+    return "Adds a source position at a method's entry when it has none, so "
+           "its first instructions have a source location. It copies the "
+           "method's lowest-line position, preferring positions that name "
+           "the method itself, and skips the method if those positions come "
+           "from different files; a method with no positions and no debug "
+           "info gets a synthetic position at line 0 of `UnknownSource`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -518,34 +518,123 @@ void InstrumentPass::patch_static_field(DexClass* analysis_cls,
 }
 
 void InstrumentPass::bind_config() {
-  bind("instrumentation_strategy", "", m_options.instrumentation_strategy);
-  bind("analysis_class_name", "", m_options.analysis_class_name);
-  bind("analysis_method_name", "", m_options.analysis_method_name);
-  bind("blocklist", {}, m_options.blocklist);
-  bind("allowlist", {}, m_options.allowlist);
-  bind("blocklist_file_name", "", m_options.blocklist_file_name);
+  bind("instrumentation_strategy", "", m_options.instrumentation_strategy,
+       "Use `simple_method_tracing` for entry callbacks only, "
+       "`basic_block_tracing` for entry callbacks plus block coverage "
+       "reported at exits, or `basic_block_hit_count` to also count "
+       "block executions. `methods_replacement` instead rewrites the "
+       "virtual calls configured in `methods_replacement` to static "
+       "calls, even when profiling is disabled. With profiling enabled, "
+       "an empty or unrecognized value is an error.");
+  bind("analysis_class_name", "", m_options.analysis_class_name,
+       "Type descriptor of the app's runtime-support class that receives "
+       "the inserted callbacks and holds the counter arrays and "
+       "constants the pass patches. If `InterDexPass.normal_primary_dex` "
+       "is false, the class must be in the primary dex. Without "
+       "profiling enabled, Redex removes its keep markers so unused "
+       "support code can be deleted.");
+  bind("analysis_method_name", "", m_options.analysis_method_name,
+       "For `simple_method_tracing` only: name of the static analysis "
+       "method, taking an `int` index, that is called at the entry of "
+       "every instrumented method. The pass clones it once per "
+       "`num_shards`, each clone reading its own counter array, and "
+       "removes the original.");
+  bind("blocklist", {}, m_options.blocklist,
+       "Methods matching any entry are never instrumented, even if they "
+       "also match `allowlist` or the cold-start list. Entries use the "
+       "same forms as `allowlist`; `blocklist_file_name` can add more.");
+  bind("allowlist", {}, m_options.allowlist,
+       "Matches full deobfuscated method signatures such as "
+       "`Lcom/example/Foo;.bar:()V`, exact class descriptors, or package "
+       "prefixes ending in `/`; an entry ending in `*` matches the "
+       "preceding text anywhere in a method signature. A nonempty list "
+       "restricts simple method tracing to its matches, and the block "
+       "strategies to its matches plus cold-start classes; `blocklist` "
+       "takes precedence.");
+  bind("blocklist_file_name", "", m_options.blocklist_file_name,
+       "Adds the whitespace-separated entries of this file to "
+       "`blocklist`. There is no comment syntax, and in release builds a "
+       "file that cannot be opened silently adds nothing.");
   bind("metadata_file_name", "redex-instrument-metadata.txt",
-       m_options.metadata_file_name);
-  bind("num_stats_per_method", 1, m_options.num_stats_per_method);
-  bind("num_shards", 1, m_options.num_shards);
+       m_options.metadata_file_name,
+       "Name of the file in Redex's metadata directory that maps "
+       "recorded counters to methods and, for the block strategies, to "
+       "blocks. Keep it with the matching build; block profiles also "
+       "need `redex-source-block-method-dictionary.csv`, which maps the "
+       "method indices in that file to names.");
+  bind("num_stats_per_method", 1, m_options.num_stats_per_method,
+       "For `simple_method_tracing`: how many consecutive counter slots "
+       "each instrumented method gets; the entry callback receives the "
+       "index of the first. Use a positive value; the block strategies "
+       "require it to be set explicitly to 0.");
+  bind("num_shards", 1, m_options.num_shards,
+       "For `simple_method_tracing`: how many counter arrays and "
+       "callback copies to create (positive). Method number `i` uses "
+       "array `i % num_shards` at offset `(i / num_shards) * "
+       "num_stats_per_method`, which the runtime side must undo. The "
+       "block strategies require 1.");
   // Note: only_cold_start_class is only used for block tracing.
-  bind("only_cold_start_class", false, m_options.only_cold_start_class);
+  bind("only_cold_start_class", false, m_options.only_cold_start_class,
+       "For the block strategies: instrument only methods of classes in "
+       "the cold-start class list (entries before `LDexEndMarker0;`) "
+       "plus `allowlist` matches; `blocklist` still wins. A nonempty "
+       "`allowlist` already turns on this selection.");
   bind("methods_replacement", {}, m_options.methods_replacement,
        "Replacing instance method call with static method call.",
        Configurable::bindflags::methods::error_if_unresolvable);
-  bind("analysis_method_names", {}, m_options.analysis_method_names);
+  bind("analysis_method_names", {}, m_options.analysis_method_names,
+       "For the block strategies: names of five static callbacks in the "
+       "analysis class, in order: method entry `(int)`, checked method "
+       "exit returning `boolean`, unchecked method exit returning "
+       "`void`, loop block hit `(int)`, and non-loop block hit returning "
+       "`void`. The exit and non-loop callbacks take an `int` offset "
+       "followed by `short` coverage words, with one overload per word "
+       "count used.");
   // 0 means the block tracing is effectively method-only tracing.
-  bind("max_num_blocks", 0, m_options.max_num_blocks);
-  bind("instrument_catches", true, m_options.instrument_catches);
+  bind("max_num_blocks", 0, m_options.max_num_blocks,
+       "For the block strategies: methods with more eligible basic "
+       "blocks than this get only the method-entry callback, with no "
+       "block probes or exit callbacks. The default 0 turns off block "
+       "coverage for every method.");
+  bind("instrument_catches", true, m_options.instrument_catches,
+       "For the block strategies: when false, catch-handler blocks get "
+       "no per-block probe, limiting instrumentation and register "
+       "pressure in methods with many handlers at the cost of their "
+       "individual coverage.");
   bind("instrument_blocks_without_source_block", true,
-       m_options.instrument_blocks_without_source_block);
+       m_options.instrument_blocks_without_source_block,
+       "For the block strategies: when false, blocks with no source "
+       "block and at least one successor get no per-block probe, since "
+       "their coverage could not be attributed; blocks that end the "
+       "method stay eligible.");
   bind("instrument_only_root_store", false,
-       m_options.instrument_only_root_store);
-  bind("inline_onBlockHit", false, m_options.inline_onBlockHit);
-  bind("inline_onNonLoopBlockHit", false, m_options.inline_onNonLoopBlockHit);
-  bind("apply_CSE_CopyProp", false, m_options.apply_CSE_CopyProp);
+       m_options.instrument_only_root_store,
+       "For the block strategies: places probes only in classes of the "
+       "root store (the main application dexes), not in feature stores.");
+  bind("inline_onBlockHit", false, m_options.inline_onBlockHit,
+       "With `basic_block_hit_count`, asks the inliner to inline the "
+       "block-hit callback at the calls the pass inserts in loop blocks, "
+       "trading larger methods for fewer calls on hot paths.");
+  bind("inline_onNonLoopBlockHit", false, m_options.inline_onNonLoopBlockHit,
+       "With `basic_block_hit_count`, asks the inliner to inline the "
+       "non-loop block-hit callback calls the pass inserts at method "
+       "exits, trading larger methods for fewer calls.");
+  bind("apply_CSE_CopyProp", false, m_options.apply_CSE_CopyProp,
+       "Adds common-subexpression elimination and copy propagation to "
+       "the cleanup the pass runs after instrumenting (constant "
+       "propagation and local dead-code elimination), treating the "
+       "analysis class's `sHitStats`, `sIsEnabled`, "
+       "`sNumStaticallyHitsInstrumented` and "
+       "`sNumStaticallyInstrumented` fields as effectively final. The "
+       "analysis class must declare all four fields.");
   bind("analysis_package_prefix", std::nullopt,
-       m_options.analysis_package_prefix);
+       m_options.analysis_package_prefix,
+       "Descriptor prefix, such as `Lcom/example/instrumentation/`, of "
+       "runtime-support classes beyond `analysis_class_name`. Without "
+       "profiling, Redex removes keep markers from matching classes and "
+       "their members and treats their static initializers as "
+       "side-effect free; with profiling, it aborts if a field or "
+       "instruction refers to a type under the prefix that has no class.");
 
   trait(Traits::Pass::unique, true);
 

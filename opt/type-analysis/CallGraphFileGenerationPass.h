@@ -13,6 +13,14 @@ class CallGraphFileGenerationPass : Pass {
  public:
   CallGraphFileGenerationPass() : Pass("CallGraphFileGenerationPass") {}
 
+  std::string get_config_doc() override {
+    return "Analysis only, changes no code: writes a binary call graph of "
+           "the app to the metafile `redex-callgraph.graph` for offline "
+           "tools, where a virtual or interface call counts as calling every "
+           "override that has code or is native. Does nothing unless "
+           "`emit_graph` is set.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

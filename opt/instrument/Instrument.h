@@ -35,6 +35,18 @@ enum class ProfileTypeFlags {
 class InstrumentPass : public Pass {
  public:
   InstrumentPass();
+
+  std::string get_config_doc() override {
+    return "Inserts calls into runtime support code shipped with the app to "
+           "collect method or basic-block profiles on device, and writes "
+           "metadata that maps the profile data back to the code. Profiling "
+           "runs only when `instrument_pass_enabled` or "
+           "`--enable-instrument-pass` is set (otherwise the support code is "
+           "made removable), and the pass must run after "
+           "`InsertSourceBlocksPass` and `IntrinsifyNullChecksPass`. The "
+           "`methods_replacement` strategy instead only rewrites calls and "
+           "does not need the enable flag.";
+  }
   ~InstrumentPass() override;
 
   redex_properties::PropertyInteractions get_property_interactions()

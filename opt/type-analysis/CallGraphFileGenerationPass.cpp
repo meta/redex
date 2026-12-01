@@ -152,7 +152,10 @@ void write_out_callgraph(const Scope& scope,
 } // namespace
 
 void CallGraphFileGenerationPass::bind_config() {
-  bind("emit_graph", false, m_emit_graph);
+  bind("emit_graph", false, m_emit_graph,
+       "The pass does nothing unless this is true, so it can stay in the "
+       "pass list and be switched on only for builds whose call graph "
+       "you want to inspect.");
 }
 
 void CallGraphFileGenerationPass::run_pass(DexStoresVector& stores,

@@ -106,6 +106,19 @@ TEST_F(RegionPlanTest, MakeRefusesAFanWithoutDispatcher) {
                RedexException);
 }
 
+// A switch group returns at most one result; an array return belongs to a
+// single region.
+TEST_F(RegionPlanTest, MakeRefusesAnArrayFromAFan) {
+  SwitchFixture f;
+  auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0), {1, 2});
+  auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case0), {1, 2});
+  const msi::TypedLiveOut v1{.reg = 1, .type = type::_int()};
+  const msi::TypedLiveOut v2{.reg = 2, .type = type::_int()};
+  msi::ReturnArray array{.element = type::_int(), .elements = {v1, v2}};
+  const auto fan = f.partition({c0.target, c1.target});
+  EXPECT_THROW(msi::RegionPlan::make({&c0, &c1}, array, &fan), RedexException);
+}
+
 namespace {
 
 // Redirects `member`'s exit edge to a new block that goes on to the old

@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -37,7 +38,12 @@ struct ReturnVoid {};
 struct ReturnDirect {
   TypedLiveOut value;
 };
-using ReturnShape = std::variant<ReturnVoid, ReturnDirect>;
+// Two or more results packed into one `element[]`, in register order.
+struct ReturnArray {
+  const DexType* element;
+  std::vector<TypedLiveOut> elements;
+};
+using ReturnShape = std::variant<ReturnVoid, ReturnDirect, ReturnArray>;
 
 // Where the call block jumps back to: one continuation shared by every member,
 // or one per case of a switch group whose members continue at different blocks.
@@ -79,7 +85,9 @@ class RegionPlan {
 
  private:
   RegionPlan(ReturnShape ret, ExitPlan exit, HostSwitchEdit host_switch_edit)
-      : m_ret(ret), m_exit(exit), m_host_switch_edit(host_switch_edit) {}
+      : m_ret(std::move(ret)),
+        m_exit(exit),
+        m_host_switch_edit(host_switch_edit) {}
 
   ReturnShape m_ret;
   ExitPlan m_exit;

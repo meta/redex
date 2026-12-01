@@ -303,6 +303,23 @@ TEST_F(SplitNetSavingTest, RegionDirectReturnAddsAMoveResult) {
                3 + 1, 3 + 1 + 1 + metadata() + load_params(2) + 1);
 }
 
+TEST_F(SplitNetSavingTest, RegionPrimitiveArray) {
+  SwitchFixture f;
+  msi::Config config;
+  auto m = region_closure(f.case0, f.dflt);
+  msi::ReturnArray array{.element = type::_int(), .elements = {}};
+  for (reg_t r : {1, 2}) {
+    array.elements.push_back({.reg = r, .type = type::_int()});
+  }
+  auto plan = msi::RegionPlan::make({&m}, std::move(array), nullptr);
+  const int64_t launchpad = 1 + 2 * 3;
+  const int64_t compiled_launchpad = launchpad + int64_t{2} * (3 - 1);
+  const int64_t split = 1 + 2 + 2 * 3;
+  expect_terms(split_net_saving(region_input(plan, 1), config, true), 100,
+               3 + compiled_launchpad,
+               3 + launchpad + 1 + metadata() + load_params(2) + 1 + split);
+}
+
 TEST_F(SplitNetSavingTest, RegionFanCopiesTheSwitchOverItsCases) {
   SwitchFixture f;
   msi::Config config;

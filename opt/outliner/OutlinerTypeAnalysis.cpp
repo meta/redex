@@ -418,6 +418,12 @@ const DexType* Value::exact() const {
   return t != nullptr && accepts_argument(t, *this) ? t : nullptr;
 }
 
+bool Value::some_reference_holds(const DexType* t) const {
+  return !m_unknown && unordered_any_of(m_references, [t](const DexType* r) {
+    return !is_narrower_than_object(r) || type::check_cast(t, r);
+  });
+}
+
 Demand Demand::unknown() {
   Demand d;
   d.m_unknown = true;

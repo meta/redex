@@ -62,6 +62,12 @@ enum class CandidateFate : uint8_t {
   Evaluation_LiveInUninitialized,
   Evaluation_ReceiverUninitialized,
   Evaluation_LiveOutUntypable,
+  // A type the split returns or casts a result to is not loadable, as for an
+  // argument (`Evaluation_ArgTypeIllegal`).
+  Evaluation_LiveOutTypeIllegal,
+  // A result may be an object whose constructor has not run.
+  Evaluation_LiveOutUninitialized,
+  Evaluation_LiveOutDemandUnmet,
   Evaluation_RegisterClass,
   Evaluation_NetNotPositive,
   // Selection, emission.
@@ -113,6 +119,12 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_receiver_uninitialized"},
         {CandidateFate::Evaluation_LiveOutUntypable,
          "evaluation_live_out_untypable"},
+        {CandidateFate::Evaluation_LiveOutTypeIllegal,
+         "evaluation_live_out_type_illegal"},
+        {CandidateFate::Evaluation_LiveOutUninitialized,
+         "evaluation_live_out_uninitialized"},
+        {CandidateFate::Evaluation_LiveOutDemandUnmet,
+         "evaluation_live_out_demand_unmet"},
         {CandidateFate::Evaluation_RegisterClass, "evaluation_register_class"},
         {CandidateFate::Evaluation_NetNotPositive,
          "evaluation_net_not_positive"},

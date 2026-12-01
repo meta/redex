@@ -25,6 +25,7 @@
 #include "Liveness.h"
 #include "MethodUtil.h"
 #include "OutlinerTypeAnalysis.h"
+#include "RefChecker.h"
 #include "RegionReachingDefs.h"
 #include "RegisterType.h"
 #include "Show.h"
@@ -910,6 +911,21 @@ UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
   return at_entry;
 }
 
+// Whether object register `reg` may hold, at `anchor`, a value whose
+// constructor has not run: a `new-instance` result before its `<init>`, or a
+// value the analysis cannot classify (TOP). Such a value must never cross a
+// split boundary, as an argument or as a returned result, because the split
+// method cannot reconstruct the uninitialized state. Both the argument check
+// and the result check use this.
+bool is_unsafe_uninitialized_object(
+    const UninitializedObjectEnvironments& uninitialized_objects,
+    IRInstruction* anchor,
+    reg_t reg) {
+  auto opt_uninitialized =
+      uninitialized_objects.at(anchor).get(reg).get_constant();
+  return !opt_uninitialized || *opt_uninitialized;
+}
+
 // The type an integral result is stored back as, or nullptr to refuse it.
 //
 // Storing it back must not make any register wider, in ART's types, than it is
@@ -1396,15 +1412,18 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
     if (!types.empty()) {
       // Each type is what one path may return in the register: the declared
       // type of a parameter whose value is still there, or the type of a
-      // rematerialized constant. They join the way ART's verifier merges
-      // registers where paths meet.
+      // rematerialized constant. ART's verifier merges them where paths meet.
+      // An integral value is checked below against every merge order
+      // (`extra_value`). Any other needs a type every order ends at: an `A[]`
+      // and a `B[]` whose classes share only an interface merge to `Object[]`.
       art::Value handed_in;
       for (const auto* type : UnorderedIterable(types)) {
         handed_in.join_with(art::Value::of_type(type));
       }
-      supply.extra = handed_in.upper();
+      supply.extra = all_integral ? handed_in.upper() : handed_in.exact();
       if (supply.extra == nullptr) {
-        // Several values flow there and no single type holds them all.
+        // Several values flow there, and Redex's join of them does not hold
+        // them in every merge order; no wider type is substituted.
         *why = CandidateFate::Evaluation_LiveOutUntypable;
         return std::nullopt;
       }
@@ -1417,21 +1436,30 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
   return supplies;
 }
 
-// The type of a single-result region's result, computed with the same
+// The type of the one result of a single-result region, computed with the same
 // `OutlinerTypeAnalysis` functions that type the split's arguments and the
 // instruction outliner's arguments. Returns nullptr, and the region is dropped,
-// when the result is untypable, wide, or an object: wide and object results are
-// not supported here. The register-class scan is `reg_class_sound`, which
-// callers run separately.
+// when the result is untypable or wide: wide results are not supported here.
+// The register-class scan is `reg_class_sound`, which callers run separately.
 //
-// No `RefChecker` check for primitives: every primitive type loads.
+// An object result is refused in four more cases:
+//   - Its type provably fails a class that a use after the region requires.
+//   - Its type fails `ref_checker->check_type`.
+//   - It may hold an object whose constructor has not run (defensive).
+//   - Its type is wider than the register's type at the continuation in the
+//     original method.
+// `ref_checker` is not null.
+// Primitives need no ref check: every primitive type loads.
 const DexType* type_region_live_out(
     OutlinerTypeAnalysis& ota,
     Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>>& insns,
+    const UninitializedObjectEnvironments& uninitialized_objects,
+    const RefChecker* ref_checker,
     const UnorderedSet<const ReducedBlock*>& reduced_components,
     const RegionInfo& region,
     // What the region may leave in the result register at the continuation.
-    const LiveOutSupply& supply) {
+    const LiveOutSupply& supply,
+    CandidateFate* why) {
   // Precondition: callers only reach here for a region that has a result.
   always_assert(!region.live_outs.empty());
   reg_t lo_reg = region.live_outs[0];
@@ -1439,6 +1467,7 @@ const DexType* type_region_live_out(
   if (it == region.rejoin_block()->end()) {
     return nullptr; // empty continuation: no anchor to type against
   }
+  IRInstruction* exit_anchor = it->insn;
   auto in_region = [&insns, &reduced_components](IRInstruction* insn) {
     auto insn_it = insns->find(insn);
     return insn_it != insns->end() &&
@@ -1478,8 +1507,8 @@ const DexType* type_region_live_out(
   auto continuation_demand = [&]() -> const art::Demand& {
     if (!continuation) {
       // Every definition the walk starts from must write lo_reg. A writer of
-      // another register would add the demands of its own, unrelated uses,
-      // which gives a wrong type rather than a crash.
+      // another register would add what its own, unrelated uses need, which
+      // gives a wrong type rather than a crash.
       always_assert_log(unordered_all_of(defs,
                                          [lo_reg](const IRInstruction* def) {
                                            return def->has_dest() &&
@@ -1496,7 +1525,64 @@ const DexType* type_region_live_out(
     return *continuation;
   };
   if (type::is_object(t)) {
-    return nullptr; // object results are not supported here
+    // The split returns `t` and the call block stores it back with no
+    // `check-cast`, so `t` must satisfy every use after the region.
+    // `art::declare_result` joins the static result types of the in-region
+    // writers, and for objects that join can be wider than such a use requires.
+    // For example, a value from before a `check-cast` joins up to
+    // `java.lang.Object`, which fails verification as the receiver of an
+    // `iget-object` on a narrower class. The flow type at the continuation does
+    // not replace `t`: a `check-cast` in the region, if any, already defines a
+    // narrower value (see `RegionReachingDefs`). Below, that flow type serves
+    // only as an upper bound on `t`.
+    //
+    // So refuse a provable mismatch with the uses after the region. The walk to
+    // those uses starts from the region's own writers only: a write of the
+    // register on a path that bypasses the region places no requirement on this
+    // value.
+    if (art::provably_unassignable(t, continuation_demand().widest())) {
+      *why = CandidateFate::Evaluation_LiveOutDemandUnmet;
+      return nullptr;
+    }
+    // The join of the values that can reach the register counts a value passed
+    // into the region at its parameter's declared type, which can be wider than
+    // the value the host held. The split would return that wider type, and
+    // storing it back would widen the register past its type at the
+    // continuation in the original method, where a later use or a later region
+    // split's parameter may rely on it. So the register's original type bounds
+    // `t`, and a wider `t` refuses the region. ART treats an interface type
+    // like `Object` where it assigns and merges, so an `Object` or interface
+    // original bounds nothing.
+    // Type inference gives the register no type where it cannot join the
+    // classes that reach it, such as a class Redex has no definition for. ART's
+    // merge is still at or above every value that reaches the register, so a
+    // type that one of those values' types holds is not wider; otherwise the
+    // region is refused.
+    const auto* original = ota.value_at(exit_anchor, lo_reg).upper();
+    const bool within_original =
+        original != nullptr
+            ? !art::is_narrower_than_object(original) ||
+                  type::check_cast(t, original)
+            : ota.supply_at(exit_anchor, lo_reg).some_reference_holds(t);
+    if (!within_original) {
+      *why = CandidateFate::Evaluation_LiveOutDemandUnmet;
+      return nullptr;
+    }
+    // The joined type loads in this store by construction. But a common
+    // supertype can be an external type above min-sdk, so it must pass the
+    // min-sdk and cross-store checker.
+    if (!ref_checker->check_type(t)) {
+      *why = CandidateFate::Evaluation_LiveOutTypeIllegal;
+      return nullptr;
+    }
+    // Defensive: drop an object whose constructor has not run, since the split
+    // cannot return it. The argument check refuses such a value passed into
+    // the region.
+    if (is_unsafe_uninitialized_object(uninitialized_objects, exit_anchor,
+                                       lo_reg)) {
+      *why = CandidateFate::Evaluation_LiveOutUninitialized;
+      return nullptr;
+    }
   }
   if (type::is_integral(t)) {
     // The call block's `move-result` makes ART type the register as exactly the
@@ -1691,12 +1777,10 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       return CandidateFate::Evaluation_ArgTypeIllegal;
     }
     sc.args.push_back((ClosureArgument){reg, type, nullptr});
-    if (type::is_object(type)) {
-      const auto& uninitialized_env = ctx.uninitialized_objects->at(first_insn);
-      auto opt_uninitialized = uninitialized_env.get(reg).get_constant();
-      if (!opt_uninitialized || *opt_uninitialized) {
-        return CandidateFate::Evaluation_LiveInUninitialized;
-      }
+    if (type::is_object(type) &&
+        is_unsafe_uninitialized_object(*ctx.uninitialized_objects, first_insn,
+                                       reg)) {
+      return CandidateFate::Evaluation_LiveInUninitialized;
     }
   }
 
@@ -1707,6 +1791,15 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     const auto& representative = sc.representative_region();
     std::vector<TypedLiveOut> typed;
     if (!representative.live_outs.empty()) {
+      // `type_region_live_out` needs a ref checker to type an OBJECT result.
+      // The only caller that passes no checker is the top-level-switch path,
+      // which produces no regions at all. So a region candidate reaching here
+      // without one is a wiring bug, which this names instead of letting it
+      // surface as a null dereference.
+      always_assert_log(ctx.ref_checker != nullptr,
+                        "region candidate with a live-out but no ref "
+                        "checker, in %s",
+                        SHOW(ctx.method));
       // One result: type it with OutlinerTypeAnalysis, as arguments are typed,
       // and drop the region if it is untypable.
       const auto& closure = sc.representative_region_closure();
@@ -1717,10 +1810,11 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         return why;
       }
       const auto* lo_type = type_region_live_out(
-          *ctx.ota, ctx.insns, sc.reduced_components, representative,
-          supply->at(representative.live_outs[0]));
+          *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
+          sc.reduced_components, representative,
+          supply->at(representative.live_outs[0]), &why);
       if (lo_type == nullptr) {
-        return CandidateFate::Evaluation_LiveOutUntypable;
+        return why;
       }
       typed.push_back(
           TypedLiveOut{.reg = representative.live_outs[0], .type = lo_type});

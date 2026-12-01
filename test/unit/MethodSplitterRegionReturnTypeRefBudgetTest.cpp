@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <string_view>
 
 #include "MethodSplitterTestFixture.h"
 #include "RedexTest.h"
@@ -48,6 +49,33 @@ std::string intFamilyLiveOutFixture(const std::string& producer) {
       (:rejoin)
       (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
       (add-int v2 v0 v0)
+      (return-void)
+    ))";
+}
+
+// A hot-cold-hot method whose cold region has one OBJECT result. The result
+// `v0` is produced by `const-string`, so its type (`java.lang.String`) is
+// referenced NOWHERE else in the dex: `const-string` carries a string operand,
+// not a type operand, and nothing else here names `String`. So `String` is a
+// new type-ref that only the split's proto return type adds. `v1` is a constant
+// the sputs read.
+std::string constStringObjLiveOutFixture() {
+  return std::string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 0 (1.0 1.0))
+      (const v1 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 1 (0.0 0.0))
+      )") +
+         mt::sputChain(20, "", "v1") +
+         R"(
+      (const-string "hello")
+      (move-result-pseudo-object v0)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 2 (1.0 1.0))
+      (invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
       (return-void)
     ))";
 }
@@ -87,4 +115,29 @@ TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
       mt::regionTestConfig(), "LBudgetInt", /* type_ref_slack */ 1);
   ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
   EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(), type::_int());
+}
+
+TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
+       ObjectReturnTypeRefChargedAgainstCeiling) {
+  const std::string_view sig = "(Ljava/lang/Object;)V";
+  const std::string code = constStringObjLiveOutFixture();
+
+  // With two slots the split is emitted, and it returns the `String` no other
+  // ref in the dex names.
+  auto loose = mt::runSplitterWithTypeRefSlack(
+      sig, code, mt::regionTestConfig(), "LBudgetLoose",
+      /* type_ref_slack */ 2);
+  ASSERT_EQ(loose.region_splits.size(), 1u) << mt::describeSelection(loose);
+  EXPECT_EQ(loose.region_splits.front()->get_proto()->get_rtype(),
+            type::java_lang_String());
+  EXPECT_EQ(loose.stats.region_fates[msi::CandidateFate::Emission_DexLimit],
+            0u);
+
+  // With one slot, the new `String` type-ref would reach the ceiling.
+  auto tight = mt::runSplitterWithTypeRefSlack(
+      sig, code, mt::regionTestConfig(), "LBudgetTight",
+      /* type_ref_slack */ 1);
+  EXPECT_EQ(tight.region_splits.size(), 0u);
+  EXPECT_EQ(tight.stats.region_fates[msi::CandidateFate::Emission_DexLimit], 1u)
+      << mt::describeSelection(tight);
 }

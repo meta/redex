@@ -39,6 +39,7 @@
 #include "DexStore.h"
 #include "MethodSplitter.h"
 #include "MethodSplittingConfig.h"
+#include "TypeUtil.h"
 
 namespace method_splitting_test {
 
@@ -218,6 +219,14 @@ size_t countOpcode(DexMethod* m, IROpcode op);
 // initialize a `new-instance`.
 std::string typeCheckFailure(DexMethod* m);
 
+// Creates `name` as an app class extending `super`, and returns it. It is in
+// no store: pass it in `runSplitter`'s `extra_classes`, which puts it in the
+// dex of the method under test. A test type needs both steps. Without a
+// `DexClass`, `type::check_cast` answers every subtype question with false;
+// with a `DexClass` outside the stores, `RefChecker::check_type` refuses it.
+DexClass* defineInStoreClass(std::string_view name,
+                             const DexType* super = type::java_lang_Object());
+
 // `typeCheckFailure` after register allocation, which renumbers `m`'s live
 // ranges and gives each one register class. Simplifies `m` first, as
 // `typeCheckFailure` does.
@@ -226,7 +235,7 @@ std::string allocatedTypeCheckFailure(DexMethod* m);
 // Construct a class with a single method `bar` from the given IR
 // S-expression and signature, run `split_methods_in_stores` on it,
 // and return the result by value. `extra_classes` are placed in the SAME dex
-// as the generated class.
+// as the generated class (see `defineInStoreClass`).
 // A test that builds a class hierarchy with `ClassCreator` must pass it here:
 // checks that scan the stores, such as the argument-type `RefChecker`, do not
 // see a class that exists only in the global type registry. `before_split`,

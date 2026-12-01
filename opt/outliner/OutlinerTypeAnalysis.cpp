@@ -15,6 +15,7 @@
 #include "DexTypeEnvironment.h"
 #include "Lazy.h"
 #include "Show.h"
+#include "TypeUtil.h"
 
 namespace outliner_impl {
 
@@ -576,6 +577,55 @@ std::optional<const DexType*> declare_parameter_preferring_supply(
 
 const DexType* declare_result(const Value& returned) {
   return returned.exact();
+}
+
+namespace {
+
+// Whether every class and interface `t` inherits from has a definition. For an
+// external class `x`, only then does a false `type::check_cast(t, x)` prove
+// that `t` is no subtype of `x`: an ancestor with no definition might extend
+// `x`.
+bool has_known_ancestry(const DexType* t) {
+  if (t == type::java_lang_Object()) {
+    return true;
+  }
+  const auto* cls = type_class(t);
+  if (cls == nullptr) {
+    return false;
+  }
+  const auto* super = cls->get_super_class();
+  if (super != nullptr && !has_known_ancestry(super)) {
+    return false;
+  }
+  return std::all_of(cls->get_interfaces()->begin(),
+                     cls->get_interfaces()->end(),
+                     [](const DexType* i) { return has_known_ancestry(i); });
+}
+
+} // namespace
+
+bool provably_unassignable(const DexType* value, const DexType* required) {
+  redex_assert(value != nullptr && type::is_object(value));
+  if (required == nullptr || !type::is_object(required) ||
+      required == type::java_lang_Object()) {
+    return false;
+  }
+  const auto* cls = type_class(required);
+  if (cls == nullptr || is_interface(cls)) {
+    return false;
+  }
+  if (cls->is_external() && !has_known_ancestry(value)) {
+    return false;
+  }
+  return !type::check_cast(value, required);
+}
+
+bool is_narrower_than_object(const DexType* t) {
+  if (t == nullptr || !type::is_object(t) || t == type::java_lang_Object()) {
+    return false;
+  }
+  const auto* cls = type_class(t);
+  return cls == nullptr || !is_interface(cls);
 }
 
 } // namespace art

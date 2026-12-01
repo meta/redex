@@ -243,6 +243,26 @@ std::optional<const DexType*> declare_parameter_preferring_supply(
 // holds them in every merge order.
 const DexType* declare_result(const Value& returned);
 
+// Whether ART's verifier provably rejects a reference of static type `value`
+// where a use requires `required`. The verifier accepts any reference where
+// an interface or `java.lang.Object` is required, so only a required class or
+// array can be unmet, and this answers only for a class. A false
+// `type::check_cast(value, required)` proves the rejection when that class is
+// defined in the app, or when it is external and every class and interface
+// `value` inherits from has a definition. Otherwise a missing definition may
+// hide that `value` is a subclass. A null, primitive or array `required`, or a
+// class with no definition, proves nothing here: the answer is false. `value`
+// is a reference type.
+bool provably_unassignable(const DexType* value, const DexType* required);
+
+// Whether ART's verifier holds a register of type `t` to a reference type
+// narrower than `java.lang.Object`, so that writing a wider reference to the
+// register may break a use verified against `t`. ART treats an interface type
+// like `Object` where it assigns and merges references, so `Object` and
+// interfaces are not narrower. Any other class or array is, a class with no
+// definition included. False for a null or primitive `t`.
+bool is_narrower_than_object(const DexType* t);
+
 } // namespace art
 
 // Instructions of a method that a candidate covers.

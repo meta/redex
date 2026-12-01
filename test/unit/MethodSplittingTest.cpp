@@ -1920,6 +1920,83 @@ TEST_F(MethodSplitterTest, RegionAcceptsReferenceWideAndFloatLiveIns) {
   }
 }
 
+// A cold loop that a region takes whole, with an argument it uses as an array
+// of an interface. As in
+// `LoopHeadedSplitRefusesAnInterfaceArrayItsCallMergesWider`, ART verifies the
+// original method, but the host alone passes an `LAcceptA;[]` or an
+// `LAcceptB;[]`, which ART merges to `Object[]`, and an `LAcceptI;[]` parameter
+// rejects that. The region's parameter must hold every value that reaches the
+// loop header, and no `LAcceptI;[]` holds the host's arrays in every order, so
+// the loop stays in the host.
+TEST_F(MethodSplitterTest,
+       RegionOfALoopRefusesAnInterfaceArrayItsCallMergesWider) {
+  auto extra = make_accept_classes();
+  auto [cls, m] = create("(I[LAcceptA;[LAcceptB;)V", R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 0 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (move-object v8 v1)
+      (if-eqz v0 :two)
+    (:loop)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 2 (0.0 0.0))
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static (v8) "LFoo;.takeIs:([LAcceptI;)V")
+      (invoke-static () "LFoo;.nextIs:()[LAcceptI;")
+      (move-result-object v8)
+      (add-int v0 v0 v0)
+      (if-nez v0 :loop)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.hot0:I")
+      (sput v0 "LFoo;.hot1:I")
+      (sput v0 "LFoo;.hot2:I")
+      (sput v0 "LFoo;.hot3:I")
+      (sput v0 "LFoo;.hot4:I")
+      (sput v0 "LFoo;.hot5:I")
+      (sput v0 "LFoo;.hot6:I")
+      (sput v0 "LFoo;.hot7:I")
+      (sput v0 "LFoo;.hot8:I")
+      (sput v0 "LFoo;.hot9:I")
+      (sput v0 "LFoo;.hot10:I")
+      (sput v0 "LFoo;.hot11:I")
+      (return-void)
+    (:two)
+      (.src_block "LFoo;.bar:(I[LAcceptA;[LAcceptB;)V" 1 (1.0 1.0))
+      (move-object v8 v2)
+      (goto :loop)
+    ))");
+  m->get_code()->build_cfg();
+  // A suffix through the loop's hot continuation would take the loop too.
+  auto config = loop_config();
+  config.enable_region_splitting = true;
+  config.min_hot_split_size = 100000;
+  config.min_hot_cold_split_size = 100000;
+  method_splitting_impl::Stats stats;
+  split_with(cls, extra, config, &stats, /* host_compiled */ true);
+  EXPECT_TRUE(stats.added_methods.empty());
+  EXPECT_EQ(
+      stats.snapshot().region_fates
+          [method_splitting_impl::CandidateFate::Evaluation_LiveInDemandUnmet],
+      1u);
+}
+
 // The host passes only the constant 65, which a `char` parameter holds.
 TEST_F(MethodSplitterTest, LoopHeadedSplitAdmitsAConstantItsParameterHolds) {
   auto [cls, m] = create("(I)V", R"(

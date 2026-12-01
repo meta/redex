@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <sstream>
 
 #include "ControlFlow.h"
@@ -157,7 +158,8 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
     BranchAndFallThrough,
     TwoGotos,
     TwoGotosSharingATail,
-    InvertedIf
+    InvertedIf,
+    SwitchCaseAtTheRejoin
   };
   auto build = [](Exits exits) {
     std::string s = "(\n  (load-param v0)\n";
@@ -170,6 +172,7 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       }
     };
     std::string tail;
+    std::string rejoin_case;
     switch (exits) {
     case Exits::OneGoto:
       sputs(0, 20);
@@ -218,8 +221,21 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       }
       tail += "  (goto :rejoin)\n";
       break;
+    case Exits::SwitchCaseAtTheRejoin:
+      // Case 0 goes straight to the continuation, case 1 to a cold arm that
+      // falls through to it, and the default to a cold arm that jumps to it.
+      sputs(0, 10);
+      s += "  (switch v0 (:case0 :arm))\n";
+      s += "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n";
+      sputs(10, 15);
+      s += "  (goto :rejoin)\n";
+      s += "  (:arm 1)\n";
+      s += "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n";
+      sputs(15, 20);
+      rejoin_case = "  (:case0 0)\n";
+      break;
     }
-    s += "  (:rejoin)\n";
+    s += "  (:rejoin)\n" + rejoin_case;
     s += "  (.src_block \"LFoo;.bar:(I)V\" 3 (1.0 1.0))\n";
     s += "  (add-int v0 v0 v0)\n";
     s += "  (return-void)\n" + tail + ")";
@@ -247,17 +263,18 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
   // later passes leave: branch edges share the folded block with the edge
   // falling through; of two gotos, one falls through and the other keeps a
   // return; a tail both arms share holds the one return; an inverted `if`
-  // reaches the folded block by a branch edge.
+  // reaches the folded block by a branch edge; the switch's default arm keeps a
+  // return, and its case edge reaches the block the other arm falls through
+  // to.
   struct Row {
     Exits exits;
     size_t emitted;
     size_t kept;
   };
   const std::vector<Row> rows{
-      {Exits::BranchAndFallThrough, 2, 1},
-      {Exits::TwoGotos, 2, 2},
-      {Exits::TwoGotosSharingATail, 2, 1},
-      {Exits::InvertedIf, 2, 1},
+      {Exits::BranchAndFallThrough, 2, 1},  {Exits::TwoGotos, 2, 2},
+      {Exits::TwoGotosSharingATail, 2, 1},  {Exits::InvertedIf, 2, 1},
+      {Exits::SwitchCaseAtTheRejoin, 3, 2},
   };
   for (const auto& [exits, emitted, kept] : rows) {
     SCOPED_TRACE(static_cast<int>(exits));
@@ -621,4 +638,362 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
   EXPECT_EQ(
       res.stats.region_fates[msi::CandidateFate::Evaluation_LiveInDemandUnmet],
       0u);
+}
+
+namespace {
+
+// A hot block branches to a cold block that ends in `switch v0`, or straight to
+// the continuation `:rejoin`. `cases` follows the switch: the default case's
+// code, then each case. A case either holds code that goes to `:rejoin` or
+// names `:rejoin` by a label placed before it.
+std::string coldSwitchCfg(std::string_view cases) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << "  (.pos:dbg_0 \"LFoo;.bar:(I)V\" \"Foo.java\" 300)\n"
+      << mt::sputChain(10, "seed") << cases << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 9 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// One case of `coldSwitchCfg`: its label line, if any, then 5 `sput`s to
+// `marker` fields under a SourceBlock of weight `weights`, then a jump to
+// `:rejoin`.
+std::string switchCase(std::string_view labels,
+                       int sb,
+                       std::string_view marker,
+                       std::string_view weights = mt::kColdWeights) {
+  std::ostringstream oss;
+  oss << labels << "  (.src_block \"LFoo;.bar:(I)V\" " << sb << " " << weights
+      << ")\n"
+      << mt::sputChain(5, marker) << "  (goto :rejoin)\n";
+  return oss.str();
+}
+
+// Every case of the switch reaches `:rejoin` through a cold block of its own.
+std::string coldSwitchWithCaseBlocks() {
+  return coldSwitchCfg("  (switch v0 (:case0 :case1 :case2))\n" +
+                       switchCase("", 2, "def") +
+                       switchCase("  (:case0 0)\n", 3, "ca") +
+                       switchCase("  (:case1 1)\n", 4, "cb") +
+                       switchCase("  (:case2 2)\n", 5, "cc"));
+}
+
+} // namespace
+
+// A cold block that ends in a switch joins the region like one that ends in an
+// `if`. Whether the switch's cases reach the continuation through cold blocks,
+// jump to it directly, or share one cold block, one split takes the switch with
+// all its cases, and the host and the split pass the type checker and ART's
+// integral checks.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest, ColdSwitchIsOneRegion) {
+  struct Variant {
+    std::string name;
+    std::string code;
+    std::vector<std::string> case_markers;
+  };
+  const std::vector<Variant> variants{
+      {"case blocks", coldSwitchWithCaseBlocks(), {"def", "ca", "cb", "cc"}},
+      {"cases at the rejoin",
+       coldSwitchCfg("  (switch v0 (:rejoin0 :rejoin1 :case2))\n" +
+                     switchCase("", 2, "def") +
+                     switchCase("  (:case2 2)\n", 5, "cc") +
+                     "  (:rejoin0 0)\n  (:rejoin1 1)\n"),
+       {"def", "cc"}},
+      {"cases sharing a block",
+       coldSwitchCfg("  (switch v0 (:c0 :c1 :c2 :c3 :c4 :c5 :c6 :c7))\n" +
+                     switchCase("", 2, "def") +
+                     switchCase("  (:c0 0)\n  (:c1 1)\n  (:c2 2)\n  (:c3 3)\n"
+                                "  (:c4 4)\n  (:c5 5)\n  (:c6 6)\n  (:c7 7)\n",
+                                3, "ca")),
+       {"def", "ca"}},
+  };
+  for (const auto& v : variants) {
+    SCOPED_TRACE(v.name);
+    auto res = mt::runSplitter("(I)V", v.code, mt::regionTestConfig());
+    ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+    auto* split = res.region_splits.front();
+    EXPECT_EQ(mt::countFieldRefs(split, "seed"), 10u);
+    EXPECT_EQ(mt::countFieldRefs(res.main_method, "seed"), 0u);
+    for (const auto& marker : v.case_markers) {
+      SCOPED_TRACE(marker);
+      EXPECT_EQ(mt::countFieldRefs(split, marker), 5u);
+      EXPECT_EQ(mt::countFieldRefs(res.main_method, marker), 0u);
+    }
+    EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+    EXPECT_EQ(mt::typeCheckFailure(split), "");
+  }
+}
+
+// When cases jump straight to the continuation, the switch's edges that leave
+// the region share one return block, which keeps the line of the switch and a
+// SourceBlock modeled on the switch's block.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       SwitchCasesThatLeaveTheRegionReturnAtTheSwitchLine) {
+  auto res = mt::runSplitter(
+      "(I)V",
+      coldSwitchCfg("  (switch v0 (:rejoin0 :rejoin1 :case2))\n" +
+                    switchCase("", 2, "def") +
+                    switchCase("  (:case2 2)\n", 5, "cc") +
+                    "  (:rejoin0 0)\n  (:rejoin1 1)\n"),
+      mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto& scfg = res.region_splits.front()->get_code()->cfg();
+  size_t switch_exits = 0;
+  for (auto* b : scfg.blocks()) {
+    auto last = b->get_last_insn();
+    if (last == b->end() || last->insn->opcode() != OPCODE_RETURN_VOID ||
+        b->preds().front()->src()->branchingness() != opcode::BRANCH_SWITCH) {
+      continue;
+    }
+    switch_exits++;
+    // Keys 0 and 1 leave the region; the default and key 2 stay in it.
+    EXPECT_EQ(b->preds().size(), 2u);
+    DexPosition* own = nullptr;
+    for (auto& mie : *b) {
+      if (mie.type == MFLOW_POSITION) {
+        own = mie.pos.get();
+        break;
+      }
+    }
+    ASSERT_NE(own, nullptr) << "return block carries no DexPosition of its own";
+    EXPECT_EQ(own->line, 300u);
+    EXPECT_NE(source_blocks::get_first_source_block(b), nullptr)
+        << "return block carries no SourceBlock";
+  }
+  EXPECT_EQ(switch_exits, 1u);
+}
+
+// A switch with a hot case is no region: growth from the switch's block reaches
+// the hot case before the code after the switch, so that region is dropped.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       SwitchWithAHotCaseIsNoRegion) {
+  auto code = coldSwitchCfg(
+      "  (switch v0 (:case0 :case1))\n" + switchCase("", 2, "def") +
+      switchCase("  (:case0 0)\n", 3, "hotcase", mt::kHotWeights) +
+      switchCase("  (:case1 1)\n", 4, "cb"));
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Discovery_LeavesBeforeRejoin],
+      1u)
+      << mt::describeSelection(res);
+  EXPECT_TRUE(res.region_splits.empty());
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
+// The cold blocks hold a switch below the region's head, and the switch's
+// cases meet at a cold block of the region before the continuation:
+//
+//   if (r.failed()) {                       // cold, the head
+//     if (r.retryable()) {
+//       switch (r.errorCode()) { ... }      // cases meet at:
+//       metrics.recordFailure(r);           // in the region
+//     } else { ... }
+//   }
+//   deliver(r);                             // hot, the continuation
+//
+// One split takes every block, the switch and the block its cases meet at
+// included.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       SwitchBelowTheSeedWhoseCasesMeetInTheRegionIsOneRegion) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(10, "seed") << "  (if-nez v0 :sw)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "other") << "  (goto :rejoin)\n"
+      << "  (:sw)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "sw") << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "def") << "  (goto :meet)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "ca") << "  (goto :meet)\n"
+      << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "cb") << "  (goto :meet)\n"
+      << "  (:meet)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 7 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "meet") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 8 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  // Suffix floors out of reach, so no suffix takes the cold code.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(mt::countFieldRefs(split, "seed"), 10u);
+  EXPECT_EQ(mt::countFieldRefs(res.main_method, "seed"), 0u);
+  for (const auto* marker : {"other", "sw", "def", "ca", "cb", "meet"}) {
+    SCOPED_TRACE(marker);
+    EXPECT_EQ(mt::countFieldRefs(split, marker), 5u);
+    EXPECT_EQ(mt::countFieldRefs(res.main_method, marker), 0u);
+  }
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(split), "");
+}
+
+// A suffix split of several cases of a switch redirects only the switch's edges
+// into them. Next to a region that holds the switch, it would leave the
+// region's exits at two different blocks, so selection never keeps both. Here
+// the region ranks first, and the switch split, whose entries are blocks of the
+// region, is displaced.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       RegionAndASwitchSplitOfItsSwitchAreNotBothKept) {
+  auto res = mt::runSplitter("(I)V", coldSwitchWithCaseBlocks(),
+                             mt::regionTestConfig());
+  const auto regions = mt::evaluationsOf(res, msi::SplitKind::Region);
+  const auto suffixes = mt::evaluationsOf(res, msi::SplitKind::Suffix);
+  ASSERT_EQ(regions.size(), 1u) << mt::describeSelection(res);
+  const auto group =
+      std::find_if(suffixes.begin(), suffixes.end(),
+                   [](const auto& e) { return e.heads.size() > 1; });
+  ASSERT_NE(group, suffixes.end())
+      << "no switch split was a candidate" << mt::describeSelection(res);
+  EXPECT_EQ(regions.front().fate, msi::CandidateFate::Emitted);
+  EXPECT_EQ(group->fate, msi::CandidateFate::Selection_Displaced);
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(mt::countFieldRefs(res.region_splits.front(), "seed"), 10u);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  for (auto* m : res.region_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(m), "") << show(m);
+  }
+  for (auto* m : res.suffix_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(m), "") << show(m);
+  }
+}
+
+// The other order: the switch split ranks first, so it is kept, and the region,
+// which holds the switch split's entries, is displaced. The region's head
+// passes six registers to `sink`, so the call block needs a `/range` invoke,
+// while the switch split passes one. Making each register of a `/range` invoke
+// cost 4 code units leaves the region a smaller net saving than the switch
+// split.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       ASwitchSplitRankedAheadOfTheRegionHoldingItsSwitchDisplacesIt) {
+  std::ostringstream oss;
+  oss << "(\n";
+  for (int i = 0; i < 6; i++) {
+    oss << "  (load-param v" << i << ")\n";
+  }
+  oss << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 1 " << mt::kColdWeights << ")\n"
+      << "  (invoke-static (v0 v1 v2 v3 v4 v5) \"LFoo;.sink:(IIIIII)V\")\n"
+      << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "def") << "  (goto :rejoin)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "ca") << "  (goto :rejoin)\n"
+      << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(5, "cb") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(IIIIII)V\" 5 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  // No size-ranked suffix: the switch split is a Cold suffix that only the
+  // lowered floors of the cold net-saving check admit, so its net saving ranks
+  // it.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  cfg.suffix_net_gate_cold = true;
+  cfg.net_cu_range_spill_per_reg = 4;
+  auto res = mt::runSplitter("(IIIIII)V", oss.str(), cfg);
+  const auto regions = mt::evaluationsOf(res, msi::SplitKind::Region);
+  const auto suffixes = mt::evaluationsOf(res, msi::SplitKind::Suffix);
+  ASSERT_EQ(regions.size(), 1u) << mt::describeSelection(res);
+  const auto group =
+      std::find_if(suffixes.begin(), suffixes.end(),
+                   [](const auto& e) { return e.heads.size() > 1; });
+  ASSERT_NE(group, suffixes.end())
+      << "no switch split was a candidate" << mt::describeSelection(res);
+  ASSERT_TRUE(regions.front().terms.has_value() && group->terms.has_value());
+  ASSERT_GT(regions.front().terms->net, 0);
+  ASSERT_GT(group->terms->net, regions.front().terms->net)
+      << "the switch split does not rank first";
+  EXPECT_EQ(group->fate, msi::CandidateFate::Emitted);
+  EXPECT_EQ(regions.front().fate, msi::CandidateFate::Selection_Displaced);
+  EXPECT_TRUE(res.region_splits.empty());
+  ASSERT_EQ(res.suffix_splits.size(), 1u);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.suffix_splits.front()), "");
+}
+
+namespace {
+
+// The `return*` instructions in the region split of `code`, as emitted, and the
+// returns the cost model charges beyond the one a region leaving by a single
+// edge needs: the difference between their `dex_added` and that of the same
+// cold block leaving by one edge.
+struct SwitchReturns {
+  size_t emitted;
+  int64_t charged_beyond_one;
+};
+
+SwitchReturns switchReturns(const std::string& code) {
+  // No switch split of the cases displaces the region.
+  const auto cfg = mt::withoutSuffixSplits(mt::regionTestConfig());
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  EXPECT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  if (res.region_splits.size() != 1) {
+    return {0, 0};
+  }
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+  return {
+      mt::countReturns(res.region_splits.front()),
+      mt::dexAddedCost(code, cfg) - mt::dexAddedCost(coldSwitchCfg(""), cfg)};
+}
+
+} // namespace
+
+// Six keys of a switch go straight to the continuation. Their edges leave the
+// same block for the same block, so they share one return block, with the
+// switch's line and SourceBlock, and the region is charged for that one return
+// beside the returns of the two cold cases.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       SwitchKeysThatLeaveTheRegionShareOneReturn) {
+  const auto code = coldSwitchCfg(
+      "  (switch v0 (:r0 :r1 :r2 :r3 :r4 :r5 :case6))\n" +
+      switchCase("", 2, "def") + switchCase("  (:case6 6)\n", 3, "cc") +
+      "  (:r0 0)\n  (:r1 1)\n  (:r2 2)\n  (:r3 3)\n  (:r4 4)\n  (:r5 5)\n");
+  const auto r = switchReturns(code);
+  EXPECT_EQ(r.emitted, 3u);
+  EXPECT_EQ(r.charged_beyond_one, static_cast<int64_t>(r.emitted - 1));
+}
+
+// A switch whose many cases each run code of their own before the
+// continuation: every case block leaves by its own edge, so each gets a return
+// block, and the charge is one return per case block. Counting them is one
+// pass over the region's exit edges.
+TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
+       ManyCasesEndingInDistinctCodeAreChargedOneReturnEach) {
+  constexpr int kCases = 128;
+  std::string targets;
+  std::string cases = switchCase("", 2, "def");
+  for (int i = 0; i < kCases; i++) {
+    targets += " :c" + std::to_string(i);
+    cases += switchCase(
+        "  (:c" + std::to_string(i) + " " + std::to_string(i) + ")\n", 10 + i,
+        "case" + std::to_string(i));
+  }
+  const auto r = switchReturns(
+      coldSwitchCfg("  (switch v0 (" + targets.substr(1) + "))\n" + cases));
+  EXPECT_EQ(r.emitted, static_cast<size_t>(kCases + 1));
+  EXPECT_EQ(r.charged_beyond_one, static_cast<int64_t>(r.emitted - 1));
 }

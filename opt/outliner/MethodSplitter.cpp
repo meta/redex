@@ -728,8 +728,9 @@ void edit_host_switch(
 // the clone is redundant and cleans itself up: layout puts the synthesized
 // block right after `from`, the clone equals the position already in force, and
 // `remove_redundant_positions` drops it at linearize time. The clone matters on
-// a branch-target exit, where the synthesized block lands elsewhere entirely,
-// as on an `if` whose arms both exit.
+// a branch-target exit, where the synthesized block lands elsewhere entirely:
+// an `if` whose arms both exit, a `switch` case that exits, or every case of a
+// switch whose cases one split takes.
 DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
   // The last position entry in `from` is the one in effect where it ends. It
   // can follow the last instruction, as the position
@@ -856,7 +857,8 @@ SplitMethod SplitMethod::create_region_split(
   // that leave one block for the continuation share one: their return, its
   // line and its SourceBlock all come from that block, so separate blocks
   // would be identical. An `if` whose arms both exit then branches to one
-  // block. `exit_sites` fixes the order, so the new blocks' ids are
+  // block, and the switch keys that exit share one. `exit_sites` fixes the
+  // order, so the new blocks' ids are
   // deterministic. `set_edge_target` keeps the edge's type and case key, so a
   // branch edge that stays in the region is untouched while an exiting one now
   // returns.

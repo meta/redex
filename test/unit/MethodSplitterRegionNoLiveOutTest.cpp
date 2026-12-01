@@ -483,39 +483,6 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_FinalFieldPut), 1u);
 }
 
-TEST_F(MethodSplitterRegionNoLiveOutTest,
-       NoLiveOut_DiscoveryRejectsSwitchEntry) {
-  // A cold block that ends in a switch is refused.
-  const char* code = R"(
-    (
-      (load-param v0)
-      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
-      (sput v0 "LFoo;.h_0:I")
-      (if-eqz v0 :rejoin)
-      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
-      (sput v0 "LFoo;.s_0:I")
-      (switch v0 (:case0 :case1 :case2))
-      (sput v0 "LFoo;.a:I")
-      (goto :rejoin)
-      (:case0 0)
-      (sput v0 "LFoo;.b:I")
-      (goto :rejoin)
-      (:case1 1)
-      (sput v0 "LFoo;.c:I")
-      (goto :rejoin)
-      (:case2 2)
-      (sput v0 "LFoo;.d:I")
-      (goto :rejoin)
-      (:rejoin)
-      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
-      (add-int v0 v0 v0)
-      (return-void)
-    ))";
-  msi::Stats stats;
-  EXPECT_TRUE(discoverRegions("(I)V", code, stats).empty());
-  EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_Branch), 1u);
-}
-
 TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_FlagOffEmitsNothing) {
   auto cfg = mt::regionTestConfig();
   cfg.enable_region_splitting = false;

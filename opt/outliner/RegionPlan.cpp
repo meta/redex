@@ -57,8 +57,10 @@ cfg::Block* live_continuation(const Closure& member) {
   // candidate that is not. So an earlier split in the same method has its
   // entries outside this region. If it takes one entry, it redirects every edge
   // into that entry, all of this region's included. If it takes cases of a
-  // switch, it redirects only that switch's edges into them, and no member ends
-  // in a switch.
+  // switch, it redirects only that switch's edges into them, and that switch is
+  // not a member here: every case of a member's switch leads to a member or to
+  // the continuation, and a switch split takes at least two cases, so one of
+  // them would be a member.
   auto exits = current_exit_targets(member);
   always_assert_log(exits.size() == 1,
                     "region at B%zu leaves to %zu blocks in the live CFG",

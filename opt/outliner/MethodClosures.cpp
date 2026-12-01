@@ -158,15 +158,18 @@ std::vector<cfg::Edge*> RegionMembers::exit_edges() const {
         out.push_back(e);
       }
     }
-    // An `if` whose arms both go to one block leaves by two edges to it, and
-    // the raw successor list follows the order of earlier CFG edits. So edges
-    // to one block are ordered by type too.
+    // A switch can leave by several edges to one block, and the raw successor
+    // list follows the order of earlier CFG edits. So edges to one block are
+    // ordered by type and case key too: the default before the cases.
     std::sort(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
               [](const cfg::Edge* a, const cfg::Edge* b) {
                 if (a->target()->id() != b->target()->id()) {
                   return a->target()->id() < b->target()->id();
                 }
-                return a->type() < b->type();
+                if (a->type() != b->type()) {
+                  return a->type() < b->type();
+                }
+                return a->case_key() < b->case_key();
               });
   }
   return out;
@@ -416,17 +419,12 @@ std::vector<Closure> RegionStrategy::discover(
       return BlockRefusal::Cycle;
     }
     // A block that ends in a return is a suffix, not a region. A block that
-    // ends in an `if` may join a region: emission copies the branch with both
-    // its edges, and growth follows every successor that is not the
-    // continuation, so each arm goes through this check itself and either joins
-    // the region or the candidate is dropped.
-    auto branch = b->branchingness();
-    if (branch == opcode::BRANCH_RETURN) {
+    // ends in an `if` or a `switch` may join a region: emission copies the
+    // branch with all its edges, and growth follows every successor that is not
+    // the continuation, so each arm or case target goes through this check
+    // itself and either joins the region or the candidate is dropped.
+    if (b->branchingness() == opcode::BRANCH_RETURN) {
       return BlockRefusal::Return;
-    }
-    // A block that ends in a `switch` is refused.
-    if (branch == opcode::BRANCH_SWITCH) {
-      return BlockRefusal::Branch;
     }
     // A block that starts with move-result-* / move-exception cannot
     // have its incoming edges redirected (the move-result pairs with

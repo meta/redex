@@ -73,6 +73,10 @@ void DexState::insert_method_refs(const UnorderedSet<DexMethodRef*>& extra) {
   insert_unordered_iterable(m_method_refs, extra);
 }
 
+bool DexState::can_insert_method_ref() const {
+  return can_insert_method_refs({});
+}
+
 bool account_for_added_split_method(
     const std::vector<const DexType*>& arg_types,
     const std::vector<const DexType*>& extra_type_refs,

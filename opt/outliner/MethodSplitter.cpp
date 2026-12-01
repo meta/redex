@@ -164,10 +164,8 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
           sc.covered_code_units, split, /* reason */ std::nullopt,
           sc.region_block_count());
     };
-    for (auto it = ranked_splittable_closures.begin();
-         it != ranked_splittable_closures.end();
-         ++it) {
-      const auto* splittable_closure = *it;
+    bool refused_split = false;
+    for (const auto* splittable_closure : ranked_splittable_closures) {
       auto* method = splittable_closure->method_closures->method;
       // The region's continuations, read from the current CFG: an earlier
       // split in the same method may have redirected the out-edges discovery
@@ -186,9 +184,6 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
         region = RegionEmission{.plan = &*splittable_closure->region_plan,
                                 .exits = std::move(*live_exits)};
       }
-      std::string id =
-          method->get_class()->str() + "." + method->get_name()->str();
-      size_t index = uniquifiers->fetch_add(id, 1);
       auto arg_types = splittable_closure->get_arg_types();
       // A region split's return type can add a type-ref too. Collect it so
       // `account_for_added_split_method` charges it, deduped against the
@@ -199,19 +194,19 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
         splittable_closure->region_plan->collect_refs(extra_type_refs,
                                                       extra_method_refs);
       }
+      // Every split adds its own method ref, so once they run out every later
+      // candidate is refused here too. A candidate refused for the other refs
+      // it adds, type refs or the method refs its boxing calls, does not stop
+      // a later one that adds fewer.
       if (!account_for_added_split_method(arg_types, extra_type_refs,
                                           extra_method_refs, dex_state.get())) {
-        stats->dex_limits_hit++;
-        // This candidate and every one ranked after it in the dex.
-        for (auto rest = it; rest != ranked_splittable_closures.end(); ++rest) {
-          record(**rest, CandidateFate::Emission_DexLimit);
-        }
-        for (auto* m : UnorderedIterable(affected_methods)) {
-          m->get_code()->cfg().remove_unreachable_blocks();
-        }
-        affected_methods.clear();
-        break;
+        record(*splittable_closure, CandidateFate::Emission_DexLimit);
+        refused_split = true;
+        continue;
       }
+      std::string id =
+          method->get_class()->str() + "." + method->get_name()->str();
+      size_t index = uniquifiers->fetch_add(id, 1);
       const auto* split_name =
           get_split_method_name(*splittable_closure, name_infix, index);
       // The name may belong to a method that is not a split of this one: a
@@ -316,7 +311,21 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
         stats->region_multi_exit_emitted++;
       }
     }
-    insert_unordered_iterable(concurrent_affected_methods, affected_methods);
+    for (auto* m : UnorderedIterable(affected_methods)) {
+      // Every affected method is a host the splitter changed or a split it
+      // built on a copy of its host's CFG, so its CFG is built.
+      always_assert_log(m->get_code() != nullptr && m->get_code()->cfg_built(),
+                        "%s", SHOW(m));
+      m->get_code()->cfg().remove_unreachable_blocks();
+    }
+    if (refused_split && dex_state->record_refusal()) {
+      stats->dex_limits_hit++;
+    }
+    // Another iteration over a dex that can take no more method refs could
+    // only refuse its candidates.
+    if (dex_state->can_insert_method_ref()) {
+      insert_unordered_iterable(concurrent_affected_methods, affected_methods);
+    }
   };
   workqueue_run<DexClasses*>(process_dex, dexen);
   return concurrent_affected_methods;
@@ -350,8 +359,8 @@ class SplitRun {
   const Scope& scope() const { return m_scope; }
 
   struct Result {
-    // The changed methods of the dexes that did not run out of references,
-    // for another iteration.
+    // The changed methods of the dexes that still have room for another
+    // method reference, for another iteration.
     ConcurrentSet<DexMethod*> revisit;
     // The methods that got at least one split.
     ConcurrentSet<DexMethod*> split;
@@ -1503,14 +1512,6 @@ SelectedSplits split_selected_closures(
                           splittable_closures, name_infix, stats,
                           /* concurrent_hot_methods */ nullptr,
                           &concurrent_new_hot_split_methods);
-  for (auto* method : UnorderedIterable(result.revisit)) {
-    // Every revisited method is a host the splitter changed or a split it
-    // built on a copy of its host's CFG, so its CFG is built.
-    always_assert_log(method->get_code() != nullptr &&
-                          method->get_code()->cfg_built(),
-                      "%s", SHOW(method));
-    method->get_code()->cfg().remove_unreachable_blocks();
-  }
   return SelectedSplits{
       std::move(result.split),
       derive_hot_split_profiles(method_profiles,

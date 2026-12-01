@@ -267,3 +267,95 @@ TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
   EXPECT_EQ(tight.region_splits.size(), 1u) << mt::describeSelection(tight);
   EXPECT_EQ(tight.stats.dex_limits_hit, 1u);
 }
+
+namespace {
+
+// A hot method with two cold regions in a row. The first, 40 sputs long, writes
+// a `char` `v0` and an `int` `v3` that its continuation reads, so its split
+// boxes both into an `Object[]` as in `boxedCharLiveOutFixture`, and it ranks
+// first. The second, 20 sputs long, runs `second_writes`: its split returns
+// what that writes of `v0` and `v3`, which the method reads after it, or `void`
+// when it writes neither.
+std::string boxedRegionThenFixture(std::string_view second_writes) {
+  return R"(
+    (
+      (load-param v0)
+      (int-to-char v0 v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin1)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" +
+         mt::sputChain(40, "a", "v1") + R"(
+      (int-to-char v0 v1)
+      (add-int v3 v1 v1)
+      (:rejoin1)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v2 v0 v3)
+      (if-eqz v1 :rejoin2)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      )" +
+         mt::sputChain(20, "b", "v1") + std::string(second_writes) + R"(
+      (:rejoin2)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (add-int v2 v0 v3)
+      (return-void)
+    ))";
+}
+
+// Where the outcome `fate` was first recorded among the first iteration's
+// region records.
+size_t firstRecordWithFate(const mt::SplitResult& res,
+                           msi::CandidateFate fate) {
+  for (size_t i = 0; i < res.evaluations.size(); ++i) {
+    const auto& e = res.evaluations[i];
+    if (e.kind == msi::SplitKind::Region && e.iteration == 0 &&
+        e.fate == fate) {
+      return i;
+    }
+  }
+  return res.evaluations.size();
+}
+
+} // namespace
+
+// Boxing makes a split's method-refs differ per candidate. The boxed region
+// ranks first and needs five: its own, `Character.valueOf`,
+// `Character.charValue`, `Integer.valueOf` and `Integer.intValue`. With four
+// to spare it is refused, and the `void` region after it, which needs only its
+// own, is still emitted. The dex is refused a split once.
+TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
+       BoxedRegionRefusedForMethodRefsKeepsLaterRegions) {
+  auto res = mt::runSplitterWithRefSlack(
+      "(I)V", boxedRegionThenFixture(""), regionsOnlyConfig(),
+      "LBudgetBoxRefusedFirst", /* type_ref_slack */ 100,
+      /* method_ref_slack */ 4);
+  const auto refused =
+      firstRecordWithFate(res, msi::CandidateFate::Emission_DexLimit);
+  const auto emitted = firstRecordWithFate(res, msi::CandidateFate::Emitted);
+  ASSERT_LT(refused, emitted) << mt::describeSelection(res);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(), type::_void());
+  EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+}
+
+// A refused split charges nothing, so a later one can take what it would have
+// taken. The boxed region ranks first. Its five method-refs fit, but it needs
+// four new type-refs, `Object[]`, `Character`, `Integer` and `char`, with room
+// for one, so it is refused. The region after it returns a `char`, and takes
+// that type-ref and one of the five method-refs.
+TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
+       RefusedBoxedRegionChargesNothingAndKeepsLaterRegions) {
+  auto res = mt::runSplitterWithRefSlack(
+      "(I)V", boxedRegionThenFixture("(int-to-char v0 v0)"),
+      regionsOnlyConfig(), "LBudgetBoxRefusedChar", /* type_ref_slack */ 2,
+      /* method_ref_slack */ 5);
+  const auto refused =
+      firstRecordWithFate(res, msi::CandidateFate::Emission_DexLimit);
+  const auto emitted = firstRecordWithFate(res, msi::CandidateFate::Emitted);
+  ASSERT_LT(refused, emitted) << mt::describeSelection(res);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(), type::_char());
+  EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+}

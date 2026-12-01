@@ -196,6 +196,8 @@ struct Stats {
   std::atomic<size_t> hot_split_count{0};
   std::atomic<size_t> hot_cold_split_count{0};
   std::atomic<size_t> cold_split_count{0};
+  // Dexes in which a split was refused for want of method or type refs, each
+  // counted once. The refused candidates have the outcome `Emission_DexLimit`.
   std::atomic<size_t> dex_limits_hit{0};
   std::atomic<size_t> added_code_size{0};
   std::atomic<size_t> split_code_size{0};

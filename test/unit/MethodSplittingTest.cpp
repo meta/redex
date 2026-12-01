@@ -28,6 +28,7 @@
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "DexLimits.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
 #include "RedexTest.h"
@@ -3003,5 +3004,145 @@ TEST_F(MethodSplitterTest, TopLevelSwitchCasesSplitWithoutAKind) {
         DexString::make_string("outlined$" + std::to_string(index++)),
         sc.get_arg_types(), IRTypeCheckerConfig());
     split.apply_code_changes();
+  }
+}
+
+namespace {
+
+// A host whose suffix computes on a long: its split takes a `J` argument, and
+// nothing else in the test's dex references `J`.
+std::string longSuffixCode(size_t adds) {
+  std::string code = "((load-param v0)\n(int-to-long v2 v0)\n";
+  for (size_t i = 0; i < adds; ++i) {
+    code += "(add-long v2 v2 v2)\n";
+  }
+  return code + "(long-to-int v0 v2)\n(return v0))";
+}
+
+// A host whose suffix computes on an int: its split's proto `(I)I` names only
+// the type the host's own proto already references.
+std::string intSuffixCode(size_t adds) {
+  std::string code = "((load-param v0)\n";
+  for (size_t i = 0; i < adds; ++i) {
+    code += "(add-int v0 v0 v0)\n";
+  }
+  return code + "(return v0))";
+}
+
+size_t count_type_refs(const std::vector<DexClass*>& classes) {
+  UnorderedSet<const DexType*> types;
+  for (auto* cls : classes) {
+    cls->gather_types(types);
+  }
+  return types.size();
+}
+
+size_t count_method_refs(const std::vector<DexClass*>& classes) {
+  UnorderedSet<DexMethodRef*> methods;
+  for (auto* cls : classes) {
+    cls->gather_methods(methods);
+  }
+  return methods.size();
+}
+
+struct OneDexSplit {
+  method_splitting_impl::StatsSnapshot stats;
+  // The host class of each split.
+  std::vector<DexType*> split_hosts;
+};
+
+OneDexSplit split_one_dex(const std::vector<DexClass*>& classes,
+                          const method_splitting_impl::Config& config,
+                          size_t reserved_mrefs,
+                          size_t reserved_trefs) {
+  DexStoresVector stores;
+  stores.emplace_back("test_store");
+  stores.front().get_dexen().emplace_back(classes.begin(), classes.end());
+  auto env = method_splitting_test::split_environment(
+      stores, /* normal_primary_dex */ true, /* min_sdk */ 0, reserved_mrefs,
+      reserved_trefs);
+  method_splitting_impl::Stats stats;
+  method_splitting_impl::split_methods_in_stores(stores, env, config, &stats);
+  OneDexSplit res{.stats = stats.snapshot(), .split_hosts = {}};
+  for (const auto& [split, kind] : stats.added_methods) {
+    (void)kind;
+    res.split_hosts.push_back(split->get_class());
+  }
+  return res;
+}
+
+} // namespace
+
+// The long host's split ranks first and needs one new type ref, `J`. With room
+// for none, it is refused, and the int host's split, which needs none, still
+// fits. With room for one, both fit.
+TEST_F(MethodSplitterTest, TypeRefRefusalKeepsLaterCandidates) {
+  for (size_t room : {0, 1}) {
+    auto [long_cls, long_method] = create("(I)I", longSuffixCode(12));
+    auto [int_cls, int_method] = create("(I)I", intSuffixCode(5));
+    long_method->get_code()->build_cfg();
+    int_method->get_code()->build_cfg();
+    const std::vector<DexClass*> classes{long_cls, int_cls};
+    // The dex may hold `room` more type refs: its count must stay below the
+    // maximum.
+    const size_t reserved_trefs = get_max_type_refs(/* min_sdk */ 0) -
+                                  count_type_refs(classes) - 1 - room;
+    auto res = split_one_dex(classes, defaultConfig(), /* reserved_mrefs */ 0,
+                             reserved_trefs);
+    EXPECT_EQ(res.stats.suffix_fates.recorded(),
+              res.stats.suffix_fates.candidates);
+    if (room == 0) {
+      EXPECT_EQ(res.split_hosts, std::vector<DexType*>{int_cls->get_type()});
+      EXPECT_EQ(res.stats.suffix_fates
+                    [method_splitting_impl::CandidateFate::Emission_DexLimit],
+                1u);
+      EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+    } else {
+      EXPECT_EQ(res.split_hosts.size(), 2u);
+      EXPECT_EQ(res.stats.suffix_fates
+                    [method_splitting_impl::CandidateFate::Emission_DexLimit],
+                0u);
+      EXPECT_EQ(res.stats.dex_limits_hit, 0u);
+    }
+  }
+}
+
+// Every split adds a method ref. With room for one, the top-ranked candidate
+// takes it and every later one is refused.
+TEST_F(MethodSplitterTest, MethodRefExhaustionRefusesTheRest) {
+  auto [large_cls, large_method] = create("(I)I", intSuffixCode(12));
+  auto [small_cls, small_method] = create("(I)I", intSuffixCode(5));
+  large_method->get_code()->build_cfg();
+  small_method->get_code()->build_cfg();
+  const std::vector<DexClass*> classes{large_cls, small_cls};
+  const size_t reserved_mrefs = kMaxMethodRefs - count_method_refs(classes) - 1;
+  auto res = split_one_dex(classes, defaultConfig(), reserved_mrefs,
+                           /* reserved_trefs */ 0);
+  EXPECT_EQ(res.stats.suffix_fates.recorded(),
+            res.stats.suffix_fates.candidates);
+  EXPECT_EQ(res.split_hosts, std::vector<DexType*>{large_cls->get_type()});
+  EXPECT_EQ(res.stats.suffix_fates
+                [method_splitting_impl::CandidateFate::Emission_DexLimit],
+            1u);
+  EXPECT_EQ(res.stats.dex_limits_hit, 1u);
+}
+
+// A dex that can take no more method refs is not split again: a later round
+// could only refuse its candidates. With room left after the first round, the
+// changed methods are revisited.
+TEST_F(MethodSplitterTest, DexOutOfMethodRefsIsNotRevisited) {
+  for (size_t room : {1, 3}) {
+    auto [large_cls, large_method] = create("(I)I", intSuffixCode(12));
+    auto [small_cls, small_method] = create("(I)I", intSuffixCode(5));
+    large_method->get_code()->build_cfg();
+    small_method->get_code()->build_cfg();
+    const std::vector<DexClass*> classes{large_cls, small_cls};
+    auto config = defaultConfig();
+    config.max_iteration = 2;
+    const size_t reserved_mrefs =
+        kMaxMethodRefs - count_method_refs(classes) - room;
+    auto res =
+        split_one_dex(classes, config, reserved_mrefs, /* reserved_trefs */ 0);
+    EXPECT_EQ(res.stats.iterations, room == 1 ? 1u : 2u) << room;
   }
 }

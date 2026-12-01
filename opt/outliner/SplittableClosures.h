@@ -101,9 +101,11 @@ std::weak_ordering compare_emission_rank(const SelectionRank& a,
                                          const SelectionRank& b);
 
 // The order of two candidates of one method whose ranks are equivalent: a
-// single entry before a switch group, then by id, then by region size. The
-// regions one head can give share an id (see `RegionStrategy`), and the nearer
-// of two holds fewer blocks.
+// single entry before a switch group, then by id, then by head ids, then by
+// region size. `id()` is not unique: every switch group off one switch
+// predecessor shares it. Head ids tell every other pair apart except the
+// regions one head can give (see `RegionStrategy`), and the nearer of two such
+// regions holds fewer blocks. So this is a total order.
 template <typename Candidate>
 bool precedes_by_identity(const Candidate& a, const Candidate& b) {
   if (a.is_switch() != b.is_switch()) {
@@ -111,6 +113,11 @@ bool precedes_by_identity(const Candidate& a, const Candidate& b) {
   }
   if (a.id() != b.id()) {
     return a.id() < b.id();
+  }
+  auto a_heads = a.head_ids();
+  auto b_heads = b.head_ids();
+  if (a_heads != b_heads) {
+    return a_heads < b_heads;
   }
   return a.region_block_count() < b.region_block_count();
 }
@@ -122,8 +129,8 @@ enum class CandidateOrder : uint8_t {
   Selection,
   // Emission over one dex's selected candidates: by emission rank, then by
   // method, then a single entry before a switch group, then by DESCENDING id,
-  // which keeps the names suffix splits get. Split names are numbered in this
-  // order.
+  // which keeps the names suffix splits get, then by head ids. Split names are
+  // numbered in this order.
   Emission,
 };
 
@@ -146,7 +153,10 @@ bool precedes(const Candidate& a, const Candidate& b) {
     if (a.is_switch() != b.is_switch()) {
       return a.is_switch() < b.is_switch();
     }
-    return a.id() > b.id();
+    if (a.id() != b.id()) {
+      return a.id() > b.id();
+    }
+    return a.head_ids() < b.head_ids();
   }
   return precedes_by_identity(a, b);
 }
@@ -187,6 +197,8 @@ struct SplittableClosure {
   // The code units of the closures' blocks. The candidate's fate counts these
   // code units.
   size_t covered_code_units{0};
+  // The code a region split copies while the host keeps it.
+  size_t duplicated_dex_code_units{0};
   // Whether only a net gate's lowered size floors admit the candidate.
   bool below_legacy_floors{false};
 
@@ -194,8 +206,10 @@ struct SplittableClosure {
 
   bool is_region() const { return kind == SplitKind::Region; }
 
-  // id is unique among all splittable closures where is_switch() is the same,
-  // except among the regions grown from one head, which share it.
+  // Not unique: for a switch-group candidate this is the switch block's id,
+  // and every group off one switch predecessor shares it; the regions grown
+  // from one head share their head's id. Comparators must add further
+  // tie-breaks -- see `head_ids()` and `region_block_count()`.
   size_t id() const {
     if (switch_block != nullptr) {
       return switch_block->id();
@@ -203,7 +217,10 @@ struct SplittableClosure {
     return only(closures)->target->id();
   }
 
-  // Head-block ids in `closures` order.
+  // Head-block ids in `closures` order, a tie-break between candidates. A
+  // region switch group's closures are sorted by target id; a suffix switch
+  // group's may be in case-key order instead. Either order is deterministic.
+  // Computed on demand, because only rare exact ties read it.
   std::vector<cfg::BlockId> head_ids() const { return head_ids(closures); }
 
   // How many blocks the regions of `closures` hold, the tie-break between the

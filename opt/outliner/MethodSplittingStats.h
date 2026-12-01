@@ -177,6 +177,7 @@ struct StatsSnapshot {
   FateSnapshot suffix_fates;
   FateSnapshot region_fates;
   size_t suffix_sub_floor_emitted;
+  size_t region_emitted_dup_code_units;
   int64_t region_emitted_predicted_saved;
   int64_t region_emitted_predicted_added_ccuc;
   int64_t region_emitted_predicted_dex_added;
@@ -208,9 +209,12 @@ struct Stats {
   FateCounters region_fates{SplitKind::Region};
   // Emitted suffixes only a net gate's lowered size floors admit.
   AtomicStatCounter<size_t> suffix_sub_floor_emitted{0};
-  // Totals over emitted regions of the terms of each region's predicted net
-  // saving (`Config::enable_region_splitting`). They say what the model charged
-  // and credited, which is not what a device measures.
+  // Totals over emitted regions. `region_emitted_dup_code_units` is the code
+  // the splits copy while their hosts keep it. The `predicted` counters sum the
+  // terms of each region's predicted net saving
+  // (`Config::enable_region_splitting`). They say what the model charged and
+  // credited, which is not what a device measures.
+  AtomicStatCounter<size_t> region_emitted_dup_code_units{0};
   AtomicStatCounter<int64_t> region_emitted_predicted_saved{0};
   AtomicStatCounter<int64_t> region_emitted_predicted_added_ccuc{0};
   AtomicStatCounter<int64_t> region_emitted_predicted_dex_added{0};
@@ -271,6 +275,7 @@ struct Stats {
         .suffix_fates = suffix_fates.snapshot(),
         .region_fates = region_fates.snapshot(),
         .suffix_sub_floor_emitted = suffix_sub_floor_emitted.load(),
+        .region_emitted_dup_code_units = region_emitted_dup_code_units.load(),
         .region_emitted_predicted_saved = region_emitted_predicted_saved.load(),
         .region_emitted_predicted_added_ccuc =
             region_emitted_predicted_added_ccuc.load(),

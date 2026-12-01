@@ -337,6 +337,8 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       stats->region_emitted_predicted_saved += terms.saved;
       stats->region_emitted_predicted_added_ccuc += terms.added_ccuc;
       stats->region_emitted_predicted_dex_added += terms.dex_added;
+      stats->region_emitted_dup_code_units +=
+          splittable_closure->duplicated_dex_code_units;
     }
     insert_unordered_iterable(concurrent_affected_methods, affected_methods);
   };

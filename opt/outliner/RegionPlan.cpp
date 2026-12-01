@@ -55,16 +55,20 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
   // A switch group returns no value.
   always_assert(members.size() == 1 || std::holds_alternative<ReturnVoid>(ret));
   always_assert((dispatch != nullptr) == (members.size() > 1));
+  return RegionPlan(ret, host_switch_edit_for(dispatch));
+}
+
+HostSwitchEdit RegionPlan::host_switch_edit_for(
+    const SwitchPartition* dispatch) {
+  if (dispatch == nullptr) {
+    return HostSwitchEdit::None;
+  }
   // A switch group that also takes the switch's default edge can delete its
   // grouped case keys from the host switch: a deleted key falls through to the
   // default, which goes to the call block. Otherwise each grouped edge is
   // retargeted to the call block.
-  HostSwitchEdit edit = HostSwitchEdit::None;
-  if (dispatch != nullptr) {
-    edit = dispatch->default_grouped ? HostSwitchEdit::DeleteGrouped
-                                     : HostSwitchEdit::Retarget;
-  }
-  return RegionPlan(ret, edit);
+  return dispatch->default_grouped ? HostSwitchEdit::DeleteGrouped
+                                   : HostSwitchEdit::Retarget;
 }
 
 DexType* RegionPlan::split_rtype() const {

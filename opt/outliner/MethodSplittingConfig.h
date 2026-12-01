@@ -93,6 +93,15 @@ struct Config {
   // code outside it reads the high half apart from the pair, or overwrites it
   // before a use of the pair.
   bool region_wide_result{true};
+  // Switch groups. Cold region closures that share a switch predecessor and a
+  // continuation block, and return no value, also form one combined candidate,
+  // a switch group. A switch group's split dispatches on a copy of the switch,
+  // so its cases pay for one split method and one call block instead of
+  // `net_cu_method_metadata` plus a call block each. In selection the group
+  // competes with each case's own region, and the larger net saving wins.
+  // Cases sharing only a switch predecessor, without a common continuation, are
+  // not grouped.
+  bool region_aggregation{true};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.

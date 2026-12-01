@@ -106,6 +106,11 @@ void MethodSplittingPass::bind_config() {
        m_config.region_wide_result,
        "Let a region return one long or double value (return-wide in the "
        "split, move-result-wide at the launchpad).");
+  bind("region_aggregation", m_config.region_aggregation,
+       m_config.region_aggregation,
+       "Also consider cold switch cases that share the switch and the rejoin, "
+       "and return no value, as one region whose split dispatches on "
+       "a copy of the switch; it competes with the single regions.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,
@@ -165,6 +170,8 @@ void Stats::export_metrics(PassManager& mgr) const {
   suffix_fates.export_metrics(mgr);
   region_fates.export_metrics(mgr);
   mgr.set_metric("suffix_sub_floor_emitted", suffix_sub_floor_emitted.load());
+  mgr.set_metric("region_emitted_dup_code_units",
+                 region_emitted_dup_code_units.load());
   mgr.set_metric("region_emitted_predicted_saved",
                  region_emitted_predicted_saved.load());
   mgr.set_metric("region_emitted_predicted_added_ccuc",

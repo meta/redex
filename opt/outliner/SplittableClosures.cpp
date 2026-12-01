@@ -7,9 +7,11 @@
 
 #include "SplittableClosures.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <deque>
 #include <functional>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -109,6 +111,8 @@ struct ScoredClosure {
   // The partition of `switch_block`'s edges by `grouped_heads`; set for a
   // candidate taking several cases of a switch.
   std::optional<SwitchPartition> dispatch{std::nullopt};
+  // The return blocks a switch group's split is emitted with.
+  size_t fan_return_sites{0};
   // Set once phase 1 has evaluated the candidate.
   SelectionRank rank{};
 
@@ -129,13 +133,20 @@ struct ScoredClosure {
 
   int is_switch() const { return switch_block != nullptr ? 1 : 0; }
 
-  // id is unique among all splittable closures where is_switch() is the same,
-  // except among the regions grown from one head, which share it.
+  // Not unique: for a switch-group candidate this is the switch block's id,
+  // and every group off one switch predecessor shares it; the regions grown
+  // from one head share their head's id. Comparators must add further
+  // tie-breaks -- see `head_ids()` and `region_block_count()`.
   size_t id() const {
     if (switch_block != nullptr) {
       return switch_block->id();
     }
     return only(closures)->target->id();
+  }
+
+  // See `SplittableClosure::head_ids`.
+  std::vector<cfg::BlockId> head_ids() const {
+    return SplittableClosure::head_ids(closures);
   }
 
   size_t region_block_count() const {
@@ -349,8 +360,8 @@ std::optional<ScoredClosure> score(const Config& config,
     }
     return std::nullopt;
   };
-  // A region closure is always scored alone, never in a switch group, so the
-  // first closure tells whether this is a region.
+  // Every closure of a candidate is of one kind, so the first closure tells
+  // whether this is a region.
   const bool is_region =
       !closures.empty() && closures.front()->region.has_value();
   ScoredClosure sc{
@@ -386,10 +397,18 @@ std::optional<ScoredClosure> score(const Config& config,
     return refuse(SizeFloor::Split);
   }
   always_assert(reduced_components_code_size <= mcs.original_size);
-  auto remaining_size_reduction =
-      closures.size() > 1
-          ? config.cost_split_switch_case * (closures.size() - 1)
-          : 0;
+  if (switch_block != nullptr) {
+    sc.dispatch = partition_switch(switch_block, sc.grouped_heads);
+  }
+  // The host's switch loses the cases after the first only where emission
+  // deletes their keys. A region switch group that retargets its edges to the
+  // call block leaves the switch as it was.
+  const bool deletes_keys =
+      closures.size() > 1 &&
+      (!is_region || RegionPlan::host_switch_edit_for(&*sc.dispatch) ==
+                         HostSwitchEdit::DeleteGrouped);
+  const size_t remaining_size_reduction =
+      deletes_keys ? config.cost_split_switch_case * (closures.size() - 1) : 0;
 
   UnorderedSet<int32_t> except_case_keys;
   get_except_preds(switch_block, closures, sc.reduced_components,
@@ -449,14 +468,18 @@ std::optional<ScoredClosure> score(const Config& config,
              config.enable_region_splitting) {
     sc.net_saving_use = NetSavingUse::RankOnly;
   }
-  if (switch_block != nullptr) {
-    sc.dispatch = partition_switch(switch_block, sc.grouped_heads);
-  }
   // `size_eviction` sizes from `covered_code_units`, which is this size.
   always_assert(sc.covered_code_units == reduced_components_code_size);
   size_eviction(remaining_cfg_blocks, &sc);
   if (is_region && sc.evicted_size < floors.split) {
     return refuse(SizeFloor::Split);
+  }
+  if (is_region && switch_block != nullptr) {
+    // The split gets a return block for each member that leaves the switch
+    // group (`RegionMembers::exit_sites`), and one more for the copied
+    // switch's default edge when no member takes it.
+    sc.fan_return_sites = RegionMembers(closures).exit_sites().size() +
+                          (sc.dispatch->default_grouped ? 0 : 1);
   }
   return std::optional<ScoredClosure>(std::move(sc));
 };
@@ -687,12 +710,13 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
   return scored_closures;
 };
 
-// The region candidates of `mcs`: every region closure on its own. Each is
-// scored once, against the size floors only. The overhead-ratio sweep that
-// selects suffixes does not apply, because the net cost model evaluates
-// regions. A region pays only by moving code out of a compiled host; on any
-// other host its net is `-dex_added`. So on an uncompiled host no region is
-// scored, typed or evaluated.
+// The region candidates of `mcs`: every region closure on its own, and the
+// switch groups of those that share a switch and a continuation. Each is scored
+// once, against the size floors only. The overhead-ratio sweep that selects
+// suffixes does not apply, because the net cost model evaluates regions. A
+// region pays only by moving code out of a compiled host; on any other host its
+// net is `-dex_added`. So on an uncompiled host no region is scored, typed or
+// evaluated.
 std::vector<ScoredClosure> score_region_candidates(const Config& config,
                                                    const MethodClosures& mcs,
                                                    bool host_compiled,
@@ -726,6 +750,69 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
             : CandidateFate::Scoring_BelowRemainingFloor,
         code_size(c.reduced_components), /* split */ nullptr,
         /* reason */ std::nullopt, c.region->members.blocks().size());
+  }
+  if (!host_compiled) {
+    return scored_closures;
+  }
+
+  // Switch groups. Cold region closures that share a switch and a continuation
+  // are each a candidate on their own, above. They ALSO form one switch-group
+  // candidate, whose split dispatches on a copy of the switch. At selection the
+  // group competes with the single regions by net, and whichever pays more
+  // claims the blocks they share. Only switch groups are formed. A group of
+  // `if` arms, which share no switch predecessor, would need a synthetic
+  // dispatcher, so its arms stay single regions.
+  if (config.region_aggregation) {
+    // Group region closures into switch groups by (switch-pred id, continuation
+    // id). std::map and id keys keep the grouping deterministic.
+    struct RegionFan {
+      cfg::Block* switch_pred{nullptr};
+      std::vector<const Closure*> closures;
+    };
+    std::map<std::pair<size_t, size_t>, RegionFan> region_fans;
+    for (const auto& c : mcs.closures) {
+      if (!c.region.has_value()) {
+        continue;
+      }
+      // A switch group returns no value, so a region with a result stays a
+      // single region.
+      if (!c.region->live_outs.empty()) {
+        continue;
+      }
+      auto* switch_pred = region_switch_pred(c.srcs);
+      if (switch_pred == nullptr) {
+        continue; // no switch pred (an `if` arm): stays a single region
+      }
+      auto& fan =
+          region_fans[{switch_pred->id(), c.region->rejoin_block()->id()}];
+      fan.switch_pred = switch_pred;
+      fan.closures.push_back(&c);
+    }
+    for (auto& [key, fan] : region_fans) {
+      if (fan.closures.size() < 2) {
+        continue;
+      }
+      std::sort(fan.closures.begin(), fan.closures.end(),
+                [](const Closure* a, const Closure* b) {
+                  return a->target->id() < b->target->id();
+                });
+      // The switch-group candidate is the longest prefix of the id-sorted
+      // cases, at least two, that scoring admits as a switch group (as in
+      // `select_prefix`).
+      std::vector<const Closure*> agg(fan.closures);
+      while (agg.size() >= 2) {
+        auto opt_sc = score(config, mcs, host_compiled, fan.switch_pred,
+                            /* is_large_packed_switch */ false, agg,
+                            /*refused_at=*/nullptr);
+        if (opt_sc) {
+          // A switch group is a candidate of its own, beside its members'.
+          stats.region_fates.candidates++;
+          scored_closures.push_back(std::move(*opt_sc));
+          break;
+        }
+        agg.pop_back();
+      }
+    }
   }
   return scored_closures;
 }
@@ -777,8 +864,10 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
     }
     const auto selector = sc.switch_block->get_last_insn()->insn->src(0);
     // In the host, the edited switch keeps its edges into blocks the split
-    // does not take. When the split takes the default edge, the switch sends
-    // it to the launchpad, which reads the selector if it passes it.
+    // does not take. Each other edge is deleted or sent to the call block, and
+    // the call block reads the selector if it passes it to the split.
+    const auto edit = sc.is_region() ? sc.region_plan->host_switch_edit()
+                                     : HostSwitchEdit::DeleteGrouped;
     std::vector<cfg::Block*> targets;
     std::vector<cfg::Block*> kept_targets;
     bool to_launchpad = false;
@@ -787,10 +876,9 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
         continue;
       }
       targets.push_back(e->target());
-      switch (
-          host_switch_edge_edit(HostSwitchEdit::DeleteGrouped,
-                                sc.grouped_heads.contains(e->target()->id()),
-                                e->type() == cfg::EDGE_GOTO)) {
+      switch (host_switch_edge_edit(
+          edit, sc.grouped_heads.contains(e->target()->id()),
+          e->type() == cfg::EDGE_GOTO)) {
       case SwitchEdgeEdit::Keep:
         kept_targets.push_back(e->target());
         break;
@@ -814,8 +902,11 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
     const bool live_before = live_at_any(targets);
     const bool live_after =
         (to_launchpad && passes_selector) || live_at_any(kept_targets);
-    // Asked of the host's liveness, which is exact for a suffix's split: a
-    // suffix takes everything its heads reach.
+    // `selector_live_in_split` asks the host's liveness at the heads. That is
+    // exact for a suffix, whose split takes everything its heads reach. For a
+    // region switch group it also counts a read of the selector after the
+    // region's exits, in code the host runs after the split returns. Such a
+    // read makes the model cost the copied switch in its full form.
     dispatch.emplace(
         NetSavingInput::Dispatch{.partition = *sc.dispatch,
                                  .selector_live_in_split = live_at_any(heads),
@@ -831,8 +922,11 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
                     !type::is_void(method->get_proto()->get_rtype())}};
   size_t return_sites = 0;
   if (sc.is_region()) {
-    always_assert(sc.closures.size() == 1);
-    return_sites = count_region_return_sites(*sc.closures.front());
+    always_assert(sc.switch_block != nullptr || sc.closures.size() == 1);
+    return_sites =
+        sc.switch_block != nullptr
+            ? sc.fan_return_sites
+            : count_region_return_sites(sc.representative_region_closure());
     always_assert(return_sites > 0);
   }
   return NetSavingInput{
@@ -1784,13 +1878,15 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   // reference:
   // - the srcs of the copied region blocks (`members` is exactly the set
   //   `create_region_split` copies);
-  // - the results it returns.
-  // A result that some path through the region does not define must come in as
-  // an argument, so that this path returns its old value. Keeping every
-  // `live_outs[i]` does that: a result defined on every path is not live at the
-  // entry, so the intersection drops it. Liveness names a wide value by its low
-  // register only, so wide values need no special case. A suffix keeps every
-  // register live at its entry: liveness there is exact for a tail.
+  // - the results it returns;
+  // - for a split taking several cases of a switch, the switch's selector.
+  // A result that some path through the region does not define must come in
+  // as an argument, so that this path returns its old value. Keeping every
+  // `live_outs[i]` does that: a result defined on every path is not live at
+  // the entry, so the intersection drops it. Liveness names a wide value by
+  // its low register only, so wide values need no special case. A suffix
+  // keeps every register live at its target: liveness there is exact for a
+  // tail.
   if (sc.is_region()) {
     UnorderedSet<reg_t> needed;
     for (const auto* c : sc.closures) {
@@ -1804,6 +1900,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       for (auto lo : c->region->live_outs) {
         needed.insert(lo);
       }
+    }
+    if (sc.switch_block != nullptr) {
+      needed.insert(first_insn->src(0));
     }
     std::erase_if(ordered_live_in,
                   [&needed](reg_t r) { return !needed.contains(r); });
@@ -1879,8 +1978,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   // Type the region's results, then build its plan. Both run before the net
   // gate, because the gate costs the plan.
   if (sc.is_region()) {
-    always_assert(sc.closures.size() == 1);
     const auto& representative = sc.representative_region();
+    // Only a single region may have a result: a switch group returns no value.
+    always_assert(sc.closures.size() == 1 || representative.live_outs.empty());
     std::vector<TypedLiveOut> typed;
     if (!representative.live_outs.empty()) {
       // `type_region_live_out` needs a ref checker to type an OBJECT result.
@@ -2028,7 +2128,7 @@ std::vector<SplittableClosure> to_splittable_closures(
   });
 
   // Every scored suffix is a candidate from here on; the regions were counted
-  // when discovery formed them.
+  // when discovery and scoring formed them.
   for (const auto& sc : scored_closures) {
     if (!sc.is_region()) {
       stats.suffix_fates.candidates++;
@@ -2201,6 +2301,7 @@ std::vector<SplittableClosure> to_splittable_closures(
         .region_plan = sc.region_plan,
         .net_terms = sc.net_terms,
         .covered_code_units = sc.covered_code_units,
+        .duplicated_dex_code_units = sc.duplicated_dex_code_units,
         .below_legacy_floors = sc.below_legacy_floors});
   }
   return splittable_closures;

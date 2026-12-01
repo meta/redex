@@ -541,6 +541,46 @@ int64_t dexAddedCost(const std::string& code,
   return terms->dex_added;
 }
 
+namespace {
+
+// The dex code units of `m` once DedupBlocks and ReduceGotos have run, laid
+// out as the dex holds it.
+int64_t dexCodeUnitsAfterCleanup(DexMethod* m) {
+  m->get_code()->cfg().remove_unreachable_blocks();
+  m->get_code()->cfg().recompute_registers_size();
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks(&config, m).run();
+  auto* code = m->get_code();
+  ReduceGotosPass::process_code(code);
+  code->cfg().remove_unreachable_blocks();
+  code->clear_cfg();
+  auto units = static_cast<int64_t>(code->estimate_code_units());
+  for (const auto& mie : InstructionIterable(*code)) {
+    units -= static_cast<int64_t>(
+        mie.insn->size() - method_splitting_impl::dex_code_units(mie.insn));
+  }
+  code->build_cfg();
+  return units;
+}
+
+} // namespace
+
+int64_t emittedDexDelta(const SplitResult& res,
+                        std::string_view sig,
+                        std::string_view code_sexpr) {
+  auto [cls, original] = make_test_class(sig, code_sexpr, "LMeasuredBase");
+  method_splitting_impl::normalize_cfg_for_splitting(original);
+  int64_t delta = dexCodeUnitsAfterCleanup(res.main_method) -
+                  dexCodeUnitsAfterCleanup(original);
+  for (auto* m : res.region_splits) {
+    delta += dexCodeUnitsAfterCleanup(m);
+  }
+  for (auto* m : res.suffix_splits) {
+    delta += dexCodeUnitsAfterCleanup(m);
+  }
+  return delta;
+}
+
 size_t typingRefusals(const SplitResult& res) {
   using F = method_splitting_impl::CandidateFate;
   size_t n = 0;
@@ -550,6 +590,18 @@ size_t typingRefusals(const SplitResult& res) {
     n += res.stats.region_fates[fate];
   }
   return n;
+}
+
+std::vector<method_splitting_impl::CandidateEvaluation> fanEvaluations(
+    const SplitResult& res) {
+  std::vector<method_splitting_impl::CandidateEvaluation> out;
+  for (const auto& e : res.evaluations) {
+    if (e.kind == method_splitting_impl::SplitKind::Region &&
+        e.heads.size() > 1) {
+      out.push_back(e);
+    }
+  }
+  return out;
 }
 
 size_t admittedSeeds(const SplitResult& res) {

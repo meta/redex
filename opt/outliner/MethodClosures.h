@@ -127,6 +127,40 @@ inline std::string_view describe(CandidateFate fate) {
   return kCandidateFateNames[static_cast<size_t>(fate)].name;
 }
 
+// Why a cold block may not be part of a region. Region discovery's per-block
+// check returns it, or nullopt for a block that may be.
+enum class BlockRefusal : uint8_t {
+  Cycle, // its node holds other blocks too: it is part of a loop
+  Return, // ends in a return
+  Branch, // ends in an `if` or a `switch`
+  ResultReadingHead, // starts with `move-result*` or `move-exception`
+  ThrowEdge, // a throw edge enters or leaves it
+  Monitor, // entered with a monitor held, or holds a monitor op
+  FinalFieldPut, // in an initializer, writes a final field of its class
+};
+
+// The outcome recorded for a region head whose own block is refused for
+// `refusal`.
+constexpr CandidateFate seed_refusal_fate(BlockRefusal refusal) {
+  switch (refusal) {
+  case BlockRefusal::Cycle:
+    return CandidateFate::Discovery_Cycle;
+  case BlockRefusal::Return:
+    return CandidateFate::Discovery_Return;
+  case BlockRefusal::Branch:
+    return CandidateFate::Discovery_Branch;
+  case BlockRefusal::ResultReadingHead:
+    return CandidateFate::Discovery_ResultReadingHead;
+  case BlockRefusal::ThrowEdge:
+    return CandidateFate::Discovery_ThrowEdge;
+  case BlockRefusal::Monitor:
+    return CandidateFate::Discovery_Monitor;
+  case BlockRefusal::FinalFieldPut:
+    return CandidateFate::Discovery_FinalFieldPut;
+  }
+  not_reached();
+}
+
 // The order every region walk visits blocks in: by id, which does not vary
 // between runs as pointer order does.
 inline bool block_id_less(const cfg::Block* a, const cfg::Block* b) {

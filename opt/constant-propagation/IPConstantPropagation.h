@@ -110,18 +110,50 @@ program resolves to (JLS 3.10.5):
   void bind_config() override {
     bind("replace_moves_with_consts",
          true,
-         m_config.transform.replace_moves_with_consts);
-    bind("remove_dead_switch", true, m_config.transform.remove_dead_switch);
+         m_config.transform.replace_moves_with_consts,
+         "Replaces a register move with a constant load when the copied "
+         "value is known. This can make the old value dead, but a constant "
+         "load can take more dex code units than the move it replaces.");
+    bind("remove_dead_switch", true, m_config.transform.remove_dead_switch,
+         "Removes switch cases that the analysis proves cannot be taken. "
+         "It can redirect an unreachable default to the most common "
+         "surviving target and replace a switch with one reachable target "
+         "by an unconditional jump. Turning this off skips that pruning, "
+         "but does not disable conditional-branch pruning.");
     bind("include_virtuals", false, m_config.include_virtuals);
     bind("use_multiple_callee_callgraph",
          false,
-         m_config.use_multiple_callee_callgraph);
-    bind("big_override_threshold", UINT32_C(5),
-         m_config.big_override_threshold);
-    bind("create_runtime_asserts", false, m_config.create_runtime_asserts);
+         m_config.use_multiple_callee_callgraph,
+         "Lets constants flow through calls with multiple possible "
+         "targets, subject to `big_override_threshold`. The analysis can "
+         "infer a call's result when its possible targets agree on a "
+         "constant. This can find more constants, but adds call-graph "
+         "work.");
+    bind("big_override_threshold", UINT32_C(5), m_config.big_override_threshold,
+         "With `use_multiple_callee_callgraph` on, polymorphic calls with "
+         "more than this many overrides with code are omitted from the "
+         "call graph and their results are treated as unknown by the graph "
+         "analysis. Raising the limit can propagate constants through more "
+         "calls, at the cost of more analysis work.");
+    bind("create_runtime_asserts", false, m_config.create_runtime_asserts,
+         "For testing, replaces optimization with checks on selected "
+         "parameters, static field reads, and results of static or direct "
+         "calls. Provide "
+         "`com.facebook.redex.ConstantPropagationAssertHandler` with "
+         "`static void paramValueError(int)`, `static void "
+         "fieldValueError(String)`, and `static void "
+         "returnValueError(String)`.");
     bind("max_heap_analysis_iterations",
          UINT64_C(0),
-         m_config.max_heap_analysis_iterations);
+         m_config.max_heap_analysis_iterations,
+         "Maximum number of extra rounds in which the analysis re-analyzes "
+         "the whole program using the field values and method return "
+         "values found in the previous round, so constants can flow "
+         "through field reads and call results; it stops early once a "
+         "round learns nothing new. 0 skips these rounds: return values "
+         "stay unknown, and so do field values unless "
+         "`field_search_max_rounds` proves them. Each round costs build "
+         "time.");
     bind("field_search_max_rounds",
          UINT64_C(0),
          m_config.field_search_max_rounds,

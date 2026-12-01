@@ -39,6 +39,15 @@ class KotlinCompanionOptimizationPass : public Pass {
   }
   KotlinCompanionOptimizationPass() : Pass("KotlinCompanionOptimizationPass") {}
 
+  std::string get_config_doc() override {
+    return "Moves eligible Kotlin companion methods to static methods on the "
+           "enclosing class, rewrites calls, and removes the companion field "
+           "and its initialization there. It skips stateful companions and "
+           "those whose instance uses it cannot safely rewrite. Use "
+           "`do_not_relocate_companion_objects` to exclude a companion or "
+           "its enclosing class.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

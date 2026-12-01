@@ -16,6 +16,13 @@ class IntTypePatcherPass : public Pass {
  public:
   IntTypePatcherPass() : Pass("IntTypePatcherPass") {}
 
+  std::string get_config_doc() override {
+    return "Normalizes return values when Redex cannot show that the "
+           "returned `int` fits the declared type. For `boolean` it returns "
+           "0 for zero and 1 otherwise; for `byte`, `char`, and `short` it "
+           "inserts the corresponding narrowing conversion.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

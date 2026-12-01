@@ -48,8 +48,15 @@ constexpr const char* METRIC_MAX_ITERATIONS = "num_max_iterations";
 } // namespace
 
 void CommonSubexpressionEliminationPass::bind_config() {
-  bind("debug", false, m_debug);
-  bind("runtime_assertions", false, m_runtime_assertions);
+  bind("debug", false, m_debug,
+       "Processes methods on one thread so this pass's method traces are "
+       "easier to follow. This can slow the pass down without changing "
+       "which optimizations it applies.");
+  bind("runtime_assertions", false, m_runtime_assertions,
+       "For testing, compares selected redundant results with the values "
+       "CSE would reuse and throws `NullPointerException` on a mismatch. "
+       "The checked computations stay in the app; floating-point results "
+       "and replacements that reload a literal are not checked.");
 }
 
 void CommonSubexpressionEliminationPass::run_pass(DexStoresVector& stores,

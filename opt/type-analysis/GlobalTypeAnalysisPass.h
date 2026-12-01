@@ -49,6 +49,15 @@ class GlobalTypeAnalysisPass : public Pass {
   explicit GlobalTypeAnalysisPass(Config config)
       : Pass("GlobalTypeAnalysisPass", Pass::ANALYSIS), m_config(config) {}
 
+  std::string get_config_doc() override {
+    return "Infers types and nullness across method calls and field "
+           "accesses. It can remove redundant Kotlin null assertions, fold "
+           "`instance-of` checks, and rewrite calls on non-capturing Kotlin "
+           "lambdas when `resolve_method_refs` is enabled. Run it before "
+           "passes that need its results, such as "
+           "`TypeAnalysisAwareRemoveUnreachablePass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -65,11 +74,26 @@ class GlobalTypeAnalysisPass : public Pass {
     bind("max_global_analysis_iteration", size_t(10),
          m_config.max_global_analysis_iteration,
          "Maximum number of global iterations the analysis runs");
-    bind("insert_runtime_asserts", false, m_config.insert_runtime_asserts);
+    bind("insert_runtime_asserts", false, m_config.insert_runtime_asserts,
+         "For testing, replaces the usual null and type optimizations with "
+         "checks on selected field reads and call results. Provide "
+         "`com.facebook.redex.ConstantPropagationAssertHandler` with "
+         "`static void fieldValueError(String)` and `static void "
+         "returnValueError(String)` to handle failures. "
+         "`resolve_method_refs` can still rewrite calls.");
     bind("trace_global_local_diff", false, m_config.trace_global_local_diff);
-    bind("resolve_method_refs", true, m_config.resolve_method_refs);
+    bind("resolve_method_refs", true, m_config.resolve_method_refs,
+         "Replaces an interface call on a known non-capturing Kotlin "
+         "lambda with a cast and a virtual call to the resolved "
+         "implementation. It skips rewrites that would introduce an "
+         "illegal reference between dex stores.");
     bind("use_multiple_callee_callgraph", true,
-         m_config.use_multiple_callee_callgraph);
+         m_config.use_multiple_callee_callgraph,
+         "Lets inferred argument and return types flow through calls with "
+         "multiple possible targets. For polymorphic calls with more than "
+         "five overrides containing code, the analysis does not add call "
+         "edges. Turning this off limits the call graph to single-target "
+         "calls.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

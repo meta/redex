@@ -15,6 +15,15 @@ class CommonSubexpressionEliminationPass : public Pass {
   CommonSubexpressionEliminationPass()
       : Pass("CommonSubexpressionEliminationPass") {}
 
+  std::string get_config_doc() override {
+    return "Reuses results within a method, such as repeated arithmetic, "
+           "reads across which the value is known not to change, and "
+           "repeated pure calls. It also prunes impossible branches and runs "
+           "copy propagation and dead-code elimination after changes. The "
+           "global `pure_methods` and `finalish_field_names` options can "
+           "make more results reusable.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

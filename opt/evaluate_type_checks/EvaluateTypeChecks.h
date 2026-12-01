@@ -20,6 +20,15 @@ class EvaluateTypeChecksPass : public Pass {
  public:
   EvaluateTypeChecksPass() : Pass("EvaluateTypeChecksPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes casts that cannot fail, simplifies `instance-of` checks "
+           "to false or to a null test when the inferred type permits, and "
+           "treats a cast result as null when only null can pass it. Run "
+           "after `IntrinsifyNullChecksPass`; run `ReserveAreEqualRefPass` "
+           "after the last pass that runs constant propagation, including "
+           "this pass's cleanup.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

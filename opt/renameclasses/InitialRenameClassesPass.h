@@ -23,6 +23,13 @@ class InitialRenameClassesPass : public Pass {
  public:
   InitialRenameClassesPass() : Pass("InitialRenameClassesPass") {}
 
+  std::string get_config_doc() override {
+    return "Marks classes for `RenameClassesPassV2` without renaming them "
+           "yet, so `OriginalNamePass` can save their original names. Run it "
+           "before `OriginalNamePass`; it does nothing if "
+           "`RenameClassesPassV2` is not in the pass list.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

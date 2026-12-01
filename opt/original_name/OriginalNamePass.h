@@ -15,6 +15,15 @@ class OriginalNamePass : public Pass {
  public:
   OriginalNamePass() : Pass("OriginalNamePass") {}
 
+  std::string get_config_doc() override {
+    return "Saves the original class name without its package in a `public "
+           "static final String __redex_internal_original_name` field so app "
+           "code can still read it after renaming. Run it after "
+           "`InitialRenameClassesPass`; it adds the field only to classes in "
+           "`hierarchy_roots` marked for renaming, and skips classes Redex "
+           "generated.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -28,7 +37,12 @@ class OriginalNamePass : public Pass {
   }
 
   void bind_config() override {
-    bind("hierarchy_roots", {}, m_hierarchy_roots);
+    bind("hierarchy_roots", {}, m_hierarchy_roots,
+         "List class or interface descriptors such as "
+         "`Ljava/lang/Runnable;`. Each root and its subclasses or "
+         "implementors are eligible for the original-name field, but only "
+         "classes marked for renaming get it. Entries starting with `#` "
+         "are ignored.");
     trait(Traits::Pass::unique, true);
   }
 

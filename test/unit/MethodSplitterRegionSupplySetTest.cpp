@@ -301,6 +301,83 @@ TEST_F(MethodSplitterRegionSupplySetTest, CopyThroughMove_Int) {
 }
 
 // ---------------------------------------------------------------------------
+// Shape 3: the only writer in the region is a throwing instruction, so on the
+// catch edge the write never happened and the argument is returned.
+// ---------------------------------------------------------------------------
+
+TEST_F(MethodSplitterRegionSupplySetTest, ThrowEdge_Object) {
+  std::string code = R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 0 (1.0 1.0))
+      (const v1 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (.try_start t)
+      (sget-object "LFoo;.base:LSupBase;")
+      (move-result-pseudo-object v0)
+      (.try_end t)
+      (goto :rejoin)
+      (.catch (t))
+      (.src_block "LFoo;.bar:(LSupSub;)V" 4 (0.0 0.0))
+      (move-exception v4)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 2 (1.0 1.0))
+      (invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(LSupSub;)V", code, mt::regionTestConfig(),
+                             "LSupThrowObj", hierarchy());
+  expectSupplySetWasExercised(res);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the positive fixture exercised supply completion but emitted no "
+         "region split";
+  for (auto* split : res.region_splits) {
+    expectReturnCoversObjectParams(split);
+  }
+}
+
+TEST_F(MethodSplitterRegionSupplySetTest, ThrowEdge_Int) {
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v1 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (add-int v5 v0 v0)
+      (.try_start t)
+      (sget-boolean "LFoo;.flag:Z")
+      (move-result-pseudo v0)
+      (.try_end t)
+      (goto :rejoin)
+      (.catch (t))
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (move-exception v4)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v3 v0 v0)
+      )" + mt::hotContinuation(3 * mt::kRealisticCodeUnits) +
+                     R"(
+      (return-void)
+    ))";
+  auto res =
+      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LSupThrowInt");
+  expectSupplySetWasExercised(res);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the positive fixture exercised supply completion but emitted no "
+         "region split";
+  for (auto* split : res.region_splits) {
+    expectReturnCoversIntParams(split);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Shape 4: an argument that is a constant without a dest. `is_a_const` matches
 // two kinds of producer, and only one of them has a dest. The return typing
 // must tell them apart before it can type anything.

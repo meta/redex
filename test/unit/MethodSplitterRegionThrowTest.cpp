@@ -728,3 +728,39 @@ TEST_F(MethodSplitterRegionThrowTest, ThrowEdgeIntoTheEntryIsRefused) {
   EXPECT_EQ(mt::countFieldRefsIn(res, "handler", mt::Where::RegionSplits), 0u)
       << mt::describeSeeds(res);
 }
+
+// A cold block headed by the `move-result` of a call in a hot `try` cannot be a
+// head: the call block would jump past the original call to the read of its
+// result, whose producer stays behind in the host.
+TEST_F(MethodSplitterRegionThrowTest, MoveResultHeadedSeedIsRefused) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (.try_start t)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 4 " << mt::kHotWeights << ")\n"
+      << "  (invoke-static (v0) \"LFoo;.callee:(I)I\")\n"
+      << "  (.try_end t)\n"
+      << "  (move-result v3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "mrcold", "v3")
+      << "  (goto :join)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 2 " << mt::kHotWeights << ")\n"
+      << "  (move-exception v2)\n"
+      << "  (const v3 7)\n"
+      << "  (:join)\n"
+      << "  (.src_block \"LFoo;.bar:(I)I\" 3 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "tail", "v3")
+      << "  (return v3)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)I", oss.str(), mt::regionTestConfig());
+  EXPECT_EQ(mt::seedRefusalProblem(
+                res, "mrcold", msi::CandidateFate::Discovery_ResultReadingHead),
+            "");
+  EXPECT_EQ(res.region_splits.size(), 0u) << mt::describeSeeds(res);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  for (auto* m : res.suffix_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(m), "");
+  }
+}

@@ -500,12 +500,6 @@ std::vector<Closure> RegionStrategy::discover(
     if (b->branchingness() == opcode::BRANCH_RETURN) {
       return BlockRefusal::Return;
     }
-    // A `move-result` head is refused everywhere, interior blocks included: it
-    // pairs with the invoke in the predecessor, so the block's incoming edges
-    // cannot be redirected.
-    if (b->starts_with_move_result()) {
-      return BlockRefusal::ResultReadingHead;
-    }
     // A block headed by `move-exception` is a catch handler, entered only by a
     // throw edge. With `region_try_with_handler` it may be an interior block: a
     // handler reached by a throw edge from inside the region is exactly what
@@ -651,11 +645,20 @@ std::vector<Closure> RegionStrategy::discover(
     const auto* reduced_block = seed.node;
     auto* entry_block = seed.entry;
     const auto code_units = seed.code_units;
-    // A catch handler is entered only by throw edges, which the call block's
-    // `goto` cannot replace. With `region_try_with_handler` it is admitted as
-    // an interior block, and growth would refuse it as an entry anyway; it is
-    // refused here under its own reason.
-    if (entry_block->starts_with_move_exception()) {
+    // A block headed by a result read cannot be the split's entry, though it
+    // may be an interior block. Inside a `try`, a throwing instruction that
+    // produces a value ends its block, so the read of its result
+    // (`move-result*`) starts the next block; the jump into the split would
+    // skip the instruction that produced the result. Inside a region it is
+    // fine: no region keeps a block other than its entry that code outside the
+    // region enters, so the producer's block, which falls through into this
+    // one, is in the region too. A catch handler (`move-exception`) is entered
+    // only by throw edges, which the split entry's `goto` cannot replace; with
+    // `region_try_with_handler` it is admitted as an interior block, and growth
+    // would refuse it as an entry anyway; it is refused here under its own
+    // reason.
+    if (entry_block->starts_with_move_result() ||
+        entry_block->starts_with_move_exception()) {
       refuse(entry_block, CandidateFate::Discovery_ResultReadingHead,
              BlockRefusal::ResultReadingHead, code_units);
       continue;

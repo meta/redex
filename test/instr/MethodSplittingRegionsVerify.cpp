@@ -65,14 +65,14 @@ std::string split_inventory(const DexClass* cls) {
 } // namespace
 
 // Checks the detectors themselves. The post-Redex check passes only when a
-// split carries a backward branch or a non-void return, so first prove that
-// these detectors see them in the pre-Redex `relocatedCycle` and `liveOuts`. A
-// detector that always answers "no" would look exactly like a mechanism that
-// never travels.
+// split carries a backward branch, a try/catch or a non-void return, so first
+// prove that these detectors see them in the pre-Redex `relocatedCycle`,
+// `throwingRegion` and `liveOuts`. A detector that always answers "no" would
+// look exactly like a feature that never moves anything.
 TEST_F(PreVerify, DetectorsSeeWhatIsThere) {
   auto* cls = find_class_named(classes, CLASS);
   ASSERT_NE(cls, nullptr);
-  bool saw_backward = false, saw_nonvoid = false;
+  bool saw_backward = false, saw_try = false, saw_nonvoid = false;
   for (auto* m : cls->get_dmethods()) {
     const auto name = m->get_name()->str();
     auto* code = m->get_dex_code();
@@ -86,6 +86,9 @@ TEST_F(PreVerify, DetectorsSeeWhatIsThere) {
         }
       }
     }
+    if (name == "throwingRegion" && !code->get_tries().empty()) {
+      saw_try = true;
+    }
     if (name == "liveOuts" &&
         strcmp(m->get_proto()->get_rtype()->c_str(), "V") != 0) {
       saw_nonvoid = true;
@@ -94,31 +97,36 @@ TEST_F(PreVerify, DetectorsSeeWhatIsThere) {
   EXPECT_TRUE(saw_backward) << "the backward-branch detector cannot see the "
                                "loop in the original relocatedCycle, so its "
                                "verdict on the split means nothing";
+  EXPECT_TRUE(saw_try) << "the try/catch detector cannot see the try in the "
+                          "original throwingRegion";
   EXPECT_TRUE(saw_nonvoid) << "the return-type detector is broken";
 }
 
 TEST_F(PreVerify, RegionsNotYetSplit) {
   EXPECT_EQ(count_region_splits(classes, "relocatedCycle"), 0u);
   EXPECT_EQ(count_region_splits(classes, "liveOuts"), 0u);
+  EXPECT_EQ(count_region_splits(classes, "throwingRegion"), 0u);
 }
 
-// With `region_cyclic` off the cycle is not splittable and this test fails.
-// `liveOuts` is deliberately not part of that: marshaling values back is a
-// capability with no flag of its own, so it splits either way, and asserting
-// otherwise would test the wrong thing.
+// With `region_cyclic` and `region_try_with_handler` off, the cycle and the
+// throwing region are not splittable and this test fails. `liveOuts` is
+// deliberately not part of that: returning values is a feature with no flag of
+// its own, so it splits either way, and asserting otherwise would test the
+// wrong thing.
 TEST_F(PostVerify, EachMechanismActuallySplit) {
   auto* cls = find_class_named(classes, CLASS);
   ASSERT_NE(cls, nullptr);
 
   // Counting "a split exists for this method" is not enough: with
-  // `region_cyclic` off the counts stay positive, because the padding inside
-  // each cold region splits on its own. A guard that cannot tell the mechanism
-  // from its padding certifies nothing.
+  // `region_cyclic` and `region_try_with_handler` off the counts stay positive,
+  // because the padding inside each cold region splits on its own. A check
+  // that cannot tell the feature from its padding certifies nothing.
   //
-  // So each mechanism is identified structurally in the split that carries it:
-  //   cycle     a backward branch -- the relocated loop
-  //   results   a non-void return -- the region's results come back
-  bool cycle_split = false, liveout_split = false;
+  // So each feature is identified by its structure in the split that holds it:
+  //   cycle     a backward branch -- the moved loop
+  //   throws    a try/catch -- the handler moved with the region
+  //   results   a non-void return -- values are returned to the host
+  bool cycle_split = false, throw_split = false, liveout_split = false;
   for (auto* m : cls->get_dmethods()) {
     const auto name = m->get_name()->str();
     if (name.find("$split$") == std::string::npos ||
@@ -128,6 +136,9 @@ TEST_F(PostVerify, EachMechanismActuallySplit) {
     auto* code = m->get_dex_code();
     if (code == nullptr) {
       continue;
+    }
+    if (name.find("throwingRegion") == 0 && !code->get_tries().empty()) {
+      throw_split = true;
     }
     if (name.find("liveOuts") == 0 &&
         strcmp(m->get_proto()->get_rtype()->c_str(), "V") != 0) {
@@ -150,6 +161,10 @@ TEST_F(PostVerify, EachMechanismActuallySplit) {
       << "no region split of relocatedCycle contains a backward branch, so the "
          "loop was not relocated -- the JUnit assertions prove nothing about "
          "relocating a cycle";
+  EXPECT_TRUE(throw_split)
+      << inv
+      << "no region split of throwingRegion carries a try/catch, so the "
+         "handler did not travel with the region";
   EXPECT_TRUE(liveout_split)
       << inv
       << "no region split of liveOuts returns a value, so nothing is being "

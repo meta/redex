@@ -17,6 +17,15 @@ class TypeAnalysisAwareRemoveUnreachablePass
   TypeAnalysisAwareRemoveUnreachablePass()
       : RemoveUnreachablePassBase("TypeAnalysisAwareRemoveUnreachablePass") {}
 
+  std::string get_config_doc() override {
+    return "Uses inferred receiver types to narrow the possible targets of "
+           "virtual and interface calls, so more unused overrides can be "
+           "removed than with `RemoveUnreachablePass`. Run "
+           "`GlobalTypeAnalysisPass` first, with no intervening pass that "
+           "invalidates its analysis. To write a removal report, enable "
+           "`always_emit_unreachable_symbols`.";
+  }
+
   void set_analysis_usage(AnalysisUsage& au) const override {
     au.add_required<GlobalTypeAnalysisPass>();
     au.set_preserve_all();

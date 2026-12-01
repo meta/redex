@@ -218,12 +218,34 @@ reachability::ObjectCounts RemoveUnreachablePassBase::before_metrics(
 }
 
 void RemoveUnreachablePassBase::bind_config() {
-  bind("ignore_string_literals", {}, m_ignore_sets.string_literals);
-  bind("ignore_string_literal_annos", {}, m_ignore_sets.string_literal_annos);
-  bind("keep_class_in_string", true, m_ignore_sets.keep_class_in_string);
-  bind("emit_graph_on_run", std::optional<uint32_t>{}, m_emit_graph_on_run);
+  bind("ignore_string_literals", {}, m_ignore_sets.string_literals,
+       "Skips class-name scanning of strings in the methods of the "
+       "listed classes, even in methods that call the one-argument "
+       "`Class.forName`. Use it when those strings look like class names "
+       "but are not used for reflection.");
+  bind("ignore_string_literal_annos", {}, m_ignore_sets.string_literal_annos,
+       "List annotation descriptors, such as "
+       "`Lcom/example/NoReflection;`, to skip the class-name scan for "
+       "strings in methods of classes carrying those annotations. This "
+       "also skips strings in method and parameter annotations.");
+  bind("keep_class_in_string", true, m_ignore_sets.keep_class_in_string,
+       "Treats strings in method code that spell a class's Java name, "
+       "such as `\"com.example.Foo\"`, as references that keep that class. "
+       "When off, only methods that call the one-argument "
+       "`Class.forName` are scanned; `ignore_string_literals` and "
+       "`ignore_string_literal_annos` exempt classes either way.");
+  bind("emit_graph_on_run", std::optional<uint32_t>{}, m_emit_graph_on_run,
+       "Writes the `reachability-graph` and `method-override-graph` "
+       "metafiles on the given occurrence of this pass in the pass list, "
+       "counting from 1. Recording the graph makes that run slower and "
+       "use more memory.");
   bool emit_on_last{false};
-  bind("emit_graph_on_last_run", emit_on_last, emit_on_last);
+  bind("emit_graph_on_last_run", emit_on_last, emit_on_last,
+       "Writes the `reachability-graph` and `method-override-graph` "
+       "metafiles, which help explain why code was kept, during the last "
+       "unreachable-code removal pass in the pass list. Setting it on "
+       "any one of those passes selects that last run. Recording the "
+       "graph makes that run slower and use more memory.");
   bind("emit_removed_graph_on_run",
        std::optional<uint32_t>{},
        m_emit_removed_graph_on_run,
@@ -242,23 +264,65 @@ void RemoveUnreachablePassBase::bind_config() {
        "with emit_removed_graph_on_run.");
   bind("always_emit_unreachable_symbols",
        false,
-       m_always_emit_unreachable_symbols);
+       m_always_emit_unreachable_symbols,
+       "Appends a removal report to "
+       "`redex-unreachable-removed-symbols.txt` on each run of this "
+       "pass. By default, only the first run of `RemoveUnreachablePass` "
+       "writes to that file.");
   // This config allows unused constructors without argument to be removed.
   // This is only used for testing in microbenchmarks.
   bind("remove_no_argument_constructors",
        false,
-       m_remove_no_argument_constructors);
-  bind("output_full_removed_symbols", false, m_output_full_removed_symbols);
-  bind("relaxed_keep_class_members", false, m_relaxed_keep_class_members);
-  bind("prune_uninstantiable_insns", false, m_prune_uninstantiable_insns);
+       m_remove_no_argument_constructors,
+       "Stops `RemoveUnreachablePass` from automatically keeping "
+       "no-argument constructors of reachable classes. Constructors "
+       "still needed by code or protected by keep rules can survive; "
+       "leave this off if your app relies on reflective construction "
+       "without a keep rule. `TypeAnalysisAwareRemoveUnreachablePass` "
+       "ignores it.");
+  bind("output_full_removed_symbols", false, m_output_full_removed_symbols,
+       "When a whole class is removed, also lists each of its methods in "
+       "the removed-symbols metafile, instead of only the class. It only "
+       "matters for runs that write that file (see "
+       "`always_emit_unreachable_symbols`).");
+  bind("relaxed_keep_class_members", false, m_relaxed_keep_class_members,
+       "For classes that are not themselves kept by keep rules, instance "
+       "fields and virtual methods matched by member keep rules are kept "
+       "only if the class may be instantiated or is referenced "
+       "dynamically, for example by a class literal. It also stops "
+       "keeping instance fields just because they are volatile.");
+  bind("prune_uninstantiable_insns", false, m_prune_uninstantiable_insns,
+       "When Redex finds a class cannot have instances, instance calls "
+       "and field accesses on it can throw immediately, and "
+       "`instance-of` tests can become `false`. Reachability can then "
+       "skip code that would only run after those calls or accesses "
+       "return normally, allowing more unused code to be deleted.");
   bind("prune_uncallable_instance_method_bodies",
        false,
-       m_prune_uncallable_instance_method_bodies);
+       m_prune_uncallable_instance_method_bodies,
+       "Replaces eligible instance-method bodies with a throw when Redex "
+       "finds they cannot be called, even if the methods themselves must "
+       "stay. Bodies are only replaced when `prune_uninstantiable_insns` "
+       "or `throw_propagation` is also set; with "
+       "`prune_uninstantiable_insns`, reachability also skips those "
+       "bodies.");
   bind("prune_uncallable_virtual_methods",
        false,
-       m_prune_uncallable_virtual_methods);
-  bind("prune_unreferenced_interfaces", false, m_prune_unreferenced_interfaces);
-  bind("throw_propagation", false, m_throw_propagation);
+       m_prune_uncallable_virtual_methods,
+       "Can delete uncallable overrides and redirect their references to "
+       "inherited methods, or make an uncallable virtual method and its "
+       "class abstract. In other cases, the pass can replace just the "
+       "method's body with a throw.");
+  bind("prune_unreferenced_interfaces", false, m_prune_unreferenced_interfaces,
+       "A reachable class no longer keeps an interface just by "
+       "implementing it. If the interface is removed, Redex updates the "
+       "class to implement any surviving superinterfaces instead.");
+  bind("throw_propagation", false, m_throw_propagation,
+       "Stops following the normal path after a call that Redex proves "
+       "cannot return, so code used only on that path can be removed. "
+       "The pass can insert a throw after the call and also enables "
+       "rewriting instructions that use classes with no possible "
+       "instances.");
   bind("sweep_annotation_elements", false, m_sweep_annotation_elements,
        "Removes any annotation elements that do not match up with marked "
        "methods on annotation classes.");

@@ -61,6 +61,14 @@ class ResolveProguardAssumeValuesPass : public Pass {
   //
   ResolveProguardAssumeValuesPass() : Pass("ResolveProguardAssumeValuesPass") {}
 
+  std::string get_config_doc() override {
+    return "Uses boolean values from ProGuard `-assumevalues` and "
+           "`-assumenosideeffects` rules in place of results from static "
+           "calls to methods in the app and reads of static boolean fields. "
+           "It leaves the calls and reads in place; later passes can fold "
+           "branches that use the constant.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -14,6 +14,14 @@ class ShrinkerPass : public Pass {
  public:
   ShrinkerPass() : Pass("ShrinkerPass") {}
 
+  std::string get_config_doc() override {
+    return "Cleans up eligible method bodies throughout the app by folding "
+           "constants, eliminating redundant work and dead code, and merging "
+           "duplicate blocks or shared branch prefixes. You can choose the "
+           "cleanup steps and optionally run register allocation. Run it "
+           "after `IntrinsifyNullChecksPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

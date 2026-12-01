@@ -101,6 +101,15 @@ class RemoveUnreachablePass : public RemoveUnreachablePassBase {
   RemoveUnreachablePass()
       : RemoveUnreachablePassBase("RemoveUnreachablePass") {}
 
+  std::string get_config_doc() override {
+    return "Removes classes, fields and methods that cannot be reached from "
+           "code the app must keep, including code protected from shrinking "
+           "by ProGuard rules. It follows references in bytecode and "
+           "annotations and can recognize strings that name classes for "
+           "reflection. The first run writes a removal report to "
+           "`redex-unreachable-removed-symbols.txt`.";
+  }
+
   std::unique_ptr<reachability::ReachableObjects> compute_reachable_objects(
       const Scope& scope,
       const method_override_graph::Graph& method_override_graph,

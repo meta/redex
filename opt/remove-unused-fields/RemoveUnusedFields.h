@@ -71,6 +71,15 @@ class PassImpl : public Pass {
  public:
   PassImpl() : Pass("RemoveUnusedFieldsPass") {}
 
+  std::string get_config_doc() override {
+    return "Drops eligible writes to unread fields and folds reads to zero "
+           "or null when the field can only hold that value. It leaves the "
+           "field definitions in place, so run `RemoveUnreachablePass` "
+           "afterward to delete those no longer referenced. Run this pass "
+           "after `IntrinsifyNullChecksPass` and before "
+           "`InitClassLoweringPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -84,13 +93,30 @@ class PassImpl : public Pass {
   }
 
   void bind_config() override {
-    bind("remove_unread_fields", true, m_config.remove_unread_fields);
-    bind("remove_unwritten_fields", true, m_config.remove_unwritten_fields);
+    bind("remove_unread_fields", true, m_config.remove_unread_fields,
+         "Drops writes to unread fields whose type is primitive or one "
+         "Redex treats as having no observable object lifetime, such as "
+         "strings and boxed values. `allowlist_types` bypasses the "
+         "lifetime check, and `remove_vestigial_objects_written_fields` "
+         "can extend removal to other reference fields.");
+    bind("remove_unwritten_fields", true, m_config.remove_unwritten_fields,
+         "Folds reads of eligible fields with no writes and no nonzero "
+         "initial value to zero, `false`, or null.");
     bind("remove_zero_written_fields",
          true,
-         m_config.remove_zero_written_fields);
+         m_config.remove_zero_written_fields,
+         "Folds reads of eligible fields that only hold zero or null and "
+         "removes their zero or null writes. If `remove_unread_fields` "
+         "handles the field first, its own write-removal rules apply "
+         "instead.");
     bind("remove_vestigial_objects_written_fields", true,
-         m_config.remove_vestigial_objects_written_fields);
+         m_config.remove_vestigial_objects_written_fields,
+         "Lets `remove_unread_fields` drop writes to more reference "
+         "fields. The field qualifies if each non-null value written to it "
+         "is a fresh object or array that is stored only into unread "
+         "fields, with no other escape or capture that matters for its "
+         "lifetime, and that retains no other object with an observable "
+         "lifetime.");
     bind("blocklist_types",
          {},
          m_config.blocklist_types,

@@ -119,6 +119,15 @@ class RemoveUnusedArgsPass : public Pass {
  public:
   RemoveUnusedArgsPass() : Pass("RemoveUnusedArgsPass") {}
 
+  std::string get_config_doc() override {
+    return "Run after `ResolveRefsPass` to remove unused parameters from "
+           "eligible methods and their calls, drop unused return values, and "
+           "reorder parameters to share DEX method prototypes. The pass "
+           "repeats until signatures stop changing and updates methods "
+           "related by overriding together. A protected signature, such as "
+           "one used by a method handle, blocks changes to the whole group.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -132,7 +141,13 @@ class RemoveUnusedArgsPass : public Pass {
     };
   }
 
-  void bind_config() override { bind("blocklist", {}, m_blocklist); }
+  void bind_config() override {
+    bind("blocklist", {}, m_blocklist,
+         "Substrings matched against each method's full original name, "
+         "such as `Lcom/example/Foo;.bar:(I)V` or a package prefix like "
+         "`Lorg/junit/`; a matching method, and every method related to it "
+         "by overriding, keeps its signature unchanged.");
+  }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override;
 

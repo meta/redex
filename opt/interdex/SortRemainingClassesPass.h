@@ -13,6 +13,16 @@ class SortRemainingClassesPass : public Pass {
  public:
   explicit SortRemainingClassesPass() : Pass("SortRemainingClassesPass") {}
 
+  std::string get_config_doc() override {
+    return "Reorders classes within each dex for better compression without "
+           "moving them between files. Performance-sensitive classes and "
+           "canaries stay in their existing relative order at the front, "
+           "followed by classes ordered using method profiles or a startup "
+           "method list. Run after `InterDexPass` and set `enable_pass` to "
+           "turn it on; compression sorting skips the primary dex by "
+           "default.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

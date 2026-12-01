@@ -14,6 +14,14 @@ class MethodSplittingPass : public Pass {
  public:
   explicit MethodSplittingPass() : Pass("MethodSplittingPass") {}
 
+  std::string get_config_doc() override {
+    return "Moves tails of large methods, including groups of switch cases, "
+           "into private static helpers in the same class. This can make "
+           "large methods easier to compile or inline into. When profiles "
+           "are available, the pass can split off rarely executed code to "
+           "reduce the size of compiled methods.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

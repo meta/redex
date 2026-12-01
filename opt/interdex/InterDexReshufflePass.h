@@ -45,6 +45,13 @@ class InterDexReshufflePass : public Pass {
  public:
   explicit InterDexReshufflePass() : Pass("InterDexReshufflePass") {}
 
+  std::string get_config_doc() override {
+    return "After `InterDexPass`, moves classes between secondary dexes in "
+           "the main store to reduce duplicate references. It only makes "
+           "moves that fit the destination dex and only runs if "
+           "`InterDexPass` enabled `minimize_cross_dex_refs`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

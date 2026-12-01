@@ -73,7 +73,11 @@ void MethodSplittingPass::bind_config() {
        "iterations treat it as the compiled host it actually is. Fixes a "
        "no-op insert of the root method. Off by default.");
   bind("excluded_prefices", m_config.excluded_prefices,
-       m_config.excluded_prefices);
+       m_config.excluded_prefices,
+       "Skips methods whose deobfuscated name starts with any listed "
+       "prefix. Use a full signature such as "
+       "`Lcom/example/Foo;.bar:(I)V` for one overload, or a prefix such "
+       "as `Lcom/example/` for a whole package.");
   bind("enable_region_splitting", m_config.enable_region_splitting,
        m_config.enable_region_splitting,
        "Master switch for cold-region outlining. A region is split only when "

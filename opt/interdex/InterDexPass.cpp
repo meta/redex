@@ -44,19 +44,38 @@ void treat_generated_stores(DexStoresVector& stores,
 namespace interdex {
 
 void InterDexPass::bind_config() {
-  bind("static_prune", false, m_static_prune);
-  bind("emit_canaries", true, m_emit_canaries);
+  bind("static_prune", false, m_static_prune,
+       "With `order_interdex` on, renamable cold-start list classes that "
+       "no other kept list class references lose their place in the "
+       "startup order and are not marked performance-sensitive; nothing "
+       "is deleted.");
+  bind("emit_canaries", true, m_emit_canaries,
+       "Adds numbered marker classes such as `secondary.dex01.Canary` so "
+       "a multidex loader can identify dex files. If Redex writes a "
+       "`dex_manifest.txt` asset, it lists the dexes that got a marker.");
   bind("normal_primary_dex", true, m_normal_primary_dex,
        "Whether or not classes.dex is \"normal\" and treated like any other "
        "dex file. Set this to false when supporting Android 4.");
-  bind("order_interdex", true, m_order_interdex);
-  bind("keep_primary_order", true, m_keep_primary_order);
+  bind("order_interdex", true, m_order_interdex,
+       "When false, InterDex stops packing multiple dexes in "
+       "startup-list order. Eligible listed classes still get a "
+       "performance-sensitive mark and keep their relative order within "
+       "each dex. A separately preserved primary dex can still use the "
+       "list for sorting.");
+  bind("keep_primary_order", true, m_keep_primary_order,
+       "With `normal_primary_dex`, puts the input primary dex classes at "
+       "the front of the cold-start list in their original order, if "
+       "there is a list to order. Leave this on when "
+       "`normal_primary_dex` is off.");
   always_assert_log(m_keep_primary_order || m_normal_primary_dex,
                     "We always need to respect primary dex order if we treat "
                     "the primary dex as a special dex.");
   bind("linear_alloc_limit",
        static_cast<int64_t>(11600 * 1024),
-       m_linear_alloc_limit);
+       m_linear_alloc_limit,
+       "Per-dex budget in bytes for estimated Dalvik LinearAlloc use. "
+       "Lowering it can make InterDex start new dexes sooner. "
+       "`InterDexReshufflePass` uses it as its starting budget.");
 
   bind("reserved_frefs", 0, m_reserve_refs.frefs,
        "A relief valve for field refs within each dex in case a legacy "
@@ -82,64 +101,146 @@ void InterDexPass::bind_config() {
        "measurements for BSB (Build Size Bot) checks.");
   bind("minimize_cross_dex_refs_method_ref_weight",
        m_minimize_cross_dex_refs_config.method_ref_weight,
-       m_minimize_cross_dex_refs_config.method_ref_weight);
+       m_minimize_cross_dex_refs_config.method_ref_weight,
+       "With `minimize_cross_dex_refs`, raising this weight makes "
+       "reusing method references already in a dex and avoiding new "
+       "method references count more when choosing the next class.");
   bind("minimize_cross_dex_refs_field_ref_weight",
        m_minimize_cross_dex_refs_config.field_ref_weight,
-       m_minimize_cross_dex_refs_config.field_ref_weight);
+       m_minimize_cross_dex_refs_config.field_ref_weight,
+       "With `minimize_cross_dex_refs`, raising this weight makes "
+       "reusing field references already in a dex and avoiding new field "
+       "references count more when choosing the next class.");
   bind("minimize_cross_dex_refs_type_ref_weight",
        m_minimize_cross_dex_refs_config.type_ref_weight,
-       m_minimize_cross_dex_refs_config.type_ref_weight);
+       m_minimize_cross_dex_refs_config.type_ref_weight,
+       "With `minimize_cross_dex_refs`, raising this weight makes "
+       "reusing type references already in a dex and avoiding new type "
+       "references count more when choosing the next class.");
   bind("minimize_cross_dex_refs_large_string_ref_weight",
        m_minimize_cross_dex_refs_config.large_string_ref_weight,
-       m_minimize_cross_dex_refs_config.large_string_ref_weight);
+       m_minimize_cross_dex_refs_config.large_string_ref_weight,
+       "With `minimize_cross_dex_refs`, a higher weight makes Redex give "
+       "more priority to reusing string references already in the dex "
+       "and avoiding new ones. This applies to strings longer than "
+       "`minimize_cross_dex_refs_min_large_string_size` UTF-16 code "
+       "units.");
   bind("minimize_cross_dex_refs_small_string_ref_weight",
        m_minimize_cross_dex_refs_config.small_string_ref_weight,
-       m_minimize_cross_dex_refs_config.small_string_ref_weight);
+       m_minimize_cross_dex_refs_config.small_string_ref_weight,
+       "With `minimize_cross_dex_refs`, a higher weight makes Redex give "
+       "more priority to reusing string references already in the dex "
+       "and avoiding new ones. This applies to strings no longer than "
+       "`minimize_cross_dex_refs_min_large_string_size` UTF-16 code "
+       "units.");
   bind("minimize_cross_dex_refs_min_large_string_size",
        m_minimize_cross_dex_refs_config.min_large_string_size,
-       m_minimize_cross_dex_refs_config.min_large_string_size);
+       m_minimize_cross_dex_refs_config.min_large_string_size,
+       "In cross-dex reference minimization, strings longer than this "
+       "many UTF-16 code units use the `*_large_string_*` weights; the "
+       "rest use the `*_small_string_*` weights. This cutoff has no "
+       "effect if the matching large and small weights are equal.");
   bind("minimize_cross_dex_refs_method_seed_weight",
        m_minimize_cross_dex_refs_config.method_seed_weight,
-       m_minimize_cross_dex_refs_config.method_seed_weight);
+       m_minimize_cross_dex_refs_config.method_seed_weight,
+       "With `minimize_cross_dex_refs`, a higher value makes classes "
+       "with more method references stronger candidates to start a dex. "
+       "Redex skips references found in only one class or in very many "
+       "classes.");
   bind("minimize_cross_dex_refs_field_seed_weight",
        m_minimize_cross_dex_refs_config.field_seed_weight,
-       m_minimize_cross_dex_refs_config.field_seed_weight);
+       m_minimize_cross_dex_refs_config.field_seed_weight,
+       "With `minimize_cross_dex_refs`, a higher value makes classes "
+       "with more field references stronger candidates to start a dex. "
+       "Redex skips references found in only one class or in very many "
+       "classes.");
   bind("minimize_cross_dex_refs_type_seed_weight",
        m_minimize_cross_dex_refs_config.type_seed_weight,
-       m_minimize_cross_dex_refs_config.type_seed_weight);
+       m_minimize_cross_dex_refs_config.type_seed_weight,
+       "With `minimize_cross_dex_refs`, a higher value makes classes "
+       "with more type references stronger candidates to start a dex. "
+       "Redex skips references found in only one class or in very many "
+       "classes.");
   bind("minimize_cross_dex_refs_large_string_seed_weight",
        m_minimize_cross_dex_refs_config.large_string_seed_weight,
-       m_minimize_cross_dex_refs_config.large_string_seed_weight);
+       m_minimize_cross_dex_refs_config.large_string_seed_weight,
+       "With `minimize_cross_dex_refs`, a higher value makes classes "
+       "with more references for strings longer than "
+       "`minimize_cross_dex_refs_min_large_string_size` UTF-16 code "
+       "units stronger candidates to start a dex. Redex skips references "
+       "found in only one class or in very many classes.");
   bind("minimize_cross_dex_refs_small_string_seed_weight",
        m_minimize_cross_dex_refs_config.small_string_seed_weight,
-       m_minimize_cross_dex_refs_config.small_string_seed_weight);
+       m_minimize_cross_dex_refs_config.small_string_seed_weight,
+       "With `minimize_cross_dex_refs`, a higher value makes classes "
+       "with more references for strings at or below "
+       "`minimize_cross_dex_refs_min_large_string_size` UTF-16 code "
+       "units stronger candidates to start a dex. Redex skips references "
+       "found in only one class or in very many classes.");
   bind("minimize_cross_dex_refs_emit_json", false,
-       m_minimize_cross_dex_refs_config.emit_json);
+       m_minimize_cross_dex_refs_config.emit_json,
+       "Writes `interdex-cross-ref-minimization.json` for offline layout "
+       "analysis. With `minimize_cross_dex_refs` enabled, the report "
+       "includes sampled classes and their references, method, field and "
+       "type limits, and the resulting dex groups for the layout search.");
   bind("minimize_cross_dex_refs_explore_alternatives", 1,
-       m_minimize_cross_dex_refs_explore_alternatives);
+       m_minimize_cross_dex_refs_explore_alternatives,
+       "With `minimize_cross_dex_refs`, values above 1 try up to that "
+       "many starting classes in parallel for each dex the optimizer "
+       "fills. Redex keeps the trial that leaves the remaining classes "
+       "easiest to group. Use 1 or less for a single greedy layout; more "
+       "trials cost more build work.");
 
   bind("fill_last_coldstart_dex", m_fill_last_coldstart_dex,
-       m_fill_last_coldstart_dex);
+       m_fill_last_coldstart_dex,
+       "When the cold-start list contains more than one dex end marker, "
+       "the last one (which ends the cold-start set) no longer closes "
+       "the current dex; that dex keeps taking the list's following "
+       "classes until it is full or the list ends, wasting less space. "
+       "With a single end marker this has no effect.");
 
   bind("can_touch_coldstart_cls", false, m_can_touch_coldstart_cls);
   bind("can_touch_coldstart_extended_cls", false,
        m_can_touch_coldstart_extended_cls);
-  bind("expect_order_list", false, m_expect_order_list);
+  bind("expect_order_list", false, m_expect_order_list,
+       "Fails the build if InterDex ends up with no startup-order "
+       "entries for the main store. Recognized layout markers count as "
+       "entries even when no classes match.");
 
   bind("transitively_close_interdex_order", m_transitively_close_interdex_order,
-       m_transitively_close_interdex_order);
+       m_transitively_close_interdex_order,
+       "Adds in-app superclasses and interfaces before the cold-start "
+       "list entries that depend on them, without repeating classes "
+       "later in the list. It leaves the input primary dex out of this "
+       "expansion.");
 
   bind("reorder_dynamically_dead_classes", false,
        m_reorder_dynamically_dead_classes);
 
   bind("exclude_baseline_profile_classes", false,
-       m_exclude_baseline_profile_classes);
+       m_exclude_baseline_profile_classes,
+       "With `order_interdex` enabled, classes selected by the default "
+       "baseline profile settings are taken out of the startup layout "
+       "order but still marked as performance-sensitive. This lets the "
+       "startup list prioritize classes not selected by those settings.");
 
-  bind("move_coldstart_classes", false, m_move_coldstart_classes);
+  bind("move_coldstart_classes", false, m_move_coldstart_classes,
+       "Uses `class_frequencies` to take classes out of startup-list "
+       "order when they appear more often in another interaction. Only "
+       "applies with `order_interdex` and needs frequency data for "
+       "`ColdStart`.");
 
-  bind("min_betamap_move_threshold", 0, m_min_betamap_move_threshold);
+  bind("min_betamap_move_threshold", 0, m_min_betamap_move_threshold,
+       "With `move_coldstart_classes`, a class in the startup or "
+       "background section can move only if it appears more often in its "
+       "destination and its frequency there is above this percentage.");
 
-  bind("max_betamap_move_threshold", 0, m_max_betamap_move_threshold);
+  bind("max_betamap_move_threshold", 0, m_max_betamap_move_threshold,
+       "With `move_coldstart_classes`, this percentage caps how often a "
+       "class can appear at startup and still be moved out of the "
+       "startup section. Zero prevents moves out of that section. For "
+       "moves between non-startup, non-background sections, the "
+       "destination frequency must instead exceed this value.");
 
   bind("stable_partitions", 0, m_stable_partitions,
        "For the unordered classes, how many dexes they should be distributed "

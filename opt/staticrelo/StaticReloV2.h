@@ -15,6 +15,14 @@ class StaticReloPassV2 : public Pass {
  public:
   StaticReloPassV2() : Pass("StaticReloPassV2") {}
 
+  std::string get_config_doc() override {
+    return "Moves eligible static methods from fieldless utility classes "
+           "into the one outside class that reaches them, directly or "
+           "through other utility methods. Moved methods become public, and "
+           "a later pass such as `RemoveUnreachablePass` can remove utility "
+           "classes left empty and unreferenced.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

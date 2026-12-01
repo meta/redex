@@ -33,6 +33,16 @@ class InterDexPass : public Pass {
     }
   }
 
+  std::string get_config_doc() override {
+    return "Decides which dex file each class goes into, keeping every dex "
+           "within its method, field and type reference limits. By default, "
+           "classes from the cold-start class list (`coldstart_classes`) are "
+           "grouped at the front of the main store, and "
+           "`minimize_cross_dex_refs` can pack the remaining classes to "
+           "reduce references duplicated across dexes. Run it before any "
+           "pass that needs the dex limits to hold.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -769,6 +769,123 @@ bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved) {
                              : type_class_internal(ref->get_class()) == nullptr;
 }
 
+const std::vector<DexMethod*>& PossibleCallTargets::targets_of_unknown_call(
+    const DexMethodRef* ref) const {
+  const auto* targets = m_targets_of_unknown_calls.get(ref);
+  if (targets != nullptr) {
+    return *targets;
+  }
+  std::vector<DexMethod*> methods;
+  for (const auto* receiver : possible_receivers(ref->get_class())) {
+    if (m_scope_types.count(receiver) == 0) {
+      continue;
+    }
+    const auto* receiver_cls = type_class(receiver);
+    for (auto* method : receiver_cls->get_vmethods()) {
+      if (method->get_name() == ref->get_name() &&
+          method->get_proto() == ref->get_proto()) {
+        methods.push_back(method);
+      }
+    }
+  }
+  std::sort(methods.begin(), methods.end(), compare_dexmethods);
+  return *m_targets_of_unknown_calls.emplace(ref, std::move(methods)).first;
+}
+
+const std::vector<const DexType*>& PossibleCallTargets::possible_receivers(
+    const DexType* type) const {
+  std::call_once(m_subtypes_built, [this] {
+    for (const auto* scope_cls : m_scope) {
+      m_scope_types.insert(scope_cls->get_type());
+    }
+    // Supertypes outside the scope, external classes and types without a
+    // definition, reached from the scope's classes.
+    std::vector<const DexType*> worklist;
+    auto add_supertypes = [&](const DexClass* cls) {
+      auto add = [&](const DexType* super) {
+        m_direct_subtypes[super].push_back(cls->get_type());
+        if (m_scope_types.count(super) == 0) {
+          worklist.push_back(super);
+        }
+      };
+      if (cls->get_super_class() != nullptr) {
+        add(cls->get_super_class());
+      }
+      for (const auto* intf : *cls->get_interfaces()) {
+        add(intf);
+      }
+    };
+    for (const auto* scope_cls : m_scope) {
+      add_supertypes(scope_cls);
+    }
+    std::vector<const DexType*> undefined;
+    UnorderedSet<const DexType*> visited;
+    while (!worklist.empty()) {
+      const auto* current = worklist.back();
+      worklist.pop_back();
+      if (!visited.insert(current).second) {
+        continue;
+      }
+      const auto* current_cls = type_class(current);
+      if (current_cls == nullptr) {
+        undefined.push_back(current);
+        continue;
+      }
+      add_supertypes(current_cls);
+    }
+    m_supertypes_of_undefined_subtypes =
+        supertypes_of_subtypes(std::move(undefined));
+  });
+  const auto* cached = m_possible_receivers.get(type);
+  if (cached != nullptr) {
+    return *cached;
+  }
+  auto receivers = supertypes_of_subtypes({type});
+  const auto* cls = type_class(type);
+  if (cls == nullptr || cls->is_external()) {
+    insert_unordered_iterable(receivers, m_supertypes_of_undefined_subtypes);
+  }
+  return *m_possible_receivers
+              .emplace(type, unordered_to_ordered(receivers, compare_dextypes))
+              .first;
+}
+
+UnorderedSet<const DexType*> PossibleCallTargets::supertypes_of_subtypes(
+    std::vector<const DexType*> types) const {
+  UnorderedSet<const DexType*> subtypes;
+  while (!types.empty()) {
+    const auto* current = types.back();
+    types.pop_back();
+    if (!subtypes.insert(current).second) {
+      continue;
+    }
+    auto it = m_direct_subtypes.find(current);
+    if (it != m_direct_subtypes.end()) {
+      types.insert(types.end(), it->second.begin(), it->second.end());
+    }
+  }
+  UnorderedSet<const DexType*> supertypes;
+  insert_unordered_iterable(types, types.end(), subtypes);
+  while (!types.empty()) {
+    const auto* current = types.back();
+    types.pop_back();
+    if (!supertypes.insert(current).second) {
+      continue;
+    }
+    const auto* current_cls = type_class(current);
+    if (current_cls == nullptr) {
+      continue;
+    }
+    if (current_cls->get_super_class() != nullptr) {
+      types.push_back(current_cls->get_super_class());
+    }
+    for (const auto* intf : *current_cls->get_interfaces()) {
+      types.push_back(intf);
+    }
+  }
+  return supertypes;
+}
+
 DexMethod* find_top_impl(const DexClass* cls,
                          const DexString* name,
                          const DexProto* proto) {

@@ -8,7 +8,9 @@
 #pragma once
 
 #include <boost/functional/hash.hpp>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
@@ -18,6 +20,7 @@
 #include "Gatherable.h"
 #include "IRInstruction.h"
 #include "Show.h"
+#include "TypeUtil.h"
 
 struct SubtypeMaps;
 
@@ -47,7 +50,9 @@ struct SubtypeMaps;
  *
  * Because nullptr also covers targets the input leaves open, callers must not
  * read it as "no such method". Nor is such a call external unless the class the
- * method reference names is not internal (see `is_external_call`).
+ * method reference names is not internal (see `is_external_call`). Code that
+ * needs every method a call may run visits what `PossibleCallTargets` lists for
+ * a call that does not resolve, or treats the call as calling unknown code.
  *
  * An invoke-direct (a Direct search) has no dispatch: its reference resolves
  * to the instance method it names in the class it names, a constructor, a
@@ -668,6 +673,86 @@ DexMethod* resolve_invoke_method(const IRInstruction* insn,
  * override.
  */
 bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
+
+/**
+ * For analyses that collect the methods calls may run, e.g. to find methods
+ * that nothing calls. `for_each` visits the method a call resolves to with
+ * `search`, or, when the target of a Virtual, Interface or Super search is
+ * unknown (`resolved` is nullptr), every virtual method in the scope with the
+ * call's name and proto that the call may run: a type without a definition may
+ * make any of them the target, or let the call dispatch to one in a subclass. A
+ * type missing from the input is not a subtype of a program type, so the call
+ * runs on an instance of a known subtype of the class the reference names, or,
+ * when that class is outside the program, possibly of a class with a supertype
+ * without a definition, which may itself be a subtype of that class. Only
+ * methods that such a class declares or inherits are visited. For a Super
+ * search they are a superset: they include overrides below the named class,
+ * which an invoke-super never runs. MethodOverrideGraph does not list these
+ * methods: it knows overrides only through defined supertypes. A Direct
+ * or Static call does not dispatch, so one with an unknown target runs no
+ * method of the program: the method is missing, or declared in a class outside
+ * the program. Nor does a call through an array type, which runs a method of
+ * java.lang.Object. Thread-safe.
+ */
+class PossibleCallTargets {
+ public:
+  // It reads `scope` lazily, on the first `for_each` whose call has an unknown
+  // virtual, interface or super target, so `scope` must outlive it; a
+  // temporary scope is rejected.
+  explicit PossibleCallTargets(const std::vector<DexClass*>& scope)
+      : m_scope(scope) {}
+  explicit PossibleCallTargets(std::vector<DexClass*>&& scope) = delete;
+
+  template <typename F>
+  void for_each(const DexMethodRef* ref,
+                MethodSearch search,
+                DexMethod* resolved,
+                F&& f) const {
+    if (resolved != nullptr) {
+      f(resolved);
+      return;
+    }
+    if (search == MethodSearch::Direct || search == MethodSearch::Static ||
+        type::is_array(ref->get_class())) {
+      return;
+    }
+    for (auto* method : targets_of_unknown_call(ref)) {
+      f(method);
+    }
+  }
+
+ private:
+  // The virtual methods of the scope with the name and proto of `ref` that a
+  // receiver of the class `ref` names may run, sorted.
+  const std::vector<DexMethod*>& targets_of_unknown_call(
+      const DexMethodRef* ref) const;
+
+  // The types of which a value of `type` may be an instance: the known
+  // supertypes of its known subtypes, `type` included, and, unless `type` is
+  // a program type, of which no type without a definition is a subtype, the
+  // known supertypes of the subtypes of types without a definition.
+  const std::vector<const DexType*>& possible_receivers(
+      const DexType* type) const;
+
+  // The known supertypes of the known subtypes of :types, :types included.
+  UnorderedSet<const DexType*> supertypes_of_subtypes(
+      std::vector<const DexType*> types) const;
+
+  const std::vector<DexClass*>& m_scope;
+  mutable std::once_flag m_subtypes_built;
+  // The direct subtypes of each type among the scope's classes and their known
+  // supertypes, external classes included. Not `build_subtype_maps`: that
+  // walks every external class of the `RedexContext` up front, while this
+  // reads only the supertypes the scope reaches.
+  mutable UnorderedMap<const DexType*, std::vector<const DexType*>>
+      m_direct_subtypes;
+  mutable UnorderedSet<const DexType*> m_scope_types;
+  mutable UnorderedSet<const DexType*> m_supertypes_of_undefined_subtypes;
+  mutable InsertOnlyConcurrentMap<const DexType*, std::vector<const DexType*>>
+      m_possible_receivers;
+  mutable InsertOnlyConcurrentMap<const DexMethodRef*, std::vector<DexMethod*>>
+      m_targets_of_unknown_calls;
+};
 
 /**
  * Given a scope defined by DexClass, a name and a proto look for the vmethod

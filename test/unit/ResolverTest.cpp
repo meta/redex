@@ -920,6 +920,8 @@ DexMethod* m_of(const char* cls) {
   return DexMethod::get_method(std::string(cls) + ".m:()V")->as_def();
 }
 
+DexMethod* m_of(const DexClass* cls) { return m_of(cls->get_name()->c_str()); }
+
 } // namespace
 
 // An invoke and a call through most method handles resolve to the method that
@@ -1219,4 +1221,328 @@ TEST_F(ResolverTest, ResolveSuperOfAbstractInterfaceMethod) {
   EXPECT_EQ(resolve_method(DexMethod::get_method("LI;.m:()V"),
                            MethodSearch::Super, m_of("LC;")),
             m_of("LI;"));
+}
+
+namespace {
+
+std::vector<DexMethod*> possible_call_targets(const Scope& scope,
+                                              DexMethodRef* ref) {
+  std::vector<DexMethod*> methods;
+  PossibleCallTargets(scope).for_each(
+      ref, MethodSearch::Virtual, resolve_method(ref, MethodSearch::Virtual),
+      [&](DexMethod* method) { methods.push_back(method); });
+  return methods;
+}
+
+// Like `make_interface`, but a library interface, declared outside the
+// program.
+DexClass* create_external_interface(const char* type,
+                                    const std::vector<const char*>& intfs,
+                                    std::optional<DexAccessFlags> m_access) {
+  ClassCreator creator(DexType::make_type(type));
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(kInterface);
+  creator.set_external();
+  for (const auto* intf : intfs) {
+    creator.add_interface(DexType::make_type(intf));
+  }
+  if (m_access) {
+    auto* m = dynamic_cast<DexMethod*>(
+        DexMethod::make_method(std::string(type) + ".m:()V"));
+    m->set_access(*m_access);
+    m->set_virtual(true);
+    m->set_external();
+    creator.add_method(m);
+  }
+  return creator.create();
+}
+
+} // namespace
+
+// `Missing` could override `I.m()`, so `c.m()` resolves to nullptr, but it may
+// still run `I.m()`.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetInSuperinterface) {
+  create_object_class();
+  auto* i = make_interface("LI;", {}, ACC_PUBLIC);
+  auto* j = make_interface("LJ;", {"LI;", "LMissing;"}, std::nullopt);
+  auto* c = make_class_with_intfs("LC;", type::java_lang_Object(), {"LJ;"});
+  auto* ref = DexMethod::make_method("LC;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({i, j, c}, ref),
+            std::vector<DexMethod*>{m_of(i)});
+}
+
+// `Base` declares no `m()` and `Missing` has no definition, so `b.m()`
+// resolves to nullptr, but it runs `Sub.m()` for a `Sub`.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetInSubclass) {
+  create_object_class();
+  auto* base =
+      make_class_with_intfs("LBase;", DexType::make_type("LMissing;"), {});
+  auto* sub = make_class_with_intfs("LSub;", base->get_type(), {}, ACC_PUBLIC);
+  auto* ref = DexMethod::make_method("LBase;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({base, sub}, ref),
+            std::vector<DexMethod*>{m_of(sub)});
+}
+
+// `Other.m()` has the name and proto of `b.m()`, but a `Base` is never an
+// `Other`: `Base` is a class of the program, and a type missing from the input
+// is not its subtype.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetSkipUnrelatedClasses) {
+  create_object_class();
+  auto* base =
+      make_class_with_intfs("LBase;", DexType::make_type("LMissing;"), {});
+  auto* sub = make_class_with_intfs("LSub;", base->get_type(), {}, ACC_PUBLIC);
+  auto* other = make_class_with_intfs("LOther;", type::java_lang_Object(), {},
+                                      ACC_PUBLIC);
+  auto* ref = DexMethod::make_method("LBase;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({base, sub, other}, ref),
+            std::vector<DexMethod*>{m_of(sub)});
+}
+
+// class Base extends Missing {}
+// interface I { default void m() {} }
+// class Sub extends Base implements I {}
+// `b.m()` runs `I.m()` on a `Sub` unless `Missing` declares `m()`, although `I`
+// is neither a subtype nor a supertype of `Base`.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetInheritedBySubclass) {
+  create_object_class();
+  auto* base =
+      make_class_with_intfs("LBase;", DexType::make_type("LMissing;"), {});
+  auto* i = make_interface("LI;", {}, ACC_PUBLIC);
+  auto* sub = make_class_with_intfs("LSub;", base->get_type(), {"LI;"});
+  auto* other = make_class_with_intfs("LOther;", type::java_lang_Object(), {},
+                                      ACC_PUBLIC);
+  auto* ref = DexMethod::make_method("LBase;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({base, i, sub, other}, ref),
+            std::vector<DexMethod*>{m_of(i)});
+}
+
+// `c.m()` resolves to `I.m()`, so `D.m()`, which has the same name and proto,
+// is not a target.
+TEST_F(ResolverTest, PossibleCallTargetsOfResolvedCall) {
+  create_object_class();
+  auto* i = make_interface("LI;", {}, ACC_PUBLIC);
+  auto* c = make_class_with_intfs("LC;", type::java_lang_Object(), {"LI;"});
+  auto* d =
+      make_class_with_intfs("LD;", type::java_lang_Object(), {}, ACC_PUBLIC);
+
+  EXPECT_EQ(
+      possible_call_targets({i, c, d}, DexMethod::make_method("LC;.m:()V")),
+      std::vector<DexMethod*>{m_of(i)});
+}
+
+// `m.m()` on a `Missing m = new Sub()` names a class outside the program, but
+// runs `Sub.m()`.
+TEST_F(ResolverTest, PossibleCallTargetsOfCallThroughUndefinedClass) {
+  create_object_class();
+  auto* sub = make_class_with_intfs("LSub;", DexType::make_type("LMissing;"),
+                                    {}, ACC_PUBLIC);
+
+  EXPECT_EQ(
+      possible_call_targets({sub}, DexMethod::make_method("LMissing;.m:()V")),
+      std::vector<DexMethod*>{m_of(sub)});
+}
+
+namespace {
+
+// Adds `String getId()` to `cls`.
+DexMethod* add_get_id(DexClass* cls) {
+  auto* method = DexMethod::make_method(std::string(cls->get_name()->str()) +
+                                        ".getId:()Ljava/lang/String;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  cls->add_method(method);
+  return method;
+}
+
+} // namespace
+
+// `icon.getId()` on a `Missing icon` runs `C.getId()` for a `C`, but never
+// `Unrelated.getId()`: a type missing from the input is not a subtype of
+// `Unrelated`, and `Unrelated` is not a subtype of `Missing`.
+TEST_F(ResolverTest, PossibleCallTargetsOfCallThroughMissingClass) {
+  create_object_class();
+  auto* c = make_class_with_intfs("LC;", DexType::make_type("LMissing;"), {});
+  auto* c_get_id = add_get_id(c);
+  auto* unrelated =
+      make_class_with_intfs("LUnrelated;", type::java_lang_Object(), {});
+  add_get_id(unrelated);
+  auto* ref = DexMethod::make_method("LMissing;.getId:()Ljava/lang/String;");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({c, unrelated}, ref),
+            std::vector<DexMethod*>{c_get_id});
+}
+
+// class Base extends Other {} // Other is not in the input either
+// class C extends Base { String getId() }
+// `icon.getId()` on a `Missing icon` may run `C.getId()`, since `Other` may
+// extend `Missing`, but never `Unrelated.getId()`.
+TEST_F(ResolverTest,
+       PossibleCallTargetsOfCallThroughMissingClassWithUndefinedSupertype) {
+  create_object_class();
+  auto* base =
+      make_class_with_intfs("LBase;", DexType::make_type("LOther;"), {});
+  auto* c = make_class_with_intfs("LC;", base->get_type(), {});
+  auto* c_get_id = add_get_id(c);
+  auto* unrelated =
+      make_class_with_intfs("LUnrelated;", type::java_lang_Object(), {});
+  add_get_id(unrelated);
+  auto* ref = DexMethod::make_method("LMissing;.getId:()Ljava/lang/String;");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({base, c, unrelated}, ref),
+            std::vector<DexMethod*>{c_get_id});
+}
+
+// class Task implements Runnable { String getId() }
+// class SubTask extends LibraryTask { String getId() }
+// `LibraryTask` is a library class that implements `Runnable`. A call to a
+// `Runnable.getId()` that the library does not declare runs `Task.getId()` or
+// `SubTask.getId()`, but never `Unrelated.getId()`.
+TEST_F(ResolverTest, PossibleCallTargetsOfCallThroughLibraryInterface) {
+  create_object_class();
+  create_external_interface("Ljava/lang/Runnable;", {}, std::nullopt);
+  ClassCreator library_task(DexType::make_type("LLibraryTask;"));
+  library_task.set_super(type::java_lang_Object());
+  library_task.add_interface(DexType::make_type("Ljava/lang/Runnable;"));
+  library_task.set_external();
+  library_task.create();
+  auto* task = make_class_with_intfs("LTask;", type::java_lang_Object(),
+                                     {"Ljava/lang/Runnable;"});
+  auto* task_get_id = add_get_id(task);
+  auto* sub_task = make_class_with_intfs(
+      "LSubTask;", DexType::make_type("LLibraryTask;"), {});
+  auto* sub_task_get_id = add_get_id(sub_task);
+  auto* unrelated =
+      make_class_with_intfs("LUnrelated;", type::java_lang_Object(), {});
+  add_get_id(unrelated);
+  auto* ref =
+      DexMethod::make_method("Ljava/lang/Runnable;.getId:()Ljava/lang/String;");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Interface), nullptr);
+  std::vector<DexMethod*> methods;
+  Scope scope{task, sub_task, unrelated};
+  PossibleCallTargets(scope).for_each(
+      ref, MethodSearch::Interface, nullptr,
+      [&](DexMethod* method) { methods.push_back(method); });
+  std::vector<DexMethod*> expected{task_get_id, sub_task_get_id};
+  std::sort(expected.begin(), expected.end(), compare_dexmethods);
+  EXPECT_EQ(methods, expected);
+}
+
+// interface Library {} // external, declares no getId()
+// class LibraryImpl implements Library { String getId() } // external
+// class Sub extends LibraryImpl { String getId() }
+// A scope may hold library classes, as Mariana Trench's does. A call to
+// `Library.getId()` may run the external `LibraryImpl.getId()` or
+// `Sub.getId()`.
+TEST_F(ResolverTest, PossibleCallTargetsInExternalClassesOfScope) {
+  create_object_class();
+  auto* library = create_external_interface("LLibrary;", {}, std::nullopt);
+  ClassCreator library_impl_creator(DexType::make_type("LLibraryImpl;"));
+  library_impl_creator.set_super(type::java_lang_Object());
+  library_impl_creator.add_interface(library->get_type());
+  library_impl_creator.set_external();
+  auto* library_impl_get_id = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LLibraryImpl;.getId:()Ljava/lang/String;"));
+  library_impl_get_id->set_access(ACC_PUBLIC);
+  library_impl_get_id->set_virtual(true);
+  library_impl_get_id->set_external();
+  library_impl_creator.add_method(library_impl_get_id);
+  auto* library_impl = library_impl_creator.create();
+  auto* sub = make_class_with_intfs("LSub;", library_impl->get_type(), {});
+  auto* sub_get_id = add_get_id(sub);
+  auto* ref = DexMethod::make_method("LLibrary;.getId:()Ljava/lang/String;");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Interface), nullptr);
+  std::vector<DexMethod*> methods;
+  Scope scope{library, library_impl, sub};
+  PossibleCallTargets(scope).for_each(
+      ref, MethodSearch::Interface, nullptr,
+      [&](DexMethod* method) { methods.push_back(method); });
+  std::vector<DexMethod*> expected{library_impl_get_id, sub_get_id};
+  std::sort(expected.begin(), expected.end(), compare_dexmethods);
+  EXPECT_EQ(methods, expected);
+}
+
+// `a.clone()` on an array runs `Object.clone()`, never a program method.
+TEST_F(ResolverTest, PossibleCallTargetsOfArrayMethod) {
+  create_object_class();
+  ClassCreator creator(DexType::make_type("LC;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(DexMethod::make_method("LC;.clone:()Ljava/lang/Object;")
+                         ->make_concrete(ACC_PUBLIC, /* is_virtual */ true));
+  auto* c = creator.create();
+
+  EXPECT_TRUE(possible_call_targets(
+                  {c}, DexMethod::make_method("[I.clone:()Ljava/lang/Object;"))
+                  .empty());
+}
+
+// `new Missing()` calls `Missing.<init>()`, which runs no method of the
+// program, although `C.<init>()` has the same name and proto.
+TEST_F(ResolverTest, PossibleCallTargetsOfDirectCallWithUnknownTarget) {
+  create_object_class();
+  ClassCreator creator(DexType::make_type("LC;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(DexMethod::make_method("LC;.<init>:()V")
+                         ->make_concrete(ACC_PUBLIC | ACC_CONSTRUCTOR,
+                                         /* is_virtual */ false));
+  auto* c = creator.create();
+  auto* ref = DexMethod::make_method("LMissing;.<init>:()V");
+  std::vector<DexMethod*> methods;
+
+  Scope scope{c};
+  PossibleCallTargets(scope).for_each(
+      ref, MethodSearch::Direct, resolve_method(ref, MethodSearch::Direct),
+      [&](DexMethod* method) { methods.push_back(method); });
+
+  EXPECT_TRUE(methods.empty());
+}
+
+// class D extends Missing implements I {} // Missing is not in the input
+// interface I { default void m() {} }
+// `d.m()` resolves to nullptr, since `Missing` could declare `m()`, but it
+// runs `I.m()` unless it does.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetInInterfaceOfClass) {
+  create_object_class();
+  auto* i = make_interface("LI;", {}, ACC_PUBLIC);
+  auto* d =
+      make_class_with_intfs("LD;", DexType::make_type("LMissing;"), {"LI;"});
+  auto* other = make_class_with_intfs("LOther;", type::java_lang_Object(), {},
+                                      ACC_PUBLIC);
+  auto* ref = DexMethod::make_method("LD;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({i, d, other}, ref),
+            std::vector<DexMethod*>{m_of(i)});
+}
+
+// `Sub.m()` is static and `Other.m()` private, so a call `b.m()` never
+// dispatches to either, although they have its name and proto.
+TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetSkipNonVirtualMethods) {
+  create_object_class();
+  auto* base =
+      make_class_with_intfs("LBase;", DexType::make_type("LMissing;"), {});
+  auto make_sub = [&](const char* type, DexAccessFlags access) {
+    ClassCreator creator(DexType::make_type(type));
+    creator.set_super(base->get_type());
+    creator.add_method(DexMethod::make_method(std::string(type) + ".m:()V")
+                           ->make_concrete(access, /* is_virtual */ false));
+    return creator.create();
+  };
+  auto* sub = make_sub("LSub;", ACC_PUBLIC | ACC_STATIC);
+  auto* other = make_sub("LOther;", ACC_PRIVATE);
+  auto* ref = DexMethod::make_method("LBase;.m:()V");
+
+  ASSERT_EQ(resolve_method(ref, MethodSearch::Virtual), nullptr);
+  EXPECT_EQ(possible_call_targets({base, sub, other}, ref),
+            std::vector<DexMethod*>{});
 }

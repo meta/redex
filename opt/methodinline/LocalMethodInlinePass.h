@@ -13,6 +13,15 @@ class LocalMethodInlinePass : public Pass {
  public:
   LocalMethodInlinePass() : Pass("LocalMethodInlinePass") {}
 
+  std::string get_config_doc() override {
+    return "Inlines calls when the cost of the specialized body is no higher "
+           "than keeping the call, without relying on savings from deleting "
+           "the callee. Run it before `MethodInlinePass` to keep more "
+           "inlining opportunities affordable higher up the call graph. "
+           "Requires `use_call_site_summaries` and must run before "
+           "`InitClassLoweringPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

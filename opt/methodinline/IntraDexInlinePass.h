@@ -15,6 +15,14 @@ class IntraDexInlinePass : public Pass {
  public:
   IntraDexInlinePass() : Pass("IntraDexInlinePass") {}
 
+  std::string get_config_doc() override {
+    return "Run after `InterDexPass` to inline without adding method, field, "
+           "or type references from the callee body to the caller's dex "
+           "file. The global `intradex_allowlist` exempts classes from the "
+           "caller and callee blocklists. Run before "
+           "`InitClassLoweringPass`.";
+  }
+
   void bind_config() override;
 
   redex_properties::PropertyInteractions get_property_interactions()

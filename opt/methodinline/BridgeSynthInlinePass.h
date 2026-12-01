@@ -13,6 +13,15 @@ class BridgeSynthInlinePass : public Pass {
  public:
   BridgeSynthInlinePass() : Pass("BridgeSynthInlinePass") {}
 
+  std::string get_config_doc() override {
+    return "Inlines simple forwarding helpers such as synthetic field "
+           "getters and constructor wrappers, then removes inlined helpers "
+           "that are no longer needed. It also replaces calls from "
+           "compiler-generated bridges to abstract superclass methods with "
+           "an explicit `AbstractMethodError`. Run before "
+           "`InitClassLoweringPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

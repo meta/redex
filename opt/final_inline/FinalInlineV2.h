@@ -30,6 +30,15 @@ class FinalInlinePassV2 : public Pass {
 
   FinalInlinePassV2() : Pass("FinalInlinePassV2") {}
 
+  std::string get_config_doc() override {
+    return "Moves provably safe static field values into the dex class "
+           "definition and removes redundant initializer code. Replaces "
+           "eligible reads of constant `static final` fields, preserving "
+           "class initialization where needed; `inline_instance_field` "
+           "extends this to eligible instance fields. Run before "
+           "`InitClassLoweringPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -42,7 +51,11 @@ class FinalInlinePassV2 : public Pass {
   }
 
   void bind_config() override {
-    bind("inline_instance_field", true, m_config.inline_instance_field);
+    bind("inline_instance_field", true, m_config.inline_instance_field,
+         "Replaces eligible instance-field reads with constants when Redex "
+         "can prove the field has the same value after construction. It "
+         "skips classes with multiple constructors and leaves reads inside "
+         "the field's own class constructors alone.");
     bind("blocklist_types",
          {},
          m_config.blocklist_types,

@@ -11,12 +11,37 @@
 #include <utility>
 
 void InlinerConfig::bind_config() {
-  bind("delete_non_virtuals", delete_non_virtuals, delete_non_virtuals);
-  bind("virtual", virtual_inline, virtual_inline);
-  bind("true_virtual_inline", true_virtual_inline, true_virtual_inline);
-  bind("relaxed_init_inline", relaxed_init_inline, relaxed_init_inline);
+  bind("delete_non_virtuals", delete_non_virtuals, delete_non_virtuals,
+       "Removes inlined methods that are no longer referenced and can be "
+       "deleted, but leaves no-argument constructors and virtual methods "
+       "that override or are overridden by another method in place. "
+       "`BridgeSynthInlinePass` and `LocalMethodInlinePass` still do "
+       "this cleanup when the option is off.");
+  bind("virtual", virtual_inline, virtual_inline,
+       "Also makes virtual methods that neither override nor are "
+       "overridden by another method inlining candidates, in addition to "
+       "static, private and constructor methods. Turning it off "
+       "restricts inlining to direct methods and also disables "
+       "`true_virtual_inline`.");
+  bind("true_virtual_inline", true_virtual_inline, true_virtual_inline,
+       "Lets Redex inline calls through an override hierarchy when it "
+       "can prove which implementation will run, including when all "
+       "targets have equivalent bodies. It may insert a receiver cast "
+       "and keeps the original methods for other callers. Requires "
+       "`virtual`.");
+  bind("relaxed_init_inline", relaxed_init_inline, relaxed_init_inline,
+       "Lets Redex inline eligible constructors at allocation sites, "
+       "leaving a superclass constructor call on the new object. The "
+       "relaxed rule excludes classes that may be anonymous or have a "
+       "finalizer, and final-field writes still block it unless "
+       "`unfinalize_relaxed_init_inline` can handle them.");
   bind("unfinalize_relaxed_init_inline", unfinalize_relaxed_init_inline,
-       unfinalize_relaxed_init_inline);
+       unfinalize_relaxed_init_inline,
+       "With `relaxed_init_inline`, lets Redex inline eligible "
+       "constructors that write `final` instance fields by removing "
+       "`final` and adding write barriers. `unfinalize_perf_mode` can "
+       "avoid barriers on hot paths; fields stay `final` if the inliner "
+       "does not need to remove it.");
   bind("relaxed_init_inline_maybe_anonymous",
        relaxed_init_inline_maybe_anonymous, relaxed_init_inline_maybe_anonymous,
        "Whether relaxed init inlining, and unfinalizing fields for it, also "
@@ -24,48 +49,126 @@ void InlinerConfig::bind_config() {
   bind("unfinalize_perf_mode", "not-cold", unfinalize_perf_mode_str,
        "one of \"none\", \"not-cold\", \"maybe-hot\", \"hot\"");
   bind("strict_throwable_init_inline", strict_throwable_init_inline,
-       strict_throwable_init_inline);
+       strict_throwable_init_inline,
+       "Keeps strict constructor inlining rules for `Throwable` "
+       "subclasses even when `relaxed_init_inline` is on, because "
+       "inlining can change the stack trace an exception or error "
+       "captures.");
   bind("intermediate_shrinking", intermediate_shrinking,
        intermediate_shrinking);
   bind("enforce_method_size_limit", enforce_method_size_limit,
-       enforce_method_size_limit);
+       enforce_method_size_limit,
+       "Rejects inlining when the estimated caller plus callee size "
+       "exceeds 28,672 code units (a 32K limit that some older ART "
+       "versions need, minus a margin for branch widening). Turning it "
+       "off removes only this cutoff; force-inlined methods bypass it "
+       "anyway.");
   bind("armv7_hard_max_instruction_size", uint64_t{0},
        armv7_hard_max_instruction_size,
        "Maximum estimated code units permitted after an inline on ARMv7. Zero "
        "disables this architecture-specific hard cap. Generic ARM, UNKNOWN, "
        "and all other architectures ignore it.");
-  bind("throws", throws_inline, throws_inline);
-  bind("throw_after_no_return", throw_after_no_return, throw_after_no_return);
+  bind("throws", throws_inline, throws_inline,
+       "Blocks an inline if the code Redex would copy contains an "
+       "explicit `throw`, even for force-inlined methods. A throw "
+       "removed by call-site simplification does not block the inline.");
+  bind("throw_after_no_return", throw_after_no_return, throw_after_no_return,
+       "When call-site analysis proves a call cannot return normally and "
+       "Redex leaves it in place, inserts an unreachable `throw` and "
+       "removes code that can no longer be reached.");
   bind("max_cost_for_constant_propagation", max_cost_for_constant_propagation,
-       max_cost_for_constant_propagation);
-  bind("max_reduced_size", max_reduced_size, max_reduced_size);
+       max_cost_for_constant_propagation,
+       "Callees whose estimated inlined cost (in the inliner's cost "
+       "units, close to code units) exceeds this are not specialized per "
+       "call site: no trial copy with the site's constant arguments "
+       "folded in is built, so they are judged by their whole body only. "
+       "Raising it finds more call-site-specific inlining at the cost of "
+       "build time and memory; it only matters with "
+       "`use_call_site_summaries`.");
+  bind("max_reduced_size", max_reduced_size, max_reduced_size,
+       "Discards call-site-specialized copies at or above this many "
+       "estimated dex code units, or when no smaller than the original. "
+       "Discarding saves memory, but a copy needed for inlining must "
+       "then be rebuilt, which costs build time. For discarded copies, "
+       "profile-guided heat scoring uses the full callee.");
   bind("max_partially_inlined_code_units", max_partially_inlined_code_units,
        max_partially_inlined_code_units,
        "Maximum estimated code units of the hot prefix retained when partially "
        "inlining a callee.");
-  bind("multiple_callers", multiple_callers, multiple_callers);
+  bind("multiple_callers", multiple_callers, multiple_callers,
+       "Lets Redex count the savings from deleting a method when "
+       "deciding whether to inline it at every call site. When this is "
+       "off and `use_call_site_summaries` is on, a method with several "
+       "callers is inlined only by individual call-site decisions or "
+       "forced inlining.");
   bind("use_call_site_summaries", use_call_site_summaries,
-       use_call_site_summaries);
+       use_call_site_summaries,
+       "Lets Redex use known arguments and whether the return value is "
+       "needed to estimate the cost of inlining a particular call. A "
+       "call can then be inlined even when inlining the method "
+       "everywhere would cost too much. `LocalMethodInlinePass` needs "
+       "this option.");
   bind("respect_sketchy_methods", respect_sketchy_methods,
-       respect_sketchy_methods);
-  bind("debug", debug, debug);
-  bind("check_min_sdk_refs", check_min_sdk_refs, check_min_sdk_refs);
+       respect_sketchy_methods,
+       "Blocks certain inlines between methods with `try` regions when "
+       "merging their handlers could leave an exception path without a "
+       "catch-all while a lock is held. Turning it off removes this "
+       "bytecode verification safeguard.");
+  bind("debug", debug, debug,
+       "Runs the inliner's scheduled inlining and cleanup work on one "
+       "thread, which is slower but easier to debug.");
+  bind("check_min_sdk_refs", check_min_sdk_refs, check_min_sdk_refs,
+       "Refuses to inline a callee into another class when its code "
+       "references a framework class, method or field missing from the "
+       "API list of the app's min SDK level, read from the "
+       "`android_sdk_api_<N>_file` config entry; without that entry the "
+       "check is skipped. Force-inlined methods are exempt.");
   bind("max_relevant_invokes_when_local_only",
        max_relevant_invokes_when_local_only,
-       max_relevant_invokes_when_local_only);
-  bind("run_const_prop", shrinker.run_const_prop, shrinker.run_const_prop);
-  bind("run_cse", shrinker.run_cse, shrinker.run_cse);
-  bind("run_dedup_blocks", shrinker.run_dedup_blocks,
-       shrinker.run_dedup_blocks);
+       max_relevant_invokes_when_local_only,
+       "`LocalMethodInlinePass` skips inlining methods that contain more "
+       "than this many calls to inlining candidates. Lower it to make "
+       "the pass faster, at the cost of fewer candidates.");
+  bind("run_const_prop", shrinker.run_const_prop, shrinker.run_const_prop,
+       "During inliner cleanup, substitutes known constants and removes "
+       "branches that cannot be taken. It also analyzes constructors to "
+       "learn constant values of immutable fields.");
+  bind("run_cse", shrinker.run_cse, shrinker.run_cse,
+       "During inliner cleanup, reuses previously computed values "
+       "instead of repeating equivalent work, including calls known to "
+       "be pure.");
+  bind("run_dedup_blocks", shrinker.run_dedup_blocks, shrinker.run_dedup_blocks,
+       "During inliner cleanup, merges matching basic blocks within a "
+       "method so several paths can share one copy of the same bytecode.");
   bind("run_branch_prefix_hoisting", shrinker.run_branch_prefix_hoisting,
-       shrinker.run_branch_prefix_hoisting);
-  bind("run_copy_prop", shrinker.run_copy_prop, shrinker.run_copy_prop);
-  bind("run_reg_alloc", shrinker.run_reg_alloc, shrinker.run_reg_alloc);
+       shrinker.run_branch_prefix_hoisting,
+       "During inliner cleanup, moves matching instructions from the "
+       "start of every branch path into a single copy before the branch, "
+       "reducing duplicated code.");
+  bind("run_copy_prop", shrinker.run_copy_prop, shrinker.run_copy_prop,
+       "During inliner cleanup, rewrites register uses to reuse the same "
+       "value and removes redundant moves and repeated string or class "
+       "constant loads.");
+  bind("run_reg_alloc", shrinker.run_reg_alloc, shrinker.run_reg_alloc,
+       "During inliner cleanup, uses graph coloring to reuse dex "
+       "registers. Use `reg_alloc_random_forest` to limit it to selected "
+       "methods, or `run_fast_reg_alloc` for the simpler linear-scan "
+       "approach.");
   bind("run_fast_reg_alloc", shrinker.run_fast_reg_alloc,
-       shrinker.run_fast_reg_alloc);
-  bind("run_local_dce", shrinker.run_local_dce, shrinker.run_local_dce);
+       shrinker.run_fast_reg_alloc,
+       "During inliner cleanup, uses a linear scan to reuse dex "
+       "registers whose values are not live at the same time. This is "
+       "the simpler alternative to `run_reg_alloc` and does not use its "
+       "model filter.");
+  bind("run_local_dce", shrinker.run_local_dce, shrinker.run_local_dce,
+       "During inliner cleanup, removes unused computations, including "
+       "unused calls that Redex knows have no side effects.");
   bind("reg_alloc_random_forest", shrinker.reg_alloc_random_forest,
-       shrinker.reg_alloc_random_forest);
+       shrinker.reg_alloc_random_forest,
+       "Path to a model that selects methods for `run_reg_alloc` using "
+       "counts of registers, instructions, basic blocks and edges. Empty "
+       "or `none` removes the filter; an unreadable path fails the "
+       "build.");
   bind("no_inline_annos", {}, no_inline_annos,
        "When any of these annotations is present on a method or class, then "
        "this method or all methods of this class will not get inlined at any "

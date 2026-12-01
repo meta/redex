@@ -17,6 +17,13 @@ class RegAllocPass : public Pass {
  public:
   RegAllocPass() : Pass("RegAllocPass") {}
 
+  std::string get_config_doc() override {
+    return "Assigns virtual registers to Dex registers, placing parameters "
+           "at the end of each method's register frame and inserting moves "
+           "when instructions need low-numbered or consecutive registers. "
+           "Keep its final run after passes that introduce new registers.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -32,8 +39,13 @@ class RegAllocPass : public Pass {
   }
 
   void bind_config() override {
+    // run_pass reads this option from the pass's JSON config itself; this
+    // bind() only declares and documents it.
     bool unused;
-    bind("live_range_splitting", false, unused);
+    bind("live_range_splitting", false, unused,
+         "Leave this off: live-range splitting in the register allocator "
+         "is known to be broken. When allocation would otherwise spill a "
+         "register, this mode can try splitting its live range instead.");
     trait(Traits::Pass::atleast, 1);
   }
 

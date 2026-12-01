@@ -1032,24 +1032,56 @@ ReduceSparseSwitchesPass::arithmetic_transformation(cfg::ControlFlowGraph& cfg,
 void ReduceSparseSwitchesPass::bind_config() {
   bind("min_splitting_switch_cases",
        m_config.min_splitting_switch_cases,
-       m_config.min_splitting_switch_cases);
+       m_config.min_splitting_switch_cases,
+       "Sparse switches with fewer cases than this are never split into "
+       "dense groups plus a remaining switch; larger ones are split only "
+       "when the pass estimates lookups will not get more expensive. "
+       "Must be at least 1.");
 
   bind("min_splitting_switch_cases_per_segment",
        m_config.min_splitting_switch_cases_per_segment,
-       m_config.min_splitting_switch_cases_per_segment);
+       m_config.min_splitting_switch_cases_per_segment,
+       "During sparse-switch splitting, dense groups with fewer cases "
+       "than this go back into the remaining switch to avoid extra "
+       "dispatches for small groups. If no dense group qualifies, the "
+       "switch is not split.");
 
   bind("min_multiplexing_switch_cases",
        m_config.min_multiplexing_switch_cases,
-       m_config.min_multiplexing_switch_cases);
+       m_config.min_multiplexing_switch_cases,
+       "Sparse switches with at least this many cases can be split into "
+       "buckets selected by a few bits of the key, reducing comparisons "
+       "in compiled code at a size cost. The rewrite is skipped if no "
+       "bit range keeps every bucket to at most half the cases. Use a "
+       "positive count.");
 
   bind("arithmetic_switches", m_config.arithmetic_switches,
-       m_config.arithmetic_switches);
-  bind("expand_remaining", m_config.expand_remaining,
-       m_config.expand_remaining);
+       m_config.arithmetic_switches,
+       "Also rewrites a switch whose cases cover consecutive keys and "
+       "each produce the key plus the same fixed offset: it becomes "
+       "range checks that keep the original default, plus one computed "
+       "value. Cases whose values look like resource IDs, or whose "
+       "result is used as a boolean, byte, char or short, are left "
+       "alone.");
+  bind("expand_remaining", m_config.expand_remaining, m_config.expand_remaining,
+       "After the other rewrites, turns sparse switches and packed "
+       "switches with at most six cases into chains of equality tests "
+       "when the pass estimates the chain will take less space. Turn it "
+       "off to skip only this last rewrite.");
   bind("expand_sort_by_appear100", m_config.expand_sort_by_appear100,
-       m_config.expand_sort_by_appear100);
+       m_config.expand_sort_by_appear100,
+       "With `expand_remaining`, tests cases with more frequently seen "
+       "target blocks first, using profile data. It falls back to "
+       "ascending key order if there is no profile data or the reordered "
+       "chain is not estimated to be smaller than the switch.");
   bind("write_sparse_switches", m_config.write_sparse_switches,
-       m_config.write_sparse_switches);
+       m_config.write_sparse_switches,
+       "Diagnostic output: for every sufficiently sparse switch with at "
+       "least this many cases, writes its case keys, one per line, to a "
+       "CSV file named after the method in a `sparse_switches` directory "
+       "among Redex's metadata output files. The default (the maximum "
+       "integer) writes nothing; the dump is taken before the pass "
+       "changes any switch.");
 };
 
 void ReduceSparseSwitchesPass::run_pass(DexStoresVector& stores,

@@ -32,6 +32,13 @@ class UpCodeMotionPass : public Pass {
 
   UpCodeMotionPass() : Pass("UpCodeMotionPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes a jump by moving simple assignments before an `if` when "
+           "the other path overwrites the same registers before reading "
+           "them. For example, it can set `x = 0` before the branch and "
+           "overwrite it with `x = 1` only on the other path.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

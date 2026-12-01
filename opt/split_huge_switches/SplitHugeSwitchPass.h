@@ -57,6 +57,13 @@ class SplitHugeSwitchPass : public Pass {
 
   SplitHugeSwitchPass() : Pass("SplitHugeSwitchPass") {}
 
+  std::string get_config_doc() override {
+    return "Splits oversized methods with a large switch when the switch key "
+           "is easy to recompute from a parameter. The original keeps the "
+           "first range of keys and dispatches the other ranges to smaller "
+           "copies, trading extra code and calls for smaller method bodies.";
+  }
+
   void bind_config() override;
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;
 

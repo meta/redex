@@ -14,6 +14,14 @@ class TransformConstClassBranchesPass : public Pass {
  public:
   TransformConstClassBranchesPass() : Pass("TransformConstClassBranchesPass") {}
 
+  std::string get_config_doc() override {
+    return "Turns chains that compare a value against class literals into a "
+           "name lookup followed by a Dex switch. It needs "
+           "`string_tree_lookup_method` to be set to an available helper; if "
+           "you rename classes, run this pass afterward so the encoded names "
+           "still match.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

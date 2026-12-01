@@ -90,6 +90,14 @@ class RemoveNullcheckStringArg : public Pass {
 
   RemoveNullcheckStringArg() : Pass("RemoveNullcheckStringArgPass") {}
 
+  std::string get_config_doc() override {
+    return "Cuts the size of Kotlin null checks by moving their messages "
+           "into shared `Intrinsics` helpers: failures report a parameter "
+           "index or a generic description instead of the original text. It "
+           "can also remove a parameter check when the check is the "
+           "parameter's only use.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

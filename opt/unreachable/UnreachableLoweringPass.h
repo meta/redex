@@ -14,6 +14,13 @@ class UnreachableLoweringPass : public Pass {
  public:
   UnreachableLoweringPass() : Pass("UnreachableLoweringPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces internal `unreachable` markers with a call that throws "
+           "a descriptive exception if execution gets there. Run it after "
+           "passes that can create those markers, such as inlining, and "
+           "before final register allocation.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

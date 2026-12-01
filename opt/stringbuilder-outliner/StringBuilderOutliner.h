@@ -168,9 +168,16 @@ OSDCE. This is generally true in practice.
 
   void bind_config() override {
     bind("max_outline_length", m_config.max_outline_length,
-         m_config.max_outline_length);
+         m_config.max_outline_length,
+         "Builder sequences with more `append` calls than this are never "
+         "outlined. The helper takes one parameter per appended value, so "
+         "this cap limits register pressure at call sites.");
     bind("min_outline_count", m_config.min_outline_count,
-         m_config.min_outline_count);
+         m_config.min_outline_count,
+         "A shared helper is created only when the same sequence of "
+         "`append` argument types appears at this many eligible "
+         "`toString()` sites or more. Rare patterns stay inline to avoid "
+         "adding a helper for just a few calls.");
     bind("derive_method_profiles_stats",
          m_config.derive_method_profiles_stats,
          m_config.derive_method_profiles_stats,

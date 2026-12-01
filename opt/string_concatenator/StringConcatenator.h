@@ -13,6 +13,13 @@ class StringConcatenatorPass : public Pass {
  public:
   StringConcatenatorPass() : Pass("StringConcatenatorPass") {}
 
+  std::string get_config_doc() override {
+    return "Folds `StringBuilder` concatenations of known strings in simple "
+           "static initializers into encoded values of `static final String` "
+           "fields, then deletes the initializer. Run it after "
+           "`FinalInlinePassV2` to expose string constants.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

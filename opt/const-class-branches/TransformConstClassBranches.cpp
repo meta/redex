@@ -468,20 +468,45 @@ Stats apply_transform(const PassState& pass_state,
 } // namespace
 
 void TransformConstClassBranchesPass::bind_config() {
-  bind("consider_external_classes", false, m_consider_external_classes);
+  bind("consider_external_classes", false, m_consider_external_classes,
+       "When set, comparisons against classes that are not defined in "
+       "the app (framework or library classes) count toward `min_cases` "
+       "and `max_cases`; by default only the app's own classes count. It "
+       "does not change which comparisons are rewritten: all cases of a "
+       "qualifying chain are transformed either way.");
   // Probably not worthwhile for tiny methods.
-  bind("min_cases", 5, m_min_cases);
+  bind("min_cases", 5, m_min_cases,
+       "Skips short chains to avoid lookup-call overhead; external "
+       "classes count only with `consider_external_classes`. Methods "
+       "with fewer `const-class` instructions than this are skipped too.");
   // Arbitrary default values to avoid creating unbounded amounts of encoded
   // string data.
-  bind("max_cases", 2000, m_max_cases);
-  bind("string_tree_lookup_method", "", m_string_tree_lookup_method);
+  bind("max_cases", 2000, m_max_cases,
+       "Chains with more cases than this are skipped, which limits the "
+       "size of the generated lookup data; external classes count only "
+       "with `consider_external_classes`.");
+  bind("string_tree_lookup_method", "", m_string_tree_lookup_method,
+       "Give the full descriptor of a static `(Object, String, int) -> "
+       "int` method. It must look up the compared class by the name "
+       "returned by `Class.getName()` in Redex's encoded tree and return "
+       "the stored integer, or the third argument for no match. Leave "
+       "this empty to skip the rewrite.");
   // Applying runtime workarounds per string generated, at the moment, will
   // involve generating extra helper methods. Put some sensible cap on number of
   // transforms to give the ability to reserve refs
-  bind("transforms_per_dex", 10, m_max_transforms_per_dex);
+  bind("transforms_per_dex", 10, m_max_transforms_per_dex,
+       "Caps how many chains are rewritten per dex file (methods are "
+       "taken in a fixed order and processing of that dex stops at the "
+       "first method that would exceed the cap). It also sets how many "
+       "field references are reserved, before dex packing, for the "
+       "static fields that hold long lookup strings.");
   // Emit const-string opcodes with size no greater than X. Larger strings will
   // have codegen to build a static field in chunks.
-  bind("const_string_max_size", 8000, m_const_string_max_size);
+  bind("const_string_max_size", 8000, m_const_string_max_size,
+       "Use a positive byte count. Lookup strings longer than this are "
+       "built from chunks in a static field during class initialization, "
+       "unless the class initializer lacks a single normal exit, in "
+       "which case the string is emitted as one literal.");
   trait(Traits::Pass::unique, true);
 }
 

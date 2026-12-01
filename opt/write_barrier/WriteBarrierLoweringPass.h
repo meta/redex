@@ -14,6 +14,14 @@ class WriteBarrierLoweringPass : public Pass {
  public:
   WriteBarrierLoweringPass() : Pass("WriteBarrierLoweringPass") {}
 
+  std::string get_config_doc() override {
+    return "Turns internal write barriers, such as those needed after "
+           "inlining certain constructors, into writes to a generated "
+           "volatile field so earlier field stores stay ordered. Run it "
+           "after inlining passes that can emit barriers and before final "
+           "register allocation.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

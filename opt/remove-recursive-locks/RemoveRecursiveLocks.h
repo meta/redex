@@ -17,6 +17,16 @@ class RemoveRecursiveLocksPass : public Pass {
  public:
   RemoveRecursiveLocksPass() : Pass("RemoveRecursiveLocksPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes `monitor-enter`/`monitor-exit` pairs on an object that "
+           "the method already holds locked, which typically appear after a "
+           "synchronized method is inlined into a caller holding the same "
+           "lock; the outermost lock is kept. Methods whose locking is not "
+           "properly nested, or where the locked object cannot be traced to "
+           "a single definition, are left unchanged, so it is most useful "
+           "after inlining.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

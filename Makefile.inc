@@ -38,6 +38,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/hot-cold-method-specializing \
 	-I$(top_srcdir)/opt/init-classes \
 	-I$(top_srcdir)/opt/insert-source-blocks \
+	-I$(top_srcdir)/opt/insert_debug_info \
 	-I$(top_srcdir)/opt/instrument \
 	-I$(top_srcdir)/opt/int_type_patcher \
 	-I$(top_srcdir)/opt/interdex \

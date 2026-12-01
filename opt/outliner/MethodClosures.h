@@ -20,6 +20,7 @@
 
 namespace method_splitting_impl {
 
+struct Config; // MethodSplittingConfig.h
 struct Stats; // MethodSplittingStats.h
 
 // What became of a split candidate: the stage that decided it, and why. Every
@@ -305,11 +306,13 @@ struct SingleExit {
 struct RegionInfo {
   SingleExit exits;
   RegionMembers members;
-  // The registers of the values the split must return to the host, in
-  // register order. Throughout the region splitter, `k` is their number. `k`
-  // decides how the split returns the values: k=0 returns void and k=1 returns
-  // the value directly. A wide value counts once and is named by its low
-  // register.
+  // The region's results: the registers it writes whose values the host
+  // reads after it, so the split must return them; in register order. (Its
+  // arguments, likewise, are the host values the split reads.) Throughout the
+  // region splitter, `k` is the number of results. `k` decides how the split
+  // returns them: k=0 returns void, k=1 returns the value directly, and k>=2
+  // packs the values into an array. A wide value counts once and is named by
+  // its low register.
   std::vector<reg_t> live_outs;
 
   cfg::Block* rejoin_block() const { return exits.rejoin; }
@@ -449,7 +452,8 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 // selection. Eligibility includes these checks:
 // - each region block is a node of the reduced CFG on its own;
 // - the continuation is a distinct block that control may land on;
-// - at most one register the region writes is live at the continuation;
+// - at most `max_marshalable_live_outs` of the region's definitions are live at
+//   the continuation;
 // - no throw edge crosses the boundary of a region block;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.
@@ -458,11 +462,13 @@ class RegionStrategy : public ClosureDiscoveryStrategy {
   // `stats` receives the outcome of every head discovery refuses, and counts
   // as a candidate each head it considers and each further region a head
   // yields.
-  explicit RegionStrategy(Stats& stats) : m_stats(stats) {}
+  RegionStrategy(const Config& config, Stats& stats)
+      : m_config(config), m_stats(stats) {}
   std::vector<Closure> discover(
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;
 
  private:
+  const Config& m_config;
   Stats& m_stats;
 };
 

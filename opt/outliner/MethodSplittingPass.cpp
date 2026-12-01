@@ -117,6 +117,14 @@ void MethodSplittingPass::bind_config() {
        "Also group cold switch cases that share the switch but not the rejoin, "
        "each case returning to its own rejoin through its own launchpad. Only "
        "for cases that return no value. Requires region_aggregation.");
+  bind("region_multi_primitive_array", m_config.region_multi_primitive_array,
+       m_config.region_multi_primitive_array,
+       "Let a region return two or more int values in an int[], or two or more "
+       "float values in a float[].");
+  bind("max_region_outputs", m_config.max_region_outputs,
+       m_config.max_region_outputs,
+       "The most values a region may return in an array. At least 2 while any "
+       "array return is on.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,

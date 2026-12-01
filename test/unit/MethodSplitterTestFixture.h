@@ -40,6 +40,7 @@
 
 #include "DexClass.h"
 #include "DexStore.h"
+#include "IROpcode.h"
 #include "MethodSplitter.h"
 #include "MethodSplittingConfig.h"
 #include "TypeUtil.h"
@@ -178,10 +179,18 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_aggregation_different_rejoin",
      &method_splitting_impl::Config::region_aggregation_different_rejoin,
      capability_detail::kAggregation},
+    {"region_multi_primitive_array",
+     &method_splitting_impl::Config::region_multi_primitive_array,
+     {}},
     {"region_wide_result",
      &method_splitting_impl::Config::region_wide_result,
      {}},
 });
+
+// The flags of every array return: without them a region returns at most one
+// value.
+inline constexpr std::array<std::string_view, 1> kMultiOutputTiers{
+    "region_multi_primitive_array"};
 
 // The entry of `kCapabilities` named `name`.
 const Capability& capability(std::string_view name);
@@ -189,6 +198,11 @@ const Capability& capability(std::string_view name);
 // `regionTestConfig()` with the named options (and what requires them) off.
 method_splitting_impl::Config without(
     std::initializer_list<std::string_view> names);
+
+// `without` for a group of options, such as `kMultiOutputTiers`, plus `names`.
+method_splitting_impl::Config without(
+    std::span<const std::string_view> group,
+    std::initializer_list<std::string_view> names = {});
 
 // One-call splitter invocation result; tests filter by `SplitKind`
 // enum rather than by name substring (avoids the `$hot$` vs

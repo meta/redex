@@ -32,6 +32,7 @@
 #include "IRInstruction.h"
 #include "MethodClosures.h"
 #include "MethodSplitter.h"
+#include "MethodSplittingConfig.h"
 #include "MethodSplittingStats.h"
 #include "RedexTest.h"
 #include "RegionPlan.h"
@@ -72,7 +73,8 @@ DexMethod* make_host(const std::string& code) {
 std::shared_ptr<msi::MethodClosures> discover(DexMethod* m) {
   auto rcfg = msi::reduce_cfg(m);
   msi::Stats stats;
-  auto closures = msi::RegionStrategy(stats).discover(m, *rcfg);
+  const msi::Config config{};
+  auto closures = msi::RegionStrategy(config, stats).discover(m, *rcfg);
   const auto original_size = rcfg->code_size();
   return std::make_shared<msi::MethodClosures>(
       msi::MethodClosures{.method = m,

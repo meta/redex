@@ -1090,10 +1090,11 @@ bool is_unsafe_uninitialized_object(
   return !opt_uninitialized || *opt_uninitialized;
 }
 
-// The type an integral result is stored back as, or nullptr to refuse it.
+// The types an integral result may be stored back as, the one a `move-result`
+// writes first; empty to refuse the result.
 //
-// Storing it back must not make any register wider, in ART's types, than it is
-// in the original method. Every region of a method is typed against the
+// The stored-back value must not make any register wider, in ART's types, than
+// it is in the original method. Every region of a method is typed against the
 // original method (`OutlinerTypeAnalysis::supply_at`), so a region further down
 // may declare a parameter with the type the register has at its entry. A wider
 // value in that register would not fit that parameter.
@@ -1103,16 +1104,18 @@ bool is_unsafe_uninitialized_object(
 // whether the region computed it or copied it from a parameter, the register
 // must stay within its original type. Where only constants reach, ART types
 // the register by their range instead, so there the bound is what the
-// continuation's uses accept.
+// continuation's uses need.
 //
-// The default is `supply`, the join of the types the value can have. When that
-// would widen some register, a constant the region writes may still be stored
-// back as another type that holds it. For example, where the constant 65 merges
-// downstream with a `char`, storing it back as `char` leaves that register a
-// `char`. The narrowest such type wins. When there is none, the result is
-// refused: for example, a constant in [128, 32767] that merges with a `short`
-// on one path and with a `char` on another.
-const DexType* integral_write_back_type(
+// A `move-result` stores back `supply`, the join of the types the value can
+// have, when that widens no register. Otherwise a constant the region writes
+// may still be stored back as another type that holds it. For example, where
+// the constant 65 merges downstream with a `char`, storing it back as `char`
+// leaves that register a `char`; the narrowest such type comes first. An `aget`
+// from an `int[]` stores back `int`, so that array may carry the result only
+// when `int` is among the types. When there is none, the result is refused: for
+// example, a constant in [128, 32767] that merges with a `short` on one path
+// and with a `char` on another.
+std::vector<const DexType*> integral_write_back_type(
     OutlinerTypeAnalysis& ota,
     // The blocks that move into the split: the region's, or every case's.
     const RegionMembers& members,
@@ -1132,19 +1135,19 @@ const DexType* integral_write_back_type(
   if (!in_region.empty()) {
     value = ota.value_of_producers(in_region).integral();
     if (!value) {
-      return nullptr;
+      return {};
     }
   }
   if (supply_extra != nullptr) {
     // A passed-in value the split returns: a parameter's declared type, or a
     // rematerialized constant itself.
     if (!supply_extra_value) {
-      return nullptr;
+      return {};
     }
     value = IntegralType::join(value, *supply_extra_value);
   }
   if (!value) {
-    return nullptr;
+    return {};
   }
   // For each block outside the region, and each register that the stored value
   // reaches at that block's entry: the register's original type there, and the
@@ -1157,7 +1160,7 @@ const DexType* integral_write_back_type(
   // The register itself at the continuation, which the call block stores into,
   // as `supply_at` types it there.
   if (!at_rejoin) {
-    return nullptr;
+    return {};
   }
   reached.push_back(Reached{*at_rejoin, std::nullopt});
   const auto holding = registers_holding_write_back(members, reg);
@@ -1199,7 +1202,7 @@ const DexType* integral_write_back_type(
       if (!others.empty()) {
         here.others = ota.value_of_producers(others).integral();
         if (!here.others) {
-          return nullptr;
+          return {};
         }
       }
       reached.push_back(here);
@@ -1224,16 +1227,17 @@ const DexType* integral_write_back_type(
                                       : after.leq(r.original);
     });
   };
+  std::vector<const DexType*> admitted;
   if (preserves(supply)) {
-    return supply;
+    admitted.push_back(supply);
   }
   for (const auto* t : {type::_boolean(), type::_byte(), type::_short(),
                         type::_char(), type::_int()}) {
     if (t != supply && preserves(t)) {
-      return t;
+      admitted.push_back(t);
     }
   }
-  return nullptr;
+  return admitted;
 }
 
 // Whether the call block can store a value of type `t` into `reg`: whether
@@ -1639,13 +1643,15 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
   return supplies;
 }
 
-// The type of the one result of a single-result region, computed with the same
+// The type of the result `lo_reg` of a region, computed with the same
 // `OutlinerTypeAnalysis` functions that type the split's arguments and the
 // instruction outliner's arguments. Returns nullptr, and the region is dropped,
-// when the result is untypable. Whether a WIDE (long/double) result may be
+// when no value can reach the register or it is untypable (for example an
+// object on one path out of the region and an int on another). Called once for
+// each of the region's `live_outs`. Whether a WIDE (long/double) result may be
 // returned is `plan_region_return`'s decision. The register-class scan,
-// including a wide pair's high half, is `reg_class_sound`, which callers run
-// separately.
+// including a wide pair's high half, is `reg_class_sound`, run on the registers
+// the planned call block writes.
 //
 // An object result is refused in four more cases:
 //   - Its type provably fails a class that a use after the region requires.
@@ -1665,12 +1671,15 @@ const DexType* type_region_live_out(
     // The blocks that move into the split: `region`'s, or every case's of a
     // switch group, which shares `region`'s continuation and result.
     const RegionMembers& members,
-    // What the region may leave in the result register at the continuation.
+    reg_t lo_reg,
+    // What the region may leave in `lo_reg` at the continuation.
     const LiveOutSupply& supply,
+    // Set to every type the call block may give the result when it stores it
+    // into its register, the returned one first.
+    std::vector<const DexType*>* write_backs,
     CandidateFate* why) {
   // Precondition: callers only reach here for a region that has a result.
   always_assert(!region.live_outs.empty());
-  reg_t lo_reg = region.live_outs[0];
   auto it = region.rejoin_block()->get_first_insn();
   if (it == region.rejoin_block()->end()) {
     return nullptr; // empty continuation: no anchor to type against
@@ -1794,17 +1803,16 @@ const DexType* type_region_live_out(
     }
   }
   if (type::is_integral(t)) {
-    // The call block's `move-result` makes ART type the register as exactly the
-    // return type. So choose a return type that widens no register outside the
-    // region.
-    t = integral_write_back_type(ota, members, lo_reg, supply.producers, t,
-                                 supply.extra, supply.extra_value,
-                                 ota.supply_at(it->insn, lo_reg).integral(),
-                                 continuation_demand());
-    if (t == nullptr) {
-      return nullptr;
-    }
+    // The call block's `move-result`, or its `aget` from an `int[]`, makes ART
+    // type the register as exactly the type it writes. So it may write only a
+    // type that widens no register outside the region.
+    *write_backs = integral_write_back_type(
+        ota, members, lo_reg, supply.producers, t, supply.extra,
+        supply.extra_value, ota.supply_at(exit_anchor, lo_reg).integral(),
+        continuation_demand());
+    return write_backs->empty() ? nullptr : write_backs->front();
   }
+  *write_backs = {t};
   return t;
 }
 
@@ -2058,6 +2066,8 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   if (sc.is_region()) {
     const auto& representative = sc.representative_region();
     std::vector<TypedLiveOut> typed;
+    // For each result, every type the call block may store it as.
+    UnorderedMap<reg_t, std::vector<const DexType*>> write_backs;
     if (!representative.live_outs.empty()) {
       // The outcome if result typing fails. Typing sets a more specific one
       // when it has one; otherwise it stays untypable.
@@ -2071,32 +2081,60 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
                         "region candidate with a live-out but no ref "
                         "checker, in %s",
                         SHOW(ctx.method));
-      // Type the single result once, over every case, the way the arms of one
-      // branched region are typed: the split returns from each case, so its
-      // return type must hold what any case leaves, and the call block stores
-      // that one type back. A single region has one case. The cases of a switch
-      // group share the result's register and the continuation, by how groups
-      // are formed.
-      const auto lo_reg = representative.live_outs[0];
-      auto supply = region_live_out_supply(*ctx.ota, sc.closures, sc.args,
-                                           {lo_reg}, &why);
-      if (!supply) {
-        return why;
+      if (representative.live_outs.size() == 1) {
+        // Type the single result once, over every case, the way the arms of
+        // one branched region are typed: the split returns from each case, so
+        // its return type must hold what any case leaves, and the call block
+        // stores that one type. A single region has one case. The cases of a
+        // switch group share the result register and the continuation, by how
+        // groups are formed.
+        const auto lo_reg = representative.live_outs[0];
+        auto supply = region_live_out_supply(*ctx.ota, sc.closures, sc.args,
+                                             {lo_reg}, &why);
+        if (!supply) {
+          return why;
+        }
+        const auto* lo_type = type_region_live_out(
+            *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
+            sc.reduced_components, representative, RegionMembers(sc.closures),
+            lo_reg, supply->at(lo_reg), &write_backs[lo_reg], &why);
+        if (lo_type == nullptr) {
+          return why;
+        }
+        typed.push_back(TypedLiveOut{.reg = lo_reg, .type = lo_type});
+      } else {
+        // Several results. Only a single region has them; a switch group never
+        // does. Each is typed here, and `plan_region_return` then picks the
+        // array their types call for, if that array's flag is on.
+        always_assert(sc.closures.size() == 1);
+        // One reaching-definitions pass for every result of this
+        // candidate.
+        auto supply = region_live_out_supply(*ctx.ota, sc.closures, sc.args,
+                                             representative.live_outs, &why);
+        if (!supply) {
+          return why;
+        }
+        for (auto lo : representative.live_outs) {
+          const auto* t = type_region_live_out(
+              *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
+              sc.reduced_components, representative, representative.members, lo,
+              supply->at(lo), &write_backs[lo], &why);
+          if (t == nullptr) {
+            return why;
+          }
+          typed.push_back(TypedLiveOut{.reg = lo, .type = t});
+        }
       }
-      const auto* lo_type = type_region_live_out(
-          *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-          sc.reduced_components, representative, RegionMembers(sc.closures),
-          supply->at(lo_reg), &why);
-      if (lo_type == nullptr) {
-        return why;
-      }
-      typed.push_back(TypedLiveOut{.reg = lo_reg, .type = lo_type});
     }
-    auto ret = plan_region_return(ctx.config, typed);
+    auto ret = plan_region_return(
+        ctx.config, typed, [&](const TypedLiveOut& lo, const DexType* t) {
+          const auto& types = write_backs.at(lo.reg);
+          return std::find(types.begin(), types.end(), t) != types.end();
+        });
     if (!ret) {
       return CandidateFate::Evaluation_NoReturnTier;
     }
-    sc.region_plan = RegionPlan::make(sc.closures, *ret,
+    sc.region_plan = RegionPlan::make(sc.closures, std::move(*ret),
                                       sc.dispatch ? &*sc.dispatch : nullptr);
     // The call block stays in the host and writes each returned register, so
     // the live range of each write in the host must keep one register class.
@@ -2379,7 +2417,7 @@ std::vector<SplittableClosure> to_splittable_closures(
         .is_large_packed_switch = sc.is_large_packed_switch,
         .creates_large_sparse_switch = sc.creates_large_sparse_switch,
         .destroys_large_packed_switch = sc.destroys_large_packed_switch,
-        .region_plan = sc.region_plan,
+        .region_plan = std::move(sc.region_plan),
         .net_terms = sc.net_terms,
         .covered_code_units = sc.covered_code_units,
         .duplicated_dex_code_units = sc.duplicated_dex_code_units,
@@ -2476,7 +2514,7 @@ select_splittable_closures_based_on_costs(
     // A method marked `no_optimizations` is never split, so no region is
     // looked for in it.
     if (config.enable_region_splitting && !method->rstate.no_optimizations()) {
-      RegionStrategy region_strategy(stats);
+      RegionStrategy region_strategy(config, stats);
       auto region_closures = region_strategy.discover(method, *rcfg);
       if (!region_closures.empty()) {
         if (!mcs) {

@@ -94,10 +94,23 @@ class RegionPlan {
   HostSwitchEdit m_host_switch_edit;
 };
 
+// Whether the call block may write `live_out` into its register as a value of
+// type `t`, which every use after the region and every register the value
+// reaches must accept. `live_out.type` is always one such type.
+using MayWriteBack =
+    std::function<bool(const TypedLiveOut& live_out, const DexType* t)>;
+
+// The element type of one `int[]` or `float[]` that can return two or more
+// results, or nullptr when there is none.
+const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
+                                       const MayWriteBack& may_write_back);
+
 // The return shape for a region's typed results, or nullopt when no enabled
 // return form can carry them.
 std::optional<ReturnShape> plan_region_return(
-    const Config& config, std::span<const TypedLiveOut> live_outs);
+    const Config& config,
+    std::span<const TypedLiveOut> live_outs,
+    const MayWriteBack& may_write_back);
 
 // Where control that enters `members` at each member's head leaves them, by
 // head. Each member leaves its own region only to its continuation,

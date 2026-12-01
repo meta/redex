@@ -115,6 +115,16 @@ struct Config {
   // synthesized one). Only cases that return no value are grouped this way.
   // Requires `region_aggregation`.
   bool region_aggregation_different_rejoin{true};
+  // Lets a region return two or more results: values the host may take back
+  // as `int`s in an `int[]`, or `float` values in a `float[]`. The call block
+  // unpacks the array into the host's registers. Such a region is never part
+  // of a switch group. The net saving charges the packing and unpacking, so a
+  // region is taken only when the code it evicts pays for them.
+  bool region_multi_primitive_array{true};
+  // The most values a region may return through an array. A region with more
+  // results is refused. Within the cap, the net saving decides whether a
+  // region pays. Must be at least 2 while any array return is enabled.
+  uint32_t max_region_outputs{6};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.
@@ -187,7 +197,17 @@ struct Config {
     always_assert_log(
         !region_aggregation_different_rejoin || region_aggregation,
         "region_aggregation_different_rejoin requires region_aggregation");
+    always_assert_log(max_region_outputs >= 2 || !region_multi_primitive_array,
+                      "an array return needs max_region_outputs >= 2, got %u",
+                      max_region_outputs);
   }
 };
+
+// The most results a region may return to its host: one when no array return
+// is enabled, else `max_region_outputs`, which `validate` requires to be at
+// least 2.
+inline size_t max_marshalable_live_outs(const Config& config) {
+  return config.region_multi_primitive_array ? config.max_region_outputs : 1;
+}
 
 } // namespace method_splitting_impl

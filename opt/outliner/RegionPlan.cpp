@@ -184,17 +184,53 @@ std::vector<TypedLiveOut> RegionPlan::written_registers() const {
   return {};
 }
 
+// A primitive array holds only `int` values or only `float` values, stored
+// with the plain `aput` and loaded with the plain `aget`, which gives each
+// result the element type when the call block stores it into its register.
+// So a `Z`, `B`, `C` or `S` result fits an `int[]` only where an `int` may
+// take its place: not where a use after the region needs the narrow type.
+const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
+                                       const MayWriteBack& may_write_back) {
+  // An array return carries at least two results.
+  always_assert(live_outs.size() >= 2);
+  for (const auto* element : {type::_int(), type::_float()}) {
+    if (std::all_of(live_outs.begin(), live_outs.end(),
+                    [&](const TypedLiveOut& lo) {
+                      return may_write_back(lo, element);
+                    })) {
+      return element;
+    }
+  }
+  return nullptr;
+}
+
 std::optional<ReturnShape> plan_region_return(
-    const Config& config, std::span<const TypedLiveOut> live_outs) {
+    const Config& config,
+    std::span<const TypedLiveOut> live_outs,
+    const MayWriteBack& may_write_back) {
   if (live_outs.empty()) {
     return ReturnVoid{};
   }
-  // Discovery caps a region at one result that the host reads afterwards.
-  always_assert(live_outs.size() == 1);
-  if (type::is_wide_type(live_outs[0].type) && !config.region_wide_result) {
+  if (live_outs.size() == 1) {
+    if (type::is_wide_type(live_outs[0].type) && !config.region_wide_result) {
+      return std::nullopt;
+    }
+    return ReturnDirect{.value = live_outs[0]};
+  }
+  if (!config.region_multi_primitive_array) {
     return std::nullopt;
   }
-  return ReturnDirect{.value = live_outs[0]};
+  const auto* element = primitive_array_element(live_outs, may_write_back);
+  if (element == nullptr) {
+    return std::nullopt;
+  }
+  // The call block stores every result back as the element's type.
+  ReturnArray array{.element = element, .elements = {}};
+  array.elements.reserve(live_outs.size());
+  for (const auto& lo : live_outs) {
+    array.elements.push_back(TypedLiveOut{.reg = lo.reg, .type = element});
+  }
+  return array;
 }
 
 std::optional<LiveExits> resolve_live_exits(

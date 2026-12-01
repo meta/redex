@@ -238,7 +238,16 @@ void switch_off(method_splitting_impl::Config& c, std::string_view name) {
 
 method_splitting_impl::Config without(
     std::initializer_list<std::string_view> names) {
+  return without({}, names);
+}
+
+method_splitting_impl::Config without(
+    std::span<const std::string_view> group,
+    std::initializer_list<std::string_view> names) {
   auto c = regionTestConfig();
+  for (auto name : group) {
+    switch_off(c, name);
+  }
   for (auto name : names) {
     switch_off(c, name);
   }

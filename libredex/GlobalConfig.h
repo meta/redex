@@ -32,6 +32,11 @@ struct IRTypeCheckerConfig : public Configurable {
            "after various stages of optimization.";
   }
 
+  // Whether the build type-checks the IR after the pass named `pass_name`.
+  bool runs_after_pass(const std::string& pass_name) const {
+    return run_after_each_pass || run_after_passes.count(pass_name) > 0;
+  }
+
   bool run_after_each_pass{true};
   bool verify_moves{true};
   bool validate_invoke_super{true};

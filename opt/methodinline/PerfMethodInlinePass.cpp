@@ -925,7 +925,11 @@ struct PerfMethodInlinePass::Config {
 
 void PerfMethodInlinePass::bind_config() {
   std::string random_forest_file;
-  bind("random_forest_file", "", random_forest_file);
+  bind("random_forest_file", "", random_forest_file,
+       "Path to a model in Redex's s-expression decision-tree format "
+       "that scores caller/callee pairs from their profiles and code "
+       "shape. An empty file loads no model; when `decision_mode` is "
+       "unset, a loaded model takes priority over the caller list.");
   float accept_threshold;
   bind("accept_threshold", 0, accept_threshold,
        "Threshold of trees to accept an inlining decision. 0 uses default "
@@ -973,15 +977,37 @@ void PerfMethodInlinePass::bind_config() {
        "pairs from exp_force_top_x_entries to callers and callees that appear "
        "at least this amount.");
   std::string caller_list_file;
-  bind("caller_list_file", "", caller_list_file);
+  bind("caller_list_file", "", caller_list_file,
+       "Text file listing the callers to inline hot callees into, one "
+       "method descriptor per line (or class-name-dot-method-name with "
+       "`caller_list_prefix`); unresolved lines are skipped with a "
+       "warning. It is used in `caller-list` mode, or by default when no "
+       "forest model is loaded.");
   bool caller_list_prefix;
-  bind("caller_list_prefix", false, caller_list_prefix);
+  bind("caller_list_prefix", false, caller_list_prefix,
+       "Lets caller-list entries name a method as a Java class name, a "
+       "dot and a method name (for example `com.example.Foo.bar`) "
+       "instead of a full descriptor. The method name must be unique in "
+       "that class, and array or external classes are not matched.");
   float caller_list_callee_min_hits;
-  bind("caller_list_callee_min_hits", 1.0f, caller_list_callee_min_hits);
+  bind("caller_list_callee_min_hits", 1.0f, caller_list_callee_min_hits,
+       "In caller-list mode, the minimum average call count from the "
+       "method profile that a callee needs, in an interaction where it "
+       "also meets `caller_list_callee_min_appear`, to be eligible for "
+       "inlining into a listed caller.");
   float caller_list_callee_min_appear;
-  bind("caller_list_callee_min_appear", 1.0f, caller_list_callee_min_appear);
+  bind("caller_list_callee_min_appear", 1.0f, caller_list_callee_min_appear,
+       "In caller-list mode, the minimum percentage of profiled runs (0 "
+       "to 100) in which a callee must appear, in an interaction where "
+       "it also meets `caller_list_callee_min_hits`, to be inlined into "
+       "a listed caller.");
   std::string which_ifs;
-  bind("decision_mode", "", which_ifs);
+  bind("decision_mode", "", which_ifs,
+       "How hot pairs are chosen: `forest` uses the model in "
+       "`random_forest_file`, `caller-list` the callers in "
+       "`caller_list_file`, and `method-profiles` built-in profile-count "
+       "and method-size thresholds. Empty uses a loaded model if there "
+       "is one, else the caller list if given, else the built-in rule.");
   after_configuration([this, random_forest_file, accept_threshold, accept_over,
                        min_hits, min_appear, min_block_hits, min_block_appear,
                        interactions_str, exp_force_top_x_entries,

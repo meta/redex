@@ -14,6 +14,14 @@ class MethodInlinePass : public Pass {
  public:
   MethodInlinePass() : Pass("MethodInlinePass") {}
 
+  std::string get_config_doc() override {
+    return "Copies eligible method bodies into their call sites across the "
+           "whole app, using a code-size estimate to choose where to inline, "
+           "and can remove callees that are no longer needed. Run it before "
+           "InterDexPass and before class-initialization lowering; after dex "
+           "assignment use IntraDexInlinePass.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

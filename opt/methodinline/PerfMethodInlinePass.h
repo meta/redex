@@ -13,6 +13,15 @@ class PerfMethodInlinePass : public Pass {
  public:
   PerfMethodInlinePass();
 
+  std::string get_config_doc() override {
+    return "Uses method profiles to inline the caller/callee pairs judged "
+           "hot, even where that grows code; `decision_mode` chooses how "
+           "pairs are picked. It adds no new references to a dex, so it can "
+           "run after InterDexPass, but it needs source blocks, must run "
+           "before class-initialization lowering, and skips builds without "
+           "method profiles or with instrumentation enabled.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

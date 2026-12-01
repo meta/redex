@@ -355,91 +355,382 @@ void GlobalConfig::bind_config() {
   size_t size_t_param;
   Json::Value json_param;
   // Sorted alphabetically
-  bind("agg_method_stats_files", {}, string_vector_param);
-  bind("baseline_profile_agg_method_stats_files", {}, string_vector_param);
+  bind("agg_method_stats_files", {}, string_vector_param,
+       "CSV files with per-method execution statistics. Redex uses them "
+       "to identify frequently run code, order method bodies, and select "
+       "baseline profile entries. It retries unmatched rows after each "
+       "pass so they can match newly created methods.");
+  bind("baseline_profile_agg_method_stats_files", {}, string_vector_param,
+       "Adds CSVs in `agg_method_stats_files` format for baseline "
+       "profile generation. Redex looks here only when it cannot find "
+       "the requested interaction in the main profiles or an applicable "
+       "manual profile.");
   bind("agg_method_stats_ignore_split_methods", false, bool_param,
        "Never match split methods (names containing `$split$`) to method "
        "profile rows by name. Split names give a position, not the code, so "
        "the split with a given name can hold different code from the "
        "profiled one.");
-  bind("android_sdk_api_15_file", "", string_param);
-  bind("android_sdk_api_16_file", "", string_param);
-  bind("android_sdk_api_17_file", "", string_param);
-  bind("android_sdk_api_18_file", "", string_param);
-  bind("android_sdk_api_19_file", "", string_param);
-  bind("android_sdk_api_21_file", "", string_param);
-  bind("android_sdk_api_23_file", "", string_param);
-  bind("android_sdk_api_25_file", "", string_param);
-  bind("android_sdk_api_26_file", "", string_param);
-  bind("android_sdk_api_27_file", "", string_param);
-  bind("android_sdk_api_28_file", "", string_param);
-  bind("android_sdk_api_29_file", "", string_param);
-  bind("bytecode_sort_mode", {}, string_vector_param);
-  bind("class_frequencies", "", string_param);
-  bind("coldstart_classes", "", string_param);
-  bind("coldstart_methods_file", "", string_param);
-  bind("compute_xml_reachability", false, bool_param);
-  bind("deep_data_enabled_interactions", {}, string_vector_param);
-  bind("unused_keep_rule_abort", false, bool_param);
-  bind("debug_info_kind", "", string_param);
-  bind("default_class_frequencies", "", string_param);
-  bind("default_coldstart_classes", "", string_param);
-  bind("dex_output_buffer_size", size_t{64} * 1024 * 1024, size_t_param);
-  bind("disable_violation_fixes", false, bool_param);
-  bind("emit_class_method_info_map", false, bool_param);
-  bind("emit_dexvt", false, bool_param);
+  bind("android_sdk_api_15_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 15. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_16_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 16. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_17_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 17. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_18_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 18. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_19_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 19. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_21_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 21. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_23_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 23. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_25_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 25. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_26_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 26. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_27_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 27. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_28_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 28. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("android_sdk_api_29_file", "", string_param,
+       "Supplies the list of framework classes, methods, and fields to "
+       "use when the app's minimum SDK is 29. Redex consults it before "
+       "moving or merging code so it does not introduce references to "
+       "framework APIs unavailable at that level.");
+  bind("bytecode_sort_mode", {}, string_vector_param,
+       "Orders method bodies within each output dex; earlier keys take "
+       "precedence. `class_order` follows class layout, `clinit_order` "
+       "puts static initializers first, `method_profiled_order` uses "
+       "method profile data, `method_coldstart_order` follows "
+       "`coldstart_methods_file`, and `method_similarity_order` groups "
+       "similar code for compression. Unrecognized keys, and an empty "
+       "list, sort by class, method name and signature.");
+  bind("class_frequencies", "", string_param,
+       "Supplies per-class usage frequencies for dex layout. List "
+       "space-separated interaction names on the first line, then one "
+       "`Lcom/foo/Bar;,n1 n2 ...` row per class, with one percentage per "
+       "interaction. With `InterDexPass.move_coldstart_classes`, include "
+       "`ColdStart` so Redex can move eligible classes toward the "
+       "interactions that use them more.");
+  bind("coldstart_classes", "", string_param,
+       "Lists classes in startup order as whitespace-separated entries "
+       "such as `com/foo/Bar.class`. `InterDexPass` uses the list to "
+       "guide dex layout, and baseline profile generation can use it to "
+       "identify startup classes. Redex translates the names through "
+       "`proguard_map`.");
+  bind("coldstart_methods_file", "", string_param,
+       "Lists method descriptors in startup order, separated by "
+       "whitespace, for example `Lcom/foo/Bar;.run:()V`. Use "
+       "`bytecode_sort_mode` with `method_coldstart_order` to place "
+       "listed methods first, or `SortRemainingClassesPass` with "
+       "`sort_for_speed` to guide class layout. Both ignore unknown "
+       "methods and reject duplicate definitions in the list.");
+  bind("compute_xml_reachability", false, bool_param,
+       "Keeps classes and methods that Android can load or call through "
+       "the manifest or layout XML, including views and "
+       "`android:onClick` handlers. This is on unless explicitly set to "
+       "false and requires an unpacked app directory (`apk_dir`).");
+  bind("deep_data_enabled_interactions", {}, string_vector_param,
+       "Filters the method and block profiles that `redex.py` reads from "
+       "`--packed-profiles` by interaction name. When "
+       "`--baseline-profile-config` is supplied, method profiles needed "
+       "by it are passed through as well. An empty list does not filter, "
+       "and `--deep-data-enabled-interactions` overrides it.");
+  bind("unused_keep_rule_abort", false, bool_param,
+       "Fails the run and lists any keep rules that Redex reports as "
+       "unused. Use it to catch stale rules early.");
+  bind("debug_info_kind", "", string_param,
+       "Empty or `no_custom_symbolication` keeps the original line "
+       "numbers, which can be misleading for inlined code. "
+       "`per_method_debug` writes remapped positions, while "
+       "`no_positions` omits them from the dex and writes a separate "
+       "map. `iodi` and `iodi2` use instruction offsets so methods can "
+       "share debug data and reduce dex size.");
+  bind("default_class_frequencies", "", string_param,
+       "Fallback for `class_frequencies`, used only when "
+       "`class_frequencies` is empty, so a per-build value can override "
+       "one configured by default.");
+  bind("default_coldstart_classes", "", string_param,
+       "Fallback for `coldstart_classes`, used only when "
+       "`coldstart_classes` is empty, so a per-build value can override "
+       "one configured by default.");
+  bind("dex_output_buffer_size", size_t{64} * 1024 * 1024, size_t_param,
+       "Sets the size limit in bytes for each output dex. Redex aborts "
+       "if a dex reaches the limit, so raise it only if a single dex "
+       "needs more room. `bytecode_debugger` doubles the effective "
+       "limit.");
+  bind("disable_violation_fixes", false, bool_param,
+       "Stops several optimizations from updating block-level execution "
+       "counts when they generate or reroute code. Use this to compare "
+       "profile-guided optimization with and without those updates.");
+  bind("emit_class_method_info_map", false, bool_param,
+       "Writes `redex-class-method-info-map.txt` in the metadata "
+       "directory. It lists original and output names, method counts per "
+       "class, and each method's instruction size in 16-bit code units, "
+       "so you can see which methods account for the most bytecode.");
+  bind("emit_dexvt", false, bool_param,
+       "Writes newline-delimited JSON and companion files for inspecting "
+       "optimized code offline. The export includes method disassembly "
+       "before instruction lowering, final code sizes, profile data, "
+       "callers, and class and field records.");
   bind("iodi_layer_mode", "full", string_param,
        "IODI layer mode. One of \"full\", \"skip-layer-0-at-api-26\" or "
        "\"always-skip-layer-0\"");
-  bind("force_single_dex", false, bool_param);
-  bind("emit_incoming_hashes", false, bool_param);
-  bind("emit_outgoing_hashes", false, bool_param);
+  bind("force_single_dex", false, bool_param,
+       "Combines the input dex files into one before the passes run. "
+       "InterDex then keeps everything in that one dex instead of "
+       "splitting it to stay under dex reference limits, so writing the "
+       "result fails if it does not fit.");
+  bind("emit_incoming_hashes", false, bool_param,
+       "Writes class, field and method hashes to "
+       "`meta/incoming_hashes.txt` before optimization passes run. "
+       "Compare reports to spot input changes, not to prove two inputs "
+       "are identical.");
+  bind("emit_outgoing_hashes", false, bool_param,
+       "Writes class, field and method hashes to "
+       "`meta/outgoing_hashes.txt` after the optimization passes. "
+       "Compare reports to spot changes in optimized code before it is "
+       "written to dex.");
   bind("enable_check_cast_value_preservation", false, bool_param,
        "When true, constant propagation keeps a `check-cast` operand's value "
        "across the cast, instead of carrying only null");
   bind("enable_param_exit_value_summary", false, bool_param,
        "When true, infer a per-parameter exit-value summary via IPCP and use "
        "it to refine no-throw facts on statically-dispatched invoke edges");
-  bind("ignore_no_keep_rules", {}, bool_param);
-  bind("instruction_size_bitwidth_limit", 0u, uint32_param);
-  bind("instrument_pass_enabled", false, bool_param);
-  bind("json_serde_supercls", {}, string_vector_param);
-  bind("keep_all_annotation_classes", true, bool_param);
-  bind("record_accessed_rules", true, bool_param);
+  bind("ignore_no_keep_rules", {}, bool_param,
+       "By default Redex refuses to run, with an error, when the "
+       "ProGuard configuration contains no keep rules at all, because "
+       "without them it cannot tell which code is reached by reflection "
+       "or from outside the app. Set this to run anyway, e.g. for test "
+       "inputs or apps whose entry points are all kept by other means.");
+  bind("instruction_size_bitwidth_limit", 0u, uint32_param,
+       "When nonzero (valid values 0 to 31), Redex aborts while writing "
+       "the output if any method's encoded code item -- header, "
+       "instructions, try entries and handler tables, in bytes -- "
+       "exceeds 2 to the power of this value. A guard for consumers that "
+       "cannot handle large methods; 0 disables the check.");
+  bind("instrument_pass_enabled", false, bool_param,
+       "Enables tracing and profiling in `InstrumentPass`. Unlike "
+       "`--enable-instrument-pass`, this does not tell other passes that "
+       "the build is instrumented.");
+  bind("json_serde_supercls", {}, string_vector_param,
+       "Lists base class descriptors for generated JSON serializers and "
+       "deserializers. Redex excludes subclasses of those bases from a "
+       "rewrite that changes the return types of methods that never "
+       "return.");
+  bind("keep_all_annotation_classes", true, bool_param,
+       "Protects every annotation class from removal and renaming unless "
+       "a keep rule explicitly allows it; their members are not covered. "
+       "Set to false to let unused annotation types be removed and "
+       "renamed.");
+  bind("record_accessed_rules", true, bool_param,
+       "Writes sorted ProGuard rule reports to "
+       "`meta/redex-used-proguard-rules.txt` and "
+       "`meta/redex-unused-proguard-rules.txt`, covering keep rules and "
+       "`-assumenosideeffects` and `-assumevalues`. Use the unused "
+       "report to investigate stale rules.");
   bind("keep_methods", {}, string_vector_param);
-  bind("keep_packages", {}, string_vector_param);
-  bind("lower_with_cfg", {}, bool_param);
-  bind("mem_stats", true, bool_param);
-  bind("mem_stats_per_pass", true, bool_param);
-  bind("min_sdk_override", 0, int64_param);
-  bind("no_optimizations_annotations", {}, string_vector_param);
-  bind("no_optimizations_blocklist", {}, string_vector_param);
-  bind("preserve_count_integrity", false, bool_param);
-  bind("preserve_input_dexes", {}, bool_param);
-  bind("proguard_map", "", string_param);
-  bind("prune_unexported_components", {}, string_vector_param);
-  bind("pure_methods", {}, string_vector_param);
-  bind("finalish_field_names", {}, string_vector_param);
-  bind("record_keep_reasons", {}, bool_param);
-  bind("dump_keep_reasons", {}, bool_param);
-  bind("dump_proguard_lens", false, bool_param);
-  bind("string_sort_mode", "", string_param);
-  bind("write_cfg_each_pass", false, bool_param);
-  bind("dump_cfg_classes", "", string_param);
-  bind("slow_invariants_debug", false, bool_param);
+  bind("keep_packages", {}, string_vector_param,
+       "Lists class descriptor prefixes, such as `Lcom/example/json/`, "
+       "whose matching classes and subclasses Redex treats as referenced "
+       "by name. With `relaxed_keep_class_members`, this can let member "
+       "keep rules still keep instance members of a reachable matching "
+       "class. Use keep rules to protect the classes themselves.");
+  bind("lower_with_cfg", {}, bool_param,
+       "Just before instruction lowering, rebuilds and re-linearizes "
+       "every method's control-flow graph once more, which removes empty "
+       "blocks (a block holding only a `goto`) that dex2oat on Android "
+       "6.0 is known to compile into bogus machine code. The code treats "
+       "an unset key as true, so this runs unless explicitly set to "
+       "false.");
+  bind("mem_stats", true, bool_param,
+       "On Linux, records peak and current resident memory in bytes at "
+       "the end of each pass, along with changes since the pass started. "
+       "Enabling `STATS` tracing also turns on collection and prints the "
+       "measurements.");
+  bind("mem_stats_per_pass", true, bool_param,
+       "When memory collection is enabled, Redex tries to reset the "
+       "Linux peak resident memory counter before each pass and selected "
+       "output stages. Disable this to keep the whole-run peak.");
+  bind("min_sdk_override", 0, int64_param,
+       "A positive Android API level that Redex uses instead of the "
+       "manifest's `minSdkVersion` when deciding which platform APIs and "
+       "runtime behavior it may rely on. Use only a level the app really "
+       "supports; 0 or a negative value keeps the detected level.");
+  bind("no_optimizations_annotations", {}, string_vector_param,
+       "Lists annotation descriptors such as "
+       "`Lcom/example/DoNotOptimize;`. Redex marks methods carrying one "
+       "to be skipped by optimizations such as inlining into those "
+       "methods; annotating a class does not mark its methods.");
+  bind("no_optimizations_blocklist", {}, string_vector_param,
+       "Lists class descriptor prefixes such as `Lcom/example/legacy/`. "
+       "Methods in matching classes and their subclasses are marked to "
+       "be skipped by optimizations such as inlining into those methods.");
+  bind("preserve_count_integrity", false, bool_param,
+       "Use this with block-level profiles that contain execution "
+       "counts. When supported rewrites copy or combine blocks, Redex "
+       "apportions or adds counts instead of treating them like hot/cold "
+       "markers.");
+  bind("preserve_input_dexes", {}, bool_param,
+       "Runs the passes but skips writing optimized dex files, so "
+       "`redex.py` keeps the original dex files when repackaging. Use "
+       "this to collect reports without replacing the app's bytecode; "
+       "resource passes can still change the package.");
+  bind("proguard_map", "", string_param,
+       "Path to the ProGuard-style mapping file for already obfuscated "
+       "input. Redex uses the original names for keep-rule matching and "
+       "reports where the map provides them, and fails if the specified "
+       "file cannot be opened.");
+  bind("prune_unexported_components", {}, string_vector_param,
+       "List `activity`, `activity-alias`, or both to let Redex remove "
+       "unused target classes of those manifest entries that are not "
+       "exported and have no intent filters. These classes are not "
+       "renamed and their manifest entries stay in place. The setting "
+       "only applies when XML reachability is enabled for the unpacked "
+       "app.");
+  bind("pure_methods", {}, string_vector_param,
+       "Lists full method descriptors, such as "
+       "`Lcom/example/Util;.hash:(Ljava/lang/String;)I`, for calls Redex "
+       "may remove if unused or reuse if repeated. List only methods "
+       "with no observable side effects whose results depend solely on "
+       "their arguments.");
+  bind("finalish_field_names", {}, string_vector_param,
+       "Lists simple field names, such as `mValue`, whose reads Redex "
+       "may reuse across calls during common-subexpression elimination. "
+       "A name applies across classes, so list it only if matching "
+       "fields are not reassigned after initialization.");
+  bind("record_keep_reasons", {}, bool_param,
+       "Records which keep rules and entry-point checks marked classes, "
+       "methods, and fields. Enable it with `dump_keep_reasons` or "
+       "`dump_proguard_lens` to see why Redex kept a definition.");
+  bind("dump_keep_reasons", {}, bool_param,
+       "Writes `redex-keep-reasons.txt` in the metadata directory so you "
+       "can see why classes, methods, and fields were marked to keep "
+       "before optimization. Requires `record_keep_reasons`.");
+  bind("dump_proguard_lens", false, bool_param,
+       "Writes two JSON reports in the metadata directory to help "
+       "explain why code was kept or removed. "
+       "`redex-proguard-lens-initial.json` shows keep and assume rule "
+       "matches, parser warnings, and the initial state of classes and "
+       "members; `redex-proguard-lens-final.json` shows names and keep "
+       "state after the passes. Enable `record_keep_reasons` for "
+       "per-item explanations.");
+  bind("string_sort_mode", "", string_param,
+       "Changes where string data sits in each dex, not the sorted "
+       "string ID table. `class_order` puts type and static-initializer "
+       "strings ahead of other method strings for locality; "
+       "`class_strings` puts class descriptors first. Other values use "
+       "the normal sorted layout.");
+  bind("write_cfg_each_pass", false, bool_param,
+       "With `dump_cfg_classes` set, saves the accumulated control-flow "
+       "graph dump to `meta/redex-cfg-dumps.cfg` after each pass instead "
+       "of waiting until the end. This lets you inspect earlier passes "
+       "when a later pass fails.");
+  bind("dump_cfg_classes", "", string_param,
+       "Give class descriptors back to back, such as "
+       "`Lcom/foo/Bar;Lcom/foo/Baz;`, to trace how passes change their "
+       "methods. Redex writes `redex-cfg-dumps.cfg` in c1visualizer "
+       "format in the metadata directory. Set `write_cfg_each_pass` to "
+       "save the report as the run progresses.");
+  bind("slow_invariants_debug", false, bool_param,
+       "Enables extra checks on method references, control-flow graphs, "
+       "and some pass results. Use it to diagnose Redex failures; the "
+       "extra checks can slow the run.");
   bind("insert_remarks", false, bool_param);
   // Enabled for ease of testing, apps expected to opt-out
   bind("enable_bleeding_edge_app_bundle_support", true, bool_param);
-  bind("no_devirtualize_annos", {}, string_vector_param);
-  bind("create_init_class_insns", true, bool_param);
-  bind("finalize_resource_table", false, bool_param);
-  bind("check_required_resources", {}, string_vector_param);
-  bind("update_method_profiles_stats", false, bool_param);
-  bind("complement_betamap_with_method_profiles_symbols", "", string_param);
-  bind("recognize_betamap_coldstart_pct_marker", false, bool_param);
-  bind("baseline_profile", {}, json_param);
-  bind("baseline_profile_config", "", string_param);
-  bind("preprocessed_baseline_profile_directory", "", string_param);
+  bind("no_devirtualize_annos", {}, string_vector_param,
+       "Lists annotation descriptors such as "
+       "`Lcom/example/DoNotStaticize;`. `MethodDevirtualizationPass` "
+       "will not make annotated methods static, and "
+       "`RemoveUnusedArgsPass` will not change signatures in their "
+       "override groups.");
+  bind("create_init_class_insns", true, bool_param,
+       "Preserves class initialization when optimizations remove a "
+       "trigger such as a static field read. Setting it to false lets "
+       "those optimizations drop the trigger, which can delay or skip "
+       "side effects from the static initializer.");
+  bind("finalize_resource_table", false, bool_param,
+       "After all passes, rewrites `resources.arsc` once to drop global "
+       "strings and per-package key strings that no resource entry "
+       "references any more, such as those left behind by passes that "
+       "remove resources or shorten names. It needs `apk_dir` and leaves "
+       "the proto resource tables of app bundles unchanged. It is also "
+       "the step that applies `resources.sort_key_strings`.");
+  bind("check_required_resources", {}, string_vector_param,
+       "Resource entry names (bare names such as `app_name`, without "
+       "package or type) that must exist in the app's resource table. "
+       "Redex checks them before running passes and again after writing "
+       "the final resources, and aborts if any is missing, guarding "
+       "against resource removal deleting something the app looks up at "
+       "runtime.");
+  bind("update_method_profiles_stats", false, bool_param,
+       "Carries method profile data to replacements made by class "
+       "merging and to the methods that survive duplicate removal in "
+       "`VirtualMergingPass`. It adds call counts and keeps the earliest "
+       "profile order, so later profile-guided passes can still see "
+       "those calls.");
+  bind("complement_betamap_with_method_profiles_symbols", "", string_param,
+       "Adds classes from the `ColdStart` method profile to the "
+       "`coldstart_classes` list, inserting them before the list's "
+       "`ColdStart20PctEnd` and `ColdStart1PctEnd` markers. `all` "
+       "considers methods seen in at least 1% of cold starts, `anon` "
+       "limits this to likely anonymous classes, and `all-20pct` uses "
+       "only methods seen in at least 20%. Empty or `disabled` leaves "
+       "the list unchanged.");
+  bind("recognize_betamap_coldstart_pct_marker", false, bool_param,
+       "When class merging groups classes by `coldstart_classes`, use "
+       "`ColdStart20PctEnd` and `ColdStart1PctEnd` as additional group "
+       "boundaries. This keeps more startup groups separate without "
+       "making the markers dex boundaries.");
+  bind("baseline_profile", {}, json_param,
+       "Maps baseline profile names to settings such as which recorded "
+       "interactions to use and which manual profile files to include. A "
+       "non-empty object must contain `default`. A directory set in "
+       "`baseline_profile_config` takes precedence.");
+  bind("baseline_profile_config", "", string_param,
+       "Directory containing `baseline_profile_configs.json`, which has "
+       "the same structure as `baseline_profile` and replaces it when "
+       "set. File names in each entry's `manual_profiles` are resolved "
+       "relative to this directory.");
+  bind("preprocessed_baseline_profile_directory", "", string_param,
+       "Directory of class lists for `ArtProfileWriterPass`, named "
+       "`<config>-baseline-profile.txt` (`manual-baseline-profile.txt` "
+       "for the manual profile). List one original class descriptor per "
+       "line to add classes to the corresponding ART profile.");
   bind("evaluate_package_name", true, bool_param,
        "When true, AndroidManifest.xml will be consulted for the application "
        "package name, and applied during constant propagation.");

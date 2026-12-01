@@ -351,6 +351,11 @@ inline bool can_name_type(const DexMethod* accessor,
                           const DexType* type,
                           bool app_classes_made_public_later) {
   const auto* element = get_element_type_if_array(type);
+  // A DEX may name an array type and not its element type, which then has no
+  // DexType and so no class.
+  if (element == nullptr) {
+    return false;
+  }
   if (is_primitive(element)) {
     return true;
   }

@@ -40,6 +40,32 @@ class ControlFlowGraph;
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 
 /**
+ * The class initializers that `insn` in `method` may run by initializing a
+ * class: those of the class it demands and of the classes initialized with it
+ * (its superclasses and its superinterfaces that declare default methods). A
+ * demand of a class whose initialization has started initializes nothing, not
+ * even that class's superinterfaces; whenever `method` runs, that is true of
+ * its own class and that class's superclasses. A call of a method assumed to
+ * have no side effects demands its class like any other static call, since the
+ * call may stay.
+ *
+ * The result is a set in no particular order, not the order in which they
+ * run. It holds only the initializers that `insn` itself may start, and only
+ * of classes inside the app: not those that the code it calls, or the
+ * initializers it starts, start in turn.
+ */
+std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
+                                           const IRInstruction* insn);
+
+/**
+ * The class initializers that initializing `cls` runs before its own: those
+ * of its superclasses and of its superinterfaces that declare default methods.
+ * As above, the result is an unordered set of initializers of classes inside
+ * the app, and only those that initializing `cls` starts itself.
+ */
+std::vector<DexMethod*> get_clinits_run_before(const DexClass* cls);
+
+/**
  * Data structure to represent requested but unapplied visibility changes.
  */
 struct VisibilityChanges {

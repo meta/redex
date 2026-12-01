@@ -24,13 +24,20 @@
 #include "TypeUtil.h"
 #include "UnknownVirtuals.h"
 
-const DexType* get_init_class_type_demand(const IRInstruction* insn) {
+namespace {
+
+// The class whose initialization `insn` demands (JLS 12.4.1). With
+// `skip_assumenosideeffects`, a call of a method assumed to have no side
+// effects demands nothing, since such a call may be removed.
+const DexType* get_init_class_type_demand(const IRInstruction* insn,
+                                          bool skip_assumenosideeffects) {
   switch (insn->opcode()) {
   case OPCODE_INVOKE_STATIC: {
     // It's the resolved method that counts
     auto* method =
         resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
-    return ((method != nullptr) && !assumenosideeffects(method))
+    return ((method != nullptr) &&
+            !(skip_assumenosideeffects && assumenosideeffects(method)))
                ? method->get_class()
                : nullptr;
   }
@@ -59,6 +66,115 @@ const DexType* get_init_class_type_demand(const IRInstruction* insn) {
   default:
     return nullptr;
   }
+}
+
+} // namespace
+
+const DexType* get_init_class_type_demand(const IRInstruction* insn) {
+  return get_init_class_type_demand(insn, /* skip_assumenosideeffects */ true);
+}
+
+namespace {
+
+bool declares_default_method(const DexClass* interface) {
+  const auto& vmethods = interface->get_vmethods();
+  return std::any_of(vmethods.begin(), vmethods.end(),
+                     [](const DexMethod* m) { return !is_abstract(m); });
+}
+
+/*
+ * The internal classes that a demand to initialize `cls` initializes (JLS
+ * 12.4.2): none if its initialization has already started (`started`);
+ * otherwise `cls` itself, then, unless it is an interface, the classes a demand
+ * of its superclass initializes and its superinterfaces that declare default
+ * methods. Initializing an interface does not initialize its superinterfaces.
+ */
+std::vector<const DexClass*> get_classes_initialized_with(
+    const DexClass* cls, const UnorderedSet<const DexClass*>& started) {
+  std::vector<const DexClass*> classes;
+  if (cls != nullptr && is_interface(cls)) {
+    if (!cls->is_external() && started.count(cls) == 0) {
+      classes.push_back(cls);
+    }
+    return classes;
+  }
+  UnorderedSet<const DexClass*> visited_interfaces;
+  for (; cls != nullptr && !cls->is_external() && started.count(cls) == 0;
+       cls = type_class(cls->get_super_class())) {
+    classes.push_back(cls);
+    std::vector<const DexType*> worklist(cls->get_interfaces()->begin(),
+                                         cls->get_interfaces()->end());
+    while (!worklist.empty()) {
+      const auto* interface = type_class(worklist.back());
+      worklist.pop_back();
+      if (interface == nullptr || interface->is_external() ||
+          !visited_interfaces.insert(interface).second) {
+        continue;
+      }
+      if (declares_default_method(interface) && started.count(interface) == 0) {
+        classes.push_back(interface);
+      }
+      worklist.insert(worklist.end(), interface->get_interfaces()->begin(),
+                      interface->get_interfaces()->end());
+    }
+  }
+  return classes;
+}
+
+/*
+ * Whenever code of a class runs, the initialization of the class and of its
+ * superclasses has completed or is in progress on the current thread. Its
+ * superinterfaces are initialized after its superclass, so a superclass
+ * initializer can run its code before them. An interface has started
+ * initializing when one of its static methods runs, not when a default method
+ * does.
+ */
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    const DexMethod* method) {
+  UnorderedSet<const DexClass*> started;
+  const auto* cls = type_class(method->get_class());
+  if (cls != nullptr && is_interface(cls)) {
+    if (is_static(method)) {
+      started.insert(cls);
+    }
+    return started;
+  }
+  for (; cls != nullptr; cls = type_class(cls->get_super_class())) {
+    started.insert(cls);
+  }
+  return started;
+}
+
+} // namespace
+
+std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
+                                           const IRInstruction* insn) {
+  std::vector<DexMethod*> clinits;
+  const auto* type =
+      get_init_class_type_demand(insn, /* skip_assumenosideeffects */ false);
+  const auto* demanded = type == nullptr ? nullptr : type_class(type);
+  if (demanded == nullptr || demanded->is_external()) {
+    return clinits;
+  }
+  for (const auto* cls : get_classes_initialized_with(
+           demanded, get_classes_started_initializing(method))) {
+    auto* clinit = cls->get_clinit();
+    if (clinit != nullptr) {
+      clinits.push_back(clinit);
+    }
+  }
+  return clinits;
+}
+
+std::vector<DexMethod*> get_clinits_run_before(const DexClass* cls) {
+  std::vector<DexMethod*> clinits;
+  for (const auto* initialized : get_classes_initialized_with(cls, {})) {
+    auto* clinit = initialized->get_clinit();
+    if (initialized != cls && clinit != nullptr) {
+      clinits.push_back(clinit);
+    }
+  }
+  return clinits;
 }
 
 DexAccessFlags merge_visibility(uint32_t vis1, uint32_t vis2) {

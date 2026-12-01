@@ -467,6 +467,7 @@ dexvt_test_SOURCES = DexVtTest.cpp
 dex_type_environment_test_SOURCES = type-analysis/DexTypeEnvironmentTest.cpp
 
 dex_util_test_SOURCES = DexUtilTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+dex_util_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 dominators_test_SOURCES = DominatorsTest.cpp
 

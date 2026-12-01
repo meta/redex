@@ -6,6 +6,9 @@
  */
 
 #include "DexUtil.h"
+
+#include <gmock/gmock.h>
+
 #include "Creators.h"
 #include "DexAnnotation.h"
 #include "IRAssembler.h"
@@ -403,4 +406,220 @@ TEST_F(DexUtilTest, visibility_changes_of_method_handle_of_own_method) {
   auto changes = get_visibility_changes(user->get_code(), target_type, user);
   EXPECT_EQ(changes.methods.size(), 1u);
   EXPECT_EQ(changes.methods.count(own), 1u);
+}
+
+namespace {
+
+using ::testing::IsEmpty;
+using ::testing::UnorderedElementsAre;
+
+struct ClassSpec {
+  std::string name;
+  std::string super{"Ljava/lang/Object;"};
+  std::vector<std::string> interfaces;
+  bool is_interface{false};
+  bool has_clinit{false};
+  bool has_default_method{false};
+  bool has_abstract_method{false};
+  bool is_external{false};
+};
+
+// Creates a class with a static int field `f` and, as requested, a class
+// initializer, a non-abstract instance method `d` and an abstract one `a`.
+DexClass* make_class(const ClassSpec& spec) {
+  ClassCreator creator(DexType::make_type(spec.name));
+  creator.set_super(DexType::make_type(spec.super));
+  creator.set_access(spec.is_interface
+                         ? ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+                         : ACC_PUBLIC);
+  for (const auto& interface : spec.interfaces) {
+    creator.add_interface(DexType::make_type(interface));
+  }
+  if (spec.is_external) {
+    creator.set_external();
+  }
+  creator.add_field(DexField::make_field(spec.name + ".f:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  if (spec.has_clinit) {
+    creator.add_method(assembler::method_from_string(
+        "(method (public static constructor) \"" + spec.name +
+        ".<clinit>:()V\" ((return-void)))"));
+  }
+  if (spec.has_default_method) {
+    creator.add_method(assembler::method_from_string(
+        "(method (public) \"" + spec.name +
+        ".d:()V\" ((load-param-object v0) (return-void)))"));
+  }
+  if (spec.has_abstract_method) {
+    creator.add_method(DexMethod::make_method(spec.name + ".a:()V")
+                           ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true));
+  }
+  creator.add_method(assembler::method_from_string(
+      "(method (public static) \"" + spec.name + ".s:()V\" ((return-void)))"));
+  return creator.create();
+}
+
+DexMethod* clinit_of(const std::string& name) {
+  return type_class(DexType::get_type(name))->get_clinit();
+}
+
+DexMethod* method_of(const std::string& name) {
+  return DexMethod::get_method(name)->as_def();
+}
+
+std::unique_ptr<IRInstruction> sget(const std::string& cls) {
+  auto insn = std::make_unique<IRInstruction>(OPCODE_SGET);
+  insn->set_field(DexField::get_field(cls + ".f:I"));
+  return insn;
+}
+
+std::unique_ptr<IRInstruction> invoke_static(const std::string& method) {
+  auto insn = std::make_unique<IRInstruction>(OPCODE_INVOKE_STATIC);
+  insn->set_method(DexMethod::get_method(method));
+  return insn;
+}
+
+std::unique_ptr<IRInstruction> new_instance(const std::string& cls) {
+  auto insn = std::make_unique<IRInstruction>(OPCODE_NEW_INSTANCE);
+  insn->set_type(DexType::get_type(cls));
+  return insn;
+}
+
+} // namespace
+
+class ClassInitializationTest : public RedexTest {
+ protected:
+  // LA; <- LB; <- LC; (superclasses), LC; implements LJ; and LL;, LJ; extends
+  // LI;. LI; and LL; declare default methods, LJ; only an abstract one.
+  // Every class has a class initializer except LC;.
+  void SetUp() override {
+    make_class({.name = "LI;",
+                .interfaces = {},
+                .is_interface = true,
+                .has_clinit = true,
+                .has_default_method = true});
+    make_class({.name = "LJ;",
+                .interfaces = {"LI;"},
+                .is_interface = true,
+                .has_clinit = true,
+                .has_abstract_method = true});
+    make_class({.name = "LL;",
+                .interfaces = {},
+                .is_interface = true,
+                .has_clinit = true,
+                .has_default_method = true});
+    make_class({.name = "LA;", .interfaces = {}, .has_clinit = true});
+    make_class(
+        {.name = "LB;", .super = "LA;", .interfaces = {}, .has_clinit = true});
+    make_class({.name = "LC;",
+                .super = "LB;",
+                .interfaces = {"LJ;", "LL;"},
+                .has_default_method = true});
+    make_class({.name = "LX;", .interfaces = {}});
+  }
+};
+
+TEST_F(ClassInitializationTest, initializingAClassRunsItsSuperclasses) {
+  auto insn = new_instance("LB;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LB;"), clinit_of("LA;")));
+}
+
+TEST_F(ClassInitializationTest,
+       initializingAClassRunsSuperinterfacesWithDefaultMethodsOnly) {
+  // LI; is reached through LJ;, which itself declares no default method.
+  auto insn = new_instance("LC;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LB;"), clinit_of("LA;"),
+                                   clinit_of("LI;"), clinit_of("LL;")));
+}
+
+TEST_F(ClassInitializationTest, initializingAnInterfaceRunsOnlyItself) {
+  auto insn = sget("LJ;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LJ;")));
+}
+
+TEST_F(ClassInitializationTest, codeOfAClassHasStartedItsSuperclasses) {
+  auto own = sget("LB;");
+  auto super = sget("LA;");
+  auto sub = sget("LC;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LB;.s:()V"), own.get()), IsEmpty());
+  EXPECT_THAT(get_clinits_run_by(method_of("LB;.s:()V"), super.get()),
+              IsEmpty());
+  // Initializing LC; still runs the initializers of its superinterfaces.
+  EXPECT_THAT(get_clinits_run_by(method_of("LB;.s:()V"), sub.get()),
+              UnorderedElementsAre(clinit_of("LI;"), clinit_of("LL;")));
+}
+
+TEST_F(ClassInitializationTest, demandOfAStartedClassInitializesNothing) {
+  // LC; has started whenever its code runs, so a demand of LC; does not
+  // initialize its superinterfaces either.
+  auto insn = sget("LC;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LC;.d:()V"), insn.get()),
+              IsEmpty());
+}
+
+TEST_F(ClassInitializationTest, demandStopsAtAStartedSuperclass) {
+  // Initializing LD; does not initialize LC;, which has started whenever its
+  // code runs, nor LC;'s superinterfaces.
+  make_class(
+      {.name = "LD;", .super = "LC;", .interfaces = {}, .has_clinit = true});
+  auto insn = new_instance("LD;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LC;.d:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LD;")));
+}
+
+TEST_F(ClassInitializationTest, codeOfAClassHasNotStartedItsSuperinterfaces) {
+  // A superclass initializer can run LC;'s code before LL; is initialized.
+  auto insn = sget("LL;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LC;.d:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LL;")));
+}
+
+TEST_F(ClassInitializationTest, staticInterfaceMethodHasStartedItsInterface) {
+  auto insn = sget("LI;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LI;.s:()V"), insn.get()),
+              IsEmpty());
+}
+
+TEST_F(ClassInitializationTest, defaultMethodHasNotStartedItsInterface) {
+  auto insn = sget("LI;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LI;.d:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LI;")));
+}
+
+TEST_F(ClassInitializationTest, instructionThatInitializesNothingRunsNothing) {
+  IRInstruction insn(OPCODE_CONST);
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), &insn), IsEmpty());
+}
+
+TEST_F(ClassInitializationTest, externalSuperclassIsNotFollowed) {
+  make_class({.name = "LExt;",
+              .interfaces = {},
+              .has_clinit = true,
+              .is_external = true});
+  make_class(
+      {.name = "LE;", .super = "LExt;", .interfaces = {}, .has_clinit = true});
+  auto insn = new_instance("LE;");
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LE;")));
+}
+
+TEST_F(ClassInitializationTest, clinitsRunBeforeAClassInitializer) {
+  EXPECT_THAT(get_clinits_run_before(type_class(DexType::get_type("LC;"))),
+              UnorderedElementsAre(clinit_of("LB;"), clinit_of("LA;"),
+                                   clinit_of("LI;"), clinit_of("LL;")));
+  EXPECT_THAT(get_clinits_run_before(type_class(DexType::get_type("LA;"))),
+              IsEmpty());
+  EXPECT_THAT(get_clinits_run_before(type_class(DexType::get_type("LJ;"))),
+              IsEmpty());
+}
+
+TEST_F(ClassInitializationTest, callAssumedToHaveNoSideEffectsInitializes) {
+  // The call may stay, and then it initializes LB; like any other call.
+  method_of("LB;.s:()V")->rstate.set_assumenosideeffects();
+  auto insn = invoke_static("LB;.s:()V");
+  EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), insn.get()),
+              UnorderedElementsAre(clinit_of("LB;"), clinit_of("LA;")));
 }

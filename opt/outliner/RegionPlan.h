@@ -14,6 +14,7 @@
 
 #include "ControlFlow.h"
 #include "MethodClosures.h"
+#include "MethodSplittingConfig.h"
 
 class DexType;
 
@@ -28,7 +29,7 @@ struct TypedLiveOut {
 // What a region split returns. It decides what the split's return blocks
 // build and what its call block writes into the host's registers.
 struct ReturnVoid {};
-// One result, returned directly.
+// One result, returned directly. A wide value is named by its low register.
 struct ReturnDirect {
   TypedLiveOut value;
 };
@@ -62,8 +63,10 @@ class RegionPlan {
   HostSwitchEdit m_host_switch_edit;
 };
 
-// The return shape for a region's typed results.
-ReturnShape plan_region_return(std::span<const TypedLiveOut> live_outs);
+// The return shape for a region's typed results, or nullopt when no enabled
+// return form can carry them.
+std::optional<ReturnShape> plan_region_return(
+    const Config& config, std::span<const TypedLiveOut> live_outs);
 
 // The block the region of `member` hands control back to, read from the live
 // CFG at emission.

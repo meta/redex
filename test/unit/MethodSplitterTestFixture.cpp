@@ -412,7 +412,7 @@ size_t typingRefusals(const SplitResult& res) {
   size_t n = 0;
   for (auto fate :
        {F::Evaluation_LiveOutUntypable, F::Evaluation_LiveOutDemandUnmet,
-        F::Evaluation_RegisterClass}) {
+        F::Evaluation_NoReturnTier, F::Evaluation_RegisterClass}) {
     n += res.stats.region_fates[fate];
   }
   return n;

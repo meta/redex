@@ -1071,30 +1071,34 @@ const DexType* integral_write_back_type(
   return nullptr;
 }
 
-// Whether the call block can write a value of type `t` into `reg`: whether the
-// live range of that write in the host keeps one register class.
+// Whether the call block can store a value of type `t` into `reg`: whether
+// the live range of that store in the host keeps one register class, and, for
+// a wide value, keeps its pair together.
 //
 // Register allocation gives one class to each live range: a definition, the
 // uses it reaches, the other definitions that reach those uses, and so on. The
 // write's live range is found in the host as it is after the split. The
 // region's member blocks become the call block, which reads the split's
 // arguments and then writes each register the split returns. So a path into a
-// member block ends at the call block, which reads `reg` if the split takes it,
-// and a path out of one starts at the call block's write. A host definition
-// whose value dies, or is overwritten, before reaching a use the write reaches
-// belongs to another live range: an object written to a register that the
-// region then fills with an int, say, does not constrain the write.
+// member block ends at the call block, which reads `reg` if the split takes
+// it, and a path out of one starts at the call block's write. A host definition
+// whose value dies, or is overwritten, before reaching a use the write
+// reaches belongs to another live range: an object written to a register that
+// the region then fills with an int, say, does not constrain the write.
 //
 // The write is refused when its live range holds:
 // - a definition or use of another class, such as an object written on a path
-//   that bypasses the region and meets the write at a use, or an `iput-object`
-//   that reads the int the region writes. ZERO (`const 0`) suits an int or an
-//   object but not a wide pair, and UNKNOWN (`if-eqz` accepts an int or a
-//   reference) suits any class;
+//   that bypasses the region and meets the write at a use, or an
+//   `iput-object` that reads the int the region writes. ZERO (`const 0`)
+//   suits an int or an object but not a wide pair, and UNKNOWN (`if-eqz`
+//   accepts an int or a reference) suits any class;
 // - a use by an `invoke-custom` or `invoke-polymorphic`, whose argument class
 //   comes from its call site's signature, not from the method proto that
 //   `src_reg_type` reads;
-// - `reg` as the high half of a wide pair at `reg - 1`.
+// - `reg` as the high half of a wide pair at `reg - 1`;
+// - for a wide value, a use that reads `reg` alone, a separate read of its high
+//   half `reg + 1`, or a write of `reg + 1` between a definition and a use of
+//   the pair.
 bool reg_class_sound(cfg::ControlFlowGraph& cfg,
                      const UnorderedSet<cfg::Block*>& members,
                      const std::vector<ClosureArgument>& args,
@@ -1107,6 +1111,7 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
                                       : RegisterType::NORMAL;
   };
   const auto region_rt = class_of(t);
+  const bool is_wide = region_rt == RegisterType::WIDE;
   // Whether a definition or use of class `rt` can share the live range with
   // the write: the two classes meet above CONFLICT in the allocator's lattice.
   auto compatible = [region_rt](RegisterType rt) {
@@ -1139,6 +1144,9 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
   };
   auto defines_as_high_half = [reg](const IRInstruction* insn) {
     return insn->has_dest() && insn->dest_is_wide() && insn->dest() + 1 == reg;
+  };
+  auto defines_high_half = [reg, is_wide](const IRInstruction* insn) {
+    return is_wide && insn->has_dest() && insn->dest() == reg + 1;
   };
 
   // Exception edges need no special case. No throw edge joins a member to a
@@ -1187,7 +1195,8 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
     uses_todo.push_back(insn);
     for (size_t i = 0; i < insn->srcs_size(); i++) {
       if (insn->src(i) == reg &&
-          (insn->opcode() == OPCODE_INVOKE_CUSTOM ||
+          (insn->src_is_wide(i) != is_wide ||
+           insn->opcode() == OPCODE_INVOKE_CUSTOM ||
            insn->opcode() == OPCODE_INVOKE_POLYMORPHIC ||
            !compatible(regalloc::src_reg_type(insn, i)))) {
         return false;
@@ -1204,23 +1213,31 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
   };
 
   // Walks forward from the definition `def` to the uses its value reaches.
+  // `broken` tells that the path wrote `reg + 1` after the definition.
   auto walk_forward = [&](const IRInstruction* def) {
-    std::vector<std::pair<cfg::Block*, size_t>> todo;
+    struct Step {
+      cfg::Block* block;
+      size_t index;
+      bool broken;
+    };
+    std::vector<Step> todo;
     if (def == nullptr) {
       for (auto* b : UnorderedIterable(members)) {
         for (const auto* e : b->succs()) {
           if (!members.contains(e->target())) {
-            todo.emplace_back(e->target(), 0);
+            todo.push_back({e->target(), 0, false});
           }
         }
       }
     } else {
       const auto& [b, i] = position.at(def);
-      todo.emplace_back(b, i + 1);
+      todo.push_back({b, i + 1, false});
     }
+    // The blocks entered so far, without and with `broken`.
     UnorderedSet<cfg::Block*> entered;
+    UnorderedSet<cfg::Block*> entered_broken;
     while (!todo.empty()) {
-      auto [b, i] = todo.back();
+      auto [b, i, broken] = todo.back();
       todo.pop_back();
       const auto& insns = insns_of.at(b);
       bool killed = false;
@@ -1229,14 +1246,19 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
         for (size_t k = 0; k < insn->srcs_size(); k++) {
           const auto src = insn->src(k);
           if (src == reg) {
-            if (!add_use(insn)) {
+            if ((broken && insn->src_is_wide(k)) || !add_use(insn)) {
               return false;
             }
-          } else if (insn->src_is_wide(k) && src + 1 == reg) {
-            return false; // reads `reg` as the high half of a pair
+          } else if ((insn->src_is_wide(k) && src + 1 == reg) ||
+                     (is_wide && !broken && src == reg + 1)) {
+            return false; // reads a half of a pair apart from the pair
           }
         }
-        killed = defines(insn) || defines_as_high_half(insn);
+        if (defines(insn) || defines_as_high_half(insn)) {
+          killed = true;
+        } else if (defines_high_half(insn)) {
+          broken = true;
+        }
       }
       if (killed) {
         continue;
@@ -1247,8 +1269,8 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
           if (launchpad_read && !add_use(nullptr)) {
             return false;
           }
-        } else if (entered.insert(next).second) {
-          todo.emplace_back(next, 0);
+        } else if ((broken ? entered_broken : entered).insert(next).second) {
+          todo.push_back({next, 0, broken});
         }
       }
     }
@@ -1283,8 +1305,8 @@ bool reg_class_sound(cfg::ControlFlowGraph& cfg,
             return false;
           }
           reached = true;
-        } else if (defines_as_high_half(insn)) {
-          return false; // the use reads the high half of another pair
+        } else if (defines_as_high_half(insn) || defines_high_half(insn)) {
+          return false; // the use reads a half of another pair
         }
       }
       if (reached) {
@@ -1439,8 +1461,10 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
 // The type of the one result of a single-result region, computed with the same
 // `OutlinerTypeAnalysis` functions that type the split's arguments and the
 // instruction outliner's arguments. Returns nullptr, and the region is dropped,
-// when the result is untypable or wide: wide results are not supported here.
-// The register-class scan is `reg_class_sound`, which callers run separately.
+// when the result is untypable. Whether a WIDE (long/double) result may be
+// returned is `plan_region_return`'s decision. The register-class scan,
+// including a wide pair's high half, is `reg_class_sound`, which callers run
+// separately.
 //
 // An object result is refused in four more cases:
 //   - Its type provably fails a class that a use after the region requires.
@@ -1484,7 +1508,8 @@ const DexType* type_region_live_out(
     return nullptr; // no value reaches the continuation in this register
   }
   // A region that mixes type families across arms (e.g. object on one arm,
-  // int on another) has no single return type: the region is dropped.
+  // int on another), or widths (a narrow `const 0` on one arm, a `long` on
+  // another), has no single return type: the region is dropped.
   std::optional<art::Value> handed_in;
   if (supply.extra != nullptr) {
     handed_in = art::Value::of_type(supply.extra);
@@ -1497,7 +1522,7 @@ const DexType* type_region_live_out(
   // Any other value needs a type that every merge order ends at.
   const DexType* t =
       returned.integral() ? returned.upper() : art::declare_result(returned);
-  if (t == nullptr || type::is_wide_type(t)) {
+  if (t == nullptr) {
     return nullptr;
   }
   // What the continuation's uses need of the value the split returns. Only the
@@ -1874,7 +1899,11 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       typed.push_back(
           TypedLiveOut{.reg = representative.live_outs[0], .type = lo_type});
     }
-    sc.region_plan = RegionPlan::make(sc.closures, plan_region_return(typed));
+    auto ret = plan_region_return(ctx.config, typed);
+    if (!ret) {
+      return CandidateFate::Evaluation_NoReturnTier;
+    }
+    sc.region_plan = RegionPlan::make(sc.closures, *ret);
     // The call block stays in the host and writes each returned register, so
     // the live range of each write in the host must keep one register class.
     UnorderedSet<cfg::Block*> members;

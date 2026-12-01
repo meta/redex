@@ -161,19 +161,16 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        NoLiveOut_WideLiveOutRejectedAfterDiscovery) {
-  // Cold body produces a WIDE result (int-to-long into v2/v3); v2 is live at
-  // the continuation. A region returns at most one narrow value, so the wide
-  // producer is rejected. The fixture needs two things.
+  // The cold body computes a wide value (`int-to-long` into v2/v3) that the hot
+  // block after it reads. With wide results off, the region cannot return it.
   //
-  // `v2` is initialised BEFORE the branch. Without that, the `if-eqz` path
-  // skips the only definition of `v2`, and the `add-long` at the continuation
-  // reads an undefined register. That IR is malformed, and the type environment
-  // throws on it rather than answering.
+  // `v2` is set before the branch. Otherwise the `add-long` after the region
+  // reads a register that is undefined on the `if-eqz` path, and type inference
+  // throws on that malformed IR instead of answering.
   //
-  // The cold body is padded past `min_region_evicted_code_units`. Unpadded, it
-  // is one instruction, and `score()` rejects it as below the size floor long
-  // before result typing. A zero split count would then show only the floor,
-  // not the wide-result rejection this test is named for.
+  // The cold body is padded past `min_region_evicted_code_units`, so the size
+  // floor, which runs first, does not refuse the region before its result is
+  // typed.
   std::string code = std::string(R"(
     (
       (load-param v0)
@@ -189,11 +186,23 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
       (add-long v2 v2 v2)
       (return-void)
     ))";
-  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  // Wide results are off: with `region_wide_result` on, this fixture splits.
+  auto c = mt::regionTestConfig();
+  c.region_wide_result = false;
+  auto res = mt::runSplitter("(I)V", code, c);
   EXPECT_EQ(res.region_splits.size(), 0u);
   // Discovery must have admitted the shape, so the zero above is a downstream
   // rejection rather than the candidate never being considered.
   EXPECT_GE(mt::admittedSeeds(res), 1u);
+  // Check why the count is zero, not only that it is. The size floor runs
+  // before the region's result is typed, so the next two checks are not
+  // redundant: with the floor above the padded body, the first would read 1 and
+  // the second 0, because typing would never run.
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Scoring_BelowSplitFloor],
+            0u);
+  // A typing refusal alone does not show that wideness is the cause. Wide
+  // results are the only capability this test turns off, and that pins it.
+  EXPECT_GE(mt::typingRefusals(res), 1u) << mt::describeSelection(res);
 }
 
 // When constructor inlining inlines a `T.<init>` that only calls `super()`, it

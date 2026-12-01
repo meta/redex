@@ -68,6 +68,7 @@ enum class CandidateFate : uint8_t {
   // A result may be an object whose constructor has not run.
   Evaluation_LiveOutUninitialized,
   Evaluation_LiveOutDemandUnmet,
+  Evaluation_NoReturnTier,
   Evaluation_RegisterClass,
   Evaluation_NetNotPositive,
   // Selection, emission.
@@ -125,6 +126,7 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_out_uninitialized"},
         {CandidateFate::Evaluation_LiveOutDemandUnmet,
          "evaluation_live_out_demand_unmet"},
+        {CandidateFate::Evaluation_NoReturnTier, "evaluation_no_return_tier"},
         {CandidateFate::Evaluation_RegisterClass, "evaluation_register_class"},
         {CandidateFate::Evaluation_NetNotPositive,
          "evaluation_net_not_positive"},

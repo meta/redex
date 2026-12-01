@@ -102,6 +102,10 @@ void MethodSplittingPass::bind_config() {
        m_config.min_region_remaining_code_units,
        m_config.min_region_remaining_code_units,
        "The code units a host must keep for a region to be split out of it.");
+  bind("region_wide_result", m_config.region_wide_result,
+       m_config.region_wide_result,
+       "Let a region return one long or double value (return-wide in the "
+       "split, move-result-wide at the launchpad).");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,

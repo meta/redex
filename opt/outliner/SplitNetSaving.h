@@ -80,9 +80,8 @@ struct NetSavingInput {
   struct Suffix {
     bool returns_value;
   };
-  // A region: the call block invokes the split and jumps back to the
-  // continuation, where the host resumes. `plan` says how the host's switch is
-  // edited.
+  // A region: call blocks invoke the split and jump back into the host as
+  // `plan` says, one call block per distinct continuation for per-case exits.
   struct Region {
     const RegionPlan& plan;
   };

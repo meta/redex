@@ -7,6 +7,8 @@
 
 #include "RegionPlan.h"
 
+#include <algorithm>
+
 #include "Debug.h"
 #include "DexClass.h"
 #include "SplitNetSaving.h"
@@ -43,7 +45,72 @@ void assert_region_boundary(const cfg::Block* exit) {
                     exit->id());
 }
 
+// The distinct blocks of `by_head`.
+size_t count_distinct(const UnorderedMap<cfg::BlockId, cfg::Block*>& by_head) {
+  UnorderedSet<const cfg::Block*> blocks;
+  for (const auto& [head, b] : UnorderedIterable(by_head)) {
+    blocks.insert(b);
+  }
+  return blocks.size();
+}
+
 } // namespace
+
+UnorderedMap<cfg::BlockId, cfg::Block*> fan_continuations(
+    const std::vector<const Closure*>& members,
+    const std::function<cfg::Block*(const Closure&)>& exit_of) {
+  UnorderedMap<cfg::BlockId, const Closure*> member_at_head;
+  UnorderedSet<cfg::BlockId> member_blocks;
+  for (const auto* c : members) {
+    // If two grouped closures shared a head, the switch edges into that head
+    // would have two continuations.
+    const bool head_is_new = member_at_head.emplace(c->target->id(), c).second;
+    always_assert_log(head_is_new, "two grouped closures share head block B%zu",
+                      c->target->id());
+    for (auto* b : c->region->members.blocks()) {
+      member_blocks.insert(b->id());
+    }
+  }
+  UnorderedMap<cfg::BlockId, cfg::Block*> by_head;
+  for (const auto* c : members) {
+    const Closure* at = c;
+    // A member's continuation strictly post-dominates its head
+    // (`grow_to_rejoin`), so the walk never comes back to a member it left and
+    // takes at most one step per member.
+    for (size_t steps = 0;; steps++) {
+      always_assert_log(steps < members.size(),
+                        "the continuations of the fan at B%zu form a cycle",
+                        c->target->id());
+      auto* exit = exit_of(*at);
+      // Region discovery ends every region at a real block (`SingleExit`).
+      always_assert(exit != nullptr);
+      auto it = member_at_head.find(exit->id());
+      if (it == member_at_head.end()) {
+        // A region is entered only at its head.
+        always_assert_log(!member_blocks.contains(exit->id()),
+                          "continuation B%zu enters a grouped region below "
+                          "its head",
+                          exit->id());
+        by_head.emplace(c->target->id(), exit);
+        break;
+      }
+      at = it->second;
+    }
+  }
+  return by_head;
+}
+
+std::vector<cfg::Block*> region_continuations(
+    const std::vector<const Closure*>& members) {
+  const auto by_head = fan_continuations(
+      members, [](const Closure& c) { return c.region->rejoin_block(); });
+  UnorderedSet<cfg::Block*> blocks;
+  for (const auto& [head, b] : UnorderedIterable(by_head)) {
+    blocks.insert(b);
+  }
+  return unordered_to_ordered(
+      blocks, [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+}
 
 RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
                             ReturnShape ret,
@@ -57,20 +124,35 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
                 std::holds_alternative<ReturnVoid>(ret) ||
                 std::holds_alternative<ReturnDirect>(ret));
   always_assert((dispatch != nullptr) == (members.size() > 1));
-  return RegionPlan(ret, host_switch_edit_for(dispatch));
+  ExitPlan exit = ExitShared{};
+  if (members.size() > 1 && std::holds_alternative<ReturnVoid>(ret)) {
+    const size_t continuations = region_continuations(members).size();
+    if (continuations > 1) {
+      exit = ExitPerCase{.continuations = continuations};
+    }
+  }
+  // `host_switch_edit_for` reads a shared exit from the continuations alone,
+  // so a switch group that returns a value must continue at one block.
+  always_assert(members.size() == 1 ||
+                std::holds_alternative<ReturnVoid>(ret) ||
+                region_continuations(members).size() == 1);
+  return RegionPlan(ret, exit, host_switch_edit_for(members, dispatch));
 }
 
 HostSwitchEdit RegionPlan::host_switch_edit_for(
+    const std::vector<const Closure*>& members,
     const SwitchPartition* dispatch) {
   if (dispatch == nullptr) {
     return HostSwitchEdit::None;
   }
-  // A switch group that also takes the switch's default edge can delete its
-  // grouped case keys from the host switch: a deleted key falls through to the
-  // default, which goes to the call block. Otherwise each grouped edge is
-  // retargeted to the call block.
-  return dispatch->default_grouped ? HostSwitchEdit::DeleteGrouped
-                                   : HostSwitchEdit::Retarget;
+  // A switch group with one shared continuation that also takes the switch's
+  // default edge can delete its grouped case keys from the host switch: a
+  // deleted key falls through to the default, which goes to the call block.
+  // Otherwise each grouped edge is retargeted to the call block. Per-case call
+  // blocks need every grouped edge, so a group with them always retargets.
+  return region_continuations(members).size() == 1 && dispatch->default_grouped
+             ? HostSwitchEdit::DeleteGrouped
+             : HostSwitchEdit::Retarget;
 }
 
 DexType* RegionPlan::split_rtype() const {
@@ -107,36 +189,60 @@ std::optional<ReturnShape> plan_region_return(
   return ReturnDirect{.value = live_outs[0]};
 }
 
-std::optional<SharedExit> resolve_live_exits(
-    const std::vector<const Closure*>& members) {
+std::optional<LiveExits> resolve_live_exits(
+    const RegionPlan& plan, const std::vector<const Closure*>& members) {
   always_assert(!members.empty());
   // Each member still leaves only to its continuation. Selection keeps no
-  // candidate whose entry is among a kept candidate's blocks, nor one whose
+  // candidate whose entry lies among a kept candidate's blocks, nor one whose
   // blocks hold the entry of a kept candidate ranked by net saving, and it
-  // ranks every region by net saving, ahead of every candidate that is not. So
-  // an earlier split in the same method has its entries outside these regions.
-  // If it takes one entry, it redirects every edge into that entry, all of a
-  // member's included. If it takes cases of a switch, it redirects only that
-  // switch's edges into them, and that switch is in no member: every case of a
-  // member's switch leads into the member or to its continuation, and a switch
-  // split takes at least two cases, so one of them would be in the member.
+  // ranks every region by net saving, ahead of every candidate that is not.
+  // So an earlier split in the same method has its entries outside these
+  // regions. If it takes one entry, it redirects every edge into that entry,
+  // all of a member's included. If it takes cases of a switch, it redirects
+  // only that switch's edges into them, and that switch is in no member: every
+  // case of a member's switch leads into the member or to its continuation,
+  // and a switch split takes at least two cases, so one of them would be in
+  // the member.
   //
-  // For the same reason, the members of a switch group still continue at the
-  // one block they continued at when the group was costed. The check that they
-  // do is defensive.
-  cfg::Block* shared = nullptr;
-  for (const auto* c : members) {
-    auto exits = current_exit_targets(*c);
+  // For the same reason, the members of a switch group still continue where
+  // they did when the group was costed: at one block, or for a group with
+  // per-case exits, at one block each. The checks below that ask are
+  // defensive.
+  auto by_head = fan_continuations(members, [](const Closure& c) {
+    auto exits = current_exit_targets(c);
     always_assert_log(exits.size() == 1,
                       "region at B%zu leaves to %zu blocks in the live CFG",
-                      c->target->id(), exits.size());
-    if (shared != nullptr && shared != exits.front()) {
-      return std::nullopt;
+                      c.target->id(), exits.size());
+    return exits.front();
+  });
+  cfg::Block* shared = nullptr;
+  bool agree = true;
+  for (const auto* c : members) {
+    auto* exit = by_head.at(c->target->id());
+    assert_region_boundary(exit);
+    if (shared == nullptr) {
+      shared = exit;
+    } else if (exit != shared) {
+      agree = false;
     }
-    shared = exits.front();
-    assert_region_boundary(shared);
   }
-  return SharedExit{shared};
+  // A per-case plan whose cases happen to continue at one block gets one
+  // shared call block, while its net saving charged one per continuation: an
+  // over-charge, which is safe.
+  if (agree) {
+    return SharedExit{shared};
+  }
+  // A plan costed for one shared continuation does not survive its members
+  // continuing at different blocks. Nor does a per-case plan whose members now
+  // continue at more blocks than it has call blocks charged for.
+  const auto* per_case_plan = std::get_if<ExitPerCase>(&plan.exit());
+  if (per_case_plan == nullptr) {
+    return std::nullopt;
+  }
+  if (count_distinct(by_head) > per_case_plan->continuations) {
+    return std::nullopt;
+  }
+  return PerCaseExits{std::move(by_head)};
 }
 
 } // namespace method_splitting_impl

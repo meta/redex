@@ -346,6 +346,32 @@ TEST_F(SplitNetSavingTest, RegionFanDummyIsSizedByItsConst) {
                3 + 1 + 1 + metadata() + load_params(2) + 3 + 11 + 2);
 }
 
+TEST_F(SplitNetSavingTest, RegionPerCaseFanHasALaunchpadPerContinuation) {
+  SwitchFixture f;
+  msi::Config config;
+  auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
+  auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case1));
+  auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
+  auto p = f.partition({f.case0, f.case1, f.dflt});
+  auto plan = msi::RegionPlan::make({&c0, &c1, &d}, msi::ReturnVoid{}, &p);
+  ASSERT_TRUE(std::holds_alternative<msi::ExitPerCase>(plan.exit()));
+  auto in = region_input(plan, 3);
+  in.dispatch.emplace(
+      msi::NetSavingInput::Dispatch{.partition = p,
+                                    .selector_live_in_split = true,
+                                    .selector_live_in_host_before = true,
+                                    .selector_live_in_host_after = true});
+  in.passed_args = 6;
+  in.passed_arg_registers = 6;
+  // Case 0 and the default have one continuation and share a call block; case 1
+  // has its own. Each `invoke; goto` call block spills its six argument
+  // registers.
+  const int64_t launchpads = 2;
+  const int64_t hot = launchpads * (3 + 6);
+  expect_terms(split_net_saving(in, config, true), 100, hot,
+               hot + launchpads * 1 + metadata() + load_params(6) + 3 + 11);
+}
+
 TEST_F(SplitNetSavingTest, RegionFanTakingTheDefaultShedsTheHostKeys) {
   SwitchFixture f;
   msi::Config config;

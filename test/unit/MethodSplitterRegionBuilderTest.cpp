@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "ConfigFiles.h"
@@ -120,7 +121,7 @@ DexMethod* apply_split(
     const msi::SplittableClosure& sc,
     std::string_view name,
     const IRTypeCheckerConfig& type_checker_config = IRTypeCheckerConfig()) {
-  auto exits = msi::resolve_live_exits(sc.closures);
+  auto exits = msi::resolve_live_exits(*sc.region_plan, sc.closures);
   always_assert(exits.has_value());
   const msi::RegionEmission emission{.plan = &*sc.region_plan, .exits = *exits};
   auto split = msi::SplitMethod::create(
@@ -370,9 +371,9 @@ TEST_F(MethodSplitterRegionBuilderTest,
   auto* launchpad_a = launchpad_of(host, split_a);
   ASSERT_NE(launchpad_a, nullptr);
   auto sc_b = candidate(mcs, region_b);
-  auto exits_b = msi::resolve_live_exits(sc_b.closures);
+  auto exits_b = msi::resolve_live_exits(*sc_b.region_plan, sc_b.closures);
   ASSERT_TRUE(exits_b.has_value());
-  EXPECT_EQ(exits_b->target, launchpad_a);
+  EXPECT_EQ(std::get<msi::SharedExit>(*exits_b).target, launchpad_a);
 
   auto* split_b = apply_split(sc_b, "bar$split$test1");
   auto* launchpad_b = launchpad_of(host, split_b);
@@ -736,4 +737,389 @@ TEST_F(MethodSplitterRegionBuilderTest, FanSwitchCopyKeepsOnlyGroupedKeys) {
   EXPECT_TRUE(invokes(launchpad, split)) << show(host->get_code()->cfg());
   EXPECT_EQ(switch_target(sw, 2), launchpad);
   EXPECT_EQ(switch_target(sw, 3), launchpad);
+}
+
+namespace {
+
+// A switch with two cold cases that continue at different blocks, `joina`
+// and `joinb`, beside a hot default.
+DexMethod* make_rejoins_apart_host() {
+  return make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:case0 :case1))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :joina)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (goto :joina)
+      (:case1 1)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.case1_0:I")
+      (sput v0 "LFoo;.case1_1:I")
+      (goto :joinb)
+      (:joina)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.joina_0:I")
+      (return-void)
+      (:joinb)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.joinb_0:I")
+      (return-void)
+    )
+  )");
+}
+
+} // namespace
+
+// A switch group whose cases have different continuations gets one call block
+// per continuation: each invokes the split and jumps to its continuation.
+TEST_F(MethodSplitterRegionBuilderTest,
+       FanWhoseCasesContinueApartGetsALaunchpadPerRejoin) {
+  auto* host = make_rejoins_apart_host();
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto* hot_default = switch_target(sw, std::nullopt);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c1 = closure_storing(*mcs, "case1");
+  auto* joina = c0.region->rejoin_block();
+  auto* joinb = c1.region->rejoin_block();
+  ASSERT_NE(joina, joinb);
+  auto sc = fan_candidate(mcs, sw, {&c0, &c1});
+  EXPECT_TRUE(std::holds_alternative<msi::ExitPerCase>(sc.region_plan->exit()));
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  EXPECT_EQ(switch_target(sw, std::nullopt), hot_default);
+  auto* launchpad0 = switch_target(sw, 0);
+  auto* launchpad1 = switch_target(sw, 1);
+  ASSERT_NE(launchpad0, nullptr);
+  ASSERT_NE(launchpad1, nullptr);
+  EXPECT_NE(launchpad0, launchpad1) << show(host_cfg);
+  EXPECT_TRUE(invokes(launchpad0, split)) << show(host_cfg);
+  EXPECT_TRUE(invokes(launchpad1, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad0->goes_to(), joina) << show(host_cfg);
+  EXPECT_EQ(launchpad1->goes_to(), joinb) << show(host_cfg);
+
+  auto* dispatcher = switch_of(split);
+  ASSERT_NE(dispatcher, nullptr) << show(split->get_code()->cfg());
+  auto split_keys = switch_keys(dispatcher);
+  std::sort(split_keys.begin(), split_keys.end());
+  EXPECT_EQ(split_keys,
+            (std::vector<std::optional<int32_t>>{std::nullopt, 0, 1}))
+      << show(split->get_code()->cfg());
+  EXPECT_EQ(count_fields(split, "case0_"), 2u);
+  EXPECT_EQ(count_fields(split, "case1_"), 2u);
+  EXPECT_EQ(count_fields(split, "join"), 0u);
+
+  host_cfg.simplify();
+  EXPECT_EQ(count_fields(host, "case0_"), 0u) << show(host_cfg);
+  EXPECT_EQ(count_fields(host, "case1_"), 0u) << show(host_cfg);
+}
+
+// A case that falls through into another grouped case continues where that case
+// continues. Case 0's own region ends at case 1's head, but the split runs case
+// 0 on into case 1, so the call block for key 0 must not jump back to case 1's
+// head: the host would run case 1 a second time. Both cases continue at `join`,
+// so the switch group has one call block.
+TEST_F(MethodSplitterRegionBuilderTest,
+       FanCaseThatFallsThroughContinuesWhereTheNextCaseDoes) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:case0 :case1))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :join)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (:case1 1)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.case1_0:I")
+      (sput v0 "LFoo;.case1_1:I")
+      (goto :join)
+      (:join)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.join_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c1 = closure_storing(*mcs, "case1");
+  ASSERT_EQ(c0.region->rejoin_block(), c1.target);
+  auto* join = c1.region->rejoin_block();
+  auto sc = fan_candidate(mcs, sw, {&c0, &c1});
+  EXPECT_TRUE(std::holds_alternative<msi::ExitShared>(sc.region_plan->exit()));
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto* launchpad = switch_target(sw, 0);
+  ASSERT_NE(launchpad, nullptr);
+  EXPECT_TRUE(invokes(launchpad, split)) << show(host_cfg);
+  EXPECT_EQ(switch_target(sw, 1), launchpad) << show(host_cfg);
+  EXPECT_EQ(launchpad->goes_to(), join) << show(host_cfg);
+  EXPECT_EQ(count_fields(split, "case0_"), 2u)
+      << show(split->get_code()->cfg());
+  EXPECT_EQ(count_fields(split, "case1_"), 2u)
+      << show(split->get_code()->cfg());
+  host_cfg.simplify();
+  EXPECT_EQ(count_fields(host, "case0_"), 0u) << show(host_cfg);
+  EXPECT_EQ(count_fields(host, "case1_"), 0u) << show(host_cfg);
+}
+
+// Switch edges into cases with one continuation share that continuation's call
+// block, so the host gets one call block per continuation, the number
+// `split_net_saving` charges. Here keys 1 and 3 share a case, and that case and
+// the case of key 2 both continue at `joina`.
+TEST_F(MethodSplitterRegionBuilderTest,
+       PerCaseFanGetsOneLaunchpadPerContinuation) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:cold1 :cold2 :cold3 :cold4))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :joina)
+      (:cold1 1)
+      (:cold3 3)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.odd_0:I")
+      (sput v0 "LFoo;.odd_1:I")
+      (goto :joina)
+      (:cold2 2)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.two_0:I")
+      (sput v0 "LFoo;.two_1:I")
+      (goto :joina)
+      (:cold4 4)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.four_0:I")
+      (sput v0 "LFoo;.four_1:I")
+      (goto :joinb)
+      (:joina)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.joina_0:I")
+      (return-void)
+      (:joinb)
+      (.src_block "LFoo;.bar:(I)V" 6 (1.0 1.0))
+      (sput v0 "LFoo;.joinb_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& odd = closure_storing(*mcs, "odd");
+  const auto& two = closure_storing(*mcs, "two");
+  const auto& four = closure_storing(*mcs, "four");
+  auto* joina = odd.region->rejoin_block();
+  ASSERT_EQ(two.region->rejoin_block(), joina);
+  auto* joinb = four.region->rejoin_block();
+  ASSERT_NE(joinb, joina);
+  auto sc = fan_candidate(mcs, sw, {&odd, &two, &four});
+  const auto* per_case = std::get_if<msi::ExitPerCase>(&sc.region_plan->exit());
+  ASSERT_NE(per_case, nullptr);
+  EXPECT_EQ(per_case->continuations, 2u);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  size_t launchpads = 0;
+  for (auto* b : host_cfg.blocks()) {
+    launchpads += invokes(b, split) ? 1 : 0;
+  }
+  EXPECT_EQ(launchpads, per_case->continuations) << show(host_cfg);
+  auto* launchpad_a = switch_target(sw, 1);
+  ASSERT_NE(launchpad_a, nullptr);
+  EXPECT_TRUE(invokes(launchpad_a, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad_a->goes_to(), joina) << show(host_cfg);
+  EXPECT_EQ(switch_target(sw, 2), launchpad_a) << show(host_cfg);
+  EXPECT_EQ(switch_target(sw, 3), launchpad_a) << show(host_cfg);
+  auto* launchpad_b = switch_target(sw, 4);
+  ASSERT_NE(launchpad_b, nullptr);
+  EXPECT_NE(launchpad_b, launchpad_a) << show(host_cfg);
+  EXPECT_TRUE(invokes(launchpad_b, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad_b->goes_to(), joinb) << show(host_cfg);
+}
+
+// The call block of a continuation copies the SourceBlock of the case with the
+// lowest key that continues there, whatever order earlier CFG edits left the
+// switch's successor list in. Here cases 1 and 2 continue at `joina`, only case
+// 1's head has a SourceBlock, and key 2's edge comes first in the list.
+TEST_F(MethodSplitterRegionBuilderTest,
+       PerCaseCallBlockCopiesTheSourceBlockOfTheLowestKey) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:cold1 :cold2 :cold3))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :joina)
+      (:cold1 1)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.one_0:I")
+      (sput v0 "LFoo;.one_1:I")
+      (goto :joina)
+      (:cold2 2)
+      (sput v0 "LFoo;.two_0:I")
+      (sput v0 "LFoo;.two_1:I")
+      (goto :joina)
+      (:cold3 3)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.three_0:I")
+      (sput v0 "LFoo;.three_1:I")
+      (goto :joinb)
+      (:joina)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.joina_0:I")
+      (return-void)
+      (:joinb)
+      (.src_block "LFoo;.bar:(I)V" 6 (1.0 1.0))
+      (sput v0 "LFoo;.joinb_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  // Retargeting an edge to its own target moves it to the end of the list.
+  const std::vector<cfg::Edge*> edges(sw->succs().begin(), sw->succs().end());
+  for (auto* e : edges) {
+    if (e->case_key() == 1) {
+      host->get_code()->cfg().set_edge_target(e, e->target());
+    }
+  }
+  auto keys = switch_keys(sw);
+  ASSERT_LT(std::find(keys.begin(), keys.end(), 2),
+            std::find(keys.begin(), keys.end(), 1));
+  auto mcs = discover(host);
+  const auto& one = closure_storing(*mcs, "one");
+  const auto& two = closure_storing(*mcs, "two");
+  const auto& three = closure_storing(*mcs, "three");
+  auto sc = fan_candidate(mcs, sw, {&one, &two, &three});
+  ASSERT_TRUE(std::holds_alternative<msi::ExitPerCase>(sc.region_plan->exit()));
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto* launchpad_a = switch_target(sw, 1);
+  ASSERT_NE(launchpad_a, nullptr);
+  EXPECT_EQ(switch_target(sw, 2), launchpad_a) << show(host_cfg);
+  EXPECT_TRUE(invokes(launchpad_a, split)) << show(host_cfg);
+  EXPECT_NE(source_blocks::get_first_source_block(launchpad_a), nullptr)
+      << show(host_cfg);
+}
+
+// Defensively, a switch group planned for cases with different continuations,
+// whose cases all have one continuation by the time it is applied, gets one
+// call block for all of them.
+TEST_F(MethodSplitterRegionBuilderTest,
+       PerCaseFanWhoseCasesNowContinueTogetherSharesOneLaunchpad) {
+  auto* host = make_rejoins_apart_host();
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c1 = closure_storing(*mcs, "case1");
+  auto* joina = c0.region->rejoin_block();
+  ASSERT_NE(c1.region->rejoin_block(), joina);
+  auto sc = fan_candidate(mcs, sw, {&c0, &c1});
+  ASSERT_TRUE(std::holds_alternative<msi::ExitPerCase>(sc.region_plan->exit()));
+  // Case 1 now continues where case 0 does.
+  auto exits = c1.region->members.exit_edges();
+  ASSERT_EQ(exits.size(), 1u);
+  host->get_code()->cfg().set_edge_target(exits.front(), joina);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto* launchpad = switch_target(sw, 0);
+  ASSERT_NE(launchpad, nullptr);
+  EXPECT_EQ(switch_target(sw, 1), launchpad) << show(host_cfg);
+  EXPECT_TRUE(invokes(launchpad, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad->goes_to(), joina) << show(host_cfg);
+}
+
+// The split's copy of code the host still runs gets zero counts, as for any
+// region: here case 1's head is also entered from outside the switch, so the
+// host keeps all of case 1, and only the host's copy keeps the count a later
+// SourceBlock of case 1 carries.
+TEST_F(MethodSplitterRegionBuilderTest,
+       PerCaseFanZeroesTheCountsOfCodeTheHostKeeps) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :ext)
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (switch v0 (:case0 :case1))
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :joina)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (goto :joina)
+      (:ext)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.ext_0:I")
+      (:case1 1)
+      (.src_block "LFoo;.bar:(I)V" 5 (0.0 0.0))
+      (sput v0 "LFoo;.case1_0:I")
+      (if-eqz v0 :case1b)
+      (.src_block "LFoo;.bar:(I)V" 6 (0.0 0.0))
+      (sput v0 "LFoo;.case1a_0:I")
+      (.src_block "LFoo;.bar:(I)V" 7 (5.0 1.0))
+      (sput v0 "LFoo;.case1a_1:I")
+      (goto :joinb)
+      (:case1b)
+      (.src_block "LFoo;.bar:(I)V" 8 (0.0 0.0))
+      (sput v0 "LFoo;.case1b_0:I")
+      (goto :joinb)
+      (:joina)
+      (.src_block "LFoo;.bar:(I)V" 9 (1.0 1.0))
+      (sput v0 "LFoo;.joina_0:I")
+      (return-void)
+      (:joinb)
+      (.src_block "LFoo;.bar:(I)V" 10 (1.0 1.0))
+      (sput v0 "LFoo;.joinb_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c1 = closure_storing(*mcs, "case1");
+  ASSERT_NE(c0.region->rejoin_block(), c1.region->rejoin_block());
+  auto sc = fan_candidate(mcs, sw, {&c0, &c1});
+  ASSERT_TRUE(std::holds_alternative<msi::ExitPerCase>(sc.region_plan->exit()));
+  auto* split = apply_split(sc, "bar$split$test");
+
+  // The count of SourceBlock 7 in the block of `m` that holds it.
+  auto count_of_sb7 = [](DexMethod* m) -> std::optional<float> {
+    std::optional<float> val;
+    for (auto* b : m->get_code()->cfg().blocks()) {
+      source_blocks::foreach_source_block(b, [&](const auto* sb) {
+        if (sb->id == 7) {
+          val = sb->get_val(0);
+        }
+      });
+    }
+    return val;
+  };
+  EXPECT_EQ(count_of_sb7(split), std::optional<float>{0.0f})
+      << show(split->get_code()->cfg());
+  EXPECT_EQ(count_of_sb7(host), std::optional<float>{5.0f})
+      << show(host->get_code()->cfg());
 }

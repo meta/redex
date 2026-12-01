@@ -134,8 +134,17 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
   } else if (input.dispatch) {
     edit = HostSwitchEdit::DeleteGrouped;
   }
-  // Code the launchpad adds to the host. It costs dex, and re-enters the
-  // compiled code of a compiled host.
+  // With per-case exits, the host gets one call block per distinct
+  // continuation: the switch edges into cases that continue at one block
+  // share a call block.
+  size_t launchpads = 1;
+  if (region != nullptr) {
+    if (const auto* per_case = std::get_if<ExitPerCase>(&region->plan.exit())) {
+      launchpads = per_case->continuations;
+    }
+  }
+  // Code the call blocks add to the host. It costs dex, and in a compiled host
+  // it is compiled code added back.
   size_t hot = 0;
   // Code that costs dex only: the split's metadata and the code its body
   // gains, the duplicated code, and the parts of a launchpad that are not
@@ -150,14 +159,14 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
       input.passed_arg_registers > kMaxNonRangeInvokeRegisters
           ? input.passed_arg_registers * config.net_cu_range_spill_per_reg
           : 0;
-  hot += opcode_code_units(OPCODE_INVOKE_STATIC) + spill;
+  hot += launchpads * (opcode_code_units(OPCODE_INVOKE_STATIC) + spill);
   if (region == nullptr) {
     hot += return_units +
            (std::get<NetSavingInput::Suffix>(input.split).returns_value
                 ? move_result
                 : 0);
   } else {
-    dex_only += opcode_code_units(OPCODE_GOTO);
+    dex_only += launchpads * opcode_code_units(OPCODE_GOTO);
     const auto shape = region_shape_cost(region->plan);
     hot += shape.launchpad;
     dex_only += shape.split;

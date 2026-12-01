@@ -292,26 +292,23 @@ SizeFloors floors_for(const Config& config,
 }
 
 // What the host keeps, block by block, once a split of `sc` is applied: what
-// the method entry still reaches and, for a region, what its call block jumps
-// back to. Emission sends to the call block the switch's edges into the grouped
-// heads (for a group), or every edge into the head (for one closure). It leaves
-// every other edge in place. That includes an edge from a closure block the
-// host still reaches, so the block that edge enters stays in the host too. A
-// region's call block then jumps to the continuation, which the entry alone may
-// reach only through the region: a walk from the entry alone would understate
-// what the host keeps, and the remaining floor could refuse a region it should
-// admit.
+// the method entry still reaches and, for a region, what the continuations its
+// call block jumps to reach. Emission sends to the call block the switch's
+// edges into the grouped heads (for a group), or every edge into the head (for
+// one closure). It leaves every other edge in place. That includes an edge
+// from a closure block the host still reaches, so the block that edge enters
+// stays in the host too. A region's call block then jumps to the region's
+// continuation (`region_continuations`), which the entry alone may reach only
+// through the region: a walk from the entry alone would understate what the
+// host keeps, and the remaining floor could refuse a region it should admit.
 UnorderedSet<cfg::Block*> host_blocks_kept(cfg::ControlFlowGraph& cfg,
                                            const ScoredClosure& sc) {
   always_assert(!sc.closures.empty());
   const auto* head = sc.closures.front()->target;
   std::vector<cfg::Block*> roots{cfg.entry_block()};
-  for (const auto* c : sc.closures) {
-    if (c->region.has_value()) {
-      // Region discovery ends every region at a real block (`SingleExit`).
-      always_assert(c->region->rejoin_block() != nullptr);
-      roots.push_back(c->region->rejoin_block());
-    }
+  if (sc.is_region()) {
+    const auto continuations = region_continuations(sc.closures);
+    roots.insert(roots.end(), continuations.begin(), continuations.end());
   }
   return reachable_blocks(roots, [&](const cfg::Edge* e) {
     return sc.switch_block != nullptr
@@ -405,9 +402,9 @@ std::optional<ScoredClosure> score(const Config& config,
   // deletes their keys. A region switch group that retargets its edges to the
   // call block leaves the switch as it was.
   const bool deletes_keys =
-      closures.size() > 1 &&
-      (!is_region || RegionPlan::host_switch_edit_for(&*sc.dispatch) ==
-                         HostSwitchEdit::DeleteGrouped);
+      closures.size() > 1 && (!is_region || RegionPlan::host_switch_edit_for(
+                                                closures, &*sc.dispatch) ==
+                                                HostSwitchEdit::DeleteGrouped);
   const size_t remaining_size_reduction =
       deletes_keys ? config.cost_split_switch_case * (closures.size() - 1) : 0;
 

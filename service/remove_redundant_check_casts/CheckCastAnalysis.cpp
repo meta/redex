@@ -256,7 +256,8 @@ static const DexType* weaken_type(const DexType* type) {
     if (!type::is_primitive(element_type)) {
       const auto* weakened_element_type = weaken_type(element_type);
       if (weakened_element_type != nullptr) {
-        return type::make_array_type(weakened_element_type);
+        return type::make_array_type(weakened_element_type,
+                                     type::get_array_level(type));
       }
     }
   }
@@ -293,11 +294,15 @@ const DexType* CheckCastAnalysis::weaken_to_demand(
       // limitation in the EnumTransformer, so we just don't do it for now
       return type;
     }
-    // Note that this singleton-demand may be an interface. A signature may
-    // name a class that the method may not name in a check-cast.
+    // Note that this singleton-demand may be an interface. It need not be a
+    // supertype of `type`: the verifier accepts any reference where an
+    // interface is expected. A cast to such a demand could throw where the cast
+    // to `type` did not. A signature may name a class that the method may not
+    // name in a check-cast.
     if (type::can_name_type_from(m_declaring_type, weakened_type,
                                  /* app_classes_made_public_later */ false) &&
-        (!weaken_to_not_interfacy || is_not_interfacy(weakened_type))) {
+        (!weaken_to_not_interfacy || is_not_interfacy(weakened_type)) &&
+        type::check_cast(type, weakened_type)) {
       return weakened_type;
     }
   }

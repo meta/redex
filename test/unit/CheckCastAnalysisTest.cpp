@@ -321,7 +321,10 @@ TEST_F(CheckCastAnalysisTest, weaken) {
   method->get_code()->clear_cfg();
 }
 
-TEST_F(CheckCastAnalysisTest, weaken_interface_to_interface) {
+// K and J both extend I, but a K need not be a J, so a cast to J could throw
+// where the cast to K did not. The verifier accepts the K as the returned J
+// because J is an interface (JVMS 4.10.1.2).
+TEST_F(CheckCastAnalysisTest, do_not_weaken_interface_to_unrelated_interface) {
   auto* i_type = DexType::make_type("LI;");
   ClassCreator i_creator(i_type);
   i_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
@@ -336,6 +339,47 @@ TEST_F(CheckCastAnalysisTest, weaken_interface_to_interface) {
   k_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
   k_creator.set_super(type::java_lang_Object());
   k_creator.add_interface(i_type);
+  i_creator.create();
+  j_creator.create();
+  k_creator.create();
+
+  auto* method = assembler::method_from_string(R"(
+    (method (public) "LFoo;.bar:(LI;)LJ;"
+      (
+        (load-param-object v0)
+        (load-param-object v1)
+        (check-cast v1 "LK;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = create_empty_sdk();
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
+  EXPECT_TRUE(replacements.empty());
+  method->get_code()->clear_cfg();
+}
+
+TEST_F(CheckCastAnalysisTest, weaken_interface_to_interface) {
+  auto* i_type = DexType::make_type("LI;");
+  ClassCreator i_creator(i_type);
+  i_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.set_super(type::java_lang_Object());
+  auto* j_type = DexType::make_type("LJ;");
+  ClassCreator j_creator(j_type);
+  j_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
+  j_creator.set_super(type::java_lang_Object());
+  j_creator.add_interface(i_type);
+  auto* k_type = DexType::make_type("LK;");
+  ClassCreator k_creator(k_type);
+  k_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
+  k_creator.set_super(type::java_lang_Object());
+  k_creator.add_interface(j_type);
   i_creator.create();
   j_creator.create();
   k_creator.create();
@@ -727,6 +771,87 @@ TEST_F(CheckCastAnalysisTest, do_not_weaken_to_class_redex_does_not_see) {
       check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
   auto replacements = analysis.collect_redundant_checks_replacement();
   // The cast stays as it is.
+  EXPECT_TRUE(replacements.empty());
+  method->get_code()->clear_cfg();
+}
+
+// The verifier accepts any reference for the I parameter (JVMS 4.10.1.2), so a
+// cast to I could throw for a J that is no I.
+TEST_F(CheckCastAnalysisTest, do_not_weaken_to_unrelated_interface_parameter) {
+  for (const auto* name : {"LI;", "LJ;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
+    creator.set_super(type::java_lang_Object());
+    creator.create();
+  }
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.lenient:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+        (check-cast v0 "LJ;")
+        (move-result-pseudo-object v1)
+        (invoke-static (v1) "LFoo;.sink:(LI;)V")
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = create_empty_sdk();
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
+  EXPECT_TRUE(replacements.empty());
+  method->get_code()->clear_cfg();
+}
+
+// class Base implements Cloneable, Serializable {}
+// class Child extends Base {}
+//
+// The result of a cast to Child[][] is passed as a Cloneable[] and a
+// Serializable[], as any array of arrays may be. A Base[] would meet both
+// demands, but a Child[][] is no Base[], so the cast stays.
+TEST_F(CheckCastAnalysisTest, weaken_array_keeps_its_rank) {
+  std::vector<DexType*> interfaces;
+  for (const auto* name : {"Ljava/lang/Cloneable;", "Ljava/io/Serializable;"}) {
+    auto* t = DexType::make_type(name);
+    if (type_class(t) == nullptr) {
+      ClassCreator creator(t);
+      creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+      creator.set_super(type::java_lang_Object());
+      creator.create();
+    }
+    interfaces.push_back(t);
+  }
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  for (auto* t : interfaces) {
+    base_creator.add_interface(t);
+  }
+  auto* base = base_creator.create()->get_type();
+  ClassCreator child_creator(DexType::make_type("LChild;"));
+  child_creator.set_super(base);
+  child_creator.create();
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.rank:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+        (check-cast v0 "[[LChild;")
+        (move-result-pseudo-object v1)
+        (invoke-static (v1) "LFoo;.sinkC:([Ljava/lang/Cloneable;)V")
+        (invoke-static (v1) "LFoo;.sinkS:([Ljava/io/Serializable;)V")
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = create_empty_sdk();
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
   EXPECT_TRUE(replacements.empty());
   method->get_code()->clear_cfg();
 }

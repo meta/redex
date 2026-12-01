@@ -22,6 +22,7 @@
 #include "Lazy.h"
 #include "Liveness.h"
 #include "RedexTest.h"
+#include "ReducedControlFlow.h"
 #include "RegionGrowth.h"
 
 namespace msi = method_splitting_impl;
@@ -42,18 +43,22 @@ struct Fixture {
   explicit Fixture(const std::string& ir)
       : code(assembler::ircode_from_string(ir)) {
     code->build_cfg();
-    // The ghost exit of a method with several returns.
-    code->cfg().calculate_exit_block();
-    refusal = [this](cfg::Block* b) -> std::optional<msi::BlockRefusal> {
-      queried.insert(b);
-      if (msi::is_ghost_exit_block(code->cfg(), b)) {
-        return msi::BlockRefusal::GhostExit;
-      }
-      if (writes_field_starting(b, "hot")) {
-        return msi::BlockRefusal::Hot;
-      }
-      return std::nullopt;
-    };
+    // The reduced CFG also builds the synthetic exit block of a method with
+    // several returns.
+    rcfg = std::make_unique<msi::ReducedControlFlowGraph>(code->cfg());
+    units = std::make_unique<msi::RegionUnits>(
+        *rcfg, config,
+        [this](const msi::ReducedBlock*,
+               cfg::Block* b) -> std::optional<msi::BlockRefusal> {
+          queried.insert(b);
+          if (msi::is_ghost_exit_block(code->cfg(), b)) {
+            return msi::BlockRefusal::GhostExit;
+          }
+          if (writes_field_starting(b, "hot")) {
+            return msi::BlockRefusal::Hot;
+          }
+          return std::nullopt;
+        });
     postdoms = std::make_unique<msi::PostDominators>(code->cfg());
   }
 
@@ -88,13 +93,15 @@ struct Fixture {
   std::vector<msi::SingleExitRegion> grow_all(cfg::Block* seed,
                                               msi::GrowthRefusal* why,
                                               size_t max_live_outs = 1) {
-    return msi::grow_to_rejoin(seed, *postdoms, refusal, liveness,
-                               max_live_outs, why);
+    return msi::grow_to_rejoin(seed, *units, *postdoms, liveness, max_live_outs,
+                               why);
   }
 
+  msi::Config config;
   std::unique_ptr<IRCode> code;
-  msi::BlockRefusalCheck refusal;
-  // Every block `refusal` was asked about.
+  std::unique_ptr<msi::ReducedControlFlowGraph> rcfg;
+  std::unique_ptr<msi::RegionUnits> units;
+  // Every block `units` was asked about.
   UnorderedSet<cfg::Block*> queried;
   std::unique_ptr<msi::PostDominators> postdoms;
   Lazy<LivenessFixpointIterator> liveness{[this] {

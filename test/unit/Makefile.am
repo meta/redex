@@ -164,6 +164,7 @@ check_PROGRAMS = \
     method_splitter_region_contained_construction_test \
     method_splitter_region_helpers_test \
     method_splitter_region_hardening_test \
+    method_splitter_region_loop_test \
     method_splitter_suffix_net_gate_test \
     method_dedup_method_handle_test \
     method_util_test \
@@ -633,6 +634,10 @@ method_splitter_region_multi_exit_test_SOURCES = \
 method_splitter_region_contained_construction_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionContainedConstructionTest.cpp
+
+method_splitter_region_loop_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionLoopTest.cpp
 
 method_splitter_region_hardening_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

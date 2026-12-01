@@ -75,7 +75,9 @@ struct NamedConfig {
 // some generated shape, that the run with every option off does not make
 // (`MethodSplitterRegionHardeningCapabilityTest`). An option whose shapes the
 // generator does not produce yet has no entry.
-constexpr std::array<std::string_view, 0> kLaneCapabilities{};
+constexpr auto kLaneCapabilities = std::to_array<std::string_view>({
+    "region_cyclic",
+});
 
 // One configuration per listed option on its own, plus every option off and
 // every option at its default. Without all of them, a property that breaks only

@@ -153,9 +153,9 @@ UnorderedSet<cfg::Block*> closure_srcs(const ReducedBlock* rb) {
   return srcs;
 }
 
-// The reduced-CFG nodes that hold the blocks in `blocks`, each node once. A
-// region holds only blocks that are reduced-CFG nodes on their own, so each
-// member maps to exactly one node.
+// The reduced nodes holding a block of `blocks`, once each: with
+// `region_cyclic` a region takes a cold loop whole, so several of its blocks
+// belong to one node.
 UnorderedSet<const ReducedBlock*> nodes_of(
     const ReducedControlFlowGraph& rcfg,
     const UnorderedSet<cfg::Block*>& blocks) {
@@ -442,8 +442,9 @@ std::vector<Closure> RegionStrategy::discover(
   };
 
   // Why block `b` of node `rb` may not be part of a region, or nullopt when it
-  // may. The same checks apply to the head and to every block that growing the
-  // region reaches.
+  // may. The same checks apply to the seed and to every block that growing the
+  // region reaches. Whether a whole node may join is decided by
+  // `RegionUnits::node_admission` from this answer for each of its blocks.
   auto region_block_refusal =
       [&](const ReducedBlock* rb,
           cfg::Block* b) -> std::optional<BlockRefusal> {
@@ -454,10 +455,6 @@ std::vector<Closure> RegionStrategy::discover(
     }
     if (rb->is_hot) {
       return BlockRefusal::Hot;
-    }
-    if (rb->blocks.size() != 1) {
-      // A node of several blocks is a loop, which a region may not hold.
-      return BlockRefusal::Cycle;
     }
     // A block that ends in a return is a suffix, not a region. A block that
     // ends in an `if` or a `switch` may join a region: emission copies the
@@ -494,9 +491,7 @@ std::vector<Closure> RegionStrategy::discover(
     }
     return std::nullopt;
   };
-  const BlockRefusalCheck refusal = [&](cfg::Block* b) {
-    return region_block_refusal(rcfg.get_reduced_block(b), b);
-  };
+  const RegionUnits units(rcfg, m_config, region_block_refusal);
   // How many values a region may return, read by the boundary selection.
   const size_t max_live_outs = max_marshalable_live_outs(m_config);
 
@@ -520,9 +515,15 @@ std::vector<Closure> RegionStrategy::discover(
           reason ? describe(*reason).data() : "");
   };
 
-  // Region heads: every cold node with a hot predecessor. Only these are
-  // candidates: the call block that replaces the head and calls the split is
-  // entered from a hot predecessor.
+  // Head candidates, one per cold node that a hot block feeds: the call block
+  // that calls the split hangs on that hot block. The head block is the node's
+  // only block or, for an SCC (a loop), its single way in. Growth can still add
+  // a cold block that no hot block feeds, inside a region.
+  struct SeedCandidate {
+    const ReducedBlock* node;
+    cfg::Block* entry;
+  };
+  std::vector<SeedCandidate> seeds;
   for (const auto* reduced_block : rcfg.blocks()) {
     if (reduced_block == rcfg.entry_block() || reduced_block->is_hot) {
       continue;
@@ -534,17 +535,48 @@ std::vector<Closure> RegionStrategy::discover(
     if (!has_hot_pred) {
       continue;
     }
-    // A node of several blocks is named by its lowest block id.
-    auto* entry_block = const_cast<cfg::Block*>(
-        *unordered_min_element(reduced_block->blocks, block_id_less));
-    // The ghost exit holds no code; it is not a region head.
-    if (reduced_block->blocks.size() == 1 &&
-        is_ghost_exit_block(cfg, entry_block)) {
+    if (reduced_block->blocks.size() == 1) {
+      auto* entry_block = const_cast<cfg::Block*>(
+          *UnorderedIterable(reduced_block->blocks).begin());
+      // The synthetic exit block holds no code; it is not a head.
+      if (!is_ghost_exit_block(cfg, entry_block)) {
+        m_stats.region_fates.candidates++;
+        seeds.push_back({reduced_block, entry_block});
+      }
       continue;
     }
+    // Without `region_cyclic` a loop is never a region.
+    if (!m_config.region_cyclic) {
+      m_stats.region_fates.candidates++;
+      refuse(blocks_in_id_order(reduced_block).front(),
+             CandidateFate::Discovery_Cycle, BlockRefusal::Cycle,
+             reduced_block->code_size);
+      continue;
+    }
+    // An SCC (a loop) is either entered through one block or irreducible.
+    // Only an irreducible loop is refused as a head: growth may still take an
+    // irreducible loop whole inside a region entered elsewhere.
+    bool multi_entry = false;
+    auto* entry = scc_entry_block(reduced_block, &multi_entry);
     m_stats.region_fates.candidates++;
+    if (multi_entry) {
+      // Entered at more than one block, so no single block can be where the
+      // split starts. The refusal is recorded at the node's min-id block, so
+      // the record does not depend on hashing.
+      refuse(blocks_in_id_order(reduced_block).front(),
+             CandidateFate::Discovery_IrreducibleCycle, std::nullopt,
+             reduced_block->code_size);
+      continue;
+    }
+    always_assert(entry != nullptr);
+    seeds.push_back({reduced_block, entry});
+  }
+
+  for (const auto& seed : seeds) {
+    const auto* reduced_block = seed.node;
+    auto* entry_block = seed.entry;
     const auto code_units = reduced_block->code_size;
-    if (auto reason = region_block_refusal(reduced_block, entry_block)) {
+    if (auto reason = units.admission(entry_block)) {
       const auto fate = seed_refusal_fate(*reason);
       always_assert_log(fate.has_value(), "seed %zu in %s is no candidate",
                         (size_t)entry_block->id(), SHOW(method));
@@ -584,7 +616,7 @@ std::vector<Closure> RegionStrategy::discover(
     // the blocks only the larger region takes can cost more than those blocks
     // save. Selection keeps the one that saves more.
     if (m_config.region_multiple_exits) {
-      auto grown = grow_maximal_region(entry_block, refusal);
+      auto grown = grow_maximal_region(entry_block, units);
       std::optional<MultiExitRefusal> refused;
       if (auto targets = select_multi_exit(
               grown, *liveness, m_config.max_region_exits, &refused)) {
@@ -596,7 +628,7 @@ std::vector<Closure> RegionStrategy::discover(
       }
     }
     GrowthRefusal why{};
-    auto cuts = grow_to_rejoin(entry_block, *postdoms, refusal, liveness,
+    auto cuts = grow_to_rejoin(entry_block, units, *postdoms, liveness,
                                max_live_outs, &why);
     if (cuts.empty()) {
       if (seed_closures == 0) {

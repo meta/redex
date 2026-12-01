@@ -2198,19 +2198,60 @@ ObjectEscapeAnalysisPass::ObjectEscapeAnalysisPass(bool register_plugins)
 }
 
 void ObjectEscapeAnalysisPass::bind_config() {
-  bind("max_inline_size", MAX_INLINE_SIZE, m_config.max_inline_size);
+  bind("max_inline_size", MAX_INLINE_SIZE, m_config.max_inline_size,
+       "Above this size in code units, an eligible callee can be shared "
+       "across rewritten methods by passing field values instead of the "
+       "object. Lowering it favors these shared helpers; it does not cap "
+       "inlining.");
   bind("max_inline_invokes_iterations", MAX_INLINE_INVOKES_ITERATIONS,
-       m_config.max_inline_invokes_iterations);
+       m_config.max_inline_invokes_iterations,
+       "Limits rounds of inlining calls that use the object. Redex must "
+       "reach a round with nothing left to inline, or it discards the "
+       "rewrite; raising the limit lets it follow deeper call chains.");
   bind("incomplete_estimated_delta_threshold",
        INCOMPLETE_ESTIMATED_DELTA_THRESHOLD,
-       m_config.incomplete_estimated_delta_threshold);
-  bind("cost_method", COST_METHOD, m_config.cost_method);
-  bind("cost_class", COST_CLASS, m_config.cost_class);
-  bind("cost_field", COST_FIELD, m_config.cost_field);
-  bind("cost_invoke", COST_INVOKE, m_config.cost_invoke);
-  bind("cost_move_result", COST_MOVE_RESULT, m_config.cost_move_result);
-  bind("cost_new_instance", COST_NEW_INSTANCE, m_config.cost_new_instance);
-  bind("savings_threshold", SAVINGS_THRESHOLD, m_config.savings_threshold);
+       m_config.incomplete_estimated_delta_threshold,
+       "When Redex cannot rewrite all allocations of a type, it skips "
+       "methods whose estimated size increase exceeds this limit, in "
+       "tenths of a code unit. The default of 0 skips predicted growth; "
+       "raising it lets more methods reach the final savings check.");
+  bind("cost_method", COST_METHOD, m_config.cost_method,
+       "Estimated method overhead, in code units. Redex adds it to the "
+       "method body size when crediting a rewrite that makes an inlined "
+       "method removable.");
+  bind("cost_class", COST_CLASS, m_config.cost_class,
+       "Estimated size, in code units, of a class's metadata, credited "
+       "to the savings of a rewrite that makes the class removable (only "
+       "classes with no static fields, no static initializer and no kept "
+       "instance fields). Raising it favors rewrites that eliminate "
+       "whole classes.");
+  bind("cost_field", COST_FIELD, m_config.cost_field,
+       "Estimated size, in code units, credited for each non-kept "
+       "instance field when a rewrite eliminates the need for its object "
+       "type.");
+  bind("cost_invoke", COST_INVOKE, m_config.cost_invoke,
+       "Estimated size of a removed invoke, in tenths of a code unit. "
+       "Raising it makes methods more likely to pass the early size "
+       "check that applies when not all allocations of a type can be "
+       "rewritten (see `incomplete_estimated_delta_threshold`).");
+  bind("cost_move_result", COST_MOVE_RESULT, m_config.cost_move_result,
+       "Estimated size of a removed `move-result`, in tenths of a code "
+       "unit. It only affects the early size check for types whose "
+       "allocations cannot all be rewritten (see "
+       "`incomplete_estimated_delta_threshold`).");
+  bind("cost_new_instance", COST_NEW_INSTANCE, m_config.cost_new_instance,
+       "Estimated size of a removed `new-instance`, in tenths of a code "
+       "unit. It only affects the early size check for types whose "
+       "allocations cannot all be rewritten (see "
+       "`incomplete_estimated_delta_threshold`).");
+  bind("savings_threshold", SAVINGS_THRESHOLD, m_config.savings_threshold,
+       "Rewrites are chosen greedily by estimated code size savings, in "
+       "code units, including the metadata of methods, fields and "
+       "classes they make removable; selection stops once the best "
+       "remaining choice saves less than this value. The default 0 also "
+       "accepts break-even rewrites; raise it to apply only clear size "
+       "wins, or set it below zero to accept some growth in exchange for "
+       "fewer allocations.");
 }
 
 void ObjectEscapeAnalysisPass::run_pass(DexStoresVector& stores,

@@ -129,6 +129,16 @@ class ResultPropagationPass : public Pass {
  public:
   ResultPropagationPass() : Pass("ResultPropagationPass") {}
 
+  std::string get_config_doc() override {
+    return "When a method always returns one of its arguments (for example "
+           "builder-style methods that `return this`, or "
+           "`StringBuilder.append`), Redex can replace the `move-result` "
+           "after a call to it with a move from that argument, or remove it "
+           "if both use the same register. The call itself stays; with "
+           "verification enabled, the argument's declared type must be "
+           "compatible with the declared return type.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -61,12 +61,25 @@ class RearrangeEnumClinitPass : public Pass {
  public:
   RearrangeEnumClinitPass() : Pass("RearrangeEnumClinitPass") {}
 
+  std::string get_config_doc() override {
+    return "Moves eligible writes to the array behind `values()` closer to "
+           "where the enum constants are created. This lets registers be "
+           "reused sooner during allocation. Only straight-line initializers "
+           "with at least `threshold` instructions are considered.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     return redex_properties::simple::preserves_all();
   }
 
-  void bind_config() override { bind("threshold", m_threshold, m_threshold); }
+  void bind_config() override {
+    bind("threshold", m_threshold, m_threshold,
+         "Only enum static initializers with at least this many "
+         "instructions are considered. The default of 10000000 skips "
+         "almost all initializers; lower it to let Redex shorten register "
+         "lifetimes in smaller ones.");
+  }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;
 

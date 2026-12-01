@@ -86,7 +86,14 @@ void emit_field_count_metric(const std::string& metric_prefix,
 void WrappedPrimitivesPass::bind_config() {
   std::vector<Json::Value> wrappers;
   std::vector<wp::Spec> wrapper_specs;
-  bind("wrappers", {}, wrappers);
+  bind("wrappers", {}, wrappers,
+       "Each entry names a `wrapper` class by DEX descriptor and lists "
+       "`allowed_invokes` as single-entry maps from a wrapper-taking "
+       "method to its primitive equivalent, such as "
+       "`{\"LFoo;.a:(LMyLong;)V\": \"LFoo;.a:(J)V\"}`. The wrapper must "
+       "directly extend `Object`, implement no interfaces, and have "
+       "exactly one final primitive instance field. You must ensure each "
+       "mapped pair of methods behaves alike.");
   for (auto it = wrappers.begin(); it != wrappers.end(); ++it) {
     const auto& value = *it;
     always_assert_log(value.isObject(),

@@ -19,6 +19,14 @@ class WrappedPrimitivesPass : public Pass {
  public:
   WrappedPrimitivesPass() : Pass("WrappedPrimitivesPass") {}
 
+  std::string get_config_doc() override {
+    return "Rewrites configured calls to pass a wrapper's known primitive "
+           "value instead of the wrapper object. Put this pass after the "
+           "`InterproceduralConstantPropagationPass` runs that should "
+           "rewrite those calls: it ends the rewriting window and stops "
+           "protecting the replacement methods from removal.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

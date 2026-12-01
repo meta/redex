@@ -13,6 +13,15 @@ class RemoveBuildersPass : public Pass {
  public:
   RemoveBuildersPass() : Pass("RemoveBuildersPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes allocations of simple `Foo$Builder` classes by inlining "
+           "builder calls and replacing fields with registers. Redex skips "
+           "builders with subclasses or static members, builders in "
+           "`blocklist`, and builders it cannot prove stay local. Run "
+           "`RemoveUnreachablePass` afterwards to delete builder classes "
+           "that become unused.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -21,7 +30,11 @@ class RemoveBuildersPass : public Pass {
   }
 
   void bind_config() override {
-    bind("enable_buildee_constr_change", false, m_enable_buildee_constr_change);
+    bind("enable_buildee_constr_change", false, m_enable_buildee_constr_change,
+         "Lets Redex remove a builder passed as the sole argument to a "
+         "constructor such as `Foo(Foo.Builder b)`. Redex rewrites "
+         "eligible calls to pass the builder's field values to a new "
+         "constructor instead.");
     bind("blocklist", {}, m_blocklist);
   }
 

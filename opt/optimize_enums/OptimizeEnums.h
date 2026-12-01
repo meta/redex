@@ -16,6 +16,14 @@ class OptimizeEnumsPass : public Pass {
  public:
   OptimizeEnumsPass() : Pass("OptimizeEnumsPass") {}
 
+  std::string get_config_doc() override {
+    return "Rewrites compiler-generated enum switches to use ordinals "
+           "directly and removes unused `values()` and `valueOf()` methods "
+           "when safe. With a positive `max_enum_size`, it also replaces "
+           "eligible enum constants with boxed integers so their enum "
+           "classes can be removed.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -16,6 +16,13 @@ class RemoveRedundantCheckCastsPass : public Pass {
  public:
   RemoveRedundantCheckCastsPass() : Pass("RemoveRedundantCheckCastsPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes casts that are known to succeed, including casts of "
+           "null, and inserts a move if the result uses a different "
+           "register. With `weaken`, Redex can also relax casts to a type "
+           "their later uses accept, which can make more casts removable.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

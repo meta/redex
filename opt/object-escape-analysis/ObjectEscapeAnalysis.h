@@ -26,6 +26,15 @@ class ObjectEscapeAnalysisPass : public Pass {
  public:
   explicit ObjectEscapeAnalysisPass(bool register_plugins = true);
 
+  std::string get_config_doc() override {
+    return "Removes allocations that Redex can prove do not escape, inlining "
+           "calls as needed and replacing the objects' fields with "
+           "registers, which can make their classes and methods removable. "
+           "Rewrites are selected by estimated code size savings (see "
+           "`savings_threshold`). Requires `IntrinsifyNullChecksPass` to run "
+           "earlier in the pass list.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -25,6 +25,15 @@ class PartialApplicationPass : public Pass {
  public:
   PartialApplicationPass() : Pass("PartialApplicationPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces calls that share constant arguments with calls to a "
+           "helper in the callee's class. The helper supplies the constants, "
+           "and Redex creates it only if the affected call sites save more "
+           "code than the helper costs. Profile settings can protect hot "
+           "code; in a multi-DEX or multi-module app, primary DEX callers "
+           "and callees are excluded.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

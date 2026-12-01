@@ -15,6 +15,14 @@ class RemoveBuilderPatternPass : public Pass {
  public:
   RemoveBuilderPatternPass() : Pass("RemoveBuilderPatternPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces eligible builders' fields with registers after inlining "
+           "the calls that use them. Set `roots` to choose builder base "
+           "classes; only leaf subclasses are candidates. Redex skips "
+           "builders whose instances escape and types listed in `blocklist` "
+           "or used as field types.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

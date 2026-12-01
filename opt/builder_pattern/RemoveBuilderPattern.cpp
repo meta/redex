@@ -398,12 +398,20 @@ class RemoveClasses {
 
 void RemoveBuilderPatternPass::bind_config() {
   std::vector<const DexType*> roots;
-  bind("roots", {}, roots, Configurable::default_doc(),
+  bind("roots", {}, roots,
+       "Base classes whose direct leaf subclasses are considered for "
+       "builder removal. Roots must directly extend `java.lang.Object`, "
+       "or be `Ljava/lang/Object;` itself, which selects only `$Builder` "
+       "classes without static methods or fields. An empty list disables "
+       "the pass.",
        Configurable::bindflags::types::warn_if_unresolvable);
   bind("blocklist", {}, m_blocklist, Configurable::default_doc(),
        Configurable::bindflags::types::warn_if_unresolvable);
   bind("max_num_iteration", MAX_NUM_INLINE_ITERATION,
-       m_max_num_inline_iteration);
+       m_max_num_inline_iteration,
+       "Limits inlining rounds per method: a value of N allows at most N "
+       "- 1 rounds, and a builder is removed only after a round finds "
+       "nothing more to inline.");
 
   // TODO(T44502473): if we could pass a binding filter lambda instead of
   // bindflags, this could be more simply expressed

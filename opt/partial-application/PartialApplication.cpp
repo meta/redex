@@ -1184,19 +1184,40 @@ void PartialApplicationPass::bind_config() {
   bind("cost_method", m_cost_config.cost_method, m_cost_config.cost_method,
        "Overhead of introducing a typical new helper method and its metadata.");
   bind("const_signed_cost_base", m_cost_config.const_signed_cost_base,
-       m_cost_config.const_signed_cost_base);
+       m_cost_config.const_signed_cost_base,
+       "Base size estimate, in code units, for loading a constant "
+       "argument. Redex uses it alone for -8..7 and adds charges for "
+       "larger values; it weighs removable loads at call sites against "
+       "loading the value once in the helper.");
   bind("const_signed_cost_addon_1", m_cost_config.const_signed_cost_addon_1,
-       m_cost_config.const_signed_cost_addon_1);
+       m_cost_config.const_signed_cost_addon_1,
+       "Extra estimated code units for constants outside -8..7. Redex "
+       "adds this to `const_signed_cost_base` when pricing argument "
+       "loads.");
   bind("const_signed_cost_addon_2", m_cost_config.const_signed_cost_addon_2,
-       m_cost_config.const_signed_cost_addon_2);
+       m_cost_config.const_signed_cost_addon_2,
+       "Extra code units, added on top of `const_signed_cost_addon_1`, "
+       "for a numeric constant argument outside the 16-bit range "
+       "(-32768..32767).");
   bind("const_signed_cost_addon_3", m_cost_config.const_signed_cost_addon_3,
-       m_cost_config.const_signed_cost_addon_3);
+       m_cost_config.const_signed_cost_addon_3,
+       "Extra estimated code units for values outside the signed 32-bit "
+       "range, added on top of the other constant costs.");
   bind("const_singleton_cost", m_cost_config.const_singleton_cost,
-       m_cost_config.const_singleton_cost);
+       m_cost_config.const_singleton_cost,
+       "Estimated code units to load a constant object from its static "
+       "field, such as an enum constant. Redex weighs the loads it can "
+       "remove at call sites against one load in the new helper.");
   bind("const_obj_or_none_cost_1", m_cost_config.const_obj_or_none_cost_1,
-       m_cost_config.const_obj_or_none_cost_1);
+       m_cost_config.const_obj_or_none_cost_1,
+       "Estimated code units to load a boxed integer from a helper field "
+       "created by `OptimizeEnumsPass`. Redex uses this cost to compare "
+       "the loads saved at call sites with the one in the new helper.");
   bind("const_obj_or_none_cost_2", m_cost_config.const_obj_or_none_cost_2,
-       m_cost_config.const_obj_or_none_cost_2);
+       m_cost_config.const_obj_or_none_cost_2,
+       "Estimated code units for boxing a cached constant, such as "
+       "`Integer.valueOf(5)`, when no generated holder field is used. "
+       "Redex adds the cost of loading the primitive value.");
 
   auto& pg = m_profile_guidance_config;
   bind("use_method_profiles", pg.use_method_profiles, pg.use_method_profiles,
@@ -1238,7 +1259,15 @@ void PartialApplicationPass::bind_config() {
        m_derive_method_profiles_stats,
        "Whether to derive method profile stats for generated methods");
   std::string perf_sensitivity_str;
-  bind("perf_sensitivity", "always-hot", perf_sensitivity_str);
+  bind("perf_sensitivity", "always-hot", perf_sensitivity_str,
+       "How methods of performance-sensitive classes (the cold-start "
+       "classes, or those InterDex marked) are protected from rewriting: "
+       "`always-hot` treats them as hot, and `always-warm` as warm, "
+       "which protects only loops and throughput-sensitive code. "
+       "`hot-when-no-profiles` and `warm-when-no-profiles` do this only "
+       "when no method profile data is used, `never` ignores the "
+       "designation, and `block_profiles_hits` can still allow cold "
+       "blocks to be rewritten.");
   bind("block_profiles_hits",
        pg.block_profiles_hits,
        pg.block_profiles_hits,

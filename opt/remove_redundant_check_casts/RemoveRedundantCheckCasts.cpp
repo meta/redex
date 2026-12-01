@@ -37,7 +37,12 @@ impl::Stats remove_redundant_check_casts(const CheckCastConfig& config,
 }
 
 void RemoveRedundantCheckCastsPass::bind_config() {
-  bind("weaken", m_config.weaken, m_config.weaken);
+  bind("weaken", m_config.weaken, m_config.weaken,
+       "Lets Redex relax a cast to a less specific type accepted by its "
+       "later uses, or remove it entirely. This can suppress a "
+       "`ClassCastException` that the original code would throw; casts "
+       "covered by a handler that can catch that exception are not "
+       "relaxed. Turn it off to remove only casts known to succeed.");
 }
 
 void RemoveRedundantCheckCastsPass::run_pass(DexStoresVector& stores,

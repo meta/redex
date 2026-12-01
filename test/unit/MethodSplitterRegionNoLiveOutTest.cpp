@@ -9,11 +9,15 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <iostream>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "Creators.h"
+#include "Debug.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "MethodClosures.h"
@@ -368,4 +372,87 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   msi::Stats stats;
   EXPECT_TRUE(discoverRegions("(I)V", code, stats).empty());
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_Branch), 1u);
+}
+
+// This input reads one register as an `Integer` and as a `String`, which ART
+// rejects. With suffix splitting on, the tail from the cold block is split, and
+// the type check every split gets when it is built stops the run and names the
+// split.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       SuffixSplitThatFailsTheTypeCheckStopsTheRun) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  const std::string code = R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 0 (1.0 1.0))
+      (const v0 0)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(10, "cold") +
+                           R"(
+      (invoke-virtual (v1) "Ljava/lang/Integer;.hashCode:()I")
+      (move-result v2)
+      (invoke-virtual (v1) "Ljava/lang/String;.hashCode:()I")
+      (move-result v2)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 2 (1.0 1.0))
+      (const v3 1)
+      (return-void)
+    ))";
+  // The check throws, and the child matches its message itself: the work queue
+  // first writes the failing worker's backtrace to stderr, and on macOS that
+  // text holds NUL bytes, past which a death test's regex never looks.
+  EXPECT_EXIT(
+      {
+        try {
+          mt::runSplitter("(Ljava/lang/Object;)V", code,
+                          mt::regionTestConfig());
+        } catch (const RedexException& e) {
+          std::cerr << e.what();
+          std::_Exit(
+              std::regex_search(e.what(),
+                                std::regex("split [^ ]*\\$split\\$[a-z_]+[0-9]"
+                                           "[^ ]* is not type-consistent at "
+                                           "emission"))
+                  ? 0
+                  : 1);
+        }
+        std::_Exit(2);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+// A suffix split starts as a copy of its whole host. `split_code_size` counts
+// only the code the splits keep, not the host blocks they never reach.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       SuffixSplitCodeSizeCountsOnlyWhatTheSplitKeeps) {
+  const std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :cold)
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (const v1 1)
+      (return-void)
+      (:cold)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      )" + mt::sputChain(30, "cold") +
+                           R"(
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  ASSERT_FALSE(res.suffix_splits.empty()) << mt::describeSelection(res);
+  // Only the blocks each split reaches, counted here without the pruning the
+  // pass does.
+  size_t kept = 0;
+  for (auto* split : res.suffix_splits) {
+    auto& cfg = split->get_code()->cfg();
+    const auto reached = cfg.visit();
+    for (auto* b : cfg.blocks()) {
+      if (reached[b->id()]) {
+        kept += b->estimate_code_units();
+      }
+    }
+  }
+  EXPECT_EQ(res.stats.split_code_size, kept);
 }

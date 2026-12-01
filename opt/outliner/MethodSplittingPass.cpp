@@ -194,7 +194,7 @@ void MethodSplittingPass::run_pass(DexStoresVector& stores,
       concurrent_new_hot_split_methods;
   InsertOnlyConcurrentMap<DexMethod*, size_t>
       concurrent_splittable_no_optimizations_methods;
-  auto env = make_split_environment(stores, conf, mgr);
+  auto env = make_split_environment(stores, conf, mgr, name());
   split_methods_in_stores(stores, env, m_config, &stats, name_infix,
                           &concurrent_hot_methods,
                           &concurrent_new_hot_split_methods,

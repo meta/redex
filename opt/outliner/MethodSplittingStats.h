@@ -158,6 +158,8 @@ struct StatsSnapshot {
   size_t cold_split_count;
   size_t dex_limits_hit;
   size_t added_code_size;
+  // Code units of the emitted splits, without the copied blocks a split's
+  // entry does not reach.
   size_t split_code_size;
   size_t kept_large_packed_switches;
   size_t created_large_sparse_switches;

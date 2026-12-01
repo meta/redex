@@ -46,15 +46,15 @@ class SplitMethod {
   // Creates a new static method according to a splittable closure. A region
   // split takes its plan and its live continuation; a suffix split takes
   // nullopt.
-  // A region split is type-checked as it is built, with `type_checker_config`,
-  // the build's own settings, so the check accepts what the build's checks
-  // between passes accept.
+  // Every split is type-checked as it is built, with `type_checker_config`,
+  // the build's own settings, and a failure stops the build; nullopt skips the
+  // check.
   static SplitMethod create(
       const SplittableClosure& splittable_closure,
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
-      const IRTypeCheckerConfig& type_checker_config,
+      const std::optional<IRTypeCheckerConfig>& type_checker_config,
       std::optional<RegionEmission> region = std::nullopt);
 
   // Adds the new method to its parent class.
@@ -82,7 +82,7 @@ class SplitMethod {
       DexType* target_type,
       const DexString* split_name,
       const std::vector<const DexType*>& arg_types,
-      const IRTypeCheckerConfig& type_checker_config,
+      const std::optional<IRTypeCheckerConfig>& type_checker_config,
       RegionEmission region);
 
   const SplittableClosure& m_splittable_closure;
@@ -102,7 +102,9 @@ struct SplitEnvironment {
   bool create_init_class_insns;
   size_t reserved_mrefs;
   size_t reserved_trefs;
-  IRTypeCheckerConfig type_checker_config{};
+  // The settings each new split is type-checked with, or nullopt where the
+  // build does not type-check after the splitting pass.
+  std::optional<IRTypeCheckerConfig> type_checker_config{IRTypeCheckerConfig{}};
 };
 
 void split_methods_in_stores(
@@ -122,7 +124,14 @@ void split_methods_in_stores(
 // for the min-sdk level.
 SplitEnvironment make_split_environment(const DexStoresVector& stores,
                                         ConfigFiles& conf,
-                                        PassManager& mgr);
+                                        PassManager& mgr,
+                                        const std::string& pass_name);
+
+// The settings the pass named `pass_name` type-checks each new split with: the
+// build's own where the build type-checks after that pass, and nullopt
+// elsewhere, where the splits are not checked.
+std::optional<IRTypeCheckerConfig> split_type_checker_config(
+    const IRTypeCheckerConfig& build_config, const std::string& pass_name);
 
 struct SelectedSplits {
   // The methods with at least one split. A closure dropped because its dex ran

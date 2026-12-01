@@ -6,11 +6,15 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <limits>
 #include <memory>
+#include <regex>
 
 #include <gtest/gtest.h>
+#include <json/value.h>
 
 #include "ArtTypeCheck.h"
 #include "MethodClosures.h"
@@ -19,7 +23,9 @@
 #include "MethodSplittingTestUtil.h"
 #include "SplittableClosures.h"
 
+#include "ConfigFiles.h"
 #include "Creators.h"
+#include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
@@ -423,6 +429,108 @@ TEST_F(MethodSplitterTest, SplitNameSkipsExistingMethods) {
     named_cold0 += d->str() == "bar$split$cold0" ? 1 : 0;
   }
   EXPECT_EQ(named_cold0, 1);
+}
+
+// The type check every split gets when it is built runs with the build's own
+// type checker settings (`ir_type_checker`), passed down from the split
+// environment: a build that accepts an `invoke-super` to an interface method
+// also accepts a suffix split that copies it.
+TEST_F(MethodSplitterTest, SplitTypeCheckFollowsTheBuildOnInvokeSuper) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ClassCreator ic{DexType::make_type("LSuperIface;")};
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  ic.set_super(type::java_lang_Object());
+  auto* iface = ic.create();
+  auto* m_def = DexMethod::make_method("LSuperIface;.m:()V")
+                    ->make_concrete(ACC_PUBLIC,
+                                    assembler::ircode_from_string(R"(
+      (
+        (load-param-object v0)
+        (return-void)
+      ))"),
+                                    /* is_virtual */ true);
+  iface->add_method(m_def);
+  m_def->get_code()->build_cfg();
+  ClassCreator cc{DexType::make_type("LSuperCaller;")};
+  cc.set_super(type::java_lang_Object());
+  cc.add_interface(iface->get_type());
+  auto* cls = cc.create();
+  auto* bar = DexMethod::make_method("LSuperCaller;.bar:(I)V")
+                  ->make_concrete(ACC_PUBLIC, assembler::ircode_from_string(R"(
+      (
+        (load-param-object v0)
+        (load-param v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (add-int v1 v1 v1)
+        (invoke-super (v0) "LSuperIface;.m:()V")
+        (return-void)
+      ))"),
+                                  /* is_virtual */ true);
+  cls->add_method(bar);
+  // Splits `bar` in a build whose `ir_type_checker.validate_invoke_super` is
+  // `validate_invoke_super`, and which type-checks after MethodSplittingPass
+  // only when `type_checks_after_the_pass`.
+  auto split = [&](bool validate_invoke_super,
+                   bool type_checks_after_the_pass = true) {
+    Json::Value json_conf;
+    json_conf["ir_type_checker"]["validate_invoke_super"] =
+        validate_invoke_super;
+    json_conf["ir_type_checker"]["run_after_each_pass"] = false;
+    if (type_checks_after_the_pass) {
+      json_conf["ir_type_checker"]["run_after_passes"].append(
+          "MethodSplittingPass");
+    }
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    bar->get_code()->build_cfg();
+    DexStoresVector stores;
+    stores.emplace_back("test_store");
+    stores.front().get_dexen().push_back(DexClasses{iface, cls});
+    auto env = method_splitting_test::split_environment(
+        stores, /* normal_primary_dex */ true);
+    env.type_checker_config = method_splitting_impl::split_type_checker_config(
+        *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
+            "ir_type_checker"),
+        "MethodSplittingPass");
+    method_splitting_impl::Stats stats;
+    method_splitting_impl::split_methods_in_stores(stores, env, defaultConfig(),
+                                                   &stats);
+    return stats.added_methods.size();
+  };
+  // The check throws, and the child matches its message itself: the work queue
+  // first writes the failing worker's backtrace to stderr, and on macOS that
+  // text holds NUL bytes, past which a death test's regex never looks.
+  EXPECT_EXIT(
+      {
+        try {
+          split(/* validate_invoke_super */ true);
+        } catch (const RedexException& e) {
+          std::cerr << e.what();
+          std::_Exit(std::regex_search(e.what(),
+                                       std::regex("is not type-consistent at "
+                                                  "emission[\\s\\S]*illegal "
+                                                  "invoke-super"))
+                         ? 0
+                         : 1);
+        }
+        std::_Exit(2);
+      },
+      ::testing::ExitedWithCode(0), "");
+  // A build that does not type-check after the splitting pass, as app builds
+  // do not, does not check the split either. Run in a child, like the check
+  // above, so that `bar` is still unsplit for the last case.
+  EXPECT_EXIT(std::_Exit(split(/* validate_invoke_super */ true,
+                               /* type_checks_after_the_pass */ false) == 1
+                             ? 0
+                             : 1),
+              ::testing::ExitedWithCode(0), "");
+  EXPECT_EQ(split(/* validate_invoke_super */ false), 1u);
 }
 
 TEST_F(MethodSplitterTest, KeepsConstructorCodeBeforeReceiverInitialization) {

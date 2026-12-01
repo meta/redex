@@ -2804,19 +2804,19 @@ TEST_F(MethodSplitterTest, RemainingFloorOfASwitchGroupAtItsBoundary) {
   EXPECT_EQ(split_count("(I)V", switchGroupCode(), config), 0u);
 }
 
-// The order of two ranks: the larger key goes first.
+// The order of two ranks in emission: the larger key goes first.
 TEST_F(MethodSplitterTest, SelectionRankOrder) {
   const auto rank = [](double key) {
     return method_splitting_impl::SelectionRank{.key = key, .suffix_nodes = 0};
   };
   const auto before = [](const method_splitting_impl::SelectionRank& a,
                          const method_splitting_impl::SelectionRank& b) {
-    return std::is_lt(method_splitting_impl::compare_rank(a, b)) &&
-           std::is_gt(method_splitting_impl::compare_rank(b, a));
+    return std::is_lt(method_splitting_impl::compare_emission_rank(a, b)) &&
+           std::is_gt(method_splitting_impl::compare_emission_rank(b, a));
   };
   EXPECT_TRUE(before(rank(7), rank(5)));
-  EXPECT_TRUE(
-      std::is_eq(method_splitting_impl::compare_rank(rank(5), rank(5))));
+  EXPECT_TRUE(std::is_eq(
+      method_splitting_impl::compare_emission_rank(rank(5), rank(5))));
 }
 
 // The orders of one method's candidates in selection and of one dex's

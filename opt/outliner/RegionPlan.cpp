@@ -130,22 +130,33 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
   for (const auto* c : members) {
     always_assert(c != nullptr && c->region.has_value());
   }
-  // A switch group returns at most one value, through one return slot.
-  always_assert(members.size() == 1 ||
-                std::holds_alternative<ReturnVoid>(ret) ||
-                std::holds_alternative<ReturnDirect>(ret));
-  always_assert((dispatch != nullptr) == (members.size() > 1));
+  // A switch group has a dispatching switch (`dispatch`) and several members;
+  // a single region has neither.
+  const bool fan = dispatch != nullptr;
+  always_assert(fan == (members.size() > 1));
+  const auto& front = *members.front()->region;
   ExitPlan exit = ExitShared{};
-  if (members.size() > 1 && std::holds_alternative<ReturnVoid>(ret)) {
+  if (front.is_multi_exit()) {
+    // Its only result is the selector: a value outliving a multi-exit region
+    // is refused at discovery.
+    always_assert(!fan && std::holds_alternative<ReturnVoid>(ret));
+    const size_t n = front.continuations().size();
+    always_assert(n >= 2);
+    ret = ReturnSelector{.n = n};
+    exit = ExitMultiExit{.n = n};
+  } else if (fan && std::holds_alternative<ReturnVoid>(ret)) {
     const size_t continuations = region_continuations(members).size();
     if (continuations > 1) {
       exit = ExitPerCase{.continuations = continuations};
     }
   }
+  // A switch group returns at most one value, directly; only a single region
+  // returns an array.
+  always_assert(!fan || std::holds_alternative<ReturnVoid>(ret) ||
+                std::holds_alternative<ReturnDirect>(ret));
   // `host_switch_edit_for` reads a shared exit from the continuations alone,
   // so a switch group that returns a value must continue at one block.
-  always_assert(members.size() == 1 ||
-                std::holds_alternative<ReturnVoid>(ret) ||
+  always_assert(!fan || std::holds_alternative<ReturnVoid>(ret) ||
                 region_continuations(members).size() == 1);
   return RegionPlan(std::move(ret), exit,
                     host_switch_edit_for(members, dispatch));
@@ -174,8 +185,11 @@ DexType* RegionPlan::split_rtype() const {
   if (const auto* direct = std::get_if<ReturnDirect>(&m_ret)) {
     return const_cast<DexType*>(direct->value.type);
   }
-  return type::make_array_type(
-      const_cast<DexType*>(std::get<ReturnArray>(m_ret).element));
+  if (const auto* array = std::get_if<ReturnArray>(&m_ret)) {
+    return type::make_array_type(const_cast<DexType*>(array->element));
+  }
+  always_assert(std::holds_alternative<ReturnSelector>(m_ret));
+  return type::_int();
 }
 
 void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs,

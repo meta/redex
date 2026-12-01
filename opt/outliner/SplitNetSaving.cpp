@@ -50,15 +50,17 @@ struct LaunchpadCost {
 
 // The code units a region's return shape adds: in the call block, the code
 // after its invoke that writes the split's result into the host's registers;
-// in the split, what each of its return blocks builds for that result.
+// in the split, what its `return_sites` return blocks build for that result
+// before they return it.
 struct ShapeCost {
   LaunchpadCost launchpad;
   size_t split{0};
 };
 
-ShapeCost region_shape_cost(const RegionPlan& plan) {
+ShapeCost region_shape_cost(const NetSavingInput::Region& region,
+                            size_t return_sites) {
   ShapeCost cost;
-  const auto& ret = plan.ret();
+  const auto& ret = region.plan.ret();
   const size_t move_result = opcode_code_units(OPCODE_MOVE_RESULT);
   if (std::holds_alternative<ReturnDirect>(ret)) {
     cost.launchpad.add(move_result);
@@ -94,6 +96,31 @@ ShapeCost region_shape_cost(const RegionPlan& plan) {
         cost.split += opcode_code_units(OPCODE_INVOKE_STATIC) + move_result;
         break;
       }
+    }
+    // Each return block builds the array.
+    cost.split *= return_sites;
+  } else if (const auto* selector = std::get_if<ReturnSelector>(&ret)) {
+    // The split returns the index of the exit it left by: a `const` of that
+    // index precedes the return of each return block. The call block branches
+    // on the index with an `if` for two exits. For n >= 3 it uses a `switch`
+    // over the values 0..n-2, with the last exit as its default, and the cost
+    // includes the switch's payload.
+    const size_t n = selector->n;
+    always_assert(n >= 2);
+    size_t dispatch = opcode_code_units(OPCODE_IF_EQZ);
+    if (n > 2) {
+      instruction_lowering::CaseKeysExtentBuilder selector_keys;
+      for (size_t i = 0; i + 1 < n; i++) {
+        selector_keys.insert(static_cast<int32_t>(i));
+      }
+      dispatch = switch_dispatch_code_units(selector_keys,
+                                            /*selector_live=*/true);
+    }
+    cost.launchpad.add(move_result + dispatch);
+    always_assert(region.selectors.size() == return_sites);
+    for (const size_t i : region.selectors) {
+      always_assert(i < n);
+      cost.split += const_literal_code_units(static_cast<int64_t>(i));
     }
   }
   return cost;
@@ -224,10 +251,9 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
                  : 0));
   } else {
     dex_only += launchpads * opcode_code_units(OPCODE_GOTO);
-    const auto shape = region_shape_cost(region->plan);
+    const auto shape = region_shape_cost(*region, input.return_sites);
     hot += shape.launchpad;
-    // The split builds the result in each of its return blocks.
-    dex_only += shape.split * input.return_sites;
+    dex_only += shape.split;
   }
   // A split taking several cases of a switch starts with a copy of it over
   // the cases it takes. The host's switch sheds what the edit removes. It can

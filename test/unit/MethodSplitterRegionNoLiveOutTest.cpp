@@ -302,9 +302,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
       (return-void)
     ))";
   // Wide results are off: with `region_wide_result` on, this fixture splits.
-  auto c = mt::regionTestConfig();
-  c.region_wide_result = false;
-  auto res = mt::runSplitter("(I)V", code, c);
+  auto res = mt::runSplitter("(I)V", code, mt::without({"region_wide_result"}));
   EXPECT_EQ(res.region_splits.size(), 0u);
   // Discovery must have admitted the shape, so the zero above is a downstream
   // rejection rather than the candidate never being considered.

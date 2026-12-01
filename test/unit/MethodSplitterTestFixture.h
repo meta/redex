@@ -27,8 +27,10 @@
 // errors when two `.cpp` files in the same `redex_test` target both
 // pull it in.
 
+#include <array>
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -137,6 +139,7 @@ size_t countFieldRefs(DexMethod* m, std::string_view marker);
 method_splitting_impl::Config splitterTestConfig();
 
 // `splitterTestConfig()` with region splitting enabled.
+// Every region option stays at its C++ default.
 method_splitting_impl::Config regionTestConfig();
 
 // `c` with every suffix split refused by its size floors. For a test whose
@@ -144,6 +147,29 @@ method_splitting_impl::Config regionTestConfig();
 // check every split gets when it is built stops the run.
 method_splitting_impl::Config withoutSuffixSplits(
     method_splitting_impl::Config c);
+
+// One region capability, as a test switches it. `name` is its bound option
+// name.
+struct Capability {
+  std::string_view name;
+  bool method_splitting_impl::Config::* flag;
+
+  void set(method_splitting_impl::Config& c, bool on) const { c.*flag = on; }
+  bool is_on(const method_splitting_impl::Config& c) const { return c.*flag; }
+};
+
+// Every region option. A test fails when `MethodSplittingPass` binds a
+// `region_*` option that has no entry here.
+inline constexpr auto kCapabilities = std::to_array<Capability>({
+    {"region_wide_result", &method_splitting_impl::Config::region_wide_result},
+});
+
+// The entry of `kCapabilities` named `name`.
+const Capability& capability(std::string_view name);
+
+// `regionTestConfig()` with the named capabilities off.
+method_splitting_impl::Config without(
+    std::initializer_list<std::string_view> names);
 
 // One-call splitter invocation result; tests filter by `SplitKind`
 // enum rather than by name substring (avoids the `$hot$` vs

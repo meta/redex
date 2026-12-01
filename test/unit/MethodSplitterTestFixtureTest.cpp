@@ -11,11 +11,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <string>
+
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "MethodSplitterTestFixture.h"
+#include "MethodSplittingPass.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -234,4 +238,39 @@ TEST_F(MethodSplitterTestFixtureTest,
   )");
   m->get_code()->build_cfg();
   EXPECT_EQ(mt::typeCheckFailure(m), "");
+}
+
+// Every bound `region_*` option of `MethodSplittingPass` has an entry in
+// `mt::kCapabilities`, and every entry names a bound option: an option left out
+// of the table cannot be switched by name.
+TEST_F(MethodSplitterTestFixtureTest, EveryRegionCapabilityHasATableRow) {
+  MethodSplittingPass pass;
+  const auto params = pass.reflect().params;
+  auto has_row = [](const std::string& name) {
+    return std::any_of(mt::kCapabilities.begin(), mt::kCapabilities.end(),
+                       [&](const auto& cap) { return cap.name == name; });
+  };
+  for (const auto& [name, param] : params) {
+    if (!name.starts_with("region_")) {
+      continue;
+    }
+    EXPECT_TRUE(has_row(name)) << name << " has no row in mt::kCapabilities";
+  }
+  for (const auto& cap : mt::kCapabilities) {
+    EXPECT_TRUE(params.contains(std::string(cap.name)))
+        << cap.name << " is not a bound option of MethodSplittingPass";
+  }
+}
+
+// Each entry switches its own option, and leaves a configuration that
+// `Config::validate` accepts.
+TEST_F(MethodSplitterTestFixtureTest, CapabilityRowsSwitchTheirCapability) {
+  for (const auto& cap : mt::kCapabilities) {
+    EXPECT_EQ(cap.is_on(mt::regionTestConfig()),
+              cap.is_on(method_splitting_impl::Config{}))
+        << cap.name;
+    auto without = mt::without({cap.name});
+    EXPECT_FALSE(cap.is_on(without)) << cap.name;
+    without.validate();
+  }
 }

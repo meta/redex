@@ -211,6 +211,34 @@ method_splitting_impl::Config withoutSuffixSplits(
   return c;
 }
 
+const Capability& capability(std::string_view name) {
+  for (const auto& cap : kCapabilities) {
+    if (cap.name == name) {
+      return cap;
+    }
+  }
+  always_assert_log(false, "no region capability named %s",
+                    std::string(name).c_str());
+  not_reached();
+}
+
+namespace {
+
+void switch_off(method_splitting_impl::Config& c, std::string_view name) {
+  capability(name).set(c, false);
+}
+
+} // namespace
+
+method_splitting_impl::Config without(
+    std::initializer_list<std::string_view> names) {
+  auto c = regionTestConfig();
+  for (auto name : names) {
+    switch_off(c, name);
+  }
+  return c;
+}
+
 DexClass* defineInStoreClass(std::string_view name, const DexType* super) {
   ClassCreator cc{DexType::make_type(std::string(name))};
   cc.set_super(const_cast<DexType*>(super));

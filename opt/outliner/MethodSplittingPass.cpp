@@ -140,6 +140,14 @@ void MethodSplittingPass::bind_config() {
        m_config.max_region_outputs,
        "The most values a region may return in an array. At least 2 while any "
        "array return is on.");
+  bind("region_multiple_exits", m_config.region_multiple_exits,
+       m_config.region_multiple_exits,
+       "Split a cold region that leaves to two or more blocks: the split "
+       "returns which exit it took, and the launchpad branches on it. Only for "
+       "regions that return no value.");
+  bind("max_region_exits", m_config.max_region_exits, m_config.max_region_exits,
+       "The most continuations a multi-exit region may have. At least 2 while "
+       "region_multiple_exits is on.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,
@@ -201,6 +209,17 @@ void Stats::export_metrics(PassManager& mgr) const {
   mgr.set_metric("suffix_sub_floor_emitted", suffix_sub_floor_emitted.load());
   mgr.set_metric("region_emitted_dup_code_units",
                  region_emitted_dup_code_units.load());
+  mgr.set_metric("region_multi_exit_candidates",
+                 region_multi_exit_candidates.load());
+  mgr.set_metric("region_multi_exit_emitted", region_multi_exit_emitted.load());
+  mgr.set_metric("region_multi_exit_refused_too_many_exits",
+                 region_multi_exit_refused_too_many_exits.load());
+  mgr.set_metric("region_multi_exit_refused_second_entry",
+                 region_multi_exit_refused_second_entry.load());
+  mgr.set_metric("region_multi_exit_refused_illegal_exit",
+                 region_multi_exit_refused_illegal_exit.load());
+  mgr.set_metric("region_multi_exit_refused_live_out",
+                 region_multi_exit_refused_live_out.load());
   mgr.set_metric("region_emitted_predicted_saved",
                  region_emitted_predicted_saved.load());
   mgr.set_metric("region_emitted_predicted_added_ccuc",

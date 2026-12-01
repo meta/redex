@@ -446,6 +446,8 @@ size_t countOpcode(DexMethod* m, IROpcode op) {
   return n;
 }
 
+bool hasOpcode(DexMethod* m, IROpcode op) { return countOpcode(m, op) > 0; }
+
 std::vector<SeedDisposition> seedDispositions(const SplitResult& res) {
   std::vector<SeedDisposition> out;
   for (const auto& e : res.evaluations) {

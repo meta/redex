@@ -226,6 +226,14 @@ inline std::string_view describe(BlockRefusal refusal) {
   return kBlockRefusalNames[static_cast<size_t>(refusal)].name;
 }
 
+// Why `select_multi_exit` refuses a grown region with two or more exits.
+enum class MultiExitRefusal : uint8_t {
+  TooManyExits, // more than `max_exits`
+  SecondEntry, // a member other than the entry has an outside predecessor
+  IllegalExit, // an exit that is not a legal boundary (`is_legal_boundary`)
+  LiveOut, // a value the region defines is live at an exit
+};
+
 // The outcome recorded for a region head whose own block is refused for
 // `refusal`. A hot block and the ghost exit are never region heads, so neither
 // has such an outcome. A region whose control leaves at one of them before the
@@ -477,16 +485,18 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;
 };
 
-// Discovers cold regions. A region grows from a cold head block and ends where
-// control from the head comes back to the host: it is entered only at the head
-// and leaves only to its continuation. A head may have several possible
-// continuations (`grow_to_rejoin`, farthest first), and each gives a region.
-// Returns one `Closure` per region; the regions of one head compete in
-// selection. Eligibility includes these checks:
+// Discovers cold regions. A region grows from a cold head block and is entered
+// only at the head. A single-exit region ends where control from the head comes
+// back to the host and returns at most `max_marshalable_live_outs` values. A
+// head may have several possible continuations (`grow_to_rejoin`, farthest
+// first), and each gives a region. A multi-exit region instead leaves for two
+// or more continuations and returns the index of the one it left by, which the
+// call block dispatches on. No value the region defines may be live at any of
+// them. The continuation and every exit are blocks that control may land on.
+// Returns one `Closure` per region. A head can give several: its multi-exit
+// region and its single-exit regions all compete in selection. Eligibility
+// includes these checks:
 // - each region block is a node of the reduced CFG on its own;
-// - the continuation is a distinct block that control may land on;
-// - at most `max_marshalable_live_outs` of the region's definitions are live at
-//   the continuation;
 // - no throw edge crosses the boundary of a region block;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.

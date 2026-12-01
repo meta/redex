@@ -789,6 +789,9 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
       if (!c.region.has_value()) {
         continue;
       }
+      if (c.region->is_multi_exit()) {
+        continue; // a multi-exit region never joins a switch group
+      }
       bool has_live_out = !c.region->live_outs.empty();
       // A switch group is keyed on ONE result register and returns it as its
       // one return value, so it takes only regions with at most one result. A
@@ -2117,6 +2120,10 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
                         "region candidate with a live-out but no ref "
                         "checker, in %s",
                         SHOW(ctx.method));
+      // A result is typed against the continuation it is returned to. A
+      // multi-exit region returns only its exit index and has no results, so
+      // a region with a result has one continuation.
+      always_assert(!representative.is_multi_exit());
       if (representative.live_outs.size() == 1) {
         // Type the single result once, over every case, the way the arms of
         // one branched region are typed: the split returns from each case, so
@@ -2371,6 +2378,20 @@ std::vector<SplittableClosure> to_splittable_closures(
   UnorderedSet<const ReducedBlock*> covered;
   // The entries of the kept net-ranked candidates.
   UnorderedSet<const ReducedBlock*> claimed_net_entries;
+  // A region and a split of several cases of a switch, a suffix or region
+  // switch group, are never both kept when the switch's block is in the
+  // region. The region copies that block into its split, and its call block
+  // takes over the host's way into the region, while the switch split edits
+  // the block in the host. Kept together, whichever is emitted second would
+  // edit a switch the region's call block bypasses, leaving its split without
+  // the caller it was costed for, or find the region's exits redirected. The
+  // rules above already keep such a split away from a region with one exit,
+  // because every case of a member's switch leads to a member or to the
+  // continuation, so one of the split's entries is a member. A region with
+  // several exits can hold a switch whose cases all leave it.
+  UnorderedSet<const ReducedBlock*> region_covered;
+  // The switch blocks the kept switch splits edit.
+  UnorderedSet<const ReducedBlock*> edited_switches;
   // Greedy: the predicate reads these sets and then inserts into them, so
   // which candidates survive depends on the order the sort above left them in.
   // That sort must be a total order: a tie would make the kept set
@@ -2401,12 +2422,31 @@ std::vector<SplittableClosure> to_splittable_closures(
                          })) {
       return displaced();
     }
+    const ReducedBlock* edited_switch =
+        sc.switch_block != nullptr ? rcfg.get_reduced_block(sc.switch_block)
+                                   : nullptr;
+    if (edited_switch != nullptr && region_covered.contains(edited_switch)) {
+      return displaced();
+    }
+    if (sc.is_region() &&
+        unordered_any_of(sc.reduced_components,
+                         [&edited_switches](const auto* rb) {
+                           return edited_switches.contains(rb);
+                         })) {
+      return displaced();
+    }
     if (sc.rank.net_tier) {
       for (const auto* c : sc.closures) {
         claimed_net_entries.insert(c->reduced_block);
       }
     }
     insert_unordered_iterable(covered, sc.reduced_components);
+    if (edited_switch != nullptr) {
+      edited_switches.insert(edited_switch);
+    }
+    if (sc.is_region()) {
+      insert_unordered_iterable(region_covered, sc.reduced_components);
+    }
     return false;
   });
   // remaining scored closures should be all non-overlapping now

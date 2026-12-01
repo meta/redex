@@ -160,6 +160,7 @@ check_PROGRAMS = \
     method_splitter_region_return_type_ref_budget_test \
     method_splitter_region_supply_set_test \
     method_splitter_region_multi_live_out_array_test \
+    method_splitter_region_multi_exit_test \
     method_splitter_suffix_net_gate_test \
     method_dedup_method_handle_test \
     method_util_test \
@@ -621,6 +622,10 @@ method_splitter_region_return_type_ref_budget_test_SOURCES = \
 method_splitter_region_multi_live_out_array_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionMultiLiveOutArrayTest.cpp
+
+method_splitter_region_multi_exit_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionMultiExitTest.cpp
 
 method_splitter_region_supply_set_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

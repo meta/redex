@@ -7,15 +7,92 @@
 
 #include "RegionGrowth.h"
 
+#include <algorithm>
 #include <deque>
 
 #include "Debug.h"
+#include "RegionReachingDefs.h"
 
 namespace method_splitting_impl {
 
 bool is_legal_boundary(const cfg::ControlFlowGraph& cfg, const cfg::Block* b) {
   return !is_ghost_exit_block(cfg, b) && can_be_region_boundary(b);
 }
+
+namespace {
+
+// `members` is a region entered only at `entry`. For each of `exits`, the
+// registers the region returns when control leaves for that exit: the
+// registers live at the exit that a member's definition reaches, in register
+// order. A wide value is named by its low register. One reaching-definitions
+// fixpoint answers every exit. When it cannot answer for the region (see
+// `RegionReachingDefs::make`), each exit gets every register live there that
+// a member writes, which includes the ones a definition reaches. A single exit
+// must post-dominate `entry`.
+std::vector<std::vector<reg_t>> live_outs_at(
+    const UnorderedSet<cfg::Block*>& members,
+    cfg::Block* entry,
+    const std::vector<cfg::Block*>& exits,
+    LivenessFixpointIterator& liveness) {
+  // The registers live at an exit that some member writes: liveness names a
+  // wide value by its LOW register only, so a wide definition is asked about
+  // by its `dest()`.
+  UnorderedSet<reg_t> live_anywhere;
+  for (auto* exit : exits) {
+    for (auto r : liveness.get_live_in_vars_at(exit).elements()) {
+      live_anywhere.insert(r);
+    }
+  }
+  UnorderedSet<reg_t> written;
+  for (auto* b : UnorderedIterable(members)) {
+    for (auto& mie : InstructionIterable(b)) {
+      if (mie.insn->has_dest() && live_anywhere.contains(mie.insn->dest())) {
+        written.insert(mie.insn->dest());
+      }
+    }
+  }
+  if (written.empty()) {
+    return std::vector<std::vector<reg_t>>(exits.size());
+  }
+  // With one exit, the region returns all of those. Every block reaches the
+  // CFG's exit block, every member is reached from `entry` through members,
+  // and every edge out of a member goes to a member or to this exit, which
+  // post-dominates `entry`. So from any member definition of a register, a
+  // path through members reaches the exit, and the last member definition of
+  // that register on the path reaches it too.
+  if (exits.size() == 1) {
+    always_assert(unordered_all_of(members, [&](cfg::Block* b) {
+      return std::all_of(
+          b->succs().begin(), b->succs().end(), [&](const cfg::Edge* e) {
+            return e->target() == exits[0] || members.contains(e->target());
+          });
+    }));
+    return {unordered_to_ordered(written)};
+  }
+  // Of those, the ones a member's definition reaches the exit in: a register
+  // the members write only on paths that leave elsewhere, or overwrite before
+  // control gets there, still holds the host's value at the exit.
+  auto rrd = RegionReachingDefs::make(
+      unordered_to_ordered(members, block_id_less), entry, written);
+  const auto regs = unordered_to_ordered(written);
+  std::vector<std::vector<reg_t>> out;
+  out.reserve(exits.size());
+  for (auto* exit : exits) {
+    // `get_live_in_vars_at` returns a reference into `liveness`, which outlives
+    // this loop, so `live` (like the range-for above) never dangles.
+    const auto& live = liveness.get_live_in_vars_at(exit).elements();
+    auto& at_exit = out.emplace_back();
+    for (auto r : regs) {
+      if (live.contains(r) &&
+          (!rrd || !rrd->defs_at(exit, r).writers.empty())) {
+        at_exit.push_back(r);
+      }
+    }
+  }
+  return out;
+}
+
+} // namespace
 
 bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
                       const cfg::Block* entry) {
@@ -30,6 +107,75 @@ bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
     }
     return true;
   });
+}
+
+GrownRegion grow_maximal_region(cfg::Block* entry,
+                                const BlockRefusalCheck& refusal) {
+  UnorderedSet<cfg::Block*> members{entry};
+  UnorderedSet<cfg::Block*> exits;
+  std::deque<cfg::Block*> work{entry};
+  while (!work.empty()) {
+    auto* b = work.front();
+    work.pop_front();
+    for (const auto* e : b->succs()) {
+      auto* next = e->target();
+      if (members.contains(next) || exits.contains(next)) {
+        continue;
+      }
+      if (refusal(next).has_value()) {
+        exits.insert(next);
+        continue;
+      }
+      members.insert(next);
+      work.push_back(next);
+    }
+  }
+  return GrownRegion{.entry = entry,
+                     .members = std::move(members),
+                     .exits = unordered_to_ordered(exits, block_id_less)};
+}
+
+std::optional<std::vector<cfg::Block*>> select_multi_exit(
+    const GrownRegion& grown,
+    LivenessFixpointIterator& liveness,
+    size_t max_exits,
+    std::optional<MultiExitRefusal>* why) {
+  const auto& exits = grown.exits;
+  if (exits.size() < 2) {
+    return std::nullopt;
+  }
+  if (exits.size() > max_exits) {
+    *why = MultiExitRefusal::TooManyExits;
+    return std::nullopt;
+  }
+  if (!has_single_entry(grown.members, grown.entry)) {
+    *why = MultiExitRefusal::SecondEntry;
+    return std::nullopt;
+  }
+  // Every exit must be a legal region boundary, the rule a single-exit
+  // region's continuation is held to. An exit that starts with
+  // `move-result`/`move-exception` would leave the instruction producing that
+  // result in the split, while the call block's branch on the exit index
+  // jumps straight to the orphaned result read. The synthetic exit block
+  // cannot be one either: it does not survive a cfg rebuild.
+  auto& cfg = grown.entry->cfg();
+  if (!std::all_of(exits.begin(), exits.end(), [&](const cfg::Block* t) {
+        return is_legal_boundary(cfg, t);
+      })) {
+    *why = MultiExitRefusal::IllegalExit;
+    return std::nullopt;
+  }
+  // A multi-exit region's only result is the index of its exit, so it cannot
+  // return a value it defines. A candidate that defines a value still live at
+  // any exit is refused.
+  const auto live_outs =
+      live_outs_at(grown.members, grown.entry, exits, liveness);
+  if (std::any_of(live_outs.begin(), live_outs.end(),
+                  [](const auto& regs) { return !regs.empty(); })) {
+    *why = MultiExitRefusal::LiveOut;
+    return std::nullopt;
+  }
+  return exits;
 }
 
 namespace {
@@ -125,7 +271,8 @@ std::vector<SingleExitRegion> grow_to_rejoin(
     if (!members) {
       continue;
     }
-    auto live_outs = live_outs_at(*members, rejoin, *liveness);
+    auto live_outs =
+        std::move(live_outs_at(*members, seed, {rejoin}, *liveness).front());
     if (live_outs.size() <= max_live_outs) {
       regions.push_back(SingleExitRegion{.rejoin = rejoin,
                                          .members = std::move(*members),
@@ -138,24 +285,6 @@ std::vector<SingleExitRegion> grow_to_rejoin(
     *why = refused;
   }
   return regions;
-}
-
-std::vector<reg_t> live_outs_at(const UnorderedSet<cfg::Block*>& members,
-                                cfg::Block* rejoin,
-                                LivenessFixpointIterator& liveness) {
-  const auto& live_at_rejoin = liveness.get_live_in_vars_at(rejoin);
-  const auto& live_set = live_at_rejoin.elements();
-  UnorderedSet<reg_t> written;
-  for (auto* b : UnorderedIterable(members)) {
-    for (auto& mie : InstructionIterable(b)) {
-      // Liveness names a wide value by its LOW register only, so testing
-      // `dest()` catches wide and narrow definitions alike.
-      if (mie.insn->has_dest() && live_set.contains(mie.insn->dest())) {
-        written.insert(mie.insn->dest());
-      }
-    }
-  }
-  return unordered_to_ordered(written);
 }
 
 } // namespace method_splitting_impl

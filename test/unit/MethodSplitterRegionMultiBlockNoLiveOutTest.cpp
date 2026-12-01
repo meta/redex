@@ -161,9 +161,13 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       (add-int v0 v0 v0)
       (return-void)
     ))";
-  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
-  // There is no real continuation to jump back to, and the candidate is
-  // refused.
+  // This case checks the single-exit refusal described below, so it switches
+  // off `region_multiple_exits`. That flag is on by default, and with it these
+  // exits are TAKEN as a region with two exits instead.
+  auto c = mt::without({"region_multiple_exits"});
+  auto res = mt::runSplitter("(I)V", code, c);
+  // On the single-exit path, there is no real continuation to jump back to,
+  // and the candidate is refused.
   auto rec = mt::dispositionOfSeedWith(res, "colda");
   ASSERT_TRUE(rec.has_value()) << mt::describeSeeds(res);
   EXPECT_EQ(rec->refused, msi::CandidateFate::Discovery_NoRejoin)
@@ -199,7 +203,11 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       (add-int v0 v0 v0)
       (return-void)
     ))";
-  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  // This case checks the single-exit refusal, so it switches off
+  // `region_multiple_exits`. With that flag on, the region leaving at both hot
+  // blocks is a region with two exits instead.
+  auto c = mt::without({"region_multiple_exits"});
+  auto res = mt::runSplitter("(I)V", code, c);
   auto rec = mt::dispositionOfSeedWith(res, "colda");
   ASSERT_TRUE(rec.has_value()) << mt::describeSeeds(res);
   EXPECT_EQ(rec->refused, msi::CandidateFate::Discovery_LeavesBeforeRejoin)
@@ -849,7 +857,10 @@ TEST_F(MethodSplitterRegionMultiBlockNoLiveOutTest,
       "  (switch v0 (:case0 :case1))\n" + switchCase("", 2, "def") +
       switchCase("  (:case0 0)\n", 3, "hotcase", mt::kHotWeights) +
       switchCase("  (:case1 1)\n", 4, "cb"));
-  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  // With several exits allowed, the hot case would be an exit of a region.
+  auto cfg = mt::regionTestConfig();
+  cfg.region_multiple_exits = false;
+  auto res = mt::runSplitter("(I)V", code, cfg);
   EXPECT_EQ(
       res.stats.region_fates[msi::CandidateFate::Discovery_LeavesBeforeRejoin],
       1u)

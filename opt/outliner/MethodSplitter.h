@@ -52,7 +52,7 @@ void emit_unbox(cfg::Block* block,
 // A region split's plan and its continuations, read from the CFG as it is
 // just before emission. The continuations discovery recorded may be out of
 // date: an earlier split in the same method may have redirected a region
-// block's out-edge.
+// block's out-edge. The exit index a multi-exit split returns indexes `exits`.
 struct RegionEmission {
   const RegionPlan* plan;
   LiveExits exits;

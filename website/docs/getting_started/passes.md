@@ -646,14 +646,10 @@ more granular level:
   "drop_local_variables" : "1",
   "drop_line_numbers" : "0",
   "drop_src_files" : "0",
-  "use_allowlist" : "0",
-  "cls_allowlist" : [],
-  "method_allowlist" : [],
   "drop_prologue_end" : "1",
   "drop_epilogue_begin" : "1",
   "drop_all_dbg_info_if_empty" : "1",
-  "drop_synth_aggressive" : "0",
-  "drop_line_numbers_preceeding_safe" : "1"
+  "drop_synth_aggressive" : "0"
 },
 ```
 

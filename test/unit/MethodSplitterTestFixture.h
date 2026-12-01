@@ -431,6 +431,25 @@ std::optional<SeedDisposition> dispositionOfSeedWith(const SplitResult& res,
 // Human-readable dump of what became of every head, for failure messages.
 std::string describeSeeds(const SplitResult& res);
 
+// Empty when the head carrying `marker` was considered and refused; otherwise a
+// message saying what is wrong. Use as
+// `EXPECT_EQ(mt::seedRefusalProblem(res, "body"), "")`.
+//
+// This is the positive control for the many tests whose real assertion is that
+// some marker is absent from the splits. On its own such a zero fits both the
+// code under test working and the fixture never producing a candidate at all,
+// and the second reading is the one that makes a test quietly stop testing
+// anything.
+//
+// Pass `expected` to pin which refusal; omit it to require only that the head
+// was not admitted. Pin the reason only where it has been observed: a guessed
+// reason turns a passing test red for the wrong reason.
+std::string seedRefusalProblem(
+    const SplitResult& res,
+    std::string_view marker,
+    std::optional<method_splitting_impl::CandidateFate> expected =
+        std::nullopt);
+
 // Which marker prefixes ended up in which method (host and each split), with
 // counts. `describeSeeds` says what discovery decided; this says where the
 // code actually went. A test that expects code to be duplicated, evicted or

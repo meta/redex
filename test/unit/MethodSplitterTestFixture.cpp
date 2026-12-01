@@ -606,6 +606,33 @@ std::optional<SeedDisposition> dispositionOfSeedWith(const SplitResult& res,
   return std::nullopt;
 }
 
+std::string seedRefusalProblem(
+    const SplitResult& res,
+    std::string_view marker,
+    std::optional<method_splitting_impl::CandidateFate> expected) {
+  auto rec = dispositionOfSeedWith(res, marker);
+  std::ostringstream oss;
+  if (!rec.has_value()) {
+    oss << "no seed carrying '" << marker << "' was ever considered, so an "
+        << "assertion that its code is absent from the splits proves nothing"
+        << describeSeeds(res);
+    return oss.str();
+  }
+  if (rec->admitted()) {
+    oss << "seed '" << marker << "' was admitted, not refused"
+        << describeSeeds(res);
+    return oss.str();
+  }
+  if (expected.has_value() && rec->refused != *expected) {
+    oss << "seed '" << marker << "' was refused as '"
+        << method_splitting_impl::describe(*rec->refused) << "', expected '"
+        << method_splitting_impl::describe(*expected) << "'"
+        << describeSeeds(res);
+    return oss.str();
+  }
+  return "";
+}
+
 std::string describeSeeds(const SplitResult& res) {
   std::ostringstream oss;
   const auto dispositions = seedDispositions(res);

@@ -43,6 +43,16 @@ class ResourceValueMergingPass : public Pass {
  public:
   ResourceValueMergingPass() : Pass("ResourceValueMergingPass") {}
 
+  std::string get_config_doc() override {
+    return "Reduces duplicated style data by hoisting attributes that all "
+           "children of a style set to the same value into the parent, "
+           "removing parent attributes that every child overrides, and "
+           "folding single-child inheritance chains into the child. It can "
+           "add a synthetic parent style when its size estimate favors "
+           "sharing, and skips styles with several definitions or "
+           "non-default configurations in their parent chain.";
+  }
+
   void bind_config() override {
     bind("excluded_resources", {}, m_excluded_resources);
   }

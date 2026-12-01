@@ -37,6 +37,16 @@ class ResourcesInliningPass : public Pass {
  public:
   ResourcesInliningPass() : Pass("ResourcesInliningPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces calls to `Resources.getBoolean`, `getColor`, "
+           "`getInteger` and `getString` on a known constant ID with the "
+           "value, for resources selected by `resource_type_names` or "
+           "`resource_entry_names` that have a simple value defined only in "
+           "the default configuration. Calls to `getResourceName` and "
+           "`getResourceEntryName` on a known ID become the name the "
+           "resource has when this pass runs, regardless of those options.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -50,8 +60,16 @@ class ResourcesInliningPass : public Pass {
   }
 
   void bind_config() override {
-    bind("resource_type_names", {}, m_resource_type_names);
-    bind("resource_entry_names", {}, m_resource_entry_names);
+    bind("resource_type_names", {}, m_resource_type_names,
+         "Resource types, by exact name (for example `bool`, `color`, "
+         "`integer`), whose constant lookups may be replaced by their "
+         "values. Empty, together with an empty `resource_entry_names`, "
+         "means no values are inlined.");
+    bind("resource_entry_names", {}, m_resource_entry_names,
+         "Individual resources, written as `type/name` (for example "
+         "`string/app_title`), whose values may be inlined in addition to "
+         "the types in `resource_type_names`; does not affect inlining of "
+         "resource names.");
   }
 
   // Runs the pass on the given Scope

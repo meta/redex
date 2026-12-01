@@ -107,6 +107,17 @@ class OptimizeResourcesPass : public Pass {
  public:
   OptimizeResourcesPass() : Pass("OptimizeResourcesPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes resource table entries not reachable from code, "
+           "`AndroidManifest.xml`, `tools:keep` names in raw resource XML, "
+           "overlayable entries or configured roots, following references "
+           "through the table and resource XML. By default it then compacts "
+           "the remaining IDs in R classes, the visited XML files and the "
+           "table, and lists removed entries in "
+           "`redex-removed-resources.txt`. Run it before R field values are "
+           "inlined unless `assume_id_inlined` is set.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -122,11 +133,34 @@ class OptimizeResourcesPass : public Pass {
   explicit OptimizeResourcesPass(const std::string& name) : Pass(name) {}
 
   void bind_config() override {
-    bind("delete_unused_files", false, m_delete_unused_files);
-    bind("assume_reachable_prefixes", {}, m_options.assume_reachable_prefixes);
-    bind("disallowed_types", {}, m_options.disallowed_types);
-    bind("assume_id_inlined", false, m_options.assume_id_inlined);
-    bind("check_string_for_name", false, m_options.check_string_for_name);
+    bind("delete_unused_files", false, m_delete_unused_files,
+         "Also deletes files used only by removed entries; files shared "
+         "with a kept entry stay. A following `LayoutReachabilityPass` "
+         "recomputes which classes are still referenced from layouts, so "
+         "later passes can remove classes kept only by deleted files.");
+    bind("assume_reachable_prefixes", {}, m_options.assume_reachable_prefixes,
+         "Resource names, without the type, starting with any of these "
+         "prefixes are kept along with everything they reference; use it "
+         "for resources looked up by name at runtime. `DedupResourcesPass` "
+         "also protects names matching the prefixes of the last instance "
+         "of this pass.");
+    bind("disallowed_types", {}, m_options.disallowed_types,
+         "Resource types, by exact name (for example `raw`), whose entries "
+         "are all kept and treated as roots, so everything they reference "
+         "is kept too.");
+    bind("assume_id_inlined", false, m_options.assume_id_inlined,
+         "Enable this when R field values may already be inlined: existing "
+         "resource IDs found in instruction literals, digits inside "
+         "strings, `int[]` array data or values of accessed primitive "
+         "static fields also count as references. Unused entries are "
+         "emptied in place instead of renumbering the rest, which keeps "
+         "embedded constants valid but leaves gaps in the resource table.");
+    bind("check_string_for_name", false, m_options.check_string_for_name,
+         "Treats a string in a bytecode instruction that equals a resource "
+         "name (without the type) as a reference to every resource with "
+         "that name, to protect `Resources.getIdentifier` lookups. "
+         "Conservative: unrelated strings that happen to match also keep "
+         "resources alive.");
   }
 
   void eval_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

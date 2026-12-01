@@ -55,6 +55,17 @@ class DedupResourcesPass : public Pass {
  public:
   DedupResourcesPass() : Pass("DedupResourcesPass") {}
 
+  std::string get_config_doc() override {
+    return "Merges identical resource files, then deletes same-type entries "
+           "whose values match in every configuration, keeping the lowest "
+           "ID, and compacts the remaining IDs in R classes, XML references "
+           "and the resource table. Deleted entries no longer resolve by "
+           "name; overlayable entries and names matching "
+           "`assume_reachable_prefixes` of the last `OptimizeResourcesPass` "
+           "are protected. Run it before R field values are inlined into "
+           "code as plain constants.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -66,8 +77,17 @@ class DedupResourcesPass : public Pass {
   }
 
   void bind_config() override {
-    bind("disallowed_types", {}, m_disallowed_types);
-    bind("disallowed_resources", {}, m_disallowed_resources);
+    bind("disallowed_types", {}, m_disallowed_types,
+         "Exact type names, such as `attr`, whose entries are never "
+         "removed as duplicates and are not used as targets when XML "
+         "references are redirected to equivalent entries. Identical files "
+         "of these types can still be shared.");
+    bind("disallowed_resources", {}, m_disallowed_resources,
+         "Exact resource names, without the type (for example `app_name`), "
+         "that are never removed as a duplicate, so they stay resolvable "
+         "by name; a name applies to every type that has an entry with it. "
+         "A listed resource can still absorb its duplicates when it has "
+         "the smallest ID.");
     bind("disallowed_resource_prefixes",
          {},
          m_disallowed_resource_prefixes,

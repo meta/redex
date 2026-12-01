@@ -19,6 +19,14 @@ class FullyQualifyLayouts : Pass {
  public:
   FullyQualifyLayouts() : Pass("FullyQualifyLayoutsPass") {}
 
+  std::string get_config_doc() override {
+    return "Rewrites compiled layout tags such as `<View>` and `<WebView>` "
+           "into `<view>` tags with a fully qualified `class` attribute to "
+           "avoid failed class-name probes during inflation. It handles "
+           "`View`, `ViewStub`, `SurfaceView`, `TextureView` and `WebView` "
+           "and does not rewrite dex code.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

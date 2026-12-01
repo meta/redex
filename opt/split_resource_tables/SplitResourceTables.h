@@ -83,6 +83,17 @@ class SplitResourceTablesPass : public Pass {
  public:
   SplitResourceTablesPass() : Pass("SplitResourceTablesPass") {}
 
+  std::string get_config_doc() override {
+    return "Reduces empty slots in the resource table by moving groups of "
+           "entries that have values in the same subset of configurations "
+           "into a new type, named after the original with a numeric suffix. "
+           "R classes, XML references and the table are rewritten; audit "
+           "code that looks up resources by name or type name, and use the "
+           "compat method options where they apply. Run it before R field "
+           "values are inlined into code as plain constants, for example by "
+           "`FinalInlinePassV2`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -94,14 +105,42 @@ class SplitResourceTablesPass : public Pass {
   }
 
   void bind_config() override {
-    bind("allowed_types", {}, m_allowed_types);
-    bind("static_ids", "", m_static_ids_file_path);
-    bind("getidentifier_compat_method", "", m_getidentifier_compat_method);
-    bind("typename_compat_method", "", m_typename_compat_method);
+    bind("allowed_types", {}, m_allowed_types,
+         "Exact type names that may be split into new types; `*` alone "
+         "allows all types, and empty creates no new types. Avoid types "
+         "whose names appear in persisted resource URIs or type-name "
+         "comparisons, since moved entries get a new type name.");
+    bind("static_ids", "", m_static_ids_file_path,
+         "Path to a stable IDs file with lines like "
+         "`com.example:layout/main = 0x7f0b0003`; in each type, entries up "
+         "to the highest ID listed for the manifest package keep their "
+         "IDs, even if not listed themselves. Empty means no fixed-ID "
+         "boundary.");
+    bind("getidentifier_compat_method", "", m_getidentifier_compat_method,
+         "Static wrapper, as a full descriptor such as "
+         "`Lcom/example/ResCompat;.getIdentifier:(Landroid/content/res/"
+         "Resources;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I`, "
+         "that replaces virtual calls to `Resources.getIdentifier` "
+         "(receiver passed first) so lookups can also search split types. "
+         "Calls inside the configured wrapper classes are not rewritten; a "
+         "nonempty value must resolve to a static method.");
+    bind("typename_compat_method", "", m_typename_compat_method,
+         "Static wrapper, as a full descriptor taking `Resources` and an "
+         "`int` and returning `String`, that replaces virtual calls to "
+         "`Resources.getResourceTypeName`, for example to map split type "
+         "names back to the original. Calls inside the configured wrapper "
+         "classes are not rewritten; a nonempty value must resolve to a "
+         "static method.");
     // TODO(T44504426) coercer should assert the non-negativity of the parsed
     // values
-    bind("split_threshold", 50, m_split_threshold);
-    bind("max_splits_per_type", 5, m_max_splits_per_type);
+    bind("split_threshold", 50, m_split_threshold,
+         "Minimum number of entries that must share the same configuration "
+         "subset before they are moved into a new type; smaller groups "
+         "stay in the original type.");
+    bind("max_splits_per_type", 5, m_max_splits_per_type,
+         "Maximum number of new types created from one original type; "
+         "groups meeting `split_threshold` are taken in order of estimated "
+         "empty slots removed.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

@@ -557,6 +557,7 @@ libopt_la_SOURCES = \
 	opt/outliner/RegionPlan.cpp \
 	opt/outliner/RegionReachingDefs.cpp \
 	opt/outliner/SplitNetSaving.cpp \
+	opt/outliner/SplitRefBudget.cpp \
 	opt/outliner/SplittableClosures.cpp \
 	opt/outliner/RareSuffixMethodSplittingPass.cpp \
 	opt/singleimpl/SingleImpl.cpp \

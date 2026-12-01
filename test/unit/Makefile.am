@@ -200,6 +200,7 @@ check_PROGRAMS = \
     ref_checker_test \
     reflection_analysis_test \
     reg_alloc_test \
+    region_growth_test \
     region_plan_test \
     registers_test \
     remark_test \
@@ -699,6 +700,8 @@ reflection_analysis_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 reg_alloc_test_SOURCES = RegAllocTest.cpp OpcodeList.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 reg_alloc_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+region_growth_test_SOURCES = RegionGrowthTest.cpp
 
 region_plan_test_SOURCES = RegionPlanTest.cpp
 

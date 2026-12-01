@@ -119,6 +119,10 @@ TEST_F(SplitNetSavingTest, PartitionSwitchSplitsEveryKeyByItsTarget) {
 TEST_F(SplitNetSavingTest, HostDispatchAfterTheEdit) {
   SwitchFixture f;
   auto p = f.partition({f.case0, f.dflt});
+  // packed-switch over keys 0..1: the opcode, and a payload of 4 + 2 per key.
+  EXPECT_EQ(host_dispatch_after(p, msi::HostSwitchEdit::Retarget,
+                                /*selector_live=*/true),
+            3u + 8u);
   // Deleting key 0 leaves a switch over key 1, with a payload of 4 + 2: the
   // selector stays live into the launchpad, so ReduceGotos keeps the switch in
   // any method with 16 registers or more. A switch over key 0 becomes
@@ -280,7 +284,7 @@ TEST_F(SplitNetSavingTest, RegionRejoinLaunchpadVoid) {
   SwitchFixture f;
   msi::Config config;
   auto m = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
-  auto plan = msi::RegionPlan::make({&m}, msi::ReturnVoid{});
+  auto plan = msi::RegionPlan::make({&m}, msi::ReturnVoid{}, nullptr);
   // The call block is `invoke; goto`. The invoke (3) is compiled into the host
   // and counts against the saving; the goto (1) costs dex only. The dex also
   // pays the metadata, the load-params and the body's one return.
@@ -293,7 +297,29 @@ TEST_F(SplitNetSavingTest, RegionDirectReturnAddsAMoveResult) {
   msi::Config config;
   auto m = region_closure(f.case0, f.dflt);
   auto plan = msi::RegionPlan::make(
-      {&m}, msi::ReturnDirect{.value = {.reg = 1, .type = type::_int()}});
+      {&m}, msi::ReturnDirect{.value = {.reg = 1, .type = type::_int()}},
+      nullptr);
   expect_terms(split_net_saving(region_input(plan, 1), config, true), 100,
                3 + 1, 3 + 1 + 1 + metadata() + load_params(2) + 1);
+}
+
+TEST_F(SplitNetSavingTest, RegionFanTakingTheDefaultShedsTheHostKeys) {
+  SwitchFixture f;
+  msi::Config config;
+  auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
+  auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
+  auto p = f.partition({f.case0, f.dflt});
+  auto plan = msi::RegionPlan::make({&c0, &d}, msi::ReturnVoid{}, &p);
+  ASSERT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::DeleteGrouped);
+  auto in = region_input(plan, 2);
+  in.dispatch.emplace(
+      msi::NetSavingInput::Dispatch{.partition = p,
+                                    .selector_live_in_split = true,
+                                    .selector_live_in_host_before = true,
+                                    .selector_live_in_host_after = true});
+  // The split's copy keeps key 0: `if-eqz` (2). The host deletes key 0 and
+  // its switch goes from keys 0..1 (3 + 8) to key 1 (3 + 6); the 2 code units
+  // shed leave the host.
+  expect_terms(split_net_saving(in, config, true), 100 + 2, 3,
+               3 + 1 + metadata() + load_params(2) + 2 + 2 - 2);
 }

@@ -74,6 +74,7 @@ enum class CandidateFate : uint8_t {
   Evaluation_NetNotPositive,
   // Selection, emission.
   Selection_Displaced, // an overlapping candidate ranked ahead claimed it
+  Emission_StaleContinuation,
   Emission_DexLimit,
   Emitted,
 };
@@ -132,6 +133,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Evaluation_NetNotPositive,
          "evaluation_net_not_positive"},
         {CandidateFate::Selection_Displaced, "selection_displaced"},
+        {CandidateFate::Emission_StaleContinuation,
+         "emission_stale_continuation"},
         {CandidateFate::Emission_DexLimit, "emission_dex_limit"},
         {CandidateFate::Emitted, "emitted"},
     }};
@@ -241,19 +244,26 @@ constexpr std::optional<CandidateFate> seed_refusal_fate(BlockRefusal refusal) {
   not_reached();
 }
 
+struct Closure;
+
 // The order every region walk visits blocks in: by id, which does not vary
 // between runs as pointer order does.
 inline bool block_id_less(const cfg::Block* a, const cfg::Block* b) {
   return a->id() < b->id();
 }
 
-// The blocks of the region one split takes, in id order, each listed once. Id
-// order is not control-flow order: `blocks().front()` is the lowest-id block,
-// not necessarily the region head. The head is the closure's `target`.
+// The blocks one split takes: those of one region, or those of all the
+// regions (the members) it takes from several cases of a switch. Each
+// member's blocks are listed in id order, members in order, and no block is
+// listed twice. Id order is not control-flow order: `blocks().front()` is the
+// first member's lowest-id block, not necessarily the region head. The head is
+// the closure's `target`.
 class RegionMembers {
  public:
   // One region's blocks, sorted here by id.
   explicit RegionMembers(std::vector<cfg::Block*> blocks);
+  // The union of the regions of the closures in `members`.
+  explicit RegionMembers(const std::vector<const Closure*>& members);
 
   const std::vector<cfg::Block*>& blocks() const { return m_blocks; }
   const UnorderedSet<cfg::BlockId>& ids() const { return m_ids; }
@@ -327,8 +337,10 @@ inline bool is_ghost_exit_block(const cfg::ControlFlowGraph& cfg,
 // How emission edits the host's switch. `None` makes no switch edit: the
 // split takes one block's predecessors. `DeleteGrouped` serves a split that
 // takes several cases: it deletes the grouped case keys and, when the default
-// edge is grouped too, points that edge at the launchpad.
-enum class HostSwitchEdit : uint8_t { None, DeleteGrouped };
+// edge is grouped too, points that edge at the call block (see
+// `RegionStrategy`). `Retarget` serves such a split too: it points every
+// grouped edge at the call block.
+enum class HostSwitchEdit : uint8_t { None, Retarget, DeleteGrouped };
 
 // What a host switch edit does to one of the switch's edges.
 enum class SwitchEdgeEdit : uint8_t { Keep, Delete, ToLaunchpad };
@@ -345,6 +357,8 @@ inline SwitchEdgeEdit host_switch_edge_edit(HostSwitchEdit edit,
   switch (edit) {
   case HostSwitchEdit::None:
     return SwitchEdgeEdit::Keep;
+  case HostSwitchEdit::Retarget:
+    return SwitchEdgeEdit::ToLaunchpad;
   case HostSwitchEdit::DeleteGrouped:
     // A deleted case key falls through to the default edge.
     return is_default ? SwitchEdgeEdit::ToLaunchpad : SwitchEdgeEdit::Delete;

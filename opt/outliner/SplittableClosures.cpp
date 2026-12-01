@@ -1910,7 +1910,8 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     if (!ret) {
       return CandidateFate::Evaluation_NoReturnTier;
     }
-    sc.region_plan = RegionPlan::make(sc.closures, *ret);
+    sc.region_plan = RegionPlan::make(sc.closures, *ret,
+                                      sc.dispatch ? &*sc.dispatch : nullptr);
     // The call block stays in the host and writes each returned register, so
     // the live range of each write in the host must keep one register class.
     UnorderedSet<cfg::Block*> members;

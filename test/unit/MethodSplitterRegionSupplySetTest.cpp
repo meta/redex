@@ -51,8 +51,9 @@ void expectSupplySetWasExercised(const mt::SplitResult& res) {
   using F = msi::CandidateFate;
   const auto& f = res.stats.region_fates;
   const size_t typed = f[F::Evaluation_NetNotPositive] +
-                       f[F::Selection_Displaced] + f[F::Emission_DexLimit] +
-                       f[F::Emitted];
+                       f[F::Selection_Displaced] +
+                       f[F::Emission_StaleContinuation] +
+                       f[F::Emission_DexLimit] + f[F::Emitted];
   EXPECT_GT(typed + mt::typingRefusals(res), 0u)
       << "no region candidate in this fixture reached live-out typing, so the "
          "row is not exercising supply completion"

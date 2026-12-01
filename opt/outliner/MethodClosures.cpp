@@ -150,6 +150,17 @@ RegionMembers::RegionMembers(std::vector<cfg::Block*> blocks)
   }
 }
 
+RegionMembers::RegionMembers(const std::vector<const Closure*>& members) {
+  for (const auto* c : members) {
+    always_assert(c->region.has_value());
+    for (auto* b : c->region->members.blocks()) {
+      if (m_ids.insert(b->id()).second) {
+        m_blocks.push_back(b);
+      }
+    }
+  }
+}
+
 std::vector<cfg::Edge*> RegionMembers::exit_edges() const {
   std::vector<cfg::Edge*> out;
   for (auto* b : m_blocks) {

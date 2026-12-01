@@ -174,7 +174,8 @@ DexType* RegionPlan::split_rtype() const {
       const_cast<DexType*>(std::get<ReturnArray>(m_ret).element));
 }
 
-void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
+void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs,
+                              std::vector<DexMethodRef*>& method_refs) const {
   // The return type is a type-ref of the split's proto whatever it is,
   // primitives and `void` included. The dex dedups it when it is already
   // present.
@@ -187,6 +188,14 @@ void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
       case Unpack::Cast:
         type_refs.push_back(e.value.type); // check-cast target
         break;
+      case Unpack::Box: {
+        // The wrapper is the class of both method-refs, which charges it
+        // together with their prototypes (`account_for_added_split_method`).
+        auto* wrapper = type::get_boxed_reference_type(e.value.type);
+        method_refs.push_back(type::make_value_of_method_for_type(wrapper));
+        method_refs.push_back(type::make_unboxing_method_for_type(wrapper));
+        break;
+      }
       }
     }
   }

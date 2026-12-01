@@ -41,8 +41,9 @@ struct ReturnDirect {
 // How the call block turns one element of a returned array back into its
 // result. `Plain` uses the loaded value as stored, the only choice for a
 // primitive array. `Cast` casts an `Object[]` element to a reference type more
-// precise than `Object`.
-enum class Unpack : uint8_t { Plain, Cast };
+// precise than `Object`. `Box` marks a primitive the split boxed into its
+// wrapper; the call block casts it to the wrapper and unboxes it.
+enum class Unpack : uint8_t { Plain, Cast, Box };
 
 struct ArrayElement {
   TypedLiveOut value;
@@ -90,8 +91,9 @@ class RegionPlan {
   // The registers the call block writes the split's result into, with the
   // types it writes.
   std::vector<TypedLiveOut> written_registers() const;
-  // The type-refs the split introduces into its dex.
-  void collect_refs(std::vector<const DexType*>& type_refs) const;
+  // The type-refs and method-refs the split introduces into its dex.
+  void collect_refs(std::vector<const DexType*>& type_refs,
+                    std::vector<DexMethodRef*>& method_refs) const;
 
  private:
   RegionPlan(ReturnShape ret, ExitPlan exit, HostSwitchEdit host_switch_edit)

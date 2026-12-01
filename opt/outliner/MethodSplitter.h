@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ConcurrentContainers.h"
+#include "ControlFlow.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "GlobalConfig.h"
@@ -31,6 +32,22 @@ class PassManager;
 using DexStoresVector = std::vector<DexStore>;
 
 namespace method_splitting_impl {
+
+// Appends to `block` the boxing of `value`, a primitive of type `primitive`:
+// `invoke-static` of its wrapper's `valueOf`, and a `move-result-object` into
+// a new temp of `cfg`, which is returned.
+reg_t emit_box(cfg::ControlFlowGraph& cfg,
+               cfg::Block* block,
+               reg_t value,
+               const DexType* primitive);
+
+// Appends to `block` the unboxing of `boxed`, a reference to the wrapper of
+// `primitive`, into `dst`: a `check-cast` of `boxed` to the wrapper,
+// `invoke-virtual` of the wrapper's `xxxValue`, and its `move-result`.
+void emit_unbox(cfg::Block* block,
+                reg_t boxed,
+                reg_t dst,
+                const DexType* primitive);
 
 // A region split's plan and its continuations, read from the CFG as it is
 // just before emission. The continuations discovery recorded may be out of

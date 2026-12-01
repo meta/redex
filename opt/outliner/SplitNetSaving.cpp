@@ -70,8 +70,11 @@ ShapeCost region_shape_cost(const RegionPlan& plan) {
         const_literal_code_units(static_cast<int64_t>(array->elements.size())) +
         opcode_code_units(OPCODE_NEW_ARRAY);
     // For each element, the split stores it and the call block loads it back.
-    // Both first put the element's index in a register with a `const`. The call
-    // block also casts an element whose `Unpack` is `Cast`.
+    // Both first put the element's index in a register with a `const`. The
+    // call block also casts an element whose `Unpack` is `Cast`. For a `Box`
+    // element the split first boxes it, with `valueOf` and its `move-result`
+    // (`emit_box`), and the call block casts it to the wrapper and unboxes it,
+    // with `xxxValue` and its `move-result` (`emit_unbox`).
     for (size_t i = 0; i < array->elements.size(); i++) {
       const size_t index = const_literal_code_units(static_cast<int64_t>(i));
       cost.launchpad.dex += index + opcode_code_units(OPCODE_AGET);
@@ -83,6 +86,12 @@ ShapeCost region_shape_cost(const RegionPlan& plan) {
         break;
       case Unpack::Cast:
         cost.launchpad.add(opcode_code_units(OPCODE_CHECK_CAST));
+        break;
+      case Unpack::Box:
+        cost.launchpad.add(opcode_code_units(OPCODE_CHECK_CAST) +
+                           opcode_code_units(OPCODE_INVOKE_VIRTUAL) +
+                           move_result);
+        cost.split += opcode_code_units(OPCODE_INVOKE_STATIC) + move_result;
         break;
       }
     }

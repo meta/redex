@@ -161,6 +161,19 @@ TEST_F(RegionPlanTest, MakeWritesBackWhatItReturns) {
   ASSERT_EQ(direct.written_registers().size(), 1u);
   EXPECT_EQ(direct.written_registers()[0].reg, 1u);
   EXPECT_EQ(direct.written_registers()[0].type, type::_int());
+
+  msi::ReturnArray array{.element = type::java_lang_Object(), .elements = {}};
+  array.elements.push_back({.value = {.reg = 1, .type = type::_boolean()},
+                            .unpack = msi::Unpack::Box});
+  array.elements.push_back(
+      {.value = {.reg = 2, .type = type::java_lang_String()},
+       .unpack = msi::Unpack::Cast});
+  auto boxed = msi::RegionPlan::make({&member}, std::move(array), nullptr);
+  auto written = boxed.written_registers();
+  ASSERT_EQ(written.size(), 2u);
+  EXPECT_EQ(written[0].type, type::_boolean());
+  EXPECT_EQ(written[1].reg, 2u);
+  EXPECT_EQ(written[1].type, type::java_lang_String());
 }
 
 // An `Object[]` return gives each element back at its own type, and brings the
@@ -187,7 +200,8 @@ TEST_F(RegionPlanTest, MakeObjectArrayWritesBackAndReferencesItsCasts) {
   EXPECT_EQ(written[1].reg, 2u);
   EXPECT_EQ(written[1].type, type::java_lang_String());
   std::vector<const DexType*> refs;
-  plan.collect_refs(refs);
+  std::vector<DexMethodRef*> method_refs;
+  plan.collect_refs(refs, method_refs);
   EXPECT_EQ(
       refs,
       (std::vector<const DexType*>{object_array, type::java_lang_String()}));
@@ -322,4 +336,35 @@ TEST_F(RegionPlanTest,
   EXPECT_TRUE(std::holds_alternative<msi::PerCaseExits>(*live));
   redirect_exit(d);
   EXPECT_FALSE(msi::resolve_live_exits(plan, members).has_value());
+}
+
+TEST_F(RegionPlanTest, CollectRefsChargesOnlyTheRefsTheSplitEmits) {
+  SwitchFixture f;
+  auto member = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
+  msi::ReturnArray array{.element = type::java_lang_Object(), .elements = {}};
+  // An element already typed `Object` comes back from `aget-object` as is:
+  // no `check-cast`, so no type-ref.
+  array.elements.push_back(
+      {.value = {.reg = 1, .type = type::java_lang_Object()},
+       .unpack = msi::Unpack::Plain});
+  array.elements.push_back(
+      {.value = {.reg = 2, .type = type::java_lang_String()},
+       .unpack = msi::Unpack::Cast});
+  array.elements.push_back(
+      {.value = {.reg = 3, .type = type::_int()}, .unpack = msi::Unpack::Box});
+  auto plan = msi::RegionPlan::make({&member}, std::move(array), nullptr);
+  std::vector<const DexType*> type_refs;
+  std::vector<DexMethodRef*> method_refs;
+  plan.collect_refs(type_refs, method_refs);
+  // A boxed element adds its wrapper's `valueOf` and `intValue`; their
+  // prototypes, the wrapper included, are charged from the method-refs.
+  EXPECT_EQ(type_refs,
+            (std::vector<const DexType*>{
+                type::make_array_type(type::java_lang_Object()),
+                type::java_lang_String()}));
+  EXPECT_EQ(
+      method_refs,
+      (std::vector<DexMethodRef*>{
+          type::make_value_of_method_for_type(type::java_lang_Integer()),
+          type::make_unboxing_method_for_type(type::java_lang_Integer())}));
 }

@@ -31,6 +31,47 @@
 #include "Walkers.h"
 #include "WorkQueue.h"
 
+namespace method_splitting_impl {
+
+reg_t emit_box(cfg::ControlFlowGraph& cfg,
+               cfg::Block* block,
+               reg_t value,
+               const DexType* primitive) {
+  auto* wrapper = type::get_boxed_reference_type(primitive);
+  always_assert_log(wrapper != nullptr, "no wrapper for %s", SHOW(primitive));
+  reg_t boxed = cfg.allocate_temp();
+  block->push_back(
+      (new IRInstruction(OPCODE_INVOKE_STATIC))
+          ->set_method(type::make_value_of_method_for_type(wrapper))
+          ->set_srcs_size(1)
+          ->set_src(0, value));
+  block->push_back(
+      (new IRInstruction(OPCODE_MOVE_RESULT_OBJECT))->set_dest(boxed));
+  return boxed;
+}
+
+void emit_unbox(cfg::Block* block,
+                reg_t boxed,
+                reg_t dst,
+                const DexType* primitive) {
+  auto* wrapper = type::get_boxed_reference_type(primitive);
+  always_assert_log(wrapper != nullptr, "no wrapper for %s", SHOW(primitive));
+  auto* unbox = type::make_unboxing_method_for_type(wrapper);
+  block->push_back((new IRInstruction(OPCODE_CHECK_CAST))
+                       ->set_type(wrapper)
+                       ->set_src(0, boxed));
+  block->push_back(
+      (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))->set_dest(boxed));
+  block->push_back((new IRInstruction(OPCODE_INVOKE_VIRTUAL))
+                       ->set_method(unbox)
+                       ->set_srcs_size(1)
+                       ->set_src(0, boxed));
+  block->push_back((new IRInstruction(opcode::move_result_for_invoke(unbox)))
+                       ->set_dest(dst));
+}
+
+} // namespace method_splitting_impl
+
 namespace {
 
 using namespace method_splitting_impl;
@@ -152,11 +193,13 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       // `account_for_added_split_method` charges it, deduped against the
       // argument types, before the split is admitted.
       std::vector<const DexType*> extra_type_refs;
+      std::vector<DexMethodRef*> extra_method_refs;
       if (splittable_closure->region_plan.has_value()) {
-        splittable_closure->region_plan->collect_refs(extra_type_refs);
+        splittable_closure->region_plan->collect_refs(extra_type_refs,
+                                                      extra_method_refs);
       }
       if (!account_for_added_split_method(arg_types, extra_type_refs,
-                                          dex_state.get())) {
+                                          extra_method_refs, dex_state.get())) {
         stats->dex_limits_hit++;
         // This candidate and every one ranked after it in the dex.
         for (auto rest = it; rest != ranked_splittable_closures.end(); ++rest) {
@@ -789,7 +832,8 @@ cfg::Block* emit_return_block(
     // `region_shape_cost` charges exactly that. `filled-new-array` would be
     // shorter for an `int[]` or `Object[]` of up to five values, but it builds
     // no `float[]`, and more values need consecutive registers (`/range`), so
-    // one shape serves every array. A reference goes into an `Object[]` as is.
+    // one shape serves every array. A reference goes into an `Object[]` as is;
+    // an element the call block unboxes is boxed into its wrapper first.
     const auto& array = std::get<ReturnArray>(ret);
     auto* array_type = type::make_array_type(array.element);
     const IROpcode aput_op =
@@ -810,11 +854,15 @@ cfg::Block* emit_return_block(
     // the split need more registers.
     reg_t idx = split_cfg.allocate_temp();
     for (size_t i = 0; i < array.elements.size(); i++) {
+      const auto& e = array.elements[i];
+      const reg_t val = e.unpack == Unpack::Box
+                            ? emit_box(split_cfg, rb, e.value.reg, e.value.type)
+                            : e.value.reg;
       rb->push_back((new IRInstruction(OPCODE_CONST))
                         ->set_dest(idx)
                         ->set_literal(static_cast<int32_t>(i)));
       rb->push_back((new IRInstruction(aput_op))
-                        ->set_src(0, array.elements[i].value.reg)
+                        ->set_src(0, val)
                         ->set_src(1, arr)
                         ->set_src(2, idx));
     }
@@ -856,6 +904,10 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
   reg_t idx = cfg.allocate_temp();
   for (size_t j = 0; j < array.elements.size(); j++) {
     reg_t dst = array.elements[j].value.reg;
+    // A boxed element is loaded into a temp, which is cast to its wrapper and
+    // unboxed into the result register.
+    const bool box = array.elements[j].unpack == Unpack::Box;
+    const reg_t loaded = box ? cfg.allocate_temp() : dst;
     launchpad->push_back((new IRInstruction(OPCODE_CONST))
                              ->set_dest(idx)
                              ->set_literal(static_cast<int32_t>(j)));
@@ -866,7 +918,7 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     launchpad->push_back(
         (new IRInstruction(obj ? IOPCODE_MOVE_RESULT_PSEUDO_OBJECT
                                : IOPCODE_MOVE_RESULT_PSEUDO))
-            ->set_dest(dst));
+            ->set_dest(loaded));
     if (array.elements[j].unpack == Unpack::Cast) {
       launchpad->push_back(
           (new IRInstruction(OPCODE_CHECK_CAST))
@@ -875,6 +927,9 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
       launchpad->push_back(
           (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))
               ->set_dest(dst));
+    }
+    if (box) {
+      emit_unbox(launchpad, loaded, dst, array.elements[j].value.type);
     }
   }
 }

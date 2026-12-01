@@ -303,6 +303,36 @@ TEST_F(SplitNetSavingTest, RegionDirectReturnAddsAMoveResult) {
                3 + 1, 3 + 1 + 1 + metadata() + load_params(2) + 1);
 }
 
+TEST_F(SplitNetSavingTest, RegionArrayChargesEachElementAsEmitted) {
+  SwitchFixture f;
+  msi::Config config;
+  auto m = region_closure(f.case0, f.dflt);
+  msi::ReturnArray array{.element = type::java_lang_Object(), .elements = {}};
+  array.elements.push_back(
+      {.value = {.reg = 1, .type = type::java_lang_Object()},
+       .unpack = msi::Unpack::Plain});
+  array.elements.push_back(
+      {.value = {.reg = 2, .type = type::java_lang_String()},
+       .unpack = msi::Unpack::Cast});
+  array.elements.push_back({.value = {.reg = 3, .type = type::_boolean()},
+                            .unpack = msi::Unpack::Box});
+  auto plan = msi::RegionPlan::make({&m}, std::move(array), nullptr);
+  // Call block: `move-result-object`, then per element `const; aget-object`
+  // (3), the Cast element's `check-cast` (2), the Box element's
+  // `check-cast; invoke-virtual; move-result` (2 + 4). The compiled host counts
+  // each index `const` at its widest form (3), as `Block::estimate_code_units`
+  // counts the code it evicts; the dex holds a `const/4` (1).
+  const int64_t launchpad = 1 + 3 * 3 + 2 + 2 + 4;
+  const int64_t compiled_launchpad = launchpad + int64_t{3} * (3 - 1);
+  // Split: `const` (the array's size; `new-array` takes it in a register),
+  // `new-array`, per element `const; aput-object` (3), the Box element's
+  // `invoke-static valueOf; move-result-object` (4).
+  const int64_t split = 1 + 2 + 3 * 3 + 4;
+  expect_terms(split_net_saving(region_input(plan, 1), config, true), 100,
+               3 + compiled_launchpad,
+               3 + launchpad + 1 + metadata() + load_params(2) + 1 + split);
+}
+
 TEST_F(SplitNetSavingTest, RegionPrimitiveArray) {
   SwitchFixture f;
   msi::Config config;

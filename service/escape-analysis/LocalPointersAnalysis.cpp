@@ -521,7 +521,7 @@ call_graph::CallSites EscapeCallGraphStrategy::get_callsites(
     if (!opcode::is_a_method_invoke(insn->opcode())) {
       continue;
     }
-    auto* callee = resolve_invoke_method_deprecated(insn, method);
+    auto* callee = resolve_callee(insn, method);
     if (callee == nullptr) {
       if (is_array_clone(insn->get_method())) {
         // `analyze_scope` gives array clones their summary itself.

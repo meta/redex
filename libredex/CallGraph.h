@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <functional>
 #include <queue>
 
 #include "ConcurrentContainers.h"
@@ -75,12 +76,40 @@ struct RootAndDynamic {
  */
 class BuildStrategy {
  public:
+  explicit BuildStrategy(const Scope& scope) : m_scope(scope) {}
   virtual ~BuildStrategy() {}
 
   virtual RootAndDynamic get_roots() const = 0;
 
   virtual CallSites get_callsites(const DexMethod*) const = 0;
+
+  // The method references of the calls of the given method whose callee does
+  // not resolve, which get_callsites() therefore leaves out.
+  virtual std::vector<const DexMethodRef*> get_unresolved_calls(
+      const DexMethod*) const = 0;
+
+  // The virtual methods with code that may run for the calls that
+  // get_unresolved_calls() reports in any method of the scope. No edge carries
+  // those calls' arguments. This includes calls in methods the Graph never
+  // reaches, so it is a superset.
+  MethodSet get_unresolved_call_targets() const;
+
+ protected:
+  const Scope& m_scope;
 };
+
+/*
+ * The method references of the virtual, interface and super calls of `method`
+ * for which `resolve` finds no callee; a static or direct call with an unknown
+ * target runs no method of the program. A strategy passes the resolution its
+ * get_callsites() uses, so that every call it leaves out for want of a callee
+ * is reported. Calls that method handles make are not reported: the strategies
+ * root the methods that handles resolve to, but not those that a handle with an
+ * unknown target may run.
+ */
+std::vector<const DexMethodRef*> find_unresolved_calls(
+    const DexMethod* method,
+    const std::function<const DexMethod*(const IRInstruction*)>& resolve);
 
 class Node;
 using NodeId = const Node*;
@@ -272,11 +301,17 @@ class SingleCalleeStrategy : public BuildStrategy {
                                 const Scope& scope);
   CallSites get_callsites(const DexMethod* method) const override;
   RootAndDynamic get_roots() const override;
+  std::vector<const DexMethodRef*> get_unresolved_calls(
+      const DexMethod* method) const override;
 
  protected:
   bool is_definitely_virtual(DexMethod* method) const;
 
-  const Scope& m_scope;
+  // The callee of an invoke, as get_callsites() and get_unresolved_calls() of
+  // this strategy and of those derived from it resolve it.
+  static DexMethod* resolve_callee(const IRInstruction* insn,
+                                   const DexMethod* caller);
+
   InsertOnlyConcurrentSet<DexMethod*> m_non_virtual;
 };
 

@@ -81,7 +81,7 @@ class TypeAnalysisBasedStrategy : public MultipleCalleeBaseStrategy {
         if (!opcode::is_a_method_invoke(insn->opcode())) {
           continue;
         }
-        auto* resolved_callee = resolve_invoke_method_deprecated(insn, method);
+        auto* resolved_callee = resolve_callee(insn, method);
         if (resolved_callee == nullptr) {
           continue;
         }

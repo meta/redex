@@ -47,7 +47,7 @@ Graph multiple_callee_graph(const mog::Graph& method_override_graph,
 
 SingleCalleeStrategy::SingleCalleeStrategy(
     const mog::Graph& method_override_graph, const Scope& scope)
-    : m_scope(scope),
+    : BuildStrategy(scope),
       m_non_virtual(mog::get_non_true_virtuals(method_override_graph, scope)) {}
 
 CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
@@ -60,7 +60,7 @@ CallSites SingleCalleeStrategy::get_callsites(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr || is_definitely_virtual(callee)) {
             return cfg_adapter::LOOP_CONTINUE;
           }
@@ -90,6 +90,63 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
     }
   });
   return root_and_dynamic;
+}
+
+std::vector<const DexMethodRef*> find_unresolved_calls(
+    const DexMethod* method,
+    const std::function<const DexMethod*(const IRInstruction*)>& resolve) {
+  std::vector<const DexMethodRef*> refs;
+  const auto* code = method->get_code();
+  if (code == nullptr) {
+    return refs;
+  }
+  cfg_adapter::iterate_with_iterator(
+      code, [&](const IRList::const_iterator& it) {
+        auto* insn = it->insn;
+        const auto op = insn->opcode();
+        if ((opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op) ||
+             opcode::is_invoke_super(op)) &&
+            resolve(insn) == nullptr) {
+          refs.push_back(insn->get_method());
+        }
+        return cfg_adapter::LOOP_CONTINUE;
+      });
+  return refs;
+}
+
+DexMethod* SingleCalleeStrategy::resolve_callee(const IRInstruction* insn,
+                                                const DexMethod* caller) {
+  return resolve_invoke_method_deprecated(insn, caller);
+}
+
+std::vector<const DexMethodRef*> SingleCalleeStrategy::get_unresolved_calls(
+    const DexMethod* method) const {
+  return find_unresolved_calls(method, [&](const IRInstruction* insn) {
+    return resolve_callee(insn, method);
+  });
+}
+
+MethodSet BuildStrategy::get_unresolved_call_targets() const {
+  InsertOnlyConcurrentSet<const DexMethodRef*> refs;
+  walk::parallel::code(m_scope, [&](const DexMethod* method, const IRCode&) {
+    for (const auto* ref : get_unresolved_calls(method)) {
+      refs.insert(ref);
+    }
+  });
+  PossibleCallTargets possible_targets(m_scope);
+  MethodSet targets;
+  for (const auto* ref : UnorderedIterable(refs)) {
+    // PossibleCallTargets treats virtual, interface and super calls alike when
+    // their target is unknown; for a super call that is a superset.
+    possible_targets.for_each(ref, MethodSearch::Virtual,
+                              /* resolved */ nullptr, [&](DexMethod* method) {
+                                if (method->is_virtual() &&
+                                    method->get_code() != nullptr) {
+                                  targets.insert(method);
+                                }
+                              });
+  }
+  return targets;
 }
 
 bool SingleCalleeStrategy::is_definitely_virtual(DexMethod* method) const {
@@ -220,7 +277,7 @@ CompleteCallGraphStrategy::get_invoke_targets(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr) {
             return cfg_adapter::LOOP_CONTINUE;
           }
@@ -314,7 +371,7 @@ MultipleCalleeStrategy::MultipleCalleeStrategy(
   walk::parallel::opcodes(scope, [&](const DexMethod* method,
                                      IRInstruction* insn) {
     if (opcode::is_a_method_invoke(insn->opcode())) {
-      auto* callee = resolve_invoke_method_deprecated(insn, method);
+      auto* callee = resolve_callee(insn, method);
       if (callee == nullptr) {
         return;
       }
@@ -354,7 +411,7 @@ CallSites MultipleCalleeStrategy::get_callsites(const DexMethod* method) const {
       code, [&](const IRList::const_iterator& it) {
         auto* insn = it->insn;
         if (opcode::is_a_method_invoke(insn->opcode())) {
-          auto* callee = resolve_invoke_method_deprecated(insn, method);
+          auto* callee = resolve_callee(insn, method);
           if (callee == nullptr) {
             return cfg_adapter::LOOP_CONTINUE;
           }

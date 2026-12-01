@@ -14,6 +14,13 @@ class DexRemovalPass : public Pass {
  public:
   explicit DexRemovalPass() : Pass("DexRemovalPass") {}
 
+  std::string get_config_doc() override {
+    return "Removes canary-only dexes from the root store and updates the "
+           "remaining canary numbers. Enable `class_reshuffle` to try to "
+           "free more dexes by moving their classes. Run it after "
+           "`InterDexPass` with `minimize_cross_dex_refs` enabled.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -26,7 +33,11 @@ class DexRemovalPass : public Pass {
   }
 
   void bind_config() override {
-    bind("class_reshuffle", false, m_class_reshuffle);
+    bind("class_reshuffle", false, m_class_reshuffle,
+         "After removing canary-only dexes, tries to move everything but "
+         "the canary out of the eligible dex with the fewest method "
+         "references. Moves must fit in the other dexes. It repeats after "
+         "each removal and stops if it cannot empty the chosen dex.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

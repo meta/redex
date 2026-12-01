@@ -494,15 +494,34 @@ std::ostream& operator<<(std::ostream& os,
 }
 
 void ArtProfileWriterPass::bind_config() {
-  bind("never_inline_estimate", false, m_never_inline_estimate);
+  bind("never_inline_estimate", false, m_never_inline_estimate,
+       "With `never_inline_attach_annotations` off, runs the analysis "
+       "and reports how many callees would be annotated, without adding "
+       "`@NeverInline`. Turning on attachment already runs the analysis.");
   bind("never_inline_attach_annotations", false,
-       m_never_inline_attach_annotations);
+       m_never_inline_attach_annotations,
+       "Adds ART's `@NeverInline` to eligible methods with cold but no "
+       "hot call sites in compiled callers, or that meet "
+       "`never_inline_min_hot_callsites`. Keeping one shared body can "
+       "reduce compiled code size, at the cost of leaving calls in "
+       "place.");
   bind("never_inline_hot_block_appear_threshold",
        never_inline_analysis::kDefaultAppearThreshold,
-       m_never_inline_hot_block_appear_threshold);
+       m_never_inline_hot_block_appear_threshold,
+       "For the never-inline analysis, a call site passes the block "
+       "hotness check if, in some interaction, its block has no profile "
+       "value, or ran and appeared in at least this percentage of "
+       "profiled sessions. A block without source blocks also passes; "
+       "a negative value skips the check.");
   bind("never_inline_hot_method_appear_threshold",
        never_inline_analysis::kDefaultAppearThreshold,
-       m_never_inline_hot_method_appear_threshold);
+       m_never_inline_hot_method_appear_threshold,
+       "For the never-inline analysis, a call site passes the method "
+       "hotness check if the callee's entry block passes the block test "
+       "of `never_inline_hot_block_appear_threshold` with this "
+       "percentage, or the method profiles show the callee in at least "
+       "this percentage of one interaction's sessions. A negative value "
+       "skips the check.");
   bind("never_inline_max_caller_instructions",
        never_inline_analysis::kDefaultMaxCallerInstructions,
        m_never_inline_max_caller_instructions,
@@ -554,7 +573,13 @@ void ArtProfileWriterPass::bind_config() {
                       "or leave it unset to turn the rule off.");
   });
 
-  bind("include_strings_lookup_class", false, m_include_strings_lookup_class);
+  bind("include_strings_lookup_class", false, m_include_strings_lookup_class,
+       "Adds the string-lookup host classes that `DedupStringsPass` "
+       "generates as class entries to the manual baseline profile and to "
+       "every baseline profile configured with "
+       "`use_final_redex_generated_profile`. Only root-store classes are "
+       "written, and a profile whose classes are stripped gets no class "
+       "entries at all.");
   bind("override_strip_classes", std::nullopt, m_override_strip_classes,
        "Override the strip_classes flag to the one given.");
 

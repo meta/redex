@@ -35,6 +35,14 @@ class ClinitOutlinePass : public Pass {
  public:
   ClinitOutlinePass() : Pass("ClinitOutlinePass") {}
 
+  std::string get_config_doc() override {
+    return "Moves eligible hot static initializer bodies into separate "
+           "methods that ART can compile, leaving each initializer to call "
+           "its outlined method. The helper inherits the original method's "
+           "profile data, and static fields assigned by the moved code lose "
+           "`final` if necessary.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

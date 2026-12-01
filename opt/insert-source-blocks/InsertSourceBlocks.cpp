@@ -1167,12 +1167,27 @@ void InsertSourceBlocksPass::bind_config() {
        m_force_serialize,
        m_force_serialize,
        "Force serialization of the CFGs. Testing only.");
-  bind("insert_after_excs", m_insert_after_excs, m_insert_after_excs);
-  bind("profile_files", "", m_profile_files);
+  bind("insert_after_excs", m_insert_after_excs, m_insert_after_excs,
+       "Adds source blocks after potentially throwing instructions that "
+       "have no local handler and are followed by more code in the same "
+       "block, excluding explicit `throw`. This lets profiles "
+       "distinguish entering the block from continuing past the "
+       "instruction.");
+  bind("profile_files", "", m_profile_files,
+       "Block-profile paths separated by `:` (`;` on Windows), with one "
+       "interaction named in each file header. Without files, Redex "
+       "inserts no source blocks unless source-block injection is "
+       "enabled; then their values normally come from method-profile "
+       "coverage.");
   bind("default_value", m_use_default_value, m_use_default_value,
        "Use a default value for the inserted source blocks. The default value "
        "is defined in SourceBlocks.cpp");
-  bind("ordered_interactions", {"ColdStart"}, m_ordered_interactions);
+  bind("ordered_interactions", {"ColdStart"}, m_ordered_interactions,
+       "Puts available interactions listed here first in the "
+       "source-block profile, in the given order. Unlisted IDs follow in "
+       "lexicographic order. Checks that look only at the first "
+       "interaction use the first one in this order, even for a block "
+       "with no data for it.");
   bind("fix_violations",
        m_fix_violations,
        m_fix_violations,

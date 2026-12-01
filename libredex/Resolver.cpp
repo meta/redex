@@ -236,9 +236,10 @@ DexMethod* resolve_method_impl(const DexClass* cls,
             cls, name, proto, false /* walk_through_super */);
       }
     }
+    // With a caller, the search starts at the caller's superclass, whatever
+    // class the reference names; without one, it is a Virtual search from
+    // `cls`.
     if (caller != nullptr) {
-      // caller must be provided. This condition is here to be compatible with
-      // old behavior.
       const DexType* containing_type = caller->get_class();
       DexClass* containing_class = type_class(containing_type);
       if (containing_class == nullptr) {

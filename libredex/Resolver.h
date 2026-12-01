@@ -28,9 +28,16 @@ struct SubtypeMaps;
  * move):
  *
  * - The method definition, internal or external, that the method reference
- *   resolves to; among interface methods, the one runtime selection picks
- *   (JVMS 5.4.6). It can be abstract. For a virtual call, overrides may run
- *   instead.
+ *   resolves to. For a Virtual or Super search that reaches interface methods,
+ *   the one runtime selection picks (JVMS 5.4.6). It can be abstract. For a
+ *   virtual call, overrides may run instead.
+ * - For an Any search, the first vmethod or dmethod of the class chain; no
+ *   interfaces are searched, and no invoke resolves this way.
+ * - For an Interface search, the first match of a depth-first walk of the
+ *   interface and its superinterfaces, skipping undefined ones, and never a
+ *   method of java.lang.Object: looked up through `Comparable`, `hashCode()`
+ *   resolves to nullptr. Which method an invoke-interface runs is decided by
+ *   the receiver's class.
  * - nullptr when the resolver cannot determine that method from the input:
  *   there is none, several default methods are equally specific (the call
  *   throws an IncompatibleClassChangeError), or an undefined type could change
@@ -42,9 +49,44 @@ struct SubtypeMaps;
  * read it as "no such method". Nor is such a call external unless the class the
  * method reference names is not internal (see `is_external_call`).
  *
+ * An invoke-direct (a Direct search) has no dispatch: its reference resolves
+ * to the instance method it names in the class it names, a constructor, a
+ * private method or, by IR convention, any instance method that Redex invokes
+ * without dispatch (the inliner turns some invoke-supers into such calls). A
+ * reference to a method that class does not declare resolves to nullptr.
+ *
+ * An invoke-super (a Super search with its caller) resolves a reference to an
+ * interface method in that interface, and a reference to a class method
+ * virtually from the caller's superclass, whatever class the reference names:
+ * the resolver checks neither that the caller extends that class nor that the
+ * class declares or inherits the method, where the runtime throws. A
+ * transformation must keep an invoke-super of an interface method naming a
+ * direct superinterface of the caller (JVMS 4.9.2, `I.super.m()`).
+ *
  * A class chain without java.lang.Object is incomplete: a search that reaches
  * its end returns nullptr. App inputs have it; tests that build hierarchies by
- * hand need `create_object_class()`.
+ * hand need `create_object_class()`. Inputs are linkable: redex-all and the
+ * tools reject the hierarchies that `ClassChecker.h` lists.
+ *
+ * Of the calls that throw an IncompatibleClassChangeError because separately
+ * compiled classes no longer fit together, an invoke-interface whose reference
+ * names a class resolves to nullptr, unless the reference is already the
+ * definition of the class method, and an invoke-virtual whose reference names
+ * an interface resolves as if the interface were a class. The resolver does
+ * not model the others, such as a static or private method hiding an
+ * inherited one: through a subclass it resolves them as if the hiding method
+ * were absent, and through the hiding method's own class to the hiding method.
+ *
+ * After `ResolveRefsPass` (property `NoResolvablePureRefs`), a non-super method
+ * reference that resolves is its own definition, and an invoke-virtual that
+ * resolves only to an interface method has become an invoke-interface.
+ * Resolution then still matters for invoke-super, for references that
+ * `ResolveRefsPass` leaves alone (e.g. external methods missing from the
+ * minimum SDK, or undefined types), and for lookups through another class,
+ * such as an inferred receiver type.
+ *
+ * `find_top_impl` and `find_top_intf_impl` answer structural questions about
+ * the known hierarchy instead; their nullptr means "not in the known chain".
  */
 
 /**
@@ -58,13 +100,14 @@ struct SubtypeMaps;
  * semantic rather than the type of methods.
  */
 enum class MethodSearch {
-  Direct, // invoke-direct: private and init methods in class only
+  Direct, // invoke-direct: the named class only, no dispatch (see above)
   Static, // invoke-static: dmethods in class and up the hierarchy
   Virtual, // invoke-virtual: vmethods in class and up the hierarchy
   Super, // invoke-super: vmethods up the hierarchy
   Any, // any method (vmethods or dmethods) in class and up the hierarchy
        // but not interfaces
-  Interface, // invoke-interface: vmethods in interface class graph
+  Interface, // invoke-interface: first match in the interface graph (see
+             // above)
   InterfaceVirtual // invoke-virtual but the final resolved method is interface
                    // method. Fallback to interface search when virtual search
                    // failed.
@@ -364,7 +407,14 @@ DexMethod* resolve_method_deprecated(const DexClass*,
                                      MethodSearch search = MethodSearch::Any,
                                      const DexMethod* caller = nullptr);
 
-DexMethod* resolve_method(const DexClass*,
+/**
+ * The method a `search` from class `cls` finds, as for a reference to `cls`
+ * (see the top of this file), but without the shortcut for a reference that is
+ * already a definition. For a lookup through another class, such as an
+ * inferred receiver type, pass Interface for an interface and Virtual for a
+ * class: an Interface search of a class returns nullptr.
+ */
+DexMethod* resolve_method(const DexClass* cls,
                           const DexString*,
                           const DexProto*,
                           MethodSearch search = MethodSearch::Any,
@@ -456,7 +506,10 @@ inline DexMethod* resolve_interface_method(const DexClass* cls,
 /**
  * Resolve a method to its definition, as described at the top of this file.
  *
- * - Handling searching of super class requires `caller` argument to be passed.
+ * - A Super search needs the `caller` argument. Without it, it is a Virtual
+ * search from the class the reference names, and a reference that is already a
+ * definition resolves to itself, so its answer can differ from the method that
+ * the invoke-super runs (T132919742).
  *
  * - When this is used to search for any invoke other than invoke-super, if the
  * method is already a definition return itself.
@@ -471,9 +524,8 @@ DexMethod* resolve_method(DexMethodRef* method,
                           const DexMethod* caller = nullptr);
 
 /**
- * Resolve a method and cache the mapping.
- * If the method is already a definition return itself.
- * If the type the method belongs to is unknown return nullptr.
+ * Resolve a method as the overload without a cache does, and cache the mapping.
+ * A Super search is not cached, as its answer depends on `caller`.
  * This method takes a cache from refs to defs and populate it
  * to help speed up resolution.
  * When walking all the opcodes this method performs better avoiding lookup

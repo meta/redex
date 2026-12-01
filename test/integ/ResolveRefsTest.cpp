@@ -10,6 +10,7 @@
 
 #include "Creators.h"
 #include "Debug.h"
+#include "DexUtil.h"
 #include "JarLoader.h"
 #include "RedexOptions.h"
 #include "RedexTest.h"
@@ -28,6 +29,7 @@ class ResolveRefsTest : public RedexIntegrationTest {
   DexMethod* m_c_getval;
 
   void SetUp() override {
+    create_object_class();
     m_base_cls = type_class(DexType::get_type("Lcom/facebook/redextest/Base;"));
     always_assert(m_base_cls);
     m_sub_cls = type_class(DexType::get_type("Lcom/facebook/redextest/Sub;"));

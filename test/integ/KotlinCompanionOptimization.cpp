@@ -16,6 +16,9 @@
 #include "Trace.h"
 
 class KotlinCompanionOptimizationTest : public RedexIntegrationTest {
+ public:
+  KotlinCompanionOptimizationTest() { create_object_class(); }
+
  protected:
   void dump_cls(DexClass* cls) {
     TRACE(KOTLIN_COMPANION, 5, "Class %s", SHOW(cls));

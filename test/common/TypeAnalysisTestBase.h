@@ -10,12 +10,15 @@
 #include <sparta/PatriciaTreeSet.h>
 
 #include "DexTypeEnvironment.h"
+#include "DexUtil.h"
 #include "RedexTest.h"
 
 using TypeSet = sparta::PatriciaTreeSet<const DexType*>;
 
 class TypeAnalysisTestBase : public RedexIntegrationTest {
  protected:
+  TypeAnalysisTestBase() { create_object_class(); }
+
   void set_root_method(const std::string& full_name) {
     auto* method = DexMethod::get_method(full_name)->as_def();
     method->rstate.set_root();

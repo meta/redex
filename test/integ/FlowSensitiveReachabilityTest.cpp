@@ -7,12 +7,21 @@
 
 #include <gtest/gtest.h>
 
+#include "DexUtil.h"
 #include "Reachability.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
 
-class FlowSensitiveReachabilityTest : public RedexIntegrationTest {};
+class FlowSensitiveReachabilityTest : public RedexIntegrationTest {
+ public:
+  FlowSensitiveReachabilityTest() {
+    create_object_class();
+    // Reachability expects java.lang.Object to be external.
+    type_class(type::java_lang_Object())->set_external();
+  }
+};
 
 TEST_F(FlowSensitiveReachabilityTest,
        relaxed_keep_class_members_and_cfg_gathering_check_instantiable) {

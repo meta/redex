@@ -38,6 +38,9 @@ MATCHER(ContainsGetTestDefaultCall, "Contains getTestDefault call") {
 }
 
 class ComposeUITest : public RedexIntegrationTest {
+ public:
+  ComposeUITest() { create_object_class(); }
+
  private:
   static void set_root_method(std::string_view full_name) {
     auto* method = DexMethod::get_method(full_name)->as_def();

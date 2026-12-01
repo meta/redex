@@ -24,6 +24,9 @@ using ::testing::NotNull;
 class RecursiveBitsetConstantPropagationTest
     : public RedexIntegrationTest,
       public ::testing::WithParamInterface<std::string> {
+ public:
+  RecursiveBitsetConstantPropagationTest() { create_object_class(); }
+
  private:
   void set_root_method(std::string_view full_name) {
     auto* method = DexMethod::get_method(full_name)->as_def();

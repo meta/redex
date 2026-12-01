@@ -7,11 +7,20 @@
 
 #include <gtest/gtest.h>
 
+#include "DexUtil.h"
 #include "Reachability.h"
 #include "RedexTest.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
 
-class ReachabilityTest : public RedexIntegrationTest {};
+class ReachabilityTest : public RedexIntegrationTest {
+  void SetUp() override {
+    create_object_class();
+    auto* cls = type_class(type::java_lang_Object());
+    // To make the assertion in reachability analysis happy
+    cls->set_external();
+  }
+};
 
 TEST_F(ReachabilityTest, ReachabilityFromProguardTest) {
   const auto& dexen = stores[0].get_dexen();

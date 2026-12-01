@@ -264,6 +264,7 @@ DexMethod* add_virtual(DexClass* cls,
 // invoke the handle acts like: an invoke-interface handle finds a method of a
 // superinterface.
 TEST_F(RefCheckerTest, interfaceMethodHandleReferencesInheritedMethod) {
+  create_object_class();
   auto* j = make_class("LJ;", type::java_lang_Object(),
                        ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
   auto* m = add_virtual(j, "m", ACC_PUBLIC | ACC_ABSTRACT);

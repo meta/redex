@@ -10,6 +10,7 @@
 #include "CallGraph.h"
 #include "Creators.h"
 #include "DexAnnotation.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "RedexTest.h"
@@ -22,6 +23,7 @@ using namespace type_analyzer::global;
 struct GlobalTypeAnalysisTest : public RedexTest {
  public:
   GlobalTypeAnalysisTest() {
+    create_object_class();
     auto* cls_o = DexType::make_type("LO;");
     ClassCreator creator(cls_o);
     creator.set_super(type::java_lang_Object());

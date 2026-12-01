@@ -7,12 +7,21 @@
 
 #include <gtest/gtest.h>
 
+#include "DexUtil.h"
 #include "Reachability.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
 
-class VirtualTargetsReachabilityTest : public RedexIntegrationTest {};
+class VirtualTargetsReachabilityTest : public RedexIntegrationTest {
+ public:
+  VirtualTargetsReachabilityTest() {
+    create_object_class();
+    // Reachability expects java.lang.Object to be external.
+    type_class(type::java_lang_Object())->set_external();
+  }
+};
 
 TEST_F(VirtualTargetsReachabilityTest, invoke_super_subtlety) {
   // In this test, the method referenced in an invoke-super instruction is never

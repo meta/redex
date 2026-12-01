@@ -236,7 +236,10 @@ make_non_final_virtual_mixed_hotness_fixture() {
 
 } // namespace
 
-class CallsiteNeverInlineCloningEndToEndTest : public RedexTest {};
+class CallsiteNeverInlineCloningEndToEndTest : public RedexTest {
+ public:
+  CallsiteNeverInlineCloningEndToEndTest() { create_object_class(); }
+};
 
 struct CallerRegisterCase {
   size_t virtual_registers;

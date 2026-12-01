@@ -16,6 +16,7 @@
 #include "Creators.h"
 #include "DexAccess.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "GlobalConfig.h"
 #include "IRAssembler.h"
 #include "MethodProfiles.h"
@@ -27,6 +28,8 @@ namespace {
 
 class CallsiteNeverInlineCloningTest : public RedexTest {
  public:
+  CallsiteNeverInlineCloningTest() { create_object_class(); }
+
   // Creates a class named "LFoo;" with one method per (name, sig, code)
   // triple, and returns the class together with the methods in the same
   // order. Every method's CFG is built, matching what `run_pass` always sees

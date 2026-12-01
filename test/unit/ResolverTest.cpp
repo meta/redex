@@ -18,6 +18,7 @@
 #include "DexAnnotation.h"
 #include "DexClass.h"
 #include "DexMethodHandle.h"
+#include "DexUtil.h"
 #include "IRInstruction.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -320,6 +321,7 @@ TEST_F(ResolverTest, ResolveField) {
 }
 
 TEST_F(ResolverTest, ResolveMethod) {
+  create_object_class();
   create_method_scope();
 
   auto* a_method = DexMethod::get_method("A.method:()V");

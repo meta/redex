@@ -12,6 +12,7 @@
 
 #include "CallGraph.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "RedexTest.h"
@@ -55,6 +56,9 @@ struct CallGraphTest : public RedexIntegrationTest {
  public:
   CallGraphTest() {}
   void SetUp() override {
+    // Apps always define java.lang.Object. Without it, every class has an
+    // undefined superclass.
+    create_object_class();
     scope = build_class_scope(stores);
     method_override_graph = method_override_graph::build_graph(scope);
     complete_graph = std::make_unique<call_graph::Graph>(

@@ -20,6 +20,7 @@
 
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "Inliner.h"
 #include "InlinerConfig.h"
 #include "RedexContext.h"
@@ -34,6 +35,7 @@
 class SourceBlocksTest : public RedexIntegrationTest {
  public:
   SourceBlocksTest() {
+    create_object_class();
     // The loading code in integ-test does not insert deobfuscated names.
     walk::methods(*classes, [](auto* m) {
       always_assert(m->get_deobfuscated_name_or_null() == nullptr);

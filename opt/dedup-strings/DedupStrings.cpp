@@ -727,16 +727,38 @@ void DedupStringsPass::bind_config() {
   int64_t default_max_factory_methods =
       (1 << facebook::Locator::dexnr_bits) - 1;
   bind("max_factory_methods", default_max_factory_methods,
-       m_max_factory_methods);
+       m_max_factory_methods,
+       "Sets how many dex files can host a shared string lookup method. "
+       "A lower limit can leave more duplicate strings, but uses less "
+       "method and type reference headroom when `InterDexPass` packs dex "
+       "files. Must be positive.");
   float default_method_profiles_appear_percent_threshold = 1;
   bind("method_profiles_appear_percent_threshold",
        default_method_profiles_appear_percent_threshold,
-       m_method_profiles_appear_percent_threshold);
+       m_method_profiles_appear_percent_threshold,
+       "Classifies a method as hot if it appears in at least this "
+       "percentage of profiled runs for any interaction. Lowering it "
+       "protects more code from string lookup rewrites, subject to "
+       "`perf_mode`. With no method profile data, Redex uses "
+       "performance-sensitive classes instead.");
   std::string perf_mode_str;
-  bind("perf_mode", "exclude-hot-methods-or-classes", perf_mode_str);
+  bind("perf_mode", "exclude-hot-methods-or-classes", perf_mode_str,
+       "`exclude-hot-methods-or-classes` protects all string loads in "
+       "hot methods. `exclude-hot-blocks-in-hot-methods-or-classes` can "
+       "still rewrite loads in their blocks with no recorded hits, "
+       "including blocks without profile data. Both modes leave the "
+       "primary dex and static initializers alone.");
   bind("host_class_name_prefix", "Lcom/redex/Strings$",
-       m_host_class_name_prefix);
-  bind("use_baseline_profile", m_use_baseline_profile, m_use_baseline_profile);
+       m_host_class_name_prefix,
+       "Descriptor prefix of the generated classes that hold each "
+       "hosting dex's string lookup method; the dex number and `;` are "
+       "appended, so the default yields names like "
+       "`Lcom/redex/Strings$3;`. Change it if that name could collide "
+       "with a class of your own.");
+  bind("use_baseline_profile", m_use_baseline_profile, m_use_baseline_profile,
+       "Also protects methods flagged hot in Redex's default baseline "
+       "profile from string lookup rewrites. In block-level `perf_mode`, "
+       "their blocks with no recorded hits are still eligible.");
 
   trait(Traits::Pass::unique, true);
 

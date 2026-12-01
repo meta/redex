@@ -733,13 +733,20 @@ size_t ReduceArrayLiterals::patch_new_array_chunk(
 }
 
 void ReduceArrayLiteralsPass::bind_config() {
-  bind("debug", false, m_debug);
+  bind("debug", false, m_debug,
+       "Runs the same array rewrites on one thread instead of in "
+       "parallel, so trace messages from different methods do not "
+       "interleave.");
   // The default value 27 is somewhat arbitrary and could be tweaked.
   // Intention is to be reasonably small as to not cause excessive pressure on
   // the register allocator, and use an excessive number of stack space at
   // runtime, while also being reasonably large so that this optimization still
   // results in a significant win in terms of instructions count.
-  bind("max_filled_elements", 27, m_max_filled_elements);
+  bind("max_filled_elements", 27, m_max_filled_elements,
+       "Caps the number of elements per `filled-new-array` instruction. "
+       "Larger arrays are split into chunks and copied with "
+       "`System.arraycopy`; a larger cap can avoid copies but needs more "
+       "temporary registers. Use 1 to 254.");
   after_configuration([this] { always_assert(m_max_filled_elements < 0xff); });
 }
 

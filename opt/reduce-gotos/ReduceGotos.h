@@ -34,6 +34,14 @@ class ReduceGotosPass : public Pass {
 
   ReduceGotosPass() : Pass("ReduceGotosPass") {}
 
+  std::string get_config_doc() override {
+    return "Drops `switch` cases that go to the default target and can turn "
+           "a one-case `switch` into an `if`. It also flips some conditions "
+           "to improve fall-through and replaces some jumps with a direct "
+           "`return` or `throw`. Run it after register allocation and "
+           "`DedupBlocksPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

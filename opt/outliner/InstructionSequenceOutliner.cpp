@@ -3299,7 +3299,13 @@ void InstructionSequenceOutliner::bind_config() {
        pg.method_profiles_warm_call_count,
        "Loops are not outlined from warm methods");
   std::string perf_sensitivity_str;
-  bind("perf_sensitivity", "always-hot", perf_sensitivity_str);
+  bind("perf_sensitivity", "always-hot", perf_sensitivity_str,
+       "Controls how outlining protects methods in performance-sensitive "
+       "classes: `always-hot` protects more code than `always-warm`, "
+       "which mainly protects loops. `hot-when-no-profiles` and "
+       "`warm-when-no-profiles` apply those protections only when method "
+       "profile data is not in use; `never` ignores the class "
+       "designation.");
   bind("block_profiles_hits",
        pg.block_profiles_hits,
        pg.block_profiles_hits,

@@ -100,6 +100,18 @@ class AtomicFieldUpdaterLoweringPass : public Pass {
  public:
   AtomicFieldUpdaterLoweringPass() : Pass("AtomicFieldUpdaterLoweringPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces calls on `AtomicReferenceFieldUpdater`, "
+           "`AtomicIntegerFieldUpdater` and `AtomicLongFieldUpdater` with "
+           "lower-level `sun.misc.Unsafe` operations, avoiding the updater's "
+           "dispatch and type checks, when the updater is stored in a "
+           "`static final` field of the class that declares the volatile "
+           "field. The `int` and `long` arithmetic forms and numeric "
+           "`getAndSet` are left alone because the `Unsafe` methods they "
+           "need are restricted non-SDK interfaces; reference `getAndSet` is "
+           "lowered only when `min_sdk` is at least 24.";
+  }
+
   void run_pass(DexStoresVector& stores,
                 ConfigFiles& conf,
                 PassManager& mgr) override;

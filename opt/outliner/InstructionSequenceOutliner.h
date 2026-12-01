@@ -41,6 +41,15 @@ class InstructionSequenceOutliner : public Pass {
  public:
   InstructionSequenceOutliner() : Pass("InstructionSequenceOutlinerPass") {}
 
+  std::string get_config_doc() override {
+    return "Shrinks dex code by replacing repeated instruction sequences, "
+           "including some branches that rejoin, with calls to a shared "
+           "helper method. It looks for repeats within each dex and can "
+           "protect hot code using profiles. Run it after `InterDexPass` and "
+           "before register allocation, preferably before "
+           "`DedupStringsPass`.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

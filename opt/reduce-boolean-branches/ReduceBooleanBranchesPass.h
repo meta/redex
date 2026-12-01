@@ -14,6 +14,16 @@ class ReduceBooleanBranchesPass : public Pass {
  public:
   ReduceBooleanBranchesPass() : Pass("ReduceBooleanBranchesPass") {}
 
+  std::string get_config_doc() override {
+    return "Replaces branches that only produce a boolean, such as `b ? true "
+           ": false`, `b ? false : true` and `o != null ? true : false`, "
+           "with straight-line code (`b`, `b ^ 1`, `o instanceof Object`), "
+           "and removes double negations such as `!!b`. It then cleans up "
+           "with copy propagation and local dead code elimination, saving "
+           "branches and instructions in code that tests booleans or "
+           "nullness.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

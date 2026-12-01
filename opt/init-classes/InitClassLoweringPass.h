@@ -14,6 +14,14 @@ class InitClassLoweringPass : public Pass {
  public:
   InitClassLoweringPass() : Pass("InitClassLoweringPass") {}
 
+  std::string get_config_doc() override {
+    return "Keeps class initializers running when earlier optimizations "
+           "remove the code that used to trigger them. It removes redundant "
+           "`init-class` instructions and normally lowers the rest to static "
+           "field reads, adding a field only when needed. Run it after the "
+           "last pass that can introduce `init-class` instructions.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

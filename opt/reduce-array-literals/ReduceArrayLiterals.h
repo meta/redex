@@ -73,6 +73,14 @@ class ReduceArrayLiteralsPass : public Pass {
  public:
   ReduceArrayLiteralsPass() : Pass("ReduceArrayLiteralsPass") {}
 
+  std::string get_config_doc() override {
+    return "Shrinks array initialization code by replacing eligible "
+           "sequences of element stores with `filled-new-array`. Longer "
+           "arrays are filled in chunks and assembled with "
+           "`System.arraycopy`. The pass rewrites only `int` and reference "
+           "arrays, and only with `min_sdk` of at least 24.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

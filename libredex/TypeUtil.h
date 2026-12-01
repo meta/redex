@@ -336,20 +336,22 @@ inline bool can_access_type(const DexMethod* accessor, const DexType* type) {
 }
 
 /**
- * Validate if code a pass adds to the method may name a type, e.g. in a
- * `check-cast`: a primitive type, or a class (for an array, its element class)
- * that Redex has a definition of. A type whose class Redex cannot see is
- * refused, because nothing shows that the device lets the method name it. A
- * class qualifies when `can_access` accepts it, or, when
- * `app_classes_made_public_later` is set, when it is defined in the app: the
- * pass runs while the `NeedsEverythingPublic` property is established and a
- * later pass destroys it (`MakePublicPass`, which makes every app class
+ * Validate if code a pass adds to a method of class `accessor_class` may name
+ * a type, e.g. in a `check-cast`: a primitive type, or a class (for an array,
+ * its element class) that Redex has a definition of. A type whose class Redex
+ * cannot see is refused, because nothing shows that the device lets the method
+ * name it. A class qualifies when it is public or in the method's package,
+ * or, when `app_classes_made_public_later` is set, when it is defined in the
+ * app: the pass runs while the `NeedsEverythingPublic` property is established
+ * and a later pass destroys it (`MakePublicPass`, which makes every app class
  * public), so nothing checks access in between. A class Redex knows only as
- * external, such as one of the Android framework, must pass `can_access`.
+ * external, such as one of the Android framework, must be public: another
+ * class loader may define it, and then it is in another runtime package than
+ * the method, whatever the names of their packages (JVMS 5.3, 5.4.4).
  */
-inline bool can_name_type(const DexMethod* accessor,
-                          const DexType* type,
-                          bool app_classes_made_public_later) {
+inline bool can_name_type_from(const DexType* accessor_class,
+                               const DexType* type,
+                               bool app_classes_made_public_later) {
   const auto* element = get_element_type_if_array(type);
   // A DEX may name an array type and not its element type, which then has no
   // DexType and so no class.
@@ -363,8 +365,18 @@ inline bool can_name_type(const DexMethod* accessor,
   if (cls == nullptr) {
     return false;
   }
-  return can_access(accessor, cls) ||
-         (app_classes_made_public_later && !cls->is_external());
+  if (cls->is_external()) {
+    return is_public(cls);
+  }
+  return app_classes_made_public_later || is_public(cls) ||
+         same_package(accessor_class, cls->get_type());
+}
+
+inline bool can_name_type(const DexMethod* accessor,
+                          const DexType* type,
+                          bool app_classes_made_public_later) {
+  return can_name_type_from(accessor->get_class(), type,
+                            app_classes_made_public_later);
 }
 
 bool is_kotlin_class(DexClass* cls);

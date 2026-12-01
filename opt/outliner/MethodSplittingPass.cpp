@@ -218,8 +218,6 @@ void Stats::export_metrics(PassManager& mgr) const {
   mgr.set_metric("region_multi_exit_emitted", region_multi_exit_emitted.load());
   mgr.set_metric("region_multi_exit_refused_too_many_exits",
                  region_multi_exit_refused_too_many_exits.load());
-  mgr.set_metric("region_multi_exit_refused_second_entry",
-                 region_multi_exit_refused_second_entry.load());
   mgr.set_metric("region_multi_exit_refused_illegal_exit",
                  region_multi_exit_refused_illegal_exit.load());
   mgr.set_metric("region_multi_exit_refused_live_out",

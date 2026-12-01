@@ -24,8 +24,9 @@
  * Region growth. From a region's head, `grow_to_rejoin` takes every block that
  * control reaches before it returns to the host at a post-dominator of the
  * head, the region's continuation. `grow_maximal_region` takes every block the
- * head reaches that may be part of a region, and `select_multi_exit` decides
- * whether that is a region with several exits.
+ * head reaches that may be part of a region and shrinks that to the largest
+ * part only the head enters; `select_multi_exit` decides whether the result is
+ * a region with several exits.
  */
 namespace method_splitting_impl {
 
@@ -116,7 +117,8 @@ struct GrowthRefusal {
 };
 
 // Every unit reachable from `entry` through units that may be part of a
-// region.
+// region, shrunk to the largest subset that only `entry` enters. `members`
+// therefore has a single entry by construction.
 struct GrownRegion {
   cfg::Block* entry;
   UnorderedSet<cfg::Block*> members;
@@ -126,15 +128,16 @@ struct GrownRegion {
 };
 
 // Grows a region from `entry`, which is already admitted as a head. Every unit
-// it reaches that `units` admits joins the region; every block it reaches in a
-// unit that `units` refuses is an exit.
+// it reaches that `units` admits joins the region. The region then shrinks to
+// the largest subset that only `entry` enters, evicting whole units. A block
+// outside it that a member branches or falls to is an exit.
 GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units);
 
 // The continuations of a region with several exits, for a selector-return
-// split: nullopt unless the grown region has 2..`max_exits` exits, is entered
-// only at its entry, has only legal boundaries as exits, and defines no value
-// live at any of them, since the selector is the split's only result. Sets
-// `*why` when it refuses a grown region with two or more exits.
+// split: nullopt unless the grown region has 2..`max_exits` exits, has only
+// legal boundaries as exits, and defines no value live at any of them, since
+// the selector is the split's only result. Sets `*why` when it refuses a
+// grown region with two or more exits.
 std::optional<std::vector<cfg::Block*>> select_multi_exit(
     const GrownRegion& grown,
     LivenessFixpointIterator& liveness,

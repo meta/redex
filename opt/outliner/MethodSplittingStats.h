@@ -184,7 +184,6 @@ struct StatsSnapshot {
   size_t region_multi_exit_candidates;
   size_t region_multi_exit_emitted;
   size_t region_multi_exit_refused_too_many_exits;
-  size_t region_multi_exit_refused_second_entry;
   size_t region_multi_exit_refused_illegal_exit;
   size_t region_multi_exit_refused_live_out;
 };
@@ -231,7 +230,6 @@ struct Stats {
   // Grown regions with two or more exits that are no multi-exit candidate, by
   // why `select_multi_exit` refused them.
   AtomicStatCounter<size_t> region_multi_exit_refused_too_many_exits{0};
-  AtomicStatCounter<size_t> region_multi_exit_refused_second_entry{0};
   AtomicStatCounter<size_t> region_multi_exit_refused_illegal_exit{0};
   AtomicStatCounter<size_t> region_multi_exit_refused_live_out{0};
 
@@ -239,9 +237,6 @@ struct Stats {
     switch (why) {
     case MultiExitRefusal::TooManyExits:
       region_multi_exit_refused_too_many_exits++;
-      return;
-    case MultiExitRefusal::SecondEntry:
-      region_multi_exit_refused_second_entry++;
       return;
     case MultiExitRefusal::IllegalExit:
       region_multi_exit_refused_illegal_exit++;
@@ -319,8 +314,6 @@ struct Stats {
         .region_multi_exit_emitted = region_multi_exit_emitted.load(),
         .region_multi_exit_refused_too_many_exits =
             region_multi_exit_refused_too_many_exits.load(),
-        .region_multi_exit_refused_second_entry =
-            region_multi_exit_refused_second_entry.load(),
         .region_multi_exit_refused_illegal_exit =
             region_multi_exit_refused_illegal_exit.load(),
         .region_multi_exit_refused_live_out =

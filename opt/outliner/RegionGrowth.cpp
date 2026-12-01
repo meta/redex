@@ -185,7 +185,8 @@ std::optional<BlockRefusal> RegionUnits::admission(cfg::Block* b) const {
 
 GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
   UnorderedSet<cfg::Block*> members;
-  UnorderedSet<cfg::Block*> exits;
+  // The blocks growth reached and could not take, each asked about once.
+  UnorderedSet<cfg::Block*> refused;
   std::deque<cfg::Block*> work;
   // A unit enters the region whole, its blocks in id order, so the worklist
   // order does not depend on hashing.
@@ -205,15 +206,73 @@ GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
   while (!work.empty()) {
     auto* b = work.front();
     work.pop_front();
-    if (members.contains(b) || exits.contains(b)) {
+    if (members.contains(b) || refused.contains(b)) {
       continue;
     }
     if (units.admission(b).has_value()) {
-      exits.insert(b);
+      refused.insert(b);
     } else {
       absorb(b);
     }
   }
+  // Shrink to the largest subset that only the entry enters: while a
+  // non-entry member has a predecessor outside the region, that member's
+  // whole unit leaves, since it would be a second way in. A block after a
+  // refused one is often also reached through it (the join of a diamond with
+  // one refused arm), so evicting only such blocks keeps the rest.
+  //
+  // No separate reachability rule is needed. Growth reached every member
+  // along a path from the entry. Once no non-entry member has a predecessor
+  // outside the region, walking that path backward from any member stays
+  // inside the region until it reaches the entry. The rule is monotone: a
+  // member that breaks it keeps breaking it as the region shrinks. So the
+  // fixpoint is the maximal single-entry subgraph that does not cut a unit,
+  // whatever the eviction order. An eviction can only give its successors a
+  // predecessor outside the region, so only those are checked again.
+  auto must_leave = [&](cfg::Block* b) {
+    if (b == entry) {
+      return false;
+    }
+    return std::any_of(
+        b->preds().begin(), b->preds().end(),
+        [&](const cfg::Edge* e) { return !members.contains(e->src()); });
+  };
+  std::deque<cfg::Block*> recheck;
+  for (auto* b : unordered_to_ordered(members, block_id_less)) {
+    recheck.push_back(b);
+  }
+  while (!recheck.empty()) {
+    auto* b = recheck.front();
+    recheck.pop_front();
+    if (!members.contains(b) || !must_leave(b)) {
+      continue;
+    }
+    for (auto* member : units.unit_of(b)) {
+      if (members.erase(member) == 0) {
+        continue;
+      }
+      for (const auto* e : member->succs()) {
+        if (members.contains(e->target())) {
+          recheck.push_back(e->target());
+        }
+      }
+    }
+  }
+  // The frontier of the final region. An evicted member is an exit only when
+  // a surviving member still reaches it.
+  UnorderedSet<cfg::Block*> exits;
+  for (auto* b : UnorderedIterable(members)) {
+    for (const auto* e : b->succs()) {
+      if (!members.contains(e->target())) {
+        exits.insert(e->target());
+      }
+    }
+  }
+  // The head's own unit never breaks the rule. The rule exempts the entry, and
+  // the unit's other blocks have predecessors only inside the unit, because a
+  // head's unit is entered only at the head.
+  redex_assert(members.contains(entry));
+  always_assert(has_single_entry(members, entry));
   return GrownRegion{.entry = entry,
                      .members = std::move(members),
                      .exits = unordered_to_ordered(exits, block_id_less)};
@@ -230,10 +289,6 @@ std::optional<std::vector<cfg::Block*>> select_multi_exit(
   }
   if (exits.size() > max_exits) {
     *why = MultiExitRefusal::TooManyExits;
-    return std::nullopt;
-  }
-  if (!has_single_entry(grown.members, grown.entry)) {
-    *why = MultiExitRefusal::SecondEntry;
     return std::nullopt;
   }
   // Every exit must be a legal region boundary, the rule a single-exit

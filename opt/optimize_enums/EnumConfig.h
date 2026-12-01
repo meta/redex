@@ -51,6 +51,11 @@ struct Config {
   bool skip_sanity_check{false};
   bool support_kt_19_enum_entries{false};
   /**
+   * Whether an enum that implements interfaces may be boxed. The usage
+   * analysis keeps an enum that code uses as one of its interfaces.
+   */
+  bool box_enums_with_interfaces{false};
+  /**
    * Will try to optimize the enums in the allowlist without considering
    * reference equality of the enum objects.
    */

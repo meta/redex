@@ -36,11 +36,11 @@ interface I {
   fun getVal(): Int
 }
 
-// Not optimized if implements an interface.
+// Optimized although it implements an interface: nothing uses it as one.
 // CHECK-LABEL: class: redex.B
 // CHECK-NEXT: Access flags:
 // PRECHECK-NEXT: Superclass: java.lang.Enum
-// POSTCHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
 enum class B : I {
   B0,
   B1,
@@ -49,6 +49,23 @@ enum class B : I {
   override fun getVal(): Int {
     return 42
   }
+}
+
+interface Titled {
+  fun title(): String = "titled"
+}
+
+// kotlinc compiles the default body into the interface; D8 moves it into
+// Titled$-CC and gives the enum a title() that passes the enum to it as a
+// Titled, so it stays an enum.
+// CHECK-LABEL: class: redex.BTitled
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+// PRECHECK: method: virtual redex.BTitled.title:()java.lang.String
+// PRECHECK: invoke-static {{.*}} redex.Titled$-CC.$default$title:(redex.Titled)java.lang.String
+enum class BTitled : Titled {
+  T0,
+  T1,
 }
 
 // Enum w/ Int field is optimized.
@@ -184,6 +201,8 @@ class Helper {
           else -> 40
         }
 
+    fun useEnumBTitled(elem: BTitled): String = elem.title()
+
     fun useEnumC(elem: C): Int =
         when (elem) {
           C.C0 -> 40
@@ -254,6 +273,12 @@ class EnumTransformTest {
     assertThat(Helper.Companion.useEnumB(B.B0)).isEqualTo(40)
     assertThat(Helper.Companion.useEnumB(B.B1)).isEqualTo(41)
     assertThat(Helper.Companion.useEnumB(B.B2)).isEqualTo(42)
+  }
+
+  @Test
+  fun testBTitled() {
+    assertThat(Helper.Companion.useEnumBTitled(BTitled.T0)).isEqualTo("titled")
+    assertThat(Helper.Companion.useEnumBTitled(BTitled.T1)).isEqualTo("titled")
   }
 
   @Test

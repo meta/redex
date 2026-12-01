@@ -69,7 +69,8 @@
  * and keep them in their original class while also changing their invocations
  * to static.
  * 3. Clean up the static fields of candidate enums and update these enum
- * classes to inherit java.lang.Object instead of java.lang.Enum.
+ * classes to inherit java.lang.Object instead of java.lang.Enum and to
+ * implement no interface.
  * 4. Update specs of methods and fields based on name mangling.
  */
 
@@ -1971,7 +1972,10 @@ class EnumTransformer final {
   }
 
   /**
-   * Change candidates' superclass from Enum to Object.
+   * Change candidates' superclass from Enum to Object and drop their
+   * interfaces: their methods are static now, so the class no longer
+   * implements them, and the usage analysis rejected every enum that code
+   * uses as one of its interfaces.
    */
   void post_update_enum_classes(Scope& scope) {
     for (auto* cls : scope) {
@@ -1983,6 +1987,8 @@ class EnumTransformer final {
                         SHOW(cls),
                         SHOW(cls->get_super_class()));
       cls->set_super_class(m_enum_util->OBJECT_TYPE);
+      // Interfaces' static initializers may then never run: a Redex liberty.
+      cls->set_interfaces(DexTypeList::make_type_list({}));
       cls->set_access(cls->get_access() & ~ACC_ENUM);
     }
   }

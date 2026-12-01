@@ -456,6 +456,13 @@ std::set<optimize_enums::UnsafeType> rejection_reasons(
   return reasons;
 }
 
+// Options for OptimizeEnumsPass that set `name` to `value`.
+Json::Value pass_option(const std::string& name, bool value) {
+  Json::Value options;
+  options[name] = value;
+  return options;
+}
+
 TEST_F(OptimizeEnumsTest, analyzeRConstMembers) {
   DexStoresVector stores({create_enum_store()});
   auto scope = build_class_scope(stores);
@@ -5203,14 +5210,17 @@ TEST_F(OptimizeEnumsTest, instanceParameterObservationUsesArgumentIndex) {
   EXPECT_EQ(summary.returned_param, std::nullopt);
 }
 
-// Runs OptimizeEnumsPass on `store` and returns the metrics it reports.
-UnorderedMap<std::string, int64_t> run_optimize_enums(DexStore store) {
+// Runs OptimizeEnumsPass, configured by `options`, on `store` and returns the
+// metrics it reports.
+UnorderedMap<std::string, int64_t> run_optimize_enums(
+    DexStore store, const Json::Value& options = Json::objectValue) {
   DexStoresVector stores({std::move(store)});
   optimize_enums::OptimizeEnumsPass pass;
-  Json::Value conf_obj = Json::nullValue;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"] = options;
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
-  PassManager manager({&pass});
+  PassManager manager({&pass}, conf, RedexOptions{});
   manager.run_passes(stores, conf);
   for (const auto& info : manager.get_pass_info()) {
     if (info.pass == &pass) {
@@ -5219,6 +5229,25 @@ UnorderedMap<std::string, int64_t> run_optimize_enums(DexStore store) {
   }
   ADD_FAILURE() << "OptimizeEnumsPass did not run";
   return {};
+}
+
+// Without `box_enums_with_interfaces`, an enum that implements an interface
+// stays an enum for that reason alone.
+TEST_F(OptimizeEnumsTest, enumWithInterfaceStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LMarker;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* marker = ic.create();
+  store.add_classes({marker});
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->set_interfaces(DexTypeList::make_type_list({marker->get_type()}));
+
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_interfaces", false));
+
+  EXPECT_TRUE(is_enum(bar));
+  EXPECT_EQ(metrics["reason.HasInterfaces"], 1);
 }
 
 // The opcodes of the method of `LOuter;` whose name starts with `prefix`.

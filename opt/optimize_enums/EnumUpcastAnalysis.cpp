@@ -835,11 +835,12 @@ class EnumUpcastDetector {
    * as the element type of an array, unless the candidate defines that member,
    * or `process_virtual_invocation` rewrites the call: `equals`, `compareTo`,
    * `toString`, `hashCode`, `name` and `ordinal`. The transformation turns a
-   * candidate into a subclass of `Object` whose methods are static, so a member
-   * it inherits, such as `Enum.valueOf(Class, String)` or
-   * `Enum.getDeclaringClass()`, does not exist on it, and it rewrites a call
-   * through an array of the candidate, like `clone()`, as a call of the
-   * candidate's own method.
+   * candidate into a subclass of `Object` that implements no interface and
+   * whose methods are static, so a member it inherits, such as
+   * `Enum.valueOf(Class, String)`, `Enum.getDeclaringClass()` or an interface
+   * field that javac references through the enum class, does not exist on it,
+   * and it rewrites a call through an array of the candidate, like `clone()`,
+   * as a call of the candidate's own method.
    */
   void reject_unless_candidate_defines(const IRInstruction* insn) const {
     if (insn->has_method()) {

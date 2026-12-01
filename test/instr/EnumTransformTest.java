@@ -236,6 +236,63 @@ enum ARRAY_CLONED_TO_OBJECT {
     return values.clone();
   }
 }
+interface Shape {
+  int sides();
+}
+
+// Implementing an interface is safe while the enum is never used as one.
+// CHECK: class: redex.POLYGON
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// PRECHECK-NEXT: Interfaces: (redex.Shape)
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-NEXT: Interfaces: ()
+enum POLYGON implements Shape {
+  TRIANGLE,
+  SQUARE;
+  @Override
+  public int sides() {
+    return this == TRIANGLE ? 3 : 4;
+  }
+}
+// Kept: sidesOf receives CIRCLE as a Shape and calls it through
+// invoke-interface.
+// CHECK: class: redex.SHAPE_ARGUMENT
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum SHAPE_ARGUMENT implements Shape {
+  CIRCLE;
+  @Override
+  public int sides() {
+    return 0;
+  }
+  static int sidesOf(Shape s) { return s.sides(); }
+}
+// Kept: once boxed, s instanceof Shape would be false.
+// CHECK: class: redex.SHAPE_INSTANCE_OF
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum SHAPE_INSTANCE_OF implements Shape {
+  CIRCLE;
+  @Override
+  public int sides() {
+    return 0;
+  }
+  static boolean isShape(SHAPE_INSTANCE_OF s) { return s instanceof Shape; }
+}
+interface ShapeDefaults {
+  // Not a constant, so javac reads it as LABELED_SHAPE.DEFAULT_LABEL instead of
+  // inlining it.
+  Object DEFAULT_LABEL = new StringBuilder("shape").toString();
+}
+// An interface field read through the enum class would no longer resolve.
+// CHECK: class: redex.LABELED_SHAPE
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum LABELED_SHAPE implements ShapeDefaults {
+  CIRCLE;
+  static Object label() { return LABELED_SHAPE.DEFAULT_LABEL; }
+}
 // CHECK: class: redex.CAST_CHECK_CAST
 // CHECK-NEXT: Access flags:
 // CHECK-NEXT: Superclass: java.lang.Enum
@@ -716,5 +773,14 @@ public class EnumTransformTest {
     assertThat(INHERITED_METHOD_CALL.declaringClass(INHERITED_METHOD_CALL.ONE)
                    .isEnum())
         .isTrue();
+  }
+
+  @Test
+  public void interface_methods() {
+    assertThat(POLYGON.TRIANGLE.sides()).isEqualTo(3);
+    assertThat(POLYGON.SQUARE.sides()).isEqualTo(4);
+    assertThat(SHAPE_ARGUMENT.sidesOf(SHAPE_ARGUMENT.CIRCLE)).isEqualTo(0);
+    assertThat(SHAPE_INSTANCE_OF.isShape(SHAPE_INSTANCE_OF.CIRCLE)).isTrue();
+    assertThat(LABELED_SHAPE.label()).isEqualTo("shape");
   }
 }

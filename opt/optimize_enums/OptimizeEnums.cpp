@@ -461,13 +461,14 @@ class OptimizeEnums {
     };
 
     /**
-     * An enum is safe if it not external, has no interfaces, and has only one
-     * simple enum constructor. Static fields, primitive or string instance
-     * fields, and virtual methods are safe.
+     * An enum is safe if it is not external and has only one simple enum
+     * constructor. Static fields, primitive or string instance fields, virtual
+     * methods and, with `box_enums_with_interfaces`, interfaces are safe: the
+     * usage analysis rejects an enum that code uses as one of its interfaces.
      */
 
-    auto is_safe_enum = [this, &base_enum_check, support_kt_19_enum_entries](
-                            const DexClass* cls, UnsafeTypes& utypes) {
+    auto is_safe_enum = [this, &base_enum_check, support_kt_19_enum_entries,
+                         &config](const DexClass* cls, UnsafeTypes& utypes) {
       if (!base_enum_check(cls)) {
         return false;
       }
@@ -478,7 +479,8 @@ class OptimizeEnums {
       if (!can_delete(cls)) {
         utypes.insert(UnsafeType::kCannotDelete);
       }
-      if (!cls->get_interfaces()->empty()) {
+      if (!config.box_enums_with_interfaces &&
+          !cls->get_interfaces()->empty()) {
         utypes.insert(UnsafeType::kHasInterfaces);
       }
       const auto* enum_entries_type =
@@ -1078,6 +1080,9 @@ void OptimizeEnumsPass::bind_config() {
        "Inline the synthetic $values() method javac 15+ emits back into "
        "<clinit> and delete it, restoring the pre-JDK-15 enum shape to reduce "
        "dex size.");
+  bind("box_enums_with_interfaces", false, m_box_enums_with_interfaces,
+       "Box enums that implement interfaces; an enum that code uses as one of "
+       "its interfaces stays an enum.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1099,6 +1104,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.enum_utils_split_size = m_enum_utils_split_size;
     config.skip_sanity_check = m_skip_sanity_check;
     config.support_kt_19_enum_entries = m_support_kt_19_enum_entries;
+    config.box_enums_with_interfaces = m_box_enums_with_interfaces;
     config.breaking_reference_equality_allowlist.insert(
         m_enum_to_integer_allowlist.begin(), m_enum_to_integer_allowlist.end());
     opt_enums.replace_enum_with_int(mgr, config, conf, unsafe_counts);

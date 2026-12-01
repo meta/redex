@@ -151,6 +151,7 @@ check_PROGRAMS = \
     method_splitter_test_fixture_test \
     method_splitter_region_no_live_out_test \
     method_splitter_region_builder_test \
+    method_splitter_region_determinism_test \
     method_splitter_region_supply_set_test \
     method_splitter_suffix_net_gate_test \
     method_dedup_method_handle_test \
@@ -580,6 +581,10 @@ method_splitter_region_no_live_out_test_SOURCES = \
 
 method_splitter_region_builder_test_SOURCES = \
 	MethodSplitterRegionBuilderTest.cpp
+
+method_splitter_region_determinism_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionDeterminismTest.cpp
 
 method_splitter_region_supply_set_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

@@ -194,14 +194,35 @@ namespace class_merging {
 
 void ClassMergingPass::bind_config() {
   bool process_method_meta;
-  bind("process_method_meta", false, process_method_meta);
+  bind("process_method_meta", false, process_method_meta,
+       "Lets merging deduplicate more methods: in a merged class's "
+       "methods that are neither constructors nor part of an override "
+       "set, loads of the constants listed in a "
+       "`@com.facebook.redex.annotations.MethodMeta(constantTypes = ..., "
+       "constantValues = ...)` annotation become extra parameters "
+       "supplied by the callers, so bodies that differed only in those "
+       "constants can be shared.");
   int64_t max_num_dispatch_target;
-  bind("max_num_dispatch_target", 0, max_num_dispatch_target);
+  bind("max_num_dispatch_target", 0, max_num_dispatch_target,
+       "When positive, a merged virtual method's switch dispatch with "
+       "more distinct targets than this value is split into a two-level "
+       "dispatch, regardless of code size. Otherwise only the built-in "
+       "rule applies: more than 500 targets whose code totals more than "
+       "40,000 instructions.");
   trait(Traits::Pass::unique, true);
   bool use_stable_shape_names;
-  bind("use_stable_shape_names", false, use_stable_shape_names);
+  bind("use_stable_shape_names", false, use_stable_shape_names,
+       "Names generated merger classes with a hash of their member class "
+       "names instead of a sequence number, so adding or removing "
+       "unrelated groups does not renumber them. Applies to all models, "
+       "but only takes effect for those whose `interdex_grouping` is not "
+       "`disabled`.");
   bool skip_anonymous_classes;
-  bind("skip_anonymous_classes", false, skip_anonymous_classes);
+  bind("skip_anonymous_classes", false, skip_anonymous_classes,
+       "Excludes from every model the classes whose original names end "
+       "in `$` plus digits, or in a D8 lambda suffix "
+       "(`$$ExternalSyntheticLambda` or `$$Lambda$` plus digits), even "
+       "when they descend from a model's roots.");
   bool preserve_unanimous_field_types;
   bind("preserve_unanimous_field_types", false, preserve_unanimous_field_types,
        "Keep unanimous reference slot types when they are safe to reference.");
@@ -211,11 +232,28 @@ void ClassMergingPass::bind_config() {
 
   // load model specifications
   std::vector<Json::Value> models;
-  bind("models", {}, models);
+  bind("models", {}, models,
+       "Each entry is a JSON object with `name`, `class_name_prefix` for "
+       "the generated classes and `roots` (classes or interfaces whose "
+       "subclasses or implementors are merged), plus optional settings "
+       "such as `target_annotations`, `exclude`, `min_count`, "
+       "`max_count`, `merging_strategy`, `interdex_grouping` and "
+       "`type_tag_config`. Models whose roots are missing from the app "
+       "are skipped.");
 
   std::string interdex_grouping_inferring_mode;
   bind("interdex_grouping_inferring_mode", "class-loads",
-       interdex_grouping_inferring_mode);
+       interdex_grouping_inferring_mode,
+       "Default, for models that do not set their own, for how a "
+       "candidate is assigned to a startup group of the cold-start list: "
+       "`class-loads` takes the earliest group of a listed class that "
+       "loads it (type operands, static field accesses, static calls), "
+       "`class-loads-bb` does the same but skips references in blocks "
+       "whose profile data has no positive count, and "
+       "`exact-symbol-match` uses the candidate's own entry in the list. "
+       "Candidates without a match go to the last group, and the setting "
+       "only matters for models whose `interdex_grouping` is not "
+       "`disabled`.");
 
   after_configuration([this, max_num_dispatch_target,
                        models = std::move(models),

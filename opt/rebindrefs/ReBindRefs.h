@@ -30,6 +30,18 @@ class ReBindRefsPass : public ExternalRefsManglingPass {
  public:
   ReBindRefsPass() : ExternalRefsManglingPass("ReBindRefsPass") {}
 
+  std::string get_config_doc() override {
+    return "Reduces distinct method references by rewriting `invoke-virtual` "
+           "references to an equivalent declaration higher in the class "
+           "hierarchy where visibility allows; references to "
+           "`java.lang.String` methods are left alone. Rebinding to "
+           "framework classes needs `refine_to_external`, a `min_sdk` of at "
+           "least `supported_min_sdk_for_external_refs` and an "
+           "`android_sdk_api_<min_sdk>_file`, and skips "
+           "`excluded_externals`. Run it after unreachable code is removed, "
+           "since broader references enlarge the static call graph.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

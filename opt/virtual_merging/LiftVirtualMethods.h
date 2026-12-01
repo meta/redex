@@ -95,6 +95,19 @@ class LiftVirtualMethodsPass : public Pass {
  public:
   LiftVirtualMethodsPass() : Pass("LiftVirtualMethodsPass") {}
 
+  std::string get_config_doc() override {
+    return "Moves one copy of a small public virtual method (at most 32 "
+           "instructions) that two or more sibling classes implement "
+           "identically into their common superclass, if it does not declare "
+           "the method yet, and removes the copies, including identical "
+           "removable ones deeper in the hierarchy; D8 forwarders for "
+           "default interface methods are a typical case. A lift is skipped "
+           "when it would add more than `max_inheritors_per_copy` vtable "
+           "slots per removed copy, or when it fails the call-resolution and "
+           "reference checks. Place it before `InterDexPass`, so dex packing "
+           "sees the smaller hierarchy.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

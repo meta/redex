@@ -19,6 +19,16 @@ class ClassMergingPass : public Pass {
  public:
   ClassMergingPass() : Pass("ClassMergingPass") {}
 
+  std::string get_config_doc() override {
+    return "Merges families of similar classes selected by `models` into "
+           "fewer generated classes, sharing field storage and method bodies "
+           "where possible; each model picks the subclasses of its root "
+           "classes, qualifying implementors of its root interfaces, or "
+           "annotated leaf classes directly below a class root. Meant for "
+           "large families of similar generated code; with no models the "
+           "pass does nothing.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

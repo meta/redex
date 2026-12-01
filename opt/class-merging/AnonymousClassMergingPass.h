@@ -16,6 +16,17 @@ class AnonymousClassMergingPass : public Pass {
  public:
   AnonymousClassMergingPass() : Pass("AnonymousClassMergingPass") {}
 
+  std::string get_config_doc() override {
+    return "Merges anonymous classes (names ending in `$<digits>`, and D8 "
+           "lambda classes) that share a superclass, or that extend "
+           "`java.lang.Object` and implement the same interfaces, into fewer "
+           "generated classes, grouping classes whose instance fields have "
+           "the same counts of each kind. Only families with at least "
+           "`global_min_count` candidates are considered; kept classes, "
+           "classes with a static initializer or subclasses, `Throwable`s "
+           "and classes the pass sees used reflectively are left alone.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

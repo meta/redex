@@ -22,6 +22,17 @@ class MakePublicPass : public Pass {
  public:
   MakePublicPass() : Pass("MakePublicPass") {}
 
+  std::string get_config_doc() override {
+    return "Makes app classes, fields, constructors and static methods "
+           "public, and also virtual methods, except a final method that has "
+           "overrides and the methods it overrides; it also updates the "
+           "access flags in `InnerClass` annotations. Private instance "
+           "methods keep their access. Run `PackagePrivatePreprocessorPass` "
+           "earlier so widening does not turn apparent package-private "
+           "overrides into real ones, and keep a `MakePublicPass` after "
+           "`VerticalMergingPass`, which requires it.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

@@ -43,26 +43,59 @@ void IntraDexClassMergingPass::bind_config() {
   if (max_count > 0) {
     m_merging_spec.max_count = std::optional<size_t>(max_count);
   }
-  bind("use_stable_shape_names", false, m_merging_spec.use_stable_shape_names);
+  bind("use_stable_shape_names", false, m_merging_spec.use_stable_shape_names,
+       "Names generated merger classes with a hash of their member class "
+       "names instead of a sequence number, so adding or removing "
+       "unrelated groups does not renumber them. Only applies when "
+       "`interdex_grouping` is not `disabled`.");
   bind("preserve_unanimous_field_types", false,
        m_merging_spec.preserve_unanimous_field_types,
        "Keep unanimous reference slot types when they are safe to reference.");
   bind("mergeability_checks_use_of_const_class", false,
-       m_merging_spec.mergeability_checks_use_of_const_class);
+       m_merging_spec.mergeability_checks_use_of_const_class,
+       "When on, a `const-class` (or other reflective lookup) of a "
+       "candidate whose `Class` result is never used, apart from "
+       "register moves, no longer prevents merging it; a used result "
+       "still does. When off, any such reference excludes the candidate.");
   std::string interdex_grouping;
-  bind("interdex_grouping", "non-ordered-set", interdex_grouping);
+  bind("interdex_grouping", "non-ordered-set", interdex_grouping,
+       "Further splits each dex's merge candidates by startup group of "
+       "the cold-start list (`coldstart_classes`), assigned as set by "
+       "`interdex_grouping_inferring_mode`; only classes in the same "
+       "group are merged. `full` merges within every group, "
+       "`non-hot-set` skips the first group, `non-ordered-set` merges "
+       "only the last group, where unmatched candidates go, and "
+       "`disabled` ignores the list, as does an empty list.");
   m_merging_spec.interdex_config.init_type(interdex_grouping);
   // Inferring_mode is "class-loads" by default.
   std::string interdex_grouping_inferring_mode;
   bind("interdex_grouping_inferring_mode", "class-loads",
-       interdex_grouping_inferring_mode);
+       interdex_grouping_inferring_mode,
+       "How a candidate is assigned to a startup group of the cold-start "
+       "list: `class-loads` takes the earliest group of a listed class "
+       "that loads it (type operands, static field accesses, static "
+       "calls), `class-loads-bb` does the same but skips references in "
+       "blocks whose profile data has no positive count, and "
+       "`exact-symbol-match` uses the candidate's own entry in the list. "
+       "Candidates without a match go to the last group, and the setting "
+       "only matters when `interdex_grouping` is not `disabled`.");
   m_merging_spec.interdex_config.init_inferring_mode(
       interdex_grouping_inferring_mode);
   bind("hot_cold_grouping", false, m_merging_spec.hot_cold_grouping,
        "Split each merging group into hot and cold mergeables");
-  bind("enable_reshuffle", true, m_enable_reshuffle);
+  bind("enable_reshuffle", true, m_enable_reshuffle,
+       "Before merging, moves classes between the secondary dexes of the "
+       "root store to reduce cross-dex references. Only runs when "
+       "`InterDexPass` has `minimize_cross_dex_refs` on and the root "
+       "store has more than one dex.");
   bind("enable_mergeability_aware_reshuffle", true,
-       m_enable_mergeability_aware_reshuffle);
+       m_enable_mergeability_aware_reshuffle,
+       "Makes the reshuffle before merging (see `enable_reshuffle`) use "
+       "the references expected to remain after merging, both to score "
+       "class moves and to check whether a class fits its destination "
+       "dex, so mergeable classes tend to land in the same dex; "
+       "`deduped_weight` and `other_weight` tune the score. When off, "
+       "moves are scored by the references as they are before merging.");
   // Bind reshuffle config.
   bind("reserved_extra_frefs",
        m_reshuffle_config.reserved_extra_frefs,

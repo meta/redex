@@ -25,6 +25,15 @@ class IntraDexClassMergingPass : public Pass {
  public:
   IntraDexClassMergingPass() : Pass("IntraDexClassMergingPass") {}
 
+  std::string get_config_doc() override {
+    return "Merges anonymous classes (names ending in `$<digits>`, and D8 "
+           "lambda classes) that share a superclass or interfaces, but only "
+           "with candidates in the same dex. It must run after "
+           "`InterDexPass`, which has to be in the pass list; when that pass "
+           "has `minimize_cross_dex_refs` on, this pass can first move "
+           "classes between secondary dexes (see `enable_reshuffle`).";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

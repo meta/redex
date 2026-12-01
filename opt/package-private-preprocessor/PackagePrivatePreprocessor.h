@@ -16,6 +16,17 @@ class PackagePrivatePreprocessorPass : public Pass {
  public:
   PackagePrivatePreprocessorPass() : Pass("PackagePrivatePreprocessorPass") {}
 
+  std::string get_config_doc() override {
+    return "Prepares the app for passes that make everything public or "
+           "rename packages: classes and members reached through "
+           "package-private access are made public, and a method that only "
+           "appears to override an inaccessible package-private method of "
+           "another package is renamed, together with its overrides, so "
+           "later widening cannot join the two. Run it before "
+           "`MakePublicPass` and other passes that erase package-private "
+           "distinctions.";
+  }
+
   struct Stats {
     int unresolved_types{0};
     int external_inaccessible_types{0};
@@ -67,8 +78,19 @@ class PackagePrivatePreprocessorPass : public Pass {
   void bind_config() override {
     bind("fail_if_illegal_internal_refs",
          false,
-         m_fail_if_illegal_internal_refs);
-    bind("fail_if_unsupported_refs", false, m_fail_if_unsupported_refs);
+         m_fail_if_illegal_internal_refs,
+         "Stops Redex with an \"Illegal input program\" error listing the "
+         "accesses the pass finds in the app to app classes, fields or "
+         "methods that Java rules forbid, such as a package-private member "
+         "used from another package. When off, they are only traced and "
+         "counted, and processing continues.");
+    bind("fail_if_unsupported_refs", false, m_fail_if_unsupported_refs,
+         "Stops Redex with a \"Redex limitation\" error when the pass meets "
+         "a package-private override it cannot repair: a method with "
+         "several distinct package-private override roots, or an apparent "
+         "override whose methods are not renamable or may implement an "
+         "interface method. When off, it reports these cases and "
+         "continues, which may change dispatch behavior.");
   }
 
   void run_pass(DexStoresVector& stores,

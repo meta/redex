@@ -29,7 +29,10 @@ void AnonymousClassMergingPass::bind_config() {
        "Do not merge the classes or its implementors");
   utils::load_types_and_prefixes(excl_names, m_merging_spec.exclude_types,
                                  m_merging_spec.exclude_prefixes);
-  bind("include_primary_dex", false, m_merging_spec.include_primary_dex);
+  bind("include_primary_dex", false, m_merging_spec.include_primary_dex,
+       "Allows merging classes in the primary dex, which are otherwise "
+       "excluded. It is turned on automatically when the root store has "
+       "only one dex or `force_single_dex` is set.");
   bind("global_min_count",
        500,
        m_global_min_count,
@@ -43,12 +46,23 @@ void AnonymousClassMergingPass::bind_config() {
        50,
        m_max_count,
        "Maximum mergeable class count per merging group");
-  bind("use_stable_shape_names", false, m_merging_spec.use_stable_shape_names);
+  bind("use_stable_shape_names", false, m_merging_spec.use_stable_shape_names,
+       "Names generated merger classes with a hash of their member class "
+       "names instead of a sequence number, so adding or removing "
+       "unrelated groups does not renumber them. Only applies when "
+       "`interdex_grouping` is not `disabled`.");
   bind("preserve_unanimous_field_types", false,
        m_merging_spec.preserve_unanimous_field_types,
        "Keep unanimous reference slot types when they are safe to reference.");
   std::string interdex_grouping;
-  bind("interdex_grouping", "non-ordered-set", interdex_grouping);
+  bind("interdex_grouping", "non-ordered-set", interdex_grouping,
+       "Uses the cold-start class list (`coldstart_classes`) to keep "
+       "classes from different startup groups apart: each candidate goes "
+       "to the earliest group of a listed class that loads it, or to the "
+       "last group if there is none, and only classes in the same group "
+       "are merged. `full` merges within every group, `non-hot-set` "
+       "skips the first group, `non-ordered-set` merges only the last "
+       "group, and `disabled` ignores the list, as does an empty list.");
   // Inferring_mode is "class-loads" by default.
   m_merging_spec.interdex_config.init_type(interdex_grouping);
   bind("hot_cold_grouping", false, m_merging_spec.hot_cold_grouping,

@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <limits>
 #include <sstream>
+#include <string>
 #include <string_view>
+#include <tuple>
 
 #include "IRTypeChecker.h"
 #include "MethodSplitterTestFixture.h"
@@ -206,8 +208,11 @@ std::string coldLoopWithRefusedBlockCfg(bool cold_entry) {
 // A loop moves only if every block in it may move. Its first block may, so a
 // check of the first block alone would admit the loop.
 TEST_F(MethodSplitterRegionLoopTest, LoopWithARefusedBlockIsRefusedAsASeed) {
+  // With `region_hot_loop_interior`, a loop with a block no region may take is
+  // not taken whole, and each of its other blocks can be a head. The rule under
+  // test is the one for a loop taken whole.
   auto res = mt::runSplitter("(I)V", coldLoopWithRefusedBlockCfg(false),
-                             mt::regionTestConfig());
+                             mt::without({"region_hot_loop_interior"}));
   auto cold = mt::dispositionOfSeedWith(res, "colda");
   ASSERT_TRUE(cold.has_value()) << mt::describeSeeds(res);
   EXPECT_EQ(cold->refused, msi::CandidateFate::Discovery_Monitor)
@@ -622,6 +627,72 @@ TEST_F(MethodSplitterRegionLoopTest, ColdPrefixSurvivesAnInadmissibleLoop) {
       << mt::describePlacement(res, {"prefix", "loopa", "loopb"});
 }
 
+// A cold body inside a hot loop.
+//
+// The loop runs often, so it is hot; one branch inside it, such as error
+// handling on a hot path, is cold and almost never taken. The cold body is a
+// region like any other, but it sits inside a loop, and the reduced graph ORs
+// hotness over a loop's blocks. The whole loop, cold branch included, is one
+// hot node, so without `region_hot_loop_interior` nothing inside it looks cold.
+// With it, each block of a hot node is looked at on its own, and the cold arm
+// can be a head.
+TEST_F(MethodSplitterRegionLoopTest, ColdBodyInsideHotLoopIsSplit) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hotbody")
+      << "  (if-eqz v0 :latch)\n"
+      // The cold branch inside the hot loop.
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "coldarm", "v0")
+      << "  (goto :latch)\n"
+      << "  (:latch)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hotlatch")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  // The hot suffix floor is raised to keep this case about one feature, not to
+  // make it pass. A loop is a tail, so the whole loop, hot blocks included, is
+  // a suffix candidate, and in selection it outranks the region for the cold
+  // arm. That is a real interaction and worth its own case; here it would keep
+  // the assertion from ever reaching the option under test. Only the hot floor
+  // is raised, because the winning candidate was a `$hot` suffix.
+  cfg.min_hot_split_size = 1000000;
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+
+  auto arm = mt::dispositionOfSeedWith(res, "coldarm");
+  ASSERT_TRUE(arm.has_value())
+      << "the cold arm inside the hot loop was never even considered as a "
+         "seed. Hotness is OR-ed over an SCC's members, so the whole loop is "
+         "one hot node and nothing inside it is visible as cold."
+      << mt::describeSeeds(res);
+  EXPECT_TRUE(arm->admitted())
+      << mt::describeSeeds(res)
+      << mt::describePlacement(res, {"coldarm", "hotbody", "hotlatch"});
+
+  const size_t cold_in_split =
+      mt::countFieldRefsIn(res, "coldarm", mt::Where::RegionSplits);
+  const size_t hot_in_split =
+      mt::countFieldRefsIn(res, "hotbody", mt::Where::RegionSplits) +
+      mt::countFieldRefsIn(res, "hotlatch", mt::Where::RegionSplits);
+  EXPECT_GT(cold_in_split, 0u)
+      << "the cold arm is not in any region split" << mt::describeSelection(res)
+      << mt::describePlacement(res, {"coldarm", "hotbody", "hotlatch"});
+  EXPECT_EQ(hot_in_split, 0u)
+      << "hot loop code was pulled into the split along with the cold arm"
+      << mt::describePlacement(res, {"coldarm", "hotbody", "hotlatch"});
+}
+
 // A retry loop whose only way out is the fall-through of a call inside a `try`.
 // The handler loops back to the call, so every path from the loop head leaves
 // through the block holding the call's `move-result`, and that block is the
@@ -771,6 +842,140 @@ TEST_F(MethodSplitterRegionLoopTest,
   EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
 }
 
+// Without `region_cyclic`, no region holds a cycle of two or more blocks,
+// however growth proceeds. A cold loop is one node taken whole, and a node of
+// several blocks taken whole is refused, so the loop stays in the host even
+// when `region_hot_loop_interior` would otherwise grow block by block.
+TEST_F(MethodSplitterRegionLoopTest, PlainColdLoopStaysInTheHostWithoutCyclic) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "colda", "v0")
+      << "  (if-eqz v1 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "coldb", "v0")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << mt::hotContinuation(12 * mt::kOversizeCodeUnits) << "  (return-void)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::without({"region_cyclic"}));
+  EXPECT_EQ(
+      countInRegionSplits(res, "colda") + countInRegionSplits(res, "coldb"), 0u)
+      << "a cold loop came out with region_cyclic off" << mt::describeSeeds(res)
+      << mt::describePlacement(res, {"colda", "coldb"});
+}
+
+// The same with a `try` in the loop whose handler is inside the loop too: the
+// handler makes the node no less cyclic.
+TEST_F(MethodSplitterRegionLoopTest,
+       ColdLoopWithATryStaysInTheHostWithoutCyclic) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "colda", "v0")
+      << "  (if-eqz v1 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << "  (.try_start t)\n"
+      << "  (invoke-static (v0) \"LFoo;.callee:(I)V\")\n"
+      << "  (.try_end t)\n"
+      << "  (:latch)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "coldb", "v0")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << mt::hotContinuation(12 * mt::kOversizeCodeUnits) << "  (return-void)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v3)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v0")
+      << "  (goto :latch)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::without({"region_cyclic"}));
+  EXPECT_EQ(countInRegionSplits(res, "colda") +
+                countInRegionSplits(res, "coldb") +
+                countInRegionSplits(res, "handler"),
+            0u)
+      << "a cold loop with a try came out with region_cyclic off"
+      << mt::describeSeeds(res)
+      << mt::describePlacement(res, {"colda", "coldb", "handler"});
+}
+
+// A cold loop nested in a hot loop. The hot loop is one reduced node that is
+// not taken whole, so `region_hot_loop_interior` grows it block by block, and
+// the inner loop is then made of blocks taken one at a time. Without
+// `region_cyclic` the region's own subgraph must still be acyclic.
+TEST_F(MethodSplitterRegionLoopTest,
+       InnerColdLoopInAHotLoopStaysInTheHostWithoutCyclic) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hotbody")
+      // Each outer iteration restarts the inner counter.
+      << "  (const v3 2)\n"
+      << "  (if-eqz v0 :latch)\n"
+      << "  (:inner)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "innera", "v0")
+      << "  (if-eqz v3 :latch)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "innerb", "v0")
+      << "  (sub-int v3 v3 v2)\n"
+      << "  (if-nez v3 :inner)\n"
+      << "  (:latch)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hotlatch")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  // The hot suffix floor keeps the loop tail from taking the cold code first,
+  // as in `ColdBodyInsideHotLoopIsSplit`.
+  auto cyclic = mt::regionTestConfig();
+  cyclic.min_hot_split_size = 1000000;
+  auto acyclic = mt::without({"region_cyclic"});
+  acyclic.min_hot_split_size = 1000000;
+  const std::vector<std::string> markers{"innera", "innerb"};
+
+  // Positive control: with cyclic regions the loop comes out.
+  auto control = mt::runSplitter("(I)V", oss.str(), cyclic, "LInnerCyclic");
+  EXPECT_GT(countInRegionSplits(control, "innera") +
+                countInRegionSplits(control, "innerb"),
+            0u)
+      << mt::describeSeeds(control) << mt::describePlacement(control, markers);
+
+  auto res = mt::runSplitter("(I)V", oss.str(), acyclic, "LInnerAcyclic");
+  EXPECT_EQ(
+      countInRegionSplits(res, "innera") + countInRegionSplits(res, "innerb"),
+      0u)
+      << "a cycle of single-block units came out with region_cyclic off"
+      << mt::describeSeeds(res) << mt::describePlacement(res, markers);
+}
+
 // An irreducible cold cycle after a cold block that branches into both of its
 // blocks. Entered at two blocks, it is one node, which growth takes whole: the
 // region is entered only at its head, so the cycle's two entries are both
@@ -912,4 +1117,48 @@ TEST_F(MethodSplitterRegionLoopTest, RejoinInsideACycleTheCutTakesIsRefused) {
       res.stats.region_fates[msi::CandidateFate::Discovery_RejoinInsideUnit],
       1u)
       << mt::describeSeeds(res);
+}
+
+// A cold self-loop that carries a parameter of the method around its own back
+// edge, and the code after the loop reads the value it leaves. The register is
+// both a typed parameter of the split and its result, but the result never
+// reaches that parameter: the call block passes the method's parameter, and the
+// loop's own writes reach the region's entry only through the back edge inside
+// the region.
+TEST_F(MethodSplitterRegionLoopTest, LoopCarriedParameterOfAColdLoopIsSplit) {
+  for (auto [sig, step, sink] :
+       {std::tuple<std::string_view, std::string_view, std::string_view>{
+            "(II)V", "  (sub-int v1 v1 v2)\n", "  (sput v1 \"LFoo;.i:I\")\n"},
+        {"(ILjava/lang/Object;)V",
+         "  (invoke-static (v1) "
+         "\"LFoo;.next:(Ljava/lang/Object;)Ljava/lang/Object;\")\n"
+         "  (move-result-object v1)\n",
+         "  (sput-object v1 \"LFoo;.o:Ljava/lang/Object;\")\n"}}) {
+    SCOPED_TRACE(std::string(sig));
+    const std::string block = "LFoo;.bar:" + std::string(sig);
+    std::ostringstream oss;
+    oss << "(\n"
+        << "  (load-param v0)\n"
+        << "  (load-param" << (sig == "(II)V" ? "" : "-object") << " v1)\n"
+        << "  (.src_block \"" << block << "\" 0 " << mt::kHotWeights << ")\n"
+        << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v2 1)\n"
+        << "  (if-eqz v0 :rejoin)\n"
+        << "  (:loop)\n"
+        << "  (.src_block \"" << block << "\" 1 " << mt::kColdWeights << ")\n"
+        << mt::sizedChain(mt::kOversizeCodeUnits, "cold", "v0") << step
+        << "  (if-nez v1 :loop)\n"
+        << "  (:rejoin)\n"
+        << "  (.src_block \"" << block << "\" 2 " << mt::kHotWeights << ")\n"
+        << sink << "  " << mt::nonMergeableRejoin() << "\n"
+        << "  (return-void)\n"
+        << ")\n";
+    auto res = mt::runSplitter(sig, oss.str(), mt::regionTestConfig());
+    ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSeeds(res);
+    EXPECT_EQ(res.stats.region_fates
+                  [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
+              0u)
+        << mt::describeSeeds(res);
+    EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+    EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+  }
 }

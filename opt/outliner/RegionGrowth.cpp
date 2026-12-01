@@ -92,6 +92,44 @@ std::vector<std::vector<reg_t>> live_outs_at(
   return out;
 }
 
+// Whether `members` holds a cycle through two or more of its blocks, along
+// edges between members. A self-loop is a single block's own business: it is
+// an SCC of one block, never refused as cyclic.
+bool has_multi_block_cycle(const UnorderedSet<cfg::Block*>& members) {
+  // Kahn's algorithm over the members' own subgraph, self-edges left out:
+  // whatever is never freed lies on, or behind, a cycle.
+  UnorderedMap<const cfg::Block*, size_t> indegree;
+  for (auto* b : UnorderedIterable(members)) {
+    indegree[b];
+    for (const auto* e : b->succs()) {
+      if (e->target() != b && members.contains(e->target())) {
+        indegree[e->target()]++;
+      }
+    }
+  }
+  std::vector<const cfg::Block*> ready;
+  for (const auto& [b, n] : UnorderedIterable(indegree)) {
+    if (n == 0) {
+      ready.push_back(b);
+    }
+  }
+  size_t freed = 0;
+  while (!ready.empty()) {
+    const auto* b = ready.back();
+    ready.pop_back();
+    ++freed;
+    for (const auto* e : b->succs()) {
+      if (e->target() == b || !members.contains(e->target())) {
+        continue;
+      }
+      if (--indegree.at(e->target()) == 0) {
+        ready.push_back(e->target());
+      }
+    }
+  }
+  return freed != members.size();
+}
+
 // Whether a throw edge connects `b` with a block outside `members`, in either
 // direction. A throw out of a region would have the host's handler read
 // registers the split wrote in its own frame; a throw into it would need the
@@ -162,6 +200,7 @@ RegionUnits::RegionUnits(const ReducedControlFlowGraph& rcfg,
                          BlockAdmission admit_block)
     : m_rcfg(rcfg),
       m_cyclic(config.region_cyclic),
+      m_hot_loop_interior(config.region_hot_loop_interior),
       m_admit_block(std::move(admit_block)) {}
 
 std::optional<BlockRefusal> RegionUnits::node_admission(
@@ -190,16 +229,32 @@ std::optional<BlockRefusal> RegionUnits::node_admission(
   return admission;
 }
 
+bool RegionUnits::takes_whole_node(const ReducedBlock* rb) const {
+  if (rb->blocks.size() == 1 || !m_hot_loop_interior) {
+    return true;
+  }
+  auto it = m_takes_whole_node.find(rb);
+  if (it != m_takes_whole_node.end()) {
+    return it->second;
+  }
+  const bool whole = unordered_all_of(rb->blocks, [&](const cfg::Block* b) {
+    return !m_admit_block(const_cast<cfg::Block*>(b)).has_value();
+  });
+  m_takes_whole_node.emplace(rb, whole);
+  return whole;
+}
+
 std::vector<cfg::Block*> RegionUnits::unit_of(cfg::Block* b) const {
   const auto* rb = m_rcfg.get_reduced_block(b);
-  if (rb->blocks.size() == 1) {
+  if (rb->blocks.size() == 1 || !takes_whole_node(rb)) {
     return {b};
   }
   return blocks_in_id_order(rb);
 }
 
 std::optional<BlockRefusal> RegionUnits::admission(cfg::Block* b) const {
-  return node_admission(m_rcfg.get_reduced_block(b));
+  const auto* rb = m_rcfg.get_reduced_block(b);
+  return takes_whole_node(rb) ? node_admission(rb) : m_admit_block(b);
 }
 
 std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
@@ -255,9 +310,9 @@ std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
   // inside the region until it reaches the entry. Both rules are monotone: a
   // member that breaks one keeps breaking it as the region shrinks. So the
   // fixpoint is the maximal single-entry subgraph that no throw edge crosses
-  // and that does not cut a unit, whatever the eviction order. An eviction can
-  // only make the members next to it break the rules, so only those are
-  // checked again.
+  // and that does not cut an SCC taken whole, whatever the eviction order. An
+  // eviction can only make the members next to it break the rules, so only
+  // those are checked again.
   auto must_leave = [&](cfg::Block* b) {
     if (throw_edge_crosses(b, members)) {
       return true;
@@ -323,6 +378,7 @@ std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
 
 std::optional<std::vector<cfg::Block*>> select_multi_exit(
     const GrownRegion& grown,
+    const RegionUnits& units,
     LivenessFixpointIterator& liveness,
     size_t max_exits,
     std::optional<MultiExitRefusal>* why) {
@@ -345,6 +401,10 @@ std::optional<std::vector<cfg::Block*>> select_multi_exit(
         return is_legal_boundary(cfg, t);
       })) {
     *why = MultiExitRefusal::IllegalExit;
+    return std::nullopt;
+  }
+  if (!units.admits_cycles() && has_multi_block_cycle(grown.members)) {
+    *why = MultiExitRefusal::Cycle;
     return std::nullopt;
   }
   // A multi-exit region's only result is the index of its exit, so it cannot
@@ -427,6 +487,10 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
     *why = {CandidateFate::Discovery_SecondEntry, std::nullopt};
     return std::nullopt;
   }
+  if (!units.admits_cycles() && has_multi_block_cycle(members)) {
+    *why = {CandidateFate::Discovery_Cycle, std::nullopt};
+    return std::nullopt;
+  }
   if (unordered_any_of(members, [&](const cfg::Block* b) {
         return throw_edge_crosses(b, members);
       })) {
@@ -436,13 +500,15 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
   return members;
 }
 
-// Whether a region may end in front of `b`, where `b` is the nearest
-// post-dominator of some block X outside `b`'s node: the answer of
-// `is_legal_boundary`, plus a debug check that `b` does not lie in the middle
-// of a loop. A loop the region takes is whole inside it, and the walk refuses
-// an end inside a unit it takes (`Discovery_RejoinInsideUnit`). If a loop the
-// region does not take has one entry, every path from X reaches `b` through
-// that entry, so the nearest post-dominator `b` is the entry itself.
+// Whether a region may end in front of `b`: when `b` is a legal boundary. A
+// single block, or a block of a node that is not taken whole, is a unit of its
+// own. A loop taken whole that the region takes is whole inside it, and the
+// walk refuses an end inside a unit it takes (`Discovery_RejoinInsideUnit`).
+// For a loop taken whole that the region does not take, `b` is the nearest
+// post-dominator of some block X outside the loop, and the loop is entered
+// only where the region's own exits already enter it. If that loop has one
+// entry, every path from X reaches `b` through the entry, so the nearest
+// post-dominator `b` is the entry itself.
 bool is_legal_cut(const RegionUnits& units, const cfg::Block* b) {
   auto* blk = const_cast<cfg::Block*>(b);
   if (!is_legal_boundary(blk->cfg(), blk)) {
@@ -451,7 +517,7 @@ bool is_legal_cut(const RegionUnits& units, const cfg::Block* b) {
   // `get_reduced_block` aborts on a block it does not know, so `rb` is never
   // null.
   const auto* rb = units.rcfg().get_reduced_block(blk);
-  if (rb->blocks.size() != 1) {
+  if (rb->blocks.size() != 1 && units.takes_whole_node(rb)) {
     bool multi_entry = false;
     auto* entry = scc_entry_block(rb, &multi_entry);
     redex_assert(multi_entry || entry == blk);
@@ -460,13 +526,15 @@ bool is_legal_cut(const RegionUnits& units, const cfg::Block* b) {
 }
 
 // The nearest strict post-dominator of `from` that lies outside the unit
-// `from` belongs to, the node of the reduced CFG that holds it. nullptr when
-// the post-dominator chain ends before reaching one: at a block without a
+// `from` belongs to (see `RegionUnits`): the node of the reduced CFG that holds
+// it when that node is taken whole, else `from` alone. nullptr when the
+// post-dominator chain ends before reaching one: at a block without a
 // post-dominator, or at a block that is its own post-dominator.
 cfg::Block* nearest_postdom_outside(const RegionUnits& units,
                                     const PostDominators& postdoms,
                                     cfg::Block* from) {
   const auto* node = units.rcfg().get_reduced_block(from);
+  const bool whole = units.takes_whole_node(node);
   cfg::Block* b = from;
   do {
     if (!postdoms.has_idom(b)) {
@@ -477,7 +545,7 @@ cfg::Block* nearest_postdom_outside(const RegionUnits& units,
       return nullptr;
     }
     b = next;
-  } while (node->blocks.contains(b));
+  } while (whole && node->blocks.contains(b));
   return b;
 }
 
@@ -490,15 +558,17 @@ std::vector<SingleExitRegion> grow_to_rejoin(
     Lazy<LivenessFixpointIterator>& liveness,
     size_t max_live_outs,
     GrowthRefusal* why) {
-  // A head that is a whole node continues at the nearest post-dominator outside
-  // the node. For a cyclic head the immediate post-dominator is usually a block
-  // of the SCC itself: in a two-block loop, the loop header's post-dominator is
-  // the latch. Ending the region there would end it in the middle of the cycle
-  // it must contain whole. A block that cannot reach the exit has no
-  // post-dominator. The exit itself
-  // has none either: when a method has one exit block, such as a `throw` that
-  // every path ends in, that block is the root of the post-dominator tree and
-  // its own immediate post-dominator.
+  // A head that is a whole node continues at the nearest post-dominator
+  // outside the node. For a cyclic head the immediate post-dominator is
+  // usually a block of the SCC itself: in a two-block loop, the loop header's
+  // post-dominator is the latch. Continuing there would end the region in the
+  // middle of the cycle it must contain whole. A head inside a hot loop is the
+  // exception: its node is the whole loop, and advancing past it would send
+  // the continuation beyond the loop and drag every hot block in between into
+  // the region. A block that cannot reach the exit has no post-dominator. The
+  // exit itself has none either: when a method has one exit block, such as a
+  // `throw` that every path ends in, that block is the root of the
+  // post-dominator tree and its own immediate post-dominator.
   auto* nearest = nearest_postdom_outside(units, postdoms, seed);
   if (nearest == nullptr || !is_legal_boundary(seed->cfg(), nearest)) {
     *why = {CandidateFate::Discovery_NoRejoin, std::nullopt};
@@ -506,8 +576,10 @@ std::vector<SingleExitRegion> grow_to_rejoin(
   }
   // Where the region may end. Start at the first block that every path from the
   // head reaches. While that block may join a region too, the next such block
-  // is also a possible end. A step skips the rest of a loop node, since a
-  // region may not end inside it.
+  // is also a possible end. A step skips the rest of a loop node taken whole,
+  // since a region may not end inside it; a block of a node that is not taken
+  // whole, such as a cold block inside a hot loop, is a unit of its own and is
+  // stepped over like straight-line code.
   std::vector<cfg::Block*> rejoins{nearest};
   for (cfg::Block* cur = nearest; !units.admission(cur).has_value();) {
     auto* next = nearest_postdom_outside(units, postdoms, cur);

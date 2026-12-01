@@ -24,18 +24,20 @@ namespace method_splitting_impl {
 struct Config; // MethodSplittingConfig.h
 struct Stats; // MethodSplittingStats.h
 
-// What became of a split candidate: the stage that decided it, and why. Every
-// candidate is recorded exactly once, at its final outcome. So for each kind,
-// the number of candidates a run considered equals the sum of its outcome
-// counts.
+// What became of a split candidate, its outcome: the stage that decided it,
+// and why. Every candidate is recorded exactly once, at its final outcome, so
+// for each kind of candidate, the number a run considered equals the sum of
+// its outcome counts.
 //
-// A region candidate is a head (a cold node with a hot predecessor) that
-// discovery refuses, one of the regions grown from an admitted head, or a
-// switch group that scoring builds from the regions of several heads. A suffix
-// candidate is one the overhead-ratio sweep scored. `Emitted` is the only
-// outcome that is not a drop.
+// A region candidate is one of three things: a region head (a cold block with
+// a hot predecessor, see `RegionStrategy`) that discovery refuses; one of the
+// regions grown from a head that discovery admits; or a switch group, which
+// scoring builds from the regions of several cold cases of one switch. A
+// suffix candidate is one the overhead-ratio sweep scored. `Emitted` is the
+// only outcome that is not a drop.
 enum class CandidateFate : uint8_t {
-  // Region discovery, at the head's own unit.
+  // Region discovery, refusing the head's own block or loop.
+  Discovery_MethodEntry, // the head's block or loop holds the method's entry
   Discovery_IrreducibleCycle, // a cycle entered at more than one block
   Discovery_Cycle, // the region would hold a cycle; `region_cyclic` is off
   Discovery_Return, // ends in a return
@@ -69,6 +71,7 @@ enum class CandidateFate : uint8_t {
   Evaluation_ArgTypeIllegal,
   Evaluation_LiveInUninitialized,
   Evaluation_ReceiverUninitialized,
+  Evaluation_LiveOutReachesOwnParameter, // the loop passes it back to the split
   Evaluation_LiveOutUntypable,
   // A type the split returns or casts a result to is not loadable, as for an
   // argument (`Evaluation_ArgTypeIllegal`).
@@ -99,6 +102,7 @@ struct CandidateFateName {
 };
 inline constexpr std::array<CandidateFateName, kCandidateFateCount>
     kCandidateFateNames{{
+        {CandidateFate::Discovery_MethodEntry, "discovery_method_entry"},
         {CandidateFate::Discovery_IrreducibleCycle,
          "discovery_irreducible_cycle"},
         {CandidateFate::Discovery_Cycle, "discovery_cycle"},
@@ -134,6 +138,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_in_uninitialized"},
         {CandidateFate::Evaluation_ReceiverUninitialized,
          "evaluation_receiver_uninitialized"},
+        {CandidateFate::Evaluation_LiveOutReachesOwnParameter,
+         "evaluation_live_out_reaches_own_parameter"},
         {CandidateFate::Evaluation_LiveOutUntypable,
          "evaluation_live_out_untypable"},
         {CandidateFate::Evaluation_LiveOutTypeIllegal,
@@ -194,6 +200,7 @@ enum class BlockRefusal : uint8_t {
   Cycle, // a cycle while `region_cyclic` is off
   Hot, // a hot block, which stays in the host
   GhostExit, // the synthetic exit, which holds no code
+  MethodEntry, // the method's entry block
   Return, // ends in a return
   ResultReadingHead, // starts with `move-result*` or `move-exception`
   ThrowEdge, // a throw edge enters or leaves it
@@ -213,6 +220,7 @@ inline constexpr std::array<BlockRefusalName, kBlockRefusalCount>
         {BlockRefusal::Cycle, "cycle"},
         {BlockRefusal::Hot, "hot"},
         {BlockRefusal::GhostExit, "ghost_exit"},
+        {BlockRefusal::MethodEntry, "method_entry"},
         {BlockRefusal::Return, "return"},
         {BlockRefusal::ResultReadingHead, "result_reading_head"},
         {BlockRefusal::ThrowEdge, "throw_edge"},
@@ -239,6 +247,7 @@ inline std::string_view describe(BlockRefusal refusal) {
 enum class MultiExitRefusal : uint8_t {
   TooManyExits, // more than `max_exits`
   IllegalExit, // an exit that is not a legal boundary (`is_legal_boundary`)
+  Cycle, // a cycle of two or more blocks while `region_cyclic` is off
   LiveOut, // a value the region defines is live at an exit
 };
 
@@ -253,6 +262,8 @@ constexpr std::optional<CandidateFate> seed_refusal_fate(BlockRefusal refusal) {
   case BlockRefusal::Hot:
   case BlockRefusal::GhostExit:
     return std::nullopt;
+  case BlockRefusal::MethodEntry:
+    return CandidateFate::Discovery_MethodEntry;
   case BlockRefusal::Return:
     return CandidateFate::Discovery_Return;
   case BlockRefusal::ResultReadingHead:
@@ -425,7 +436,9 @@ inline SwitchEdgeEdit host_switch_edge_edit(HostSwitchEdit edit,
 // Membership is a set of cfg blocks, `cfg_blocks`. For a suffix closure the
 // set is the union of the blocks of `reduced_components`. For a region it
 // holds the same blocks as `region->members`, the id-sorted view the emitter
-// walks.
+// walks. A region can be a strict subset of a reduced node: a cold branch
+// inside a hot loop takes some of the loop's blocks and leaves the rest in the
+// host. So the reduced node cannot answer membership for such a region.
 //
 // `reduced_components` is the coarse node view: the reduced nodes the closure
 // touches, for code that works on nodes, such as reduced-graph walks
@@ -439,6 +452,10 @@ struct Closure {
   cfg::Block* target;
   // Set for region closures; nullopt for suffix closures.
   std::optional<RegionInfo> region;
+
+  bool contains(const cfg::Block* b) const {
+    return cfg_blocks.contains(const_cast<cfg::Block*>(b));
+  }
 };
 
 // The switch a closure's case branches from, for grouping the cold cases of
@@ -504,22 +521,37 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;
 };
 
-// Discovers cold regions. A region grows from a cold head block and is entered
-// only at the head. A single-exit region ends where control from the head comes
-// back to the host and returns at most `max_marshalable_live_outs` values. A
-// head may have several possible continuations (`grow_to_rejoin`, farthest
-// first), and each gives a region. A multi-exit region instead takes what the
-// head reaches, shrunk to the largest part that only the head enters, and
-// leaves for two or more continuations; it returns the index of the one it left
-// by, which the call block dispatches on. No value the region defines may be
-// live at any of them. The continuation and every exit are blocks that control
-// may land on. Returns one `Closure` per region. A head can give several: its
+// Discovers cold regions: sets of cold blocks that a new static method, the
+// split, can take out of the method they are in, the host. A region starts at
+// its head, a cold block entered from hot code (for a loop taken whole, the
+// loop's one entry block), and control enters the region only there. In the
+// host, the edges into the head go instead to a new call block
+// (`make_launchpad`). The call block calls the split, stores the results into
+// the host's registers, and jumps to the region's continuation: the block
+// where the host resumes after the call. (A suffix split's call block instead
+// returns what the split returns.)
+//
+// A single-exit region has one continuation, a post-dominator of the head,
+// and returns at most `max_marshalable_live_outs` values. One head may have
+// several such continuations (`grow_to_rejoin`, farthest first), and each
+// gives a region. A multi-exit region instead takes what the head reaches,
+// shrunk to the largest part that only the head enters, and leaves for two or
+// more continuations. It returns the index of the one it left by, and the
+// call block branches on that index, so no value the region defines may be
+// live at any of them. Every continuation is a block that control may land
+// on. Returns one `Closure` per region. A head can give several: its
 // multi-exit region and its single-exit regions all compete in selection.
 // Eligibility includes these checks:
-// - a loop joins a region only whole, and only with `region_cyclic` on;
+// - a loop joins a region whole, and only with `region_cyclic` on. Under
+//   `region_hot_loop_interior`, a loop with a block no region may take is not
+//   taken whole: its other blocks join one by one, and a region holds a cycle
+//   of several blocks only with `region_cyclic` on;
 // - no throw edge crosses the region's boundary;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.
+//
+// Choosing heads, growth, the shrink and the single-exit cut all work in the
+// units `RegionUnits` defines: a single block, or a loop taken whole.
 class RegionStrategy : public ClosureDiscoveryStrategy {
  public:
   // `stats` receives the outcome of every head discovery refuses, and counts

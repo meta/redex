@@ -157,6 +157,12 @@ void MethodSplittingPass::bind_config() {
        "Let a region take a cold loop, whole, when every block of the loop may "
        "be part of a region. A loop with more than one entry is never a seed, "
        "but a region entered elsewhere may take it whole.");
+  bind("region_hot_loop_interior", m_config.region_hot_loop_interior,
+       m_config.region_hot_loop_interior,
+       "Find cold regions inside hot loops by judging hotness per block "
+       "instead of per loop (a loop counts as hot when any of its blocks is). "
+       "A cold loop with a block no region may take is also split block by "
+       "block.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,
@@ -225,6 +231,8 @@ void Stats::export_metrics(PassManager& mgr) const {
                  region_multi_exit_refused_too_many_exits.load());
   mgr.set_metric("region_multi_exit_refused_illegal_exit",
                  region_multi_exit_refused_illegal_exit.load());
+  mgr.set_metric("region_multi_exit_refused_cycle",
+                 region_multi_exit_refused_cycle.load());
   mgr.set_metric("region_multi_exit_refused_live_out",
                  region_multi_exit_refused_live_out.load());
   mgr.set_metric("region_emitted_predicted_saved",

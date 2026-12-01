@@ -185,6 +185,7 @@ struct StatsSnapshot {
   size_t region_multi_exit_emitted;
   size_t region_multi_exit_refused_too_many_exits;
   size_t region_multi_exit_refused_illegal_exit;
+  size_t region_multi_exit_refused_cycle;
   size_t region_multi_exit_refused_live_out;
 };
 
@@ -231,6 +232,7 @@ struct Stats {
   // why `select_multi_exit` refused them.
   AtomicStatCounter<size_t> region_multi_exit_refused_too_many_exits{0};
   AtomicStatCounter<size_t> region_multi_exit_refused_illegal_exit{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_cycle{0};
   AtomicStatCounter<size_t> region_multi_exit_refused_live_out{0};
 
   void record_multi_exit_refusal(MultiExitRefusal why) {
@@ -240,6 +242,9 @@ struct Stats {
       return;
     case MultiExitRefusal::IllegalExit:
       region_multi_exit_refused_illegal_exit++;
+      return;
+    case MultiExitRefusal::Cycle:
+      region_multi_exit_refused_cycle++;
       return;
     case MultiExitRefusal::LiveOut:
       region_multi_exit_refused_live_out++;
@@ -316,6 +321,8 @@ struct Stats {
             region_multi_exit_refused_too_many_exits.load(),
         .region_multi_exit_refused_illegal_exit =
             region_multi_exit_refused_illegal_exit.load(),
+        .region_multi_exit_refused_cycle =
+            region_multi_exit_refused_cycle.load(),
         .region_multi_exit_refused_live_out =
             region_multi_exit_refused_live_out.load(),
     };

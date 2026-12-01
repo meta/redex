@@ -65,11 +65,26 @@ std::vector<cfg::Block*> blocks_in_id_order(const ReducedBlock* rb);
 cfg::Block* scc_entry_block(const ReducedBlock* rb, bool* multi_entry);
 
 /*
- * The units a region starts from and grows in, and whether a region may take
- * each. Every unit is one node of the reduced CFG, which collapses each loop
- * into one node. A loop travels whole: entering it piecemeal from outside would
- * be a second way in, and taking part of it would cut a cycle the region has to
- * contain. So a region takes a loop only if it may take every block in it.
+ * The units a region is grown and shrunk in, and that region heads are chosen
+ * from, and whether each may join a region. A unit is a single block or a
+ * whole loop, as follows.
+ *
+ * A node of the reduced CFG (which collapses each loop into one node) is one
+ * unit iff it is taken whole: a single block, any node while
+ * `region_hot_loop_interior` is off, or a node a region may take every block
+ * of. Otherwise each of its blocks is a unit of its own. Whether a node is
+ * taken whole depends on the node's blocks alone. Whether a loop may join a
+ * region at all is `node_admission`'s question (refused while `region_cyclic`
+ * is off), and the same rule holds for a cycle grown from single-block units
+ * (`admits_cycles`).
+ *
+ * A loop taken whole enters a region as one unit: entering it piecemeal from
+ * outside would be a second way in. A loop that is not taken whole is a hot
+ * loop with cold blocks, or a cold loop with a block no region may take. A
+ * region may take part of such a loop without cutting the cycle, because the
+ * back edge stays with the host, which calls the split on each iteration. The
+ * single-entry check is what makes that sound. Taking such a node whole would
+ * pull in the blocks no region may take.
  *
  * The caller decides which blocks are eligible (hotness, shape, monitors,
  * final-field puts) and passes that check in as `admit_block`.
@@ -86,6 +101,13 @@ class RegionUnits {
 
   const ReducedControlFlowGraph& rcfg() const { return m_rcfg; }
 
+  // Whether a region may contain a cycle through two or more blocks
+  // (`region_cyclic`).
+  bool admits_cycles() const { return m_cyclic; }
+
+  // Whether the node `rb` is one unit (see above). Memoized.
+  bool takes_whole_node(const ReducedBlock* rb) const;
+
   // The blocks of the unit `b` belongs to, in id order, so the growth frontier,
   // and with it the ineligible block a grower reports, does not vary between
   // runs.
@@ -101,12 +123,16 @@ class RegionUnits {
 
   const ReducedControlFlowGraph& m_rcfg;
   bool m_cyclic;
+  bool m_hot_loop_interior;
   BlockAdmission m_admit_block;
   // The admission of each loop node asked about so far: every head whose
   // growth reaches a loop would otherwise check all of its blocks again. A
   // `RegionUnits` serves one method's discovery, on one thread.
   mutable UnorderedMap<const ReducedBlock*, std::optional<BlockRefusal>>
       m_loop_admissions;
+  // Memoizes `takes_whole_node`, which asks about every block of a node and is
+  // itself asked once per absorbed block per head.
+  mutable UnorderedMap<const ReducedBlock*, bool> m_takes_whole_node;
 };
 
 // Why a region head yielded no region: its outcome and, when one block decided
@@ -137,13 +163,15 @@ struct GrownRegion {
 std::optional<GrownRegion> grow_maximal_region(cfg::Block* entry,
                                                const RegionUnits& units);
 
-// The continuations of a region with several exits, for a selector-return
-// split: nullopt unless the grown region has 2..`max_exits` exits, has only
-// legal boundaries as exits, and defines no value live at any of them, since
-// the selector is the split's only result. Sets `*why` when it refuses a
-// grown region with two or more exits.
+// The continuations of a region with several exits, for a split that returns
+// the index of the exit it left by: nullopt unless the grown region has
+// 2..`max_exits` exits, all legal boundaries, holds a cycle only if `units`
+// admits one, and defines no value live at any of them, since that index is
+// its only result. Sets `*why` when it refuses a grown region with two or
+// more exits.
 std::optional<std::vector<cfg::Block*>> select_multi_exit(
     const GrownRegion& grown,
+    const RegionUnits& units,
     LivenessFixpointIterator& liveness,
     size_t max_exits,
     std::optional<MultiExitRefusal>* why);
@@ -156,19 +184,21 @@ struct SingleExitRegion {
   std::vector<reg_t> live_outs;
 };
 
-// The region grown from `seed`, which is already admitted as a head: the units
-// reachable from it without passing the continuation. `units` must admit each,
-// no unit may hold the continuation, only `seed` may be entered from outside
-// the region, no throw edge may cross its boundary, and at most `max_live_outs`
-// registers a member writes may be live at the continuation. The continuation
-// is normally the nearest post-dominator of the head outside its unit. When
-// `units` admits that block too, such as a cold `cleanup()` after a cold
-// if/else, the region may take it and end at a farther post-dominator, looking
-// no further than the first one that `units` refuses (usually hot code). Each
-// must be a block that control may land on, and none may lie inside a loop the
-// region takes. Returns the region of every continuation that qualifies,
-// farthest first, or none and sets `*why` when none does. `liveness` is
-// computed only once a region reaches its continuation.
+// The regions grown from `seed`, the region head, which is already admitted.
+// Each is the units reachable from the head without passing its continuation
+// (`rejoin`). `units` must admit each, no unit may hold the continuation, only
+// the head may be entered from outside the region, no throw edge may cross
+// its boundary, the region may hold a cycle only if `units` admits one, and
+// at most `max_live_outs` registers a member writes may be live at the
+// continuation. The continuation is normally the nearest post-dominator of
+// the head outside its unit. When `units` admits that block too, such as a
+// cold `cleanup()` after a cold if/else, the region may take it and end at a
+// farther post-dominator, looking no further than the first one that `units`
+// refuses (usually hot code). Each must be a block that control may land on,
+// and a farther one may not lie inside a loop taken whole. Returns the region
+// of every continuation that qualifies, farthest first, or none and sets
+// `*why` when none does. `liveness` is computed only once a region reaches its
+// continuation.
 std::vector<SingleExitRegion> grow_to_rejoin(
     cfg::Block* seed,
     const RegionUnits& units,

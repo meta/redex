@@ -1497,9 +1497,6 @@ UnorderedSet<std::string> ApkResources::get_service_loader_classes() {
 
 UnorderedSet<uint32_t> ApkResources::get_xml_reference_attributes(
     const std::string& filename) {
-  if (is_raw_resource(filename)) {
-    return {};
-  }
   auto file = RedexMappedFile::open(filename);
   apk::XmlValueCollector collector;
   collector.visit((void*)file.const_data(), file.size());
@@ -1565,10 +1562,8 @@ bool ApkResources::rename_classes_in_layout(
 }
 
 UnorderedSet<std::string> ApkResources::find_all_xml_files() {
-  std::string manifest_path = m_directory + "/AndroidManifest.xml";
-  UnorderedSet<std::string> all_xml_files;
-  all_xml_files.emplace(manifest_path);
-  insert_unordered_iterable(all_xml_files, get_xml_files(m_directory + "/res"));
+  auto all_xml_files = find_compiled_xml_files();
+  all_xml_files.emplace(m_directory + "/AndroidManifest.xml");
   return all_xml_files;
 }
 
@@ -1586,9 +1581,6 @@ size_t getHashFromValues(const std::vector<android::Res_value>& values) {
 size_t ApkResources::remap_xml_reference_attributes(
     const std::string& filename,
     const std::map<uint32_t, uint32_t>& kept_to_remapped_ids) {
-  if (is_raw_resource(filename)) {
-    return 0;
-  }
   auto file = RedexMappedFile::open(filename, false);
   apk::XmlFileEditor editor;
   always_assert_log(editor.visit((void*)file.data(), file.size()),

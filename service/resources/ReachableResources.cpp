@@ -285,10 +285,11 @@ UnorderedSet<uint32_t> ReachableResources::compute_transitive_closure(
                                               &potential_file_paths);
   }
 
+  auto compiled_files = m_res_table->get_resource_files().compiled;
   UnorderedSet<std::string> next_xml_files;
   while (!potential_file_paths.empty()) {
     for (const auto& str : UnorderedIterable(potential_file_paths)) {
-      if (is_resource_xml(str)) {
+      if (is_resource_xml(str) && compiled_files.contains(str)) {
         auto r_str = std::string(m_zip_dir).append("/").append(str);
         if (m_explored_xml_files.find(r_str) == m_explored_xml_files.end()) {
           next_xml_files.emplace(std::move(r_str));

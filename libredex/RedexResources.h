@@ -134,6 +134,19 @@ using StringOrReferenceSet =
 // Helper for parsing resources in "tools:keep" part of xml file
 UnorderedSet<std::string> parse_keep_xml_file(const std::string& xml_file_path);
 
+// The files that a resource table's resources name, by kind. Raw files are the
+// ones resources of type "raw", or of a type split off from it such as
+// "raw.2", name. Build tools copy them unchanged, so a raw .xml file is not
+// compiled XML, and passes leave raw files out of resource remapping, class
+// name extraction, etc. Files that only resources of other types name are
+// compiled. Resources of type "string" name no files, even when a value looks
+// like a path. A file that no resource names, such as one a removed resource
+// left behind, is in neither.
+struct ResourceFiles {
+  UnorderedSet<std::string> compiled;
+  UnorderedSet<std::string> raw;
+};
+
 // Basic scaffolding to represent styles and their hierarchy in the application.
 // This representation is meant to be common between .apk and .aab inputs, which
 // is why android::ResTable_config is emitted as a copy here (since .pb
@@ -458,6 +471,12 @@ class ResourceTableFile {
       uint32_t res_id,
       ResourcePathType path_type = ResourcePathType::DevicePath) = 0;
 
+  // Returns the ResourcePathType::ZipPath paths of the files that resources
+  // name. Only the table tells a raw file from a compiled one: path shortening
+  // can move a raw file out of res/raw/, for example from res/raw/foo.xml to
+  // res/1k.xml.
+  resources::ResourceFiles get_resource_files();
+
   // Follows the reference links for a resource for all configurations. Outputs
   // all the nodes visited, as well as strings that may be additional resource
   // file paths.
@@ -585,7 +604,8 @@ class AndroidResources {
 
   // Given the xml file name, return the app resource ids its attributes use:
   // the ids of the attributes themselves and of the resources their values
-  // refer to.
+  // refer to. The file is the manifest or a compiled resource file, never a
+  // raw one (see find_named_resource_files).
   virtual UnorderedSet<uint32_t> get_xml_reference_attributes(
       const std::string& filename) = 0;
 
@@ -631,9 +651,12 @@ class AndroidResources {
       size_t* changes) = 0;
 
   virtual std::unique_ptr<ResourceTableFile> load_res_table() = 0;
+  // Like get_xml_reference_attributes, takes the manifest or a compiled
+  // resource file.
   virtual size_t remap_xml_reference_attributes(
       const std::string& filename,
       const std::map<uint32_t, uint32_t>& kept_to_remapped_ids) = 0;
+  // The manifests and find_compiled_xml_files.
   virtual UnorderedSet<std::string> find_all_xml_files() = 0;
   virtual std::vector<std::string> find_resources_files() = 0;
   virtual std::string get_base_assets_dir() = 0;
@@ -655,6 +678,16 @@ class AndroidResources {
   const std::string& get_directory() { return m_directory; }
 
   UnorderedSet<std::string> get_all_keep_resources();
+
+  // Returns the files in get_directory() that the given table's resources
+  // name. Look a file up with contains_resource_file, which spells paths the
+  // same way.
+  resources::ResourceFiles find_named_resource_files(
+      ResourceTableFile& res_table);
+
+  // The compiled xml files under the res directories that resources name. Raw
+  // files and files no resource names are left out.
+  UnorderedSet<std::string> find_compiled_xml_files();
 
   virtual ~AndroidResources() {}
 
@@ -688,10 +721,10 @@ UnorderedSet<std::string> extract_classes_from_native_lib(
 UnorderedSet<std::string> get_files_by_suffix(const std::string& directory,
                                               const std::string& suffix);
 UnorderedSet<std::string> get_xml_files(const std::string& directory);
-// Checks if the file is in a res/raw folder. Such a file won't be considered
-// for resource remapping, class name extraction, etc. These files don't follow
-// binary XML format, and thus are out of scope for many optimizations.
-bool is_raw_resource(const std::string& filename);
+// Checks if the file is one of files, a set that find_named_resource_files
+// returned.
+bool contains_resource_file(const UnorderedSet<std::string>& files,
+                            const std::string& filename);
 
 std::string configs_to_string(
     const std::set<android::ResTable_config>& configs);

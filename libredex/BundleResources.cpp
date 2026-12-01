@@ -1311,9 +1311,6 @@ void BundleResources::collect_layout_classes_and_attributes_for_file(
     resources::StringOrReferenceSet* out_classes,
     std::unordered_multimap<std::string, resources::StringOrReference>*
         out_attributes) {
-  if (is_raw_resource(file_path)) {
-    return;
-  }
   TRACE(RES,
         9,
         "BundleResources collecting classes and attributes for file: %s",
@@ -1346,9 +1343,6 @@ void BundleResources::collect_layout_classes_and_attributes_for_file(
 
 void BundleResources::collect_xml_attribute_string_values_for_file(
     const std::string& file_path, UnorderedSet<std::string>* out) {
-  if (is_raw_resource(file_path)) {
-    return;
-  }
   TRACE(RES,
         9,
         "BundleResources collecting xml attribute string values for file: %s",
@@ -1390,9 +1384,6 @@ void BundleResources::collect_xml_attribute_string_values_for_file(
 size_t BundleResources::remap_xml_reference_attributes(
     const std::string& filename,
     const std::map<uint32_t, uint32_t>& kept_to_remapped_ids) {
-  if (is_raw_resource(filename)) {
-    return 0;
-  }
   TRACE(RES,
         9,
         "BundleResources changing resource id for xml file: %s",
@@ -1429,7 +1420,7 @@ std::vector<std::string> BundleResources::find_resources_files() {
 }
 
 UnorderedSet<std::string> BundleResources::find_all_xml_files() {
-  UnorderedSet<std::string> all_xml_files;
+  auto all_xml_files = find_compiled_xml_files();
   boost::filesystem::path dir(m_directory);
   for (auto& entry : boost::make_iterator_range(
            boost::filesystem::directory_iterator(dir), {})) {
@@ -1437,8 +1428,6 @@ UnorderedSet<std::string> BundleResources::find_all_xml_files() {
     if (boost::filesystem::exists(manifest)) {
       all_xml_files.emplace(manifest.string());
     }
-    auto res_path = entry.path() / "/res";
-    insert_unordered_iterable(all_xml_files, get_xml_files(res_path.string()));
   }
   return all_xml_files;
 }
@@ -1446,9 +1435,6 @@ UnorderedSet<std::string> BundleResources::find_all_xml_files() {
 UnorderedSet<uint32_t> BundleResources::get_xml_reference_attributes(
     const std::string& filename) {
   UnorderedSet<uint32_t> result;
-  if (is_raw_resource(filename)) {
-    return result;
-  }
 
   read_protobuf_file_contents(
       filename,

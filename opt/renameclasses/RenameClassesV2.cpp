@@ -1073,6 +1073,11 @@ void RenameClassesPassV2::rename_classes(
 
 void RenameClassesPassV2::rename_classes_in_layouts(
     const rewriter::TypeStringMap& name_mapping, PassManager& /*mgr*/) {
+  // Without an APK there are no layouts, and no resource table to tell raw
+  // files from compiled XML.
+  if (m_apk_dir.empty()) {
+    return;
+  }
   // Sync up ResStringPool entries in XML layouts. Class names should appear
   // in their "external" name, i.e. java.lang.String instead of
   // Ljava/lang/String;

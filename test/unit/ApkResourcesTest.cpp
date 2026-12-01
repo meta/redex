@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iterator>
 
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -68,6 +69,79 @@ void setup_resources_and_run(
   ApkResources resources(tmp_dir.path);
   callback(tmp_dir.path, &resources);
 }
+
+// Moves every file the resource table names to a short path directly under
+// res/ and points the table at it, as the resource path shortening of Android
+// build tools does: res/raw/keep_resources1.xml becomes, say, res/3.xml.
+void shorten_resource_paths(const std::string& extract_dir) {
+  ApkResources resources(extract_dir);
+  auto res_table = resources.load_res_table();
+  std::map<std::string, std::string> old_to_new;
+  for (auto id : res_table->sorted_res_ids) {
+    for (const auto& file : res_table->get_files_by_rid(id)) {
+      if (!old_to_new.contains(file)) {
+        auto short_path = std::string(RES_DIRECTORY) + "/" +
+                          std::to_string(old_to_new.size()) +
+                          path(file).extension().string();
+        old_to_new.emplace(file, std::move(short_path));
+      }
+    }
+  }
+  for (const auto& [old_path, new_path] : old_to_new) {
+    auto old_file = path(extract_dir) / old_path;
+    if (exists(old_file)) {
+      rename(old_file, path(extract_dir) / new_path);
+    }
+  }
+  res_table->obfuscate_resource_and_serialize(resources.find_resources_files(),
+                                              old_to_new, {}, {}, {});
+}
+
+// Moves the last resource of type raw to a new type named raw.2, as
+// SplitResourceTablesPass does when it splits a type, and returns its file.
+std::string split_last_raw_resource(const std::string& extract_dir) {
+  ApkResources resources(extract_dir);
+  auto res_table = resources.load_res_table();
+  auto raw_types =
+      res_table->get_types_by_name(UnorderedSet<std::string>{"raw"});
+  auto raw_type = *unordered_any(raw_types);
+  uint32_t last_raw_id = 0;
+  for (auto id : res_table->sorted_res_ids) {
+    if ((id & TYPE_MASK_BIT) == raw_type) {
+      last_raw_id = id;
+    }
+  }
+  auto file = res_table->get_files_by_rid(last_raw_id).at(0);
+  std::vector<std::string> type_names;
+  res_table->get_type_names(&type_names);
+  auto new_type_idx = static_cast<uint8_t>(type_names.size() + 1);
+  std::vector<android::ResTable_config> configs;
+  res_table->get_configurations(APPLICATION_PACKAGE, "raw", &configs);
+  std::vector<android::ResTable_config*> config_ptrs;
+  config_ptrs.reserve(configs.size());
+  for (auto& config : configs) {
+    config_ptrs.emplace_back(&config);
+  }
+  res_table->define_type(APPLICATION_PACKAGE, new_type_idx, "raw.2",
+                         config_ptrs, {last_raw_id});
+  res_table->delete_resource(last_raw_id);
+  uint32_t new_id =
+      PACKAGE_RESID_START | (new_type_idx << TYPE_INDEX_BIT_SHIFT);
+  res_table->remap_res_ids_and_serialize(resources.find_resources_files(),
+                                         {{last_raw_id, new_id}});
+  return extract_dir + "/" + file;
+}
+
+std::string read_file(const std::string& file_path) {
+  std::ifstream in(file_path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+const UnorderedSet<std::string> EXPECTED_KEEP_RESOURCES{
+    "CronetProviderClassName", "FooProviderClassName",
+    "BarProviderClassName",    "AnakinProviderClassName",
+    "YodaProviderClassName",   "PadmeProviderClassName",
+    "NabooProviderClassName",  "ObiWanProviderClassName"};
 
 DexStoresVector make_empty_stores() {
   DexStoresVector stores;
@@ -393,15 +467,40 @@ TEST(ApkResources, TestReachableRoots) {
 }
 
 TEST(ApkResources, TestKeepResources) {
-  UnorderedSet<std::string> expected_keep_resources{
-      "CronetProviderClassName", "FooProviderClassName",
-      "BarProviderClassName",    "AnakinProviderClassName",
-      "YodaProviderClassName",   "PadmeProviderClassName",
-      "NabooProviderClassName",  "ObiWanProviderClassName"};
   setup_resources_and_run(
       [&](const std::string& /* unused */, ApkResources* resources) {
         auto keep_resources_found = resources->get_all_keep_resources();
-        EXPECT_EQ(expected_keep_resources, keep_resources_found);
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, keep_resources_found);
+      });
+}
+
+// Keep lists in raw files are still read after path shortening moves them out
+// of res/raw/.
+TEST(ApkResources, TestKeepResourcesWithShortenedPaths) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        shorten_resource_paths(extract_dir);
+        auto keep_resources_found = resources->get_all_keep_resources();
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, keep_resources_found);
+      });
+}
+
+// Passes renumber resource ids in every file find_all_xml_files returns, so it
+// must leave out raw files wherever path shortening put them.
+TEST(ApkResources, FindAllXmlFilesLeavesOutShortenedRawFiles) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        shorten_resource_paths(extract_dir);
+        auto res_table = resources->load_res_table();
+        auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+        auto raw_file =
+            extract_dir + "/" + res_table->get_files_by_rid(raw_id).at(0);
+        auto layout_id = res_table->name_to_ids.at("activity_main").at(0);
+        auto layout_file =
+            extract_dir + "/" + res_table->get_files_by_rid(layout_id).at(0);
+        auto xml_files = resources->find_all_xml_files();
+        EXPECT_EQ(xml_files.count(raw_file), 0) << raw_file;
+        EXPECT_EQ(xml_files.count(layout_file), 1) << layout_file;
       });
 }
 
@@ -587,6 +686,43 @@ TEST_F(ApkResourcesCodeRootsTest, CallSiteArgumentsAreRoots) {
   });
 }
 
+// A file stays raw when SplitResourceTablesPass moves its resource from type
+// raw to a type such as raw.2: passes leave it out of compiled XML and still
+// read its keep list.
+TEST(ApkResources, RawFilesOfSplitRawTypesStayRaw) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        auto raw_file = split_last_raw_resource(extract_dir);
+        auto xml_files = resources->find_all_xml_files();
+        EXPECT_EQ(xml_files.count(raw_file), 0) << raw_file;
+        EXPECT_EQ(EXPECTED_KEEP_RESOURCES, resources->get_all_keep_resources());
+      });
+}
+
+// A file stays raw when a resource of another type, such as an array item,
+// names it too.
+TEST(ApkResources, FilesThatRawResourcesNameStayRaw) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    std::string raw_path;
+    {
+      auto res_table = resources->load_res_table();
+      auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+      raw_path = res_table->get_files_by_rid(raw_id).at(0);
+      auto layout_id = res_table->name_to_ids.at("activity_main").at(0);
+      auto layout_path = res_table->get_files_by_rid(layout_id).at(0);
+      res_table->obfuscate_resource_and_serialize(
+          resources->find_resources_files(), {{layout_path, raw_path}}, {}, {},
+          {});
+    }
+    auto files = resources->load_res_table()->get_resource_files();
+    EXPECT_EQ(files.raw.count(raw_path), 1) << raw_path;
+    EXPECT_EQ(files.compiled.count(raw_path), 0) << raw_path;
+    auto raw_file = extract_dir + "/" + raw_path;
+    EXPECT_EQ(resources->find_all_xml_files().count(raw_file), 0) << raw_file;
+  });
+}
+
 class ApkResourcesPassTest : public RedexTest {};
 
 // A resource that only a tools:keep list keeps survives every pass that
@@ -613,4 +749,74 @@ TEST_F(ApkResourcesPassTest, KeepListsHoldAcrossPasses) {
           << "delete_unused_files=" << delete_unused_files;
     });
   }
+}
+
+// A reachable raw XML file is plain text wherever its path puts it, so
+// renumbering resource ids leaves it as it is.
+TEST_F(ApkResourcesPassTest, OptimizeResourcesLeavesRawFilesAlone) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    shorten_resource_paths(extract_dir);
+    std::string raw_file;
+    {
+      auto res_table = resources->load_res_table();
+      auto raw_id = res_table->name_to_ids.at("keep_resources2").at(0);
+      raw_file = extract_dir + "/" + res_table->get_files_by_rid(raw_id).at(0);
+    }
+    ASSERT_EQ(raw_file.find("/res/raw/"), std::string::npos);
+    auto raw_contents = read_file(raw_file);
+    ASSERT_FALSE(raw_contents.empty());
+
+    Json::Value pass_config;
+    pass_config["assume_reachable_prefixes"].append("keep_resources");
+    run_optimize_resources(extract_dir, pass_config);
+
+    EXPECT_EQ(read_file(raw_file), raw_contents);
+  });
+}
+
+// OptimizeResourcesPass leaves the files of the resources it removes behind
+// unless delete_unused_files is set. No resource names such a file any more,
+// so passes leave it alone, a raw one under res/raw/ too.
+TEST_F(ApkResourcesPassTest, FindAllXmlFilesLeavesOutLeftoverFiles) {
+  setup_resources_and_run([&](const std::string& extract_dir,
+                              ApkResources* resources) {
+    run_optimize_resources(extract_dir, Json::objectValue);
+    auto leftover_file = extract_dir + "/res/raw/keep_resources1.xml";
+    ASSERT_TRUE(exists(leftover_file));
+    ASSERT_EQ(resources->load_res_table()->name_to_ids.count("keep_resources1"),
+              0);
+    auto xml_files = resources->find_all_xml_files();
+    EXPECT_EQ(xml_files.count(leftover_file), 0) << leftover_file;
+  });
+}
+
+// A string value can spell the path of a file that no resource names, such as
+// a raw file that a removed resource left behind. Passes leave that file alone.
+TEST_F(ApkResourcesPassTest, OptimizeResourcesLeavesUnnamedFilesAlone) {
+  setup_resources_and_run(
+      [&](const std::string& extract_dir, ApkResources* resources) {
+        Json::Value pass_config;
+        pass_config["assume_reachable_prefixes"].append("keep_me");
+        run_optimize_resources(extract_dir, pass_config);
+        const std::string leftover_path = "res/raw/keep_resources1.xml";
+        auto leftover_file = extract_dir + "/" + leftover_path;
+        ASSERT_TRUE(exists(leftover_file));
+        {
+          auto res_table = resources->load_res_table();
+          ASSERT_EQ(res_table->name_to_ids.count("keep_resources1"), 0);
+          std::vector<std::string> values;
+          res_table->resolve_string_values_for_resource_reference(
+              res_table->name_to_ids.at("keep_me_unused_str").at(0), &values);
+          ASSERT_EQ(values.size(), 1);
+          res_table->obfuscate_resource_and_serialize(
+              resources->find_resources_files(),
+              {{values.at(0), leftover_path}}, {}, {}, {});
+        }
+        auto leftover_contents = read_file(leftover_file);
+
+        run_optimize_resources(extract_dir, pass_config);
+
+        EXPECT_EQ(read_file(leftover_file), leftover_contents);
+      });
 }

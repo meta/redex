@@ -195,9 +195,68 @@ UnorderedSet<std::string> get_xml_files(const std::string& directory) {
   return get_files_by_suffix(directory, ".xml");
 }
 
-bool is_raw_resource(const std::string& filename) {
-  return filename.find("/res/raw/") != std::string::npos ||
-         filename.find("/res/raw-") != std::string::npos;
+namespace {
+// Gives every path one spelling, so that a file found by walking a directory
+// matches the same file named by the resource table even when the two paths
+// were joined differently, as "/tmp/app//res/a.xml" and "/tmp/app/res/a.xml"
+// are.
+std::string normalize_path(const std::string& file_path) {
+  return path_t(file_path).lexically_normal().string();
+}
+} // namespace
+
+bool contains_resource_file(const UnorderedSet<std::string>& files,
+                            const std::string& filename) {
+  return files.contains(normalize_path(filename));
+}
+
+resources::ResourceFiles ResourceTableFile::get_resource_files() {
+  // The prefix also matches the types split off from raw, such as raw.2.
+  auto raw_types = get_types_by_name_prefixes({"raw"});
+  // A string value can look like a file path without naming a file.
+  auto string_types = get_types_by_name_prefixes({"string"});
+  resources::ResourceFiles files;
+  for (auto id : sorted_res_ids) {
+    auto type = id & TYPE_MASK_BIT;
+    if (string_types.contains(type)) {
+      continue;
+    }
+    auto& out = raw_types.contains(type) ? files.raw : files.compiled;
+    for (auto& file : get_files_by_rid(id, ResourcePathType::ZipPath)) {
+      out.emplace(std::move(file));
+    }
+  }
+  // A value of another type, such as an array item, can name a raw file too.
+  unordered_erase_if(files.compiled, [&](const std::string& file) {
+    return files.raw.contains(file);
+  });
+  return files;
+}
+
+resources::ResourceFiles AndroidResources::find_named_resource_files(
+    ResourceTableFile& res_table) {
+  auto table_files = res_table.get_resource_files();
+  auto in_directory = [&](const UnorderedSet<std::string>& table_paths) {
+    UnorderedSet<std::string> files;
+    for (const auto& file : UnorderedIterable(table_paths)) {
+      files.emplace(normalize_path(m_directory + "/" + file));
+    }
+    return files;
+  };
+  return {in_directory(table_files.compiled), in_directory(table_files.raw)};
+}
+
+UnorderedSet<std::string> AndroidResources::find_compiled_xml_files() {
+  auto files = find_named_resource_files(*load_res_table());
+  UnorderedSet<std::string> xml_files;
+  for (const auto& dir : find_res_directories()) {
+    auto dir_xml_files = get_xml_files(dir);
+    unordered_erase_if(dir_xml_files, [&](const std::string& file) {
+      return !contains_resource_file(files.compiled, file);
+    });
+    insert_unordered_iterable(xml_files, dir_xml_files);
+  }
+  return xml_files;
 }
 
 std::string configs_to_string(
@@ -269,6 +328,7 @@ void AndroidResources::collect_layout_classes_and_attributes(
     UnorderedSet<std::string>* out_classes,
     std::unordered_multimap<std::string, std::string>* out_attributes) {
   auto res_table = load_res_table();
+  auto files = find_named_resource_files(*res_table);
   auto collect_fn = [&](const std::vector<std::string>& skip_dirs_prefixes) {
     std::mutex out_mutex;
     resources::StringOrReferenceSet classes;
@@ -284,10 +344,12 @@ void AndroidResources::collect_layout_classes_and_attributes(
               TRACE(RES, 9,
                     "Scanning %s for xml files for classes and attributes",
                     dir.c_str());
-              find_resource_xml_files(dir, skip_dirs_prefixes,
-                                      [&](const std::string& file) {
-                                        worker_state->push_task(file);
-                                      });
+              find_resource_xml_files(
+                  dir, skip_dirs_prefixes, [&](const std::string& file) {
+                    if (contains_resource_file(files.compiled, file)) {
+                      worker_state->push_task(file);
+                    }
+                  });
             }
 
             return;
@@ -348,6 +410,7 @@ void AndroidResources::collect_layout_classes_and_attributes(
 
 void AndroidResources::collect_xml_attribute_string_values(
     UnorderedSet<std::string>* out) {
+  auto files = find_named_resource_files(*load_res_table());
   std::mutex out_mutex;
   workqueue_run<std::string>(
       [&](sparta::WorkerState<std::string>* worker_state,
@@ -359,7 +422,9 @@ void AndroidResources::collect_xml_attribute_string_values(
             TRACE(RES, 9, "Scanning %s for xml files for attribute values",
                   dir.c_str());
             find_resource_xml_files(dir, {}, [&](const std::string& file) {
-              worker_state->push_task(file);
+              if (contains_resource_file(files.compiled, file)) {
+                worker_state->push_task(file);
+              }
             });
           }
 
@@ -382,30 +447,15 @@ void AndroidResources::collect_xml_attribute_string_values(
 void AndroidResources::rename_classes_in_layouts(
     const std::map<std::string, std::string>& rename_map) {
   workqueue_run<std::string>(
-      [&](sparta::WorkerState<std::string>* worker_state,
-          const std::string& input) {
-        if (input.empty()) {
-          // Dispatcher, find files and create tasks.
-          auto directories = find_res_directories();
-          for (const auto& dir : directories) {
-            auto xml_files = get_xml_files(dir);
-            for (const auto& path : UnorderedIterable(xml_files)) {
-              if (!is_raw_resource(path)) {
-                worker_state->push_task(path);
-              }
-            }
-          }
-          return;
-        }
+      [&](const std::string& input) {
         size_t num_renamed = 0;
         TRACE(RES, 3, "Begin rename Views in layout %s", input.c_str());
         bool result = rename_classes_in_layout(input, rename_map, &num_renamed);
         TRACE(RES, 3, "%sRenamed %zu class names in file %s",
               (result ? "" : "FAILED: "), num_renamed, input.c_str());
       },
-      std::vector<std::string>{""},
-      std::min(redex_parallel::default_num_threads(), kReadXMLThreads),
-      /*push_tasks_while_running=*/true);
+      find_compiled_xml_files(),
+      std::min(redex_parallel::default_num_threads(), kReadXMLThreads));
 }
 
 namespace {
@@ -493,26 +543,23 @@ void AndroidResources::finalize_bundle_config(const ResourceConfig& config) {
 
 UnorderedSet<std::string> AndroidResources::get_all_keep_resources() {
   UnorderedSet<std::string> all_keep_resources;
-  auto directories = find_res_directories();
-  for (const auto& dir : directories) {
-    auto xml_files = get_xml_files(dir);
-    for (const auto& path : UnorderedIterable(xml_files)) {
-      if (!is_raw_resource(path)) {
-        continue;
-      }
+  auto files = find_named_resource_files(*load_res_table());
+  for (const auto& path : UnorderedIterable(files.raw)) {
+    if (!path.ends_with(".xml")) {
+      continue;
+    }
 
-      auto resource_names = resources::parse_keep_xml_file(path);
-      insert_unordered_iterable(all_keep_resources, resource_names);
+    auto resource_names = resources::parse_keep_xml_file(path);
+    insert_unordered_iterable(all_keep_resources, resource_names);
 
-      if (!resource_names.empty() && traceEnabled(RES, 1)) {
-        auto iterable_resource_names = UnorderedIterable(resource_names);
-        std::string resources_str = boost::algorithm::join(
-            std::vector<std::string>(iterable_resource_names.begin(),
-                                     iterable_resource_names.end()),
-            ", ");
-        TRACE(RES, 1, "Resources kept from file %s: %s", path.c_str(),
-              resources_str.c_str());
-      }
+    if (!resource_names.empty() && traceEnabled(RES, 1)) {
+      auto iterable_resource_names = UnorderedIterable(resource_names);
+      std::string resources_str = boost::algorithm::join(
+          std::vector<std::string>(iterable_resource_names.begin(),
+                                   iterable_resource_names.end()),
+          ", ");
+      TRACE(RES, 1, "Resources kept from file %s: %s", path.c_str(),
+            resources_str.c_str());
     }
   }
   return all_keep_resources;

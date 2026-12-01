@@ -30,6 +30,7 @@ using namespace boost::filesystem;
 using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::Each;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::IsEmpty;
 using ::testing::Key;
@@ -643,6 +644,21 @@ TEST_F(BundleResourcesTest, ObfuscateResourcesName) {
       res_table_new->get_files_by_rid(icon_ids[0], ResourcePathType::ZipPath);
   EXPECT_EQ(files.size(), 1);
   EXPECT_EQ(*files.begin(), "base/res/a.png");
+}
+
+// Passes renumber resource ids in every file find_all_xml_files lists, so it
+// lists the manifest and the files resources name, and leaves out a file that
+// no resource names, such as one a removed resource left behind.
+TEST_F(BundleResourcesTest, FindAllXmlFilesLeavesOutLeftoverFiles) {
+  redex::copy_file(get_env("test_layout_path"),
+                   extract_dir + "/base/res/layout/leftover.xml");
+  auto xml_files = resources.find_all_xml_files();
+  std::set<std::string> file_names;
+  for (const auto& file : UnorderedIterable(xml_files)) {
+    file_names.emplace(path(file).filename().string());
+  }
+  EXPECT_THAT(file_names,
+              ElementsAre("AndroidManifest.xml", "activity_main.xml"));
 }
 
 TEST_F(BundleResourcesTest, GetConfigurations) {

@@ -243,7 +243,11 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
         }
       }
     }
-    if (callees.empty()) {
+    // A call that may dispatch to implementations created at run time runs
+    // unknown code.
+    if (callees.empty() ||
+        (dispatches && callee_method_def != nullptr &&
+         method::may_have_runtime_implementations(callee_method_def))) {
       give_up();
       return;
     }

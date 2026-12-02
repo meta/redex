@@ -3020,6 +3020,53 @@ TEST_F(FinalInlineTest, clinitWithNothingToEncodeIsStillSimplified) {
   EXPECT_CODE_EQ(clinit->get_code(), expected.get());
 }
 
+// Java:
+//   interface Callback {  // kept
+//     default void run() {}
+//   }
+//   class Foo {
+//     static int x;
+//     static { Holder.callback.run(); x = 5; }
+//   }
+// A `Proxy` may implement the kept `Callback` with a handler that reads `x`
+// before it is 5, so `x` keeps its encoded value 0.
+TEST_F(FinalInlineTest,
+       fieldReadByRuntimeImplementationOfKeptInterfaceNotEncoded) {
+  ClassCreator callback_creator(DexType::make_type("LCallback;"));
+  callback_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  callback_creator.set_super(type::java_lang_Object());
+  callback_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LCallback;.run:()V"
+      ((return-void)))
+  )"));
+  auto* callback = callback_creator.create();
+  DexMethod::get_method("LCallback;.run:()V")->as_def()->rstate.set_root();
+
+  ClassCreator holder_creator(DexType::make_type("LHolder;"));
+  holder_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LHolder;.callback:LCallback;", &holder_creator);
+  auto* holder = holder_creator.create();
+
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (sget-object "LHolder;.callback:LCallback;")
+        (move-result-pseudo-object v0)
+        (invoke-interface (v0) "LCallback;.run:()V")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({callback, holder, foo}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
 // `LFoo;.<clinit>` calls `d0`, and each `di` calls `ai` and `bi`, which both
 // call `d(i+1)`. Every method is analyzed once, not once per path to it.
 TEST_F(FinalInlineTest, staticFieldReadAnalysisAnalyzesSharedCalleesOnce) {

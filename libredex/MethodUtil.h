@@ -65,6 +65,13 @@ bool may_be_invoke_target(const DexMethod* method);
 bool can_change_signature(const DexMethod* method);
 
 /**
+ * Whether a call of `method` may run an implementation created at run time,
+ * such as a class from `Proxy.newProxyInstance`: `method` is an interface
+ * method that is kept or whose name is kept.
+ */
+bool may_have_runtime_implementations(const DexMethod* method);
+
+/**
  * Whether calling `method` runs the target of a method handle that the call
  * receives, which can be any code: `MethodHandle.invokeWithArguments`. (Calls
  * of the signature-polymorphic `MethodHandle.invoke` and `invokeExact` are

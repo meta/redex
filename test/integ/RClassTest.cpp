@@ -5,6 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <functional>
+#include <ostream>
+#include <string>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -778,6 +783,20 @@ bool r_class_arrays_known(const ResourceConfig& config, Scope scope) {
       .has_value();
 }
 
+// `app_type` with a method, which no initializer calls, that stores a new
+// `object_type` in `field`, as app code does before it uses the classes:
+//   class App { static void init() { field = new object_type(); } }
+DexClass* make_app_setting(const std::string& app_type,
+                           const std::string& field,
+                           const std::string& object_type) {
+  return assembler::class_from_string(
+      "(class (public) \"" + app_type + "\" (method (public static) \"" +
+      app_type + ".init:()V\" ((new-instance \"" + object_type +
+      "\") (move-result-pseudo-object v0) (invoke-direct (v0) \"" +
+      object_type + ".<init>:()V\") (sput-object v0 \"" + field +
+      "\") (return-void))))");
+}
+
 } // namespace
 
 // Synthetic example of R classes that store into each other's fields, so each
@@ -817,3 +836,721 @@ TEST_F(RClassTest, rClassesStoringIntoEachOtherAreUnknown) {
 
   EXPECT_FALSE(r_class_arrays_known(global_resources_config, {r_id, r_color}));
 }
+
+// Synthetic example of an R class in an initialization cycle with an app class
+// whose field it reads:
+//   class R { static class styleable { static int[] ids = {0x7f010000};
+//                                      static int base = 0x7f010000;
+//                                      static int first = Config.first; } }
+//   class Config { static int first = R.styleable.base; }
+// R.styleable reads no field of another R class, so it builds the same array
+// in either initialization order.
+TEST_F(RClassTest, rClassInCycleWithAppClassOnlyIsKnown) {
+  auto* r_styleable = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/config/R$styleable;"
+      (field (public static final) "Lcom/redextest/config/R$styleable;.ids:[I")
+      (field (public static) "Lcom/redextest/config/R$styleable;.base:I")
+      (field (public static) "Lcom/redextest/config/R$styleable;.first:I")
+      (method (static constructor) "Lcom/redextest/config/R$styleable;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (7f010000))
+          (sput-object v2 "Lcom/redextest/config/R$styleable;.ids:[I")
+          (const v3 2130771968)
+          (sput v3 "Lcom/redextest/config/R$styleable;.base:I")
+          (sget "Lcom/redextest/config/Config;.first:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/config/R$styleable;.first:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* config = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/config/Config;"
+      (field (public static) "Lcom/redextest/config/Config;.first:I")
+      (method (static constructor) "Lcom/redextest/config/Config;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/config/R$styleable;.base:I")
+          (move-result-pseudo v2)
+          (sput v2 "Lcom/redextest/config/Config;.first:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{r_styleable, config};
+  prepare_methods_for_test(scope);
+  resources::RClassReader r_class_reader(global_resources_config);
+
+  auto arrays = r_class_reader.analyze_r_class_arrays(scope);
+
+  ASSERT_TRUE(arrays);
+  UnorderedSet<uint32_t> values;
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      *arrays,
+      {DexField::get_field("Lcom/redextest/config/R$styleable;.ids:[I")
+           ->as_def()},
+      &values);
+  EXPECT_THAT(unordered_unsafe_unwrap(values),
+              testing::UnorderedElementsAre(0x7f010000));
+}
+
+// Synthetic example of an R class whose superclass's initializer reads the R
+// class that copies its array:
+//   class R { static class id { static int x; static int[] ids = R.color.ids; }
+//             static class color extends Base { static int[] ids =
+//             {0x7f010000}; } }
+//   class Base { static int f = R.id.x; }
+// Initializing R.color first starts Base's initializer, which starts R.id's,
+// which copies R.color.ids while it is still null.
+TEST_F(RClassTest, rClassCycleThroughSuperclassOfOtherRClassIsUnknown) {
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/sup/R$id;"
+      (field (public static) "Lcom/redextest/sup/R$id;.x:I")
+      (field (public static final) "Lcom/redextest/sup/R$id;.ids:[I")
+      (method (static constructor) "Lcom/redextest/sup/R$id;.<clinit>:()V"
+        (
+          (sget-object "Lcom/redextest/sup/R$color;.ids:[I")
+          (move-result-pseudo-object v0)
+          (sput-object v0 "Lcom/redextest/sup/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/sup/Base;"
+      (field (public static) "Lcom/redextest/sup/Base;.f:I")
+      (method (static constructor) "Lcom/redextest/sup/Base;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/sup/R$id;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/sup/Base;.f:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_color = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/sup/R$color;" extends "Lcom/redextest/sup/Base;"
+      (field (public static final) "Lcom/redextest/sup/R$color;.ids:[I")
+      (method (static constructor) "Lcom/redextest/sup/R$color;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (7f010000))
+          (sput-object v2 "Lcom/redextest/sup/R$color;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{r_id, base, r_color};
+  prepare_methods_for_test(scope);
+  resources::RClassReader r_class_reader(global_resources_config);
+
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(scope));
+}
+
+// Synthetic example of an R class that copies an array of an R class that
+// extends it through a class that is not an R class:
+//   class R { static class id { static int[] ids = R.color.ids; }
+//             static class color extends Middle {
+//               static int[] ids = {0x7f010000}; } }
+//   class Middle extends R.id {}
+// Initializing R.color first runs the initializers of its superclasses first,
+// so R.id copies R.color.ids while it is still null.
+TEST_F(RClassTest, rClassCopyingArrayOfRClassExtendingItIsUnknown) {
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/chain/R$id;"
+      (field (public static) "Lcom/redextest/chain/R$id;.ids:[I")
+      (method (static constructor) "Lcom/redextest/chain/R$id;.<clinit>:()V"
+        ((sget-object "Lcom/redextest/chain/R$color;.ids:[I")
+         (move-result-pseudo-object v0)
+         (sput-object v0 "Lcom/redextest/chain/R$id;.ids:[I")
+         (return-void))
+      )
+    )
+  )");
+  auto* middle = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/chain/Middle;" extends "Lcom/redextest/chain/R$id;")
+  )");
+  auto* r_color = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/chain/R$color;" extends "Lcom/redextest/chain/Middle;"
+      (field (public static) "Lcom/redextest/chain/R$color;.ids:[I")
+      (method (static constructor) "Lcom/redextest/chain/R$color;.<clinit>:()V"
+        ((const v1 1)
+         (new-array v1 "[I")
+         (move-result-pseudo-object v2)
+         (fill-array-data v2 #4 (7f010000))
+         (sput-object v2 "Lcom/redextest/chain/R$color;.ids:[I")
+         (return-void))
+      )
+    )
+  )");
+
+  EXPECT_FALSE(
+      r_class_arrays_known(global_resources_config, {r_id, middle, r_color}));
+}
+
+namespace {
+
+// R.id copies R.color.ids, and R.color reads Bridge.f before it builds its
+// array:
+//   class R { static class id { static int x; static int[] ids = R.color.ids; }
+//             static class color { static int y = Bridge.f;
+//                                  static int[] ids = {0x7f010000}; } }
+// Initializing R.color first copies a null array into R.id.ids if Bridge's
+// initializer may start R.id's. Each case below supplies Bridge and the classes
+// it uses.
+constexpr const char* R_ID_COPYING_COLOR = R"(
+  (class (public final) "Lcom/redextest/bridge/R$id;"
+    (field (public static) "Lcom/redextest/bridge/R$id;.x:I")
+    (field (public static final) "Lcom/redextest/bridge/R$id;.ids:[I")
+    (method (static constructor) "Lcom/redextest/bridge/R$id;.<clinit>:()V"
+      ((sget-object "Lcom/redextest/bridge/R$color;.ids:[I")
+       (move-result-pseudo-object v0)
+       (sput-object v0 "Lcom/redextest/bridge/R$id;.ids:[I")
+       (return-void))
+    )
+  )
+)";
+
+constexpr const char* R_COLOR_READING_BRIDGE = R"(
+  (class (public final) "Lcom/redextest/bridge/R$color;"
+    (field (public static) "Lcom/redextest/bridge/R$color;.y:I")
+    (field (public static) "Lcom/redextest/bridge/R$color;.ids:[I")
+    (method (static constructor) "Lcom/redextest/bridge/R$color;.<clinit>:()V"
+      ((sget "Lcom/redextest/bridge/Bridge;.f:I")
+       (move-result-pseudo v0)
+       (sput v0 "Lcom/redextest/bridge/R$color;.y:I")
+       (const v1 1)
+       (new-array v1 "[I")
+       (move-result-pseudo-object v2)
+       (fill-array-data v2 #4 (7f010000))
+       (sput-object v2 "Lcom/redextest/bridge/R$color;.ids:[I")
+       (return-void))
+    )
+  )
+)";
+
+void add_class(Scope& scope, const std::string& s_expr) {
+  scope.push_back(assembler::class_from_string(s_expr));
+}
+
+// Bridge.<clinit> calls `call` (an invoke of the receiver in v1) on the
+// object in Holder.`field` of type `type`, which App.init() sets to a new
+// `object_type`, and stores the result in Bridge.f. Holder has no
+// initializer, so storing into it starts none of the others.
+void add_bridge_calling(Scope& scope,
+                        const std::string& field,
+                        const std::string& type,
+                        const std::string& call,
+                        const std::string& object_type) {
+  const std::string bridge = "Lcom/redextest/bridge/Bridge;";
+  const std::string holder = "Lcom/redextest/bridge/Holder;";
+  const std::string field_ref = holder + "." + field + ":" + type;
+  add_class(scope, "(class (public) \"" + holder +
+                       "\" (field (public static) \"" + field_ref + "\"))");
+  add_class(scope, "(class (public) \"" + bridge +
+                       "\" (field (public static) \"" + bridge +
+                       ".f:I\") (method (static constructor) \"" + bridge +
+                       ".<clinit>:()V\" ((sget-object \"" + field_ref +
+                       "\") (move-result-pseudo-object v1) " + call +
+                       " (move-result v0) (sput v0 \"" + bridge +
+                       ".f:I\") (return-void))))");
+  scope.push_back(
+      make_app_setting("Lcom/redextest/bridge/App;", field_ref, object_type));
+}
+
+// An abstract class Reader with an abstract read() and a subclass XReader
+// whose read() runs `read_code`, called by Bridge on an XReader.
+void add_bridge_calling_override(Scope& scope, const std::string& read_code) {
+  ClassCreator reader_creator(
+      DexType::make_type("Lcom/redextest/bridge/Reader;"));
+  reader_creator.set_super(type::java_lang_Object());
+  reader_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  reader_creator.add_method(
+      DexMethod::make_method("Lcom/redextest/bridge/Reader;.read:()I")
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true));
+  reader_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "Lcom/redextest/bridge/Reader;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void))
+    )
+  )"));
+  scope.push_back(reader_creator.create());
+  add_class(
+      scope,
+      R"((class (public) "Lcom/redextest/bridge/XReader;" extends "Lcom/redextest/bridge/Reader;"
+      (method (public constructor) "Lcom/redextest/bridge/XReader;.<init>:()V"
+        ((load-param-object v0)
+         (invoke-direct (v0) "Lcom/redextest/bridge/Reader;.<init>:()V")
+         (return-void)))
+      (method (public) "Lcom/redextest/bridge/XReader;.read:()I"
+        ((load-param-object v0) )" +
+          std::string(read_code) + R"( (return v1)))))");
+  add_bridge_calling(
+      scope, "reader", "Lcom/redextest/bridge/Reader;",
+      R"((invoke-virtual (v1) "Lcom/redextest/bridge/Reader;.read:()I"))",
+      "Lcom/redextest/bridge/XReader;");
+}
+
+constexpr const char* READ_R_ID_X =
+    R"((sget "Lcom/redextest/bridge/R$id;.x:I") (move-result-pseudo v1))";
+
+struct BridgeCase {
+  const char* name;
+  std::function<void(Scope&)> add_bridge;
+  bool known;
+};
+
+std::ostream& operator<<(std::ostream& os, const BridgeCase& c) {
+  return os << c.name;
+}
+
+std::vector<BridgeCase> bridge_cases() {
+  return {
+      // class Bridge { static int f = R.id.x; }
+      {"direct_read",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Bridge;"
+             (field (public static) "Lcom/redextest/bridge/Bridge;.f:I")
+             (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+               ((sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v0)
+                (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+                (return-void))))
+         )");
+       },
+       false},
+      // class Bridge { static int f = readX(); static int readX() { return
+      // R.id.x; } }
+      {"helper",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Bridge;"
+             (field (public static) "Lcom/redextest/bridge/Bridge;.f:I")
+             (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+               ((invoke-static () "Lcom/redextest/bridge/Bridge;.readX:()I")
+                (move-result v0)
+                (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+                (return-void)))
+             (method (public static) "Lcom/redextest/bridge/Bridge;.readX:()I"
+               ((sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v0)
+                (return v0))))
+         )");
+       },
+       false},
+      // abstract class Reader { abstract int read(); }
+      // class XReader extends Reader { int read() { return R.id.x; } }
+      // class Bridge { static int f = Holder.reader.read(); }
+      // class App { static void init() { Holder.reader = new XReader(); } }
+      {"virtual_override",
+       [](Scope& scope) { add_bridge_calling_override(scope, READ_R_ID_X); },
+       false},
+      // As virtual_override, but XReader.read() returns 0: the call reaches
+      // no R class.
+      {"virtual_override_reads_no_r",
+       [](Scope& scope) { add_bridge_calling_override(scope, "(const v1 0)"); },
+       true},
+      // class Base { int read() { return R.id.x; } }
+      // class Child extends Base { int read() { return 0; }
+      //                            int go() { return super.read(); } }
+      // class Bridge { static int f = Holder.child.go(); }
+      {"super_call",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/Base;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void)))
+             (method (public) "Lcom/redextest/bridge/Base;.read:()I"
+               ((load-param-object v0)
+                (sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v1)
+                (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Child;" extends "Lcom/redextest/bridge/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/Child;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/redextest/bridge/Base;.<init>:()V")
+                (return-void)))
+             (method (public) "Lcom/redextest/bridge/Child;.read:()I"
+               ((load-param-object v0) (const v1 0) (return v1)))
+             (method (public) "Lcom/redextest/bridge/Child;.go:()I"
+               ((load-param-object v0)
+                (invoke-super (v0) "Lcom/redextest/bridge/Base;.read:()I")
+                (move-result v1)
+                (return v1))))
+         )");
+         add_bridge_calling(
+             scope, "child", "Lcom/redextest/bridge/Child;",
+             R"((invoke-virtual (v1) "Lcom/redextest/bridge/Child;.go:()I"))",
+             "Lcom/redextest/bridge/Child;");
+       },
+       false},
+      // class Bridge { static int f = read(); static native int read(); }
+      {"native",
+       [](Scope& scope) {
+         ClassCreator creator(
+             DexType::make_type("Lcom/redextest/bridge/Bridge;"));
+         creator.set_super(type::java_lang_Object());
+         creator.add_field(
+             DexField::make_field("Lcom/redextest/bridge/Bridge;.f:I")
+                 ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+         creator.add_method(
+             DexMethod::make_method("Lcom/redextest/bridge/Bridge;.read:()I")
+                 ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE, false));
+         creator.add_method(assembler::method_from_string(R"(
+           (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+             ((invoke-static () "Lcom/redextest/bridge/Bridge;.read:()I")
+              (move-result v0)
+              (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+              (return-void)))
+         )"));
+         scope.push_back(creator.create());
+       },
+       false},
+      // A method outside the app may call back into it, as `String.valueOf`
+      // calls the object's `toString()`. Any call outside the app counts as
+      // unknown, whatever the app class does.
+      //   class Callback { public String toString() { return "" + R.id.x; } }
+      //   class Bridge { static int f = Lib.call(Holder.callback); }
+      {"external_static_call",
+       [](Scope& scope) {
+         ClassCreator lib_creator(DexType::make_type("Lcom/lib/Lib;"));
+         lib_creator.set_access(ACC_PUBLIC);
+         lib_creator.set_super(type::java_lang_Object());
+         lib_creator.set_external();
+         auto* lib = lib_creator.create();
+         auto* call = dynamic_cast<DexMethod*>(DexMethod::make_method(
+             "Lcom/lib/Lib;.call:(Ljava/lang/Object;)I"));
+         call->set_access(ACC_PUBLIC | ACC_STATIC);
+         call->set_virtual(false);
+         call->set_external();
+         lib->add_method(call);
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Callback;"
+             (method (public constructor) "Lcom/redextest/bridge/Callback;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void)))
+             (method (public) "Lcom/redextest/bridge/Callback;.toString:()Ljava/lang/String;"
+               ((load-param-object v0)
+                (sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v1)
+                (const-string "")
+                (move-result-pseudo-object v2)
+                (return-object v2))))
+         )");
+         add_bridge_calling(
+             scope, "callback", "Lcom/redextest/bridge/Callback;",
+             R"((invoke-static (v1) "Lcom/lib/Lib;.call:(Ljava/lang/Object;)I"))",
+             "Lcom/redextest/bridge/Callback;");
+       },
+       false},
+      // A call of a method of an interface outside the app, which an app class
+      // implements:
+      //   class XReader implements LibReader {
+      //     public int read() { return R.id.x; }
+      //   }
+      //   class Bridge { static int f = Holder.reader.read(); }
+      {"external_interface",
+       [](Scope& scope) {
+         ClassCreator lib_creator(DexType::make_type("Lcom/lib/LibReader;"));
+         lib_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+         lib_creator.set_super(type::java_lang_Object());
+         lib_creator.set_external();
+         auto* lib = lib_creator.create();
+         auto* read = dynamic_cast<DexMethod*>(
+             DexMethod::make_method("Lcom/lib/LibReader;.read:()I"));
+         read->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+         read->set_virtual(true);
+         read->set_external();
+         lib->add_method(read);
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/XReader;" implements ("Lcom/lib/LibReader;")
+             (method (public constructor) "Lcom/redextest/bridge/XReader;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void)))
+             (method (public) "Lcom/redextest/bridge/XReader;.read:()I"
+               ((load-param-object v0)
+                (sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v1)
+                (return v1))))
+         )");
+         add_bridge_calling(
+             scope, "reader", "Lcom/lib/LibReader;",
+             R"((invoke-interface (v1) "Lcom/lib/LibReader;.read:()I"))",
+             "Lcom/redextest/bridge/XReader;");
+       },
+       false},
+      // An app class inherits its implementation of an app interface method
+      // from a library superclass missing from the input:
+      //   interface Reader { int read(); }
+      //   class XReader extends LibBase implements Reader {}  // LibBase.read()
+      //   class Bridge { static int f = Holder.reader.read(); }
+      {"impl_outside_input",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (interface (public) "Lcom/redextest/bridge/Reader;"
+             (method "Lcom/redextest/bridge/Reader;.read:()I"))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/XReader;" extends "Lcom/lib/LibBase;" implements ("Lcom/redextest/bridge/Reader;")
+             (method (public constructor) "Lcom/redextest/bridge/XReader;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/lib/LibBase;.<init>:()V")
+                (return-void))))
+         )");
+         add_bridge_calling(
+             scope, "reader", "Lcom/redextest/bridge/Reader;",
+             R"((invoke-interface (v1) "Lcom/redextest/bridge/Reader;.read:()I"))",
+             "Lcom/redextest/bridge/XReader;");
+       },
+       false},
+      // A package-private method, overridden in an abstract class between it
+      // and a subclass in another package, which declares a method of the
+      // same signature that overrides neither:
+      //   package p; public abstract class Base { int read() { return 0; } }
+      //   package p; public abstract class Mid extends Base {
+      //     int read() { return R.id.x; } }
+      //   package p; public class Caller {
+      //     public static int read(Base base) { return base.read(); } }
+      //   package q; public class Child extends p.Mid {
+      //     int read() { return 0; }
+      //   }
+      //   class Bridge { static int f = p.Caller.read(Holder.base); }
+      // The call runs Mid.read(), which the lookup on Child does not find.
+      {"package_private_override",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public abstract) "Lcom/redextest/bridge/p/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/p/Base;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void)))
+             (method () "Lcom/redextest/bridge/p/Base;.read:()I"
+               ((load-param-object v0) (const v1 0) (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public abstract) "Lcom/redextest/bridge/p/Mid;" extends "Lcom/redextest/bridge/p/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/p/Mid;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/redextest/bridge/p/Base;.<init>:()V")
+                (return-void)))
+             (method () "Lcom/redextest/bridge/p/Mid;.read:()I"
+               ((load-param-object v0)
+                (sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v1)
+                (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/q/Child;" extends "Lcom/redextest/bridge/p/Mid;"
+             (method (public constructor) "Lcom/redextest/bridge/q/Child;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/redextest/bridge/p/Mid;.<init>:()V")
+                (return-void)))
+             (method () "Lcom/redextest/bridge/q/Child;.read:()I"
+               ((load-param-object v0) (const v1 0) (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/p/Caller;"
+             (method (public static) "Lcom/redextest/bridge/p/Caller;.read:(Lcom/redextest/bridge/p/Base;)I"
+               ((load-param-object v0)
+                (invoke-virtual (v0) "Lcom/redextest/bridge/p/Base;.read:()I")
+                (move-result v1)
+                (return v1))))
+         )");
+         add_bridge_calling(
+             scope, "base", "Lcom/redextest/bridge/p/Base;",
+             R"((invoke-static (v1) "Lcom/redextest/bridge/p/Caller;.read:(Lcom/redextest/bridge/p/Base;)I"))",
+             "Lcom/redextest/bridge/q/Child;");
+       },
+       false},
+      // A super call whose reference names a package-private method, under
+      // a superclass in another package that declares a method of the same
+      // signature, which does not override it:
+      //   package p; public class Base { int read() { return R.id.x; } }
+      //   package q; public class Mid extends p.Base { int read() { return 0; }
+      //   }
+      //   package p; public class Child extends q.Mid {
+      //     int go() { return super.read(); } }  // invoke-super p.Base.read
+      //   class Bridge { static int f = Holder.child.go(); }
+      // The call runs Base.read(), which the lookup from Mid does not find.
+      {"split_slot_super_call",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/p/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/p/Base;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void)))
+             (method () "Lcom/redextest/bridge/p/Base;.read:()I"
+               ((load-param-object v0)
+                (sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v1)
+                (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/q/Mid;" extends "Lcom/redextest/bridge/p/Base;"
+             (method (public constructor) "Lcom/redextest/bridge/q/Mid;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/redextest/bridge/p/Base;.<init>:()V")
+                (return-void)))
+             (method () "Lcom/redextest/bridge/q/Mid;.read:()I"
+               ((load-param-object v0) (const v1 0) (return v1))))
+         )");
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/p/Child;" extends "Lcom/redextest/bridge/q/Mid;"
+             (method (public constructor) "Lcom/redextest/bridge/p/Child;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Lcom/redextest/bridge/q/Mid;.<init>:()V")
+                (return-void)))
+             (method (public) "Lcom/redextest/bridge/p/Child;.go:()I"
+               ((load-param-object v0)
+                (invoke-super (v0) "Lcom/redextest/bridge/p/Base;.read:()I")
+                (move-result v1)
+                (return v1))))
+         )");
+         add_bridge_calling(
+             scope, "child", "Lcom/redextest/bridge/p/Child;",
+             R"((invoke-virtual (v1) "Lcom/redextest/bridge/p/Child;.go:()I"))",
+             "Lcom/redextest/bridge/p/Child;");
+       },
+       false},
+      // A default method of a kept interface that nothing in the app
+      // overrides, which a Proxy created at run time may implement instead:
+      //   interface Hook { default int run() { return 0; } }  // kept
+      //   class XHook implements Hook {}
+      //   class Bridge { static int f = Holder.hook.run(); }
+      {"kept_interface_default_method",
+       [](Scope& scope) {
+         ClassCreator hook_creator(
+             DexType::make_type("Lcom/redextest/bridge/Hook;"));
+         hook_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+         hook_creator.set_super(type::java_lang_Object());
+         auto* run =
+             DexMethod::make_method("Lcom/redextest/bridge/Hook;.run:()I")
+                 ->make_concrete(ACC_PUBLIC,
+                                 assembler::ircode_from_string(R"(
+                                   ((load-param-object v0)
+                                    (const v1 0)
+                                    (return v1))
+                                 )"),
+                                 true);
+         run->rstate.set_root();
+         hook_creator.add_method(run);
+         scope.push_back(hook_creator.create());
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/XHook;" implements ("Lcom/redextest/bridge/Hook;")
+             (method (public constructor) "Lcom/redextest/bridge/XHook;.<init>:()V"
+               ((load-param-object v0)
+                (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                (return-void))))
+         )");
+         add_bridge_calling(
+             scope, "hook", "Lcom/redextest/bridge/Hook;",
+             R"((invoke-interface (v1) "Lcom/redextest/bridge/Hook;.run:()I"))",
+             "Lcom/redextest/bridge/XHook;");
+       },
+       false},
+      // class Bridge { static int f = compute(); static int compute() { return
+      // 0; } }
+      // Bridge calls only app code that reads no R class.
+      // As app_method_reads_no_r, but compute() is excluded from optimization,
+      // so the code that runs may differ from the code Redex sees, and may
+      // read an R class.
+      {"method_not_optimized",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Bridge;"
+             (field (public static) "Lcom/redextest/bridge/Bridge;.f:I")
+             (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+               ((invoke-static () "Lcom/redextest/bridge/Bridge;.compute:()I")
+                (move-result v0)
+                (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+                (return-void)))
+             (method (public static) "Lcom/redextest/bridge/Bridge;.compute:()I"
+               ((const v0 0) (return v0))))
+         )");
+         DexMethod::get_method("Lcom/redextest/bridge/Bridge;.compute:()I")
+             ->as_def()
+             ->rstate.set_no_optimizations();
+       },
+       false},
+      {"app_method_reads_no_r",
+       [](Scope& scope) {
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Bridge;"
+             (field (public static) "Lcom/redextest/bridge/Bridge;.f:I")
+             (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+               ((invoke-static () "Lcom/redextest/bridge/Bridge;.compute:()I")
+                (move-result v0)
+                (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+                (return-void)))
+             (method (public static) "Lcom/redextest/bridge/Bridge;.compute:()I"
+               ((const v0 0) (return v0))))
+         )");
+       },
+       true},
+      // R.id extends R.color, so R.color may be part way through its
+      // initializer when R.id copies its array:
+      //   class R { static class id extends color { ... } }
+      //   class Bridge { static int f = R.id.x; }
+      // Initializing R.color first starts R.id's initializer, through
+      // Bridge, while R.color.ids is still null.
+      {"superclass_in_progress",
+       [](Scope& scope) {
+         auto* r_color =
+             type_class(DexType::get_type("Lcom/redextest/bridge/R$color;"));
+         r_color->set_access(r_color->get_access() & ~ACC_FINAL);
+         type_class(DexType::get_type("Lcom/redextest/bridge/R$id;"))
+             ->set_super_class(r_color->get_type());
+         add_class(scope, R"(
+           (class (public) "Lcom/redextest/bridge/Bridge;"
+             (field (public static) "Lcom/redextest/bridge/Bridge;.f:I")
+             (method (static constructor) "Lcom/redextest/bridge/Bridge;.<clinit>:()V"
+               ((sget "Lcom/redextest/bridge/R$id;.x:I")
+                (move-result-pseudo v0)
+                (sput v0 "Lcom/redextest/bridge/Bridge;.f:I")
+                (return-void))))
+         )");
+       },
+       false},
+  };
+}
+
+} // namespace
+
+class RClassBridgeTest : public RClassTest,
+                         public testing::WithParamInterface<BridgeCase> {};
+
+// Whether the R class arrays are known when the R classes of R_ID_COPYING_COLOR
+// and R_COLOR_READING_BRIDGE meet each case's Bridge.
+TEST_P(RClassBridgeTest, rClassArraysWithBridge) {
+  Scope scope{assembler::class_from_string(R_ID_COPYING_COLOR),
+              assembler::class_from_string(R_COLOR_READING_BRIDGE)};
+  GetParam().add_bridge(scope);
+
+  EXPECT_EQ(r_class_arrays_known(global_resources_config, scope),
+            GetParam().known);
+}
+
+INSTANTIATE_TEST_SUITE_P(Bridges,
+                         RClassBridgeTest,
+                         testing::ValuesIn(bridge_cases()),
+                         [](const testing::TestParamInfo<BridgeCase>& info) {
+                           return std::string(info.param.name);
+                         });

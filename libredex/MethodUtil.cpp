@@ -546,6 +546,12 @@ bool can_change_signature(const DexMethod* method) {
          !method->rstate.no_optimizations();
 }
 
+bool may_have_runtime_implementations(const DexMethod* method) {
+  return method->is_virtual() &&
+         is_interface(type_class(method->get_class())) &&
+         (root(method) || !can_rename(method));
+}
+
 bool runs_method_handle_target(const DexMethodRef* method) {
   return method->get_class() ==
              DexType::get_type("Ljava/lang/invoke/MethodHandle;") &&

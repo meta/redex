@@ -7,9 +7,17 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "IROpcode.h"
+
+struct SubtypeMaps;
 
 // The definition of TypeSet is defined differently in ClassHierarchy, so we
 // need to manually define ClassHierarchy here.
@@ -228,5 +236,54 @@ UnorderedSet<DexClass*> get_classes_with_overridden_finalize(
  */
 const DexMethod* find_class_dispatch_root(const Graph& graph,
                                           const DexMethod* method);
+
+/*
+ * The methods that a virtual, interface or super call may run, as far as the
+ * app's code shows them.
+ */
+struct CallTargets {
+  // The non-abstract methods the call may run, each once, in a deterministic
+  // order: the callee first. When `unknown` is set, only the ones found before
+  // the reason, in the same order.
+  std::vector<const DexMethod*> methods;
+  // Set when the call may run a method that is not in the app or not known
+  // here. It names the called method and the reason, worded to follow "calls",
+  // as in "LA;.m:()V, whose class is not in the input".
+  std::optional<std::string> unknown;
+};
+
+/*
+ * The methods that an `op` call of `method_ref` may run, where `op` is
+ * invoke-virtual, invoke-interface or invoke-super and `callee` is the app
+ * method that `method_ref` resolves to for `op` from the calling method.
+ *
+ * A virtual or interface call may run `callee`, each method that `graph` links
+ * as overriding it, and, for each non-abstract class that the receiver may be
+ * (`method_ref`'s class and its subclasses, or the implementors of that
+ * interface), the method that class resolves to by name and proto.
+ *
+ * A super call may run `callee`, the method `method_ref` names (the virtual
+ * method it resolves to from its own class), and that method's overrides.
+ *
+ * The call's targets are unknown when:
+ * - a virtual or interface call's `callee` is a kept interface method, which a
+ *   class created at run time, such as a `Proxy`, may implement
+ *   (`method::may_have_runtime_implementations`);
+ * - an override is outside the app;
+ * - `method_ref`'s class, for a virtual or interface call, is not in the input;
+ * - a receiver class resolves to no method or to one outside the app, as when
+ *   the method it runs depends on types missing from the input; or
+ * - the method a super call names is not in the app.
+ *
+ * `subtype_maps` returns the subtypes of the whole app (`build_subtype_maps`).
+ * It is called only for virtual and interface calls, so a caller can build the
+ * maps on first use.
+ */
+CallTargets resolve_call_targets(
+    const Graph& graph,
+    IROpcode op,
+    DexMethodRef* method_ref,
+    const DexMethod* callee,
+    const std::function<const SubtypeMaps&()>& subtype_maps);
 
 } // namespace method_override_graph

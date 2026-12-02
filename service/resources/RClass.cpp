@@ -7,11 +7,15 @@
 
 #include "RClass.h"
 
+#include <algorithm>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 
 #include "CFGMutation.h"
+#include "ClassHierarchy.h"
 #include "ConstantPropagationAnalysis.h"
 #include "ControlFlow.h"
 #include "Debug.h"
@@ -25,8 +29,10 @@
 #include "LiveRange.h"
 #include "LocalPointersAnalysis.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "ObjectSensitiveDce.h"
 #include "RedexResources.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "SideEffectSummary.h"
 #include "Timer.h"
@@ -273,6 +279,336 @@ std::nullopt_t report_unknown_array(const DexClass* cls,
   return std::nullopt;
 }
 
+// The class initializers to search from for an R class whose <clinit> reads a
+// field of another R class: those the read may start, and the other class's
+// own <clinit> and those that run before it. The other class may be part way
+// through its <clinit> when the read runs, as a superclass of `cls` is while
+// initializing `cls`.
+struct ReadInitializers {
+  std::vector<DexMethod*> clinits;
+  // Another R class whose fields the <clinit> of `cls` reads, although
+  // initializing that class runs the <clinit> of `cls` before its own, as it
+  // does when `cls` is one of its superclasses.
+  const DexClass* initialized_after{nullptr};
+};
+
+ReadInitializers get_initializers_of_r_classes_read_by(
+    const DexClass* cls, const UnorderedSet<const DexClass*>& r_classes) {
+  ReadInitializers result;
+  auto& clinits = result.clinits;
+  auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr) {
+    return result;
+  }
+  // Only reads matter: an R class that starts another without reading it is
+  // caught at that class's own reads. The reader's own <clinit> is never a
+  // seed, since the caller asks whether the seeds reach it.
+  auto add = [&](DexMethod* other) {
+    if (other != nullptr && other != clinit &&
+        std::find(clinits.begin(), clinits.end(), other) == clinits.end()) {
+      clinits.push_back(other);
+    }
+  };
+  cfg_adapter::iterate(clinit->get_code(), [&](const MethodItemEntry& mie) {
+    if (mie.type != MFLOW_OPCODE) {
+      return cfg_adapter::LoopExit::LOOP_CONTINUE;
+    }
+    for_each_field_access(mie.insn, [&](IROpcode op, DexFieldRef* field_ref,
+                                        const DexMethodHandle* handle) {
+      if (!opcode::is_an_sget(op) || result.initialized_after != nullptr) {
+        return;
+      }
+      auto* field = handle == nullptr
+                        ? resolve_field(field_ref, FieldSearch::Static)
+                        : resolve_field_handle(handle);
+      const auto* provider =
+          field == nullptr ? nullptr : type_class(field->get_class());
+      bool reads_other_r_class = provider != nullptr && provider != cls &&
+                                 r_classes.count(provider) != 0;
+      auto started = get_clinits_run_by(clinit, mie.insn);
+      bool starts_other_r_class =
+          std::any_of(started.begin(), started.end(), [&](DexMethod* other) {
+            return other != clinit &&
+                   r_classes.count(type_class(other->get_class())) != 0;
+          });
+      if (!reads_other_r_class && !starts_other_r_class) {
+        return;
+      }
+      for (auto* other : started) {
+        add(other);
+      }
+      if (reads_other_r_class) {
+        auto run_before = get_clinits_run_before(provider);
+        if (std::find(run_before.begin(), run_before.end(), clinit) !=
+            run_before.end()) {
+          result.initialized_after = provider;
+          return;
+        }
+        add(provider->get_clinit());
+        for (auto* other : run_before) {
+          add(other);
+        }
+      }
+    });
+    return result.initialized_after == nullptr
+               ? cfg_adapter::LoopExit::LOOP_CONTINUE
+               : cfg_adapter::LoopExit::LOOP_BREAK;
+  });
+  return result;
+}
+
+// For a method: the R class <clinit>s that running it may run, and whether it
+// may run unknown code, which may run any of them. Calls follow every method a
+// virtual call may run (the overrides of its callee, and its resolution on
+// each app class it may be called on) and every <clinit> an instruction
+// starts. Code outside the app, native code, a call a class created at run
+// time may serve, and dispatch that depends on types missing from the input
+// count as unknown, since they may call back into the app, and so does a
+// method excluded from optimization, whose code at run time may differ from
+// its code here. The call sites of a method are found when it is reached, and
+// summaries are shared per strongly connected group of methods.
+//
+// Deliberately more conservative than StaticFieldReadAnalysis's reach model:
+// every call into code outside the app counts as unknown here.
+// Unifying the two models is T300575684.
+class InitializerReach {
+ public:
+  struct Summary {
+    UnorderedSet<const DexMethod*> clinits;
+    std::optional<std::string> unknown;
+  };
+
+  // `override_graph` builds the method override graph of the whole scope on
+  // its first call; it is called only once a virtual or super call is
+  // reached.
+  InitializerReach(
+      const Scope& scope,
+      const UnorderedSet<const DexClass*>& r_classes,
+      std::function<const method_override_graph::Graph&()> override_graph)
+      : m_r_classes(r_classes),
+        m_scope(scope),
+        m_override_graph(std::move(override_graph)) {}
+
+  const Summary& summarize(const DexMethod* root);
+
+ private:
+  struct Edges {
+    std::vector<const DexMethod*> successors;
+    std::optional<std::string> unknown;
+  };
+
+  const Edges& edges(const DexMethod* method);
+  Edges compute_edges(const DexMethod* method);
+  // Built over the whole scope, so only once a virtual call is reached.
+  const SubtypeMaps& subtype_maps();
+
+  const UnorderedSet<const DexClass*>& m_r_classes;
+  const Scope& m_scope;
+  std::function<const method_override_graph::Graph&()> m_override_graph;
+  std::optional<SubtypeMaps> m_subtype_maps;
+  UnorderedMap<const DexMethod*, std::unique_ptr<const Edges>> m_edges;
+  UnorderedMap<const DexMethod*, std::shared_ptr<const Summary>> m_summaries;
+};
+
+const InitializerReach::Edges& InitializerReach::edges(
+    const DexMethod* method) {
+  auto it = m_edges.find(method);
+  if (it == m_edges.end()) {
+    it = m_edges
+             .emplace(method,
+                      std::make_unique<const Edges>(compute_edges(method)))
+             .first;
+  }
+  return *it->second;
+}
+
+const SubtypeMaps& InitializerReach::subtype_maps() {
+  if (!m_subtype_maps) {
+    m_subtype_maps = build_subtype_maps(m_scope);
+  }
+  return *m_subtype_maps;
+}
+
+InitializerReach::Edges InitializerReach::compute_edges(
+    const DexMethod* method) {
+  Edges edges;
+  if (method->is_external()) {
+    edges.unknown = show(method) + " is outside the app";
+    return edges;
+  }
+  if (method->rstate.no_optimizations()) {
+    edges.unknown = show(method) +
+                    " is excluded from optimization, so the code that runs "
+                    "may differ from its code here";
+    return edges;
+  }
+  auto* code = const_cast<IRCode*>(method->get_code());
+  if (code == nullptr) {
+    if (!is_abstract(method)) {
+      edges.unknown = show(method) + " has no code";
+    }
+    return edges;
+  }
+  UnorderedSet<const DexMethod*> added;
+  auto add = [&](const DexMethod* callee) {
+    if (added.insert(callee).second) {
+      edges.successors.push_back(callee);
+    }
+  };
+  cfg_adapter::iterate(code, [&](const MethodItemEntry& mie) {
+    if (mie.type != MFLOW_OPCODE) {
+      return cfg_adapter::LoopExit::LOOP_CONTINUE;
+    }
+    auto* insn = mie.insn;
+    for (auto* clinit : get_clinits_run_by(method, insn)) {
+      add(clinit);
+    }
+    if (opcode::is_invoke_polymorphic(insn->opcode()) ||
+        opcode::is_invoke_custom(insn->opcode()) ||
+        (opcode::is_a_method_invoke(insn->opcode()) &&
+         method::runs_method_handle_target(insn->get_method()))) {
+      edges.unknown = show(method) + " runs a method handle or call site";
+      return cfg_adapter::LoopExit::LOOP_BREAK;
+    }
+    for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
+                              const DexMethodHandle* method_handle) {
+      if (edges.unknown) {
+        return;
+      }
+      bool dispatches =
+          opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
+      // A handle the method holds may be invoked by any code it runs, so its
+      // target counts as called. A virtual or interface handle runs the
+      // method of whatever receiver it gets, which is not known here.
+      if (method_handle != nullptr) {
+        auto callees =
+            dispatches ? std::vector<DexMethod*>()
+                       : resolve_method_handle_callees(method_handle, method);
+        if (callees.empty()) {
+          edges.unknown = show(method) + " has a method handle of " +
+                          show(method_ref) + ", whose target is unknown";
+        }
+        for (auto* callee : callees) {
+          add(callee);
+        }
+        return;
+      }
+      auto* callee =
+          resolve_method_deprecated(method_ref, opcode_to_search(op), method);
+      if (callee == nullptr || callee->is_external()) {
+        edges.unknown = show(method) + " calls " + show(method_ref) +
+                        ", which is not app code";
+        return;
+      }
+      if (!dispatches && !opcode::is_invoke_super(op)) {
+        add(callee);
+        return;
+      }
+      auto targets = method_override_graph::resolve_call_targets(
+          m_override_graph(), op, method_ref, callee,
+          [this]() -> const SubtypeMaps& { return subtype_maps(); });
+      for (const auto* target : targets.methods) {
+        add(target);
+      }
+      if (targets.unknown) {
+        edges.unknown = show(method) + " calls " + *targets.unknown;
+      }
+    });
+    return edges.unknown ? cfg_adapter::LoopExit::LOOP_BREAK
+                         : cfg_adapter::LoopExit::LOOP_CONTINUE;
+  });
+  return edges;
+}
+
+// Tarjan's algorithm, iteratively: the methods of a strongly connected group
+// reach the same initializers, so they share one summary, built from those of
+// the groups they call into, which are complete by then.
+const InitializerReach::Summary& InitializerReach::summarize(
+    const DexMethod* root) {
+  auto done = m_summaries.find(root);
+  if (done != m_summaries.end()) {
+    return *done->second;
+  }
+  struct Frame {
+    const DexMethod* method;
+    size_t next_successor;
+  };
+  UnorderedMap<const DexMethod*, size_t> index;
+  UnorderedMap<const DexMethod*, size_t> lowlink;
+  UnorderedSet<const DexMethod*> on_stack;
+  std::vector<const DexMethod*> stack;
+  std::vector<Frame> frames;
+  auto enter = [&](const DexMethod* method) {
+    size_t number = index.size();
+    index[method] = number;
+    lowlink[method] = number;
+    stack.push_back(method);
+    on_stack.insert(method);
+    frames.push_back({method, 0});
+  };
+  enter(root);
+  while (!frames.empty()) {
+    auto& frame = frames.back();
+    const auto* method = frame.method;
+    const auto& successors = edges(method).successors;
+    if (frame.next_successor < successors.size()) {
+      const auto* successor = successors[frame.next_successor++];
+      if (m_summaries.find(successor) != m_summaries.end()) {
+        continue;
+      }
+      auto it = index.find(successor);
+      if (it == index.end()) {
+        enter(successor);
+      } else if (on_stack.count(successor) != 0) {
+        lowlink[method] = std::min(lowlink[method], it->second);
+      }
+      continue;
+    }
+    frames.pop_back();
+    if (!frames.empty()) {
+      const auto* caller = frames.back().method;
+      lowlink[caller] = std::min(lowlink[caller], lowlink[method]);
+    }
+    if (lowlink[method] != index[method]) {
+      continue;
+    }
+    std::vector<const DexMethod*> group;
+    const DexMethod* member = nullptr;
+    do {
+      member = stack.back();
+      stack.pop_back();
+      on_stack.erase(member);
+      group.push_back(member);
+    } while (member != method);
+    UnorderedSet<const DexMethod*> group_set(group.begin(), group.end());
+    auto summary = std::make_shared<Summary>();
+    for (const auto* group_method : group) {
+      if (method::is_clinit(group_method) &&
+          m_r_classes.count(type_class(group_method->get_class())) != 0) {
+        summary->clinits.insert(group_method);
+      }
+      const auto& group_edges = edges(group_method);
+      if (!summary->unknown && group_edges.unknown) {
+        summary->unknown = group_edges.unknown;
+      }
+      for (const auto* successor : group_edges.successors) {
+        if (group_set.count(successor) != 0) {
+          continue;
+        }
+        const auto& callee_summary = *m_summaries.at(successor);
+        insert_unordered_iterable(summary->clinits, callee_summary.clinits);
+        if (!summary->unknown && callee_summary.unknown) {
+          summary->unknown = callee_summary.unknown;
+        }
+      }
+    }
+    for (const auto* group_method : group) {
+      m_summaries[group_method] = summary;
+    }
+  }
+  return *m_summaries.at(root);
+}
+
 } // namespace
 
 namespace cp = constant_propagation;
@@ -413,6 +749,51 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
         clinit_order.left_out.front(),
         "its <clinit> is in, or depends on, an initialization cycle among R "
         "classes");
+  }
+
+  // An R class that reads another R class sees either its values or their
+  // defaults, depending on which starts initializing first, if initializing
+  // the other may start the reader again, directly or through other classes.
+  UnorderedSet<const DexClass*> r_class_set(r_classes.begin(), r_classes.end());
+  std::unique_ptr<const method_override_graph::Graph> override_graph;
+  auto get_override_graph = [&]() -> const method_override_graph::Graph& {
+    if (override_graph == nullptr) {
+      override_graph = method_override_graph::build_graph(scope);
+    }
+    return *override_graph;
+  };
+  std::optional<InitializerReach> reach;
+  for (auto* cls : r_classes) {
+    auto [seeds, initialized_after] =
+        get_initializers_of_r_classes_read_by(cls, r_class_set);
+    if (initialized_after != nullptr) {
+      return report_unknown_array(
+          cls, "its <clinit> reads a field of " + show(initialized_after) +
+                   ", whose initialization runs it first");
+    }
+    if (seeds.empty()) {
+      continue;
+    }
+    if (!reach) {
+      reach.emplace(scope, r_class_set, get_override_graph);
+    }
+    for (auto* seed : seeds) {
+      const auto& summary = reach->summarize(seed);
+      if (summary.unknown) {
+        return report_unknown_array(
+            cls,
+            "its <clinit> reads a field of another R class, whose "
+            "initialization may run unknown code: " +
+                *summary.unknown);
+      }
+      if (summary.clinits.count(cls->get_clinit()) != 0) {
+        return report_unknown_array(
+            cls,
+            "its <clinit> reads a field of another R class, whose "
+            "initialization may start it again, through " +
+                show(seed));
+      }
+    }
   }
 
   RClassArrayValues class_states;

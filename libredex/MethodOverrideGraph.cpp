@@ -16,7 +16,10 @@
 #include "CppUtil.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
+#include "DexUtil.h"
+#include "MethodUtil.h"
 #include "RedexContext.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "Timer.h"
 #include "TypeUtil.h"
@@ -813,6 +816,103 @@ const DexMethod* find_class_dispatch_root(const Graph& graph,
     type = cls->get_super_class();
   }
   return root;
+}
+
+CallTargets resolve_call_targets(
+    const Graph& graph,
+    IROpcode op,
+    DexMethodRef* method_ref,
+    const DexMethod* callee,
+    const std::function<const SubtypeMaps&()>& subtype_maps) {
+  bool dispatches =
+      opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
+  always_assert_log(dispatches || opcode::is_invoke_super(op),
+                    "%s is not a virtual, interface or super call", SHOW(op));
+  always_assert_log(callee != nullptr && !callee->is_external(),
+                    "%s does not resolve to an app method", SHOW(method_ref));
+  CallTargets targets;
+  if (dispatches && method::may_have_runtime_implementations(callee)) {
+    targets.unknown =
+        show(callee) + ", which a class created at run time may implement";
+    return targets;
+  }
+  UnorderedSet<const DexMethod*> added;
+  auto add = [&](const DexMethod* method) {
+    if (!is_abstract(method) && added.insert(method).second) {
+      targets.methods.push_back(method);
+    }
+  };
+  add(callee);
+  // Adds the overrides the override graph links to `overridden`; false
+  // once one is outside the app.
+  auto add_overrides = [&](const DexMethod* overridden) {
+    const auto overriding_methods = get_overriding_methods(
+        graph, overridden, /* include_interfaces */ true);
+    for (const auto* override_method :
+         unordered_to_ordered(overriding_methods, compare_dexmethods)) {
+      if (override_method->is_external()) {
+        targets.unknown = show(overridden) + ", which " +
+                          show(override_method) + " outside the app overrides";
+        return false;
+      }
+      add(override_method);
+    }
+    return true;
+  };
+  if (!dispatches) {
+    // A super call runs the method in the superclass's slot of the method
+    // its reference resolves to. The lookup from the superclass above can
+    // pick a package-private method of the same signature that does not
+    // override it, so that method and its overrides count too.
+    auto* named = resolve_method_deprecated(method_ref, MethodSearch::Virtual);
+    if (named == nullptr || named->is_external()) {
+      targets.unknown = show(method_ref) + ", which is not app code";
+      return targets;
+    }
+    add(named);
+    add_overrides(named);
+    return targets;
+  }
+  // The method each receiver class resolves to by name and signature, and
+  // the overrides the override graph links to the callee. The override
+  // graph covers overrides in abstract classes between the callee's class
+  // and a receiver class, which no lookup on a receiver class reaches when
+  // that class declares a method of the same signature that overrides
+  // neither, as a subclass in another package than a package-private
+  // callee can.
+  if (!add_overrides(callee)) {
+    return targets;
+  }
+  const auto* receiver_type = method_ref->get_class();
+  const auto* receiver_type_class = type_class(receiver_type);
+  if (receiver_type_class == nullptr) {
+    targets.unknown = show(method_ref) + ", whose class is not in the input";
+    return targets;
+  }
+  const auto& subtypes = subtype_maps();
+  TypeSet receiver_types;
+  if (is_interface(receiver_type_class)) {
+    receiver_types = get_all_implementors(subtypes.implementors, receiver_type);
+  } else {
+    get_all_children(subtypes.subclasses, receiver_type, receiver_types);
+    receiver_types.insert(receiver_type);
+  }
+  for (const auto* type : receiver_types) {
+    const auto* receiver = type_class(type);
+    if (receiver == nullptr || is_interface(receiver) ||
+        is_abstract(receiver)) {
+      continue;
+    }
+    auto* target = resolve_method(receiver, callee->get_name(),
+                                  callee->get_proto(), MethodSearch::Virtual);
+    if (target == nullptr || target->is_external()) {
+      targets.unknown = show(callee) + ", which on a " + show(receiver) +
+                        " runs code that is not in the app";
+      return targets;
+    }
+    add(target);
+  }
+  return targets;
 }
 
 } // namespace method_override_graph

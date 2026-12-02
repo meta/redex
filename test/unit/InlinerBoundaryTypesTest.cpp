@@ -103,7 +103,7 @@ bool inline_call(DexMethod* caller, DexMethod* callee) {
 bool inline_with_mmi(DexStoresVector& stores,
                      DexMethod* callee,
                      const api::AndroidSDK* min_sdk_api = nullptr) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   auto scope = build_class_scope(stores);
   api::LevelChecker::init(0, scope);
   inliner::InlinerConfig inliner_config;

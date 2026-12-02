@@ -248,8 +248,13 @@ void CFGInliner::rewrite_invoke_supers(ControlFlowGraph* cfg,
   for (auto& mie : cfg::InstructionIterable(*cfg)) {
     auto* insn = mie.insn;
     if (opcode::is_invoke_super(insn->opcode())) {
-      auto* callee = resolve_invoke_method_deprecated(insn, method);
-      always_assert(callee);
+      auto* callee = resolve_invoke_method(insn, method);
+      // The inliner does not inline a callee with an invoke-super that has no
+      // target or targets an interface method
+      // (`MultiMethodInliner::nonrelocatable_invoke_super`).
+      always_assert_log(callee != nullptr &&
+                            !is_interface(type_class(callee->get_class())),
+                        "Cannot rewrite %s to an invoke-direct", SHOW(insn));
       // Illegal combination; someone needs to clean this up.
       insn->set_opcode(OPCODE_INVOKE_DIRECT);
       insn->set_method(callee);

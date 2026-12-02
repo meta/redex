@@ -442,7 +442,7 @@ TEST_F(MethodInlineTest, debugPositionsAfterReturn) {
 }
 
 TEST_F(MethodInlineTest, test_intra_dex_inlining) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   // Only inline methods within dex.
   bool intra_dex = true;
@@ -502,7 +502,7 @@ TEST_F(MethodInlineTest, test_intra_dex_inlining) {
 }
 
 TEST_F(MethodInlineTest, test_intra_dex_inlining_new_references) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   // Only inline methods within dex.
   bool intra_dex = true;
@@ -563,7 +563,7 @@ TEST_F(MethodInlineTest, test_intra_dex_inlining_new_references) {
 }
 
 TEST_F(MethodInlineTest, test_intra_dex_inlining_init_class) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   create_object_class();
 
@@ -695,7 +695,7 @@ TEST_F(MethodInlineTest, armv7_hard_max_instruction_size_is_arch_specific) {
 
 // Don't inline when it would exceed (configured) size
 TEST_F(MethodInlineTest, size_limit) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   DexStoresVector stores;
   UnorderedSet<DexMethod*> canidates;
@@ -741,7 +741,7 @@ TEST_F(MethodInlineTest, size_limit) {
 }
 
 TEST_F(MethodInlineTest, armv7_hard_size_limit_overrides_force_inline) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   DexStoresVector stores;
   UnorderedSet<DexMethod*> candidates;
@@ -774,7 +774,7 @@ TEST_F(MethodInlineTest, armv7_hard_size_limit_overrides_force_inline) {
 }
 
 TEST_F(MethodInlineTest, minimal_self_loop_regression) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   DexMethod* foo_main = nullptr;
 
   bool intra_dex = false;
@@ -842,7 +842,7 @@ TEST_F(MethodInlineTest, nested_self_loop_regression) {
   inliner_config.populate(scope);
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   MultiMethodInliner inliner(scope, init_classes_with_side_effects, stores,
                              conf, candidates,
                              std::ref(concurrent_method_resolver),
@@ -855,7 +855,7 @@ TEST_F(MethodInlineTest, nested_self_loop_regression) {
 }
 
 TEST_F(MethodInlineTest, non_unique_inlined_registers) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -917,7 +917,7 @@ TEST_F(MethodInlineTest, non_unique_inlined_registers) {
 }
 
 TEST_F(MethodInlineTest, inline_beneficial_on_average_after_constant_prop) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -985,7 +985,7 @@ TEST_F(MethodInlineTest, inline_beneficial_on_average_after_constant_prop) {
 
 TEST_F(MethodInlineTest,
        inline_beneficial_for_particular_instance_after_constant_prop) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1062,7 +1062,7 @@ TEST_F(MethodInlineTest,
 }
 
 TEST_F(MethodInlineTest, intradex_legal_after_constant_prop) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = true;
 
@@ -1143,7 +1143,7 @@ TEST_F(MethodInlineTest, intradex_legal_after_constant_prop) {
 TEST_F(
     MethodInlineTest,
     inline_beneficial_for_particular_instance_after_constant_prop_and_local_dce) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1220,7 +1220,7 @@ TEST_F(
 }
 
 TEST_F(MethodInlineTest, throw_after_no_return) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1282,7 +1282,7 @@ TEST_F(MethodInlineTest, throw_after_no_return) {
 }
 
 TEST_F(MethodInlineTest, boxed_boolean) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1378,7 +1378,7 @@ TEST_F(MethodInlineTest, boxed_boolean) {
 }
 
 TEST_F(MethodInlineTest, boxed_boolean_without_shrinking) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1565,7 +1565,7 @@ TEST_F(MethodInlineTest, visibility_change_static_invoke) {
   nested_callee_2->set_code(assembler::ircode_from_string(nested_callee_2_str));
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1746,7 +1746,7 @@ TEST_F(MethodInlineTest, unused_result) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -1889,7 +1889,7 @@ TEST_F(MethodInlineTest, caller_caller_callee_call_site) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2012,7 +2012,7 @@ TEST_F(MethodInlineTest,
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   DexStoresVector stores;
   {
@@ -2094,7 +2094,7 @@ TEST_F(MethodInlineTest, dont_inline_sketchy_callee_into_into_try) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   DexStoresVector stores;
   {
@@ -2180,7 +2180,7 @@ TEST_F(MethodInlineTest, inline_with_string_analyzer) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2253,7 +2253,7 @@ TEST_F(MethodInlineTest, inline_with_string_analyzer) {
 
 /// testing parameter max_cost_for_constant_propagation
 TEST_F(MethodInlineTest, max_cost_for_constant_propagation) {
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
   DexStoresVector stores;
@@ -2364,7 +2364,7 @@ TEST_F(MethodInlineTest, inline_init_not_relaxed) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2454,7 +2454,7 @@ TEST_F(MethodInlineTest, inline_init_relaxed) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2561,7 +2561,7 @@ TEST_F(MethodInlineTest, inline_init_relaxed_finalize) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2659,7 +2659,7 @@ TEST_F(MethodInlineTest, inline_init_relaxed_stores) {
   )");
   auto* caller = use->get_all_methods().at(0);
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2781,7 +2781,7 @@ TEST_F(MethodInlineTest, inline_init_unfinalized_relaxed) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -2902,7 +2902,7 @@ TEST_F(MethodInlineTest, inline_init_no_unfinalized_relaxed) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3024,7 +3024,7 @@ TEST_F(MethodInlineTest, inline_init_unfinalized_with_finalize_norelax) {
 
   init->set_code(assembler::ircode_from_string(init_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3147,7 +3147,7 @@ TEST_F(MethodInlineTest, partially_inline) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3305,7 +3305,7 @@ TEST_F(MethodInlineTest,
 
   vcallee->set_code(assembler::ircode_from_string(vcallee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3443,7 +3443,7 @@ TEST_F(MethodInlineTest,
 
   vcallee->set_code(assembler::ircode_from_string(vcallee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3587,7 +3587,7 @@ TEST_F(MethodInlineTest, partially_inline_inherited_formal_method) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3705,7 +3705,7 @@ TEST_F(MethodInlineTest, partially_inline_interface_callee) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3817,7 +3817,7 @@ TEST_F(MethodInlineTest, partially_inline_direct_callee) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -3938,7 +3938,7 @@ TEST_F(MethodInlineTest, partially_inline_true_virtual_with_receiver_cast) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4089,7 +4089,7 @@ TEST_F(MethodInlineTest,
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4219,7 +4219,7 @@ TEST_F(MethodInlineTest, partially_inline_devirtualized_interface_callsite) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4352,7 +4352,7 @@ TEST_F(MethodInlineTest, partially_inline_invoke_super_regression) {
   base_callee->set_code(assembler::ircode_from_string(callee_str));
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4484,7 +4484,7 @@ TEST_F(MethodInlineTest,
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4601,7 +4601,7 @@ TEST_F(MethodInlineTest, partially_inline_dex_position_marker_gone) {
 
   callee->set_code(assembler::ircode_from_string(callee_str));
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
 
   bool intra_dex = false;
 
@@ -4951,7 +4951,7 @@ bool inlines_across_stores(const ConfigFiles& conf,
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
   UnorderedSet<DexMethod*> candidates{callee};
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   api::AndroidSDK min_sdk_api(std::nullopt);
   MultiMethodInliner inliner(
       scope, init_classes_with_side_effects, stores, conf, candidates,
@@ -5111,7 +5111,7 @@ bool inlines_into_other_class(
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
   UnorderedSet<DexMethod*> candidates{callee};
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   MultiMethodInliner inliner(
       scope, init_classes_with_side_effects, stores, conf, candidates,
       std::ref(concurrent_method_resolver), inliner_config, /* min_sdk */ 0,
@@ -5328,7 +5328,7 @@ TEST_F(MethodInlineTest, delete_methods_keeps_method_handle_target) {
   walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
 
   UnorderedSet<DexMethod*> removable{helper};
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   auto deleted =
       delete_methods(scope, removable, std::ref(concurrent_method_resolver));
   EXPECT_TRUE(deleted.empty());
@@ -5358,7 +5358,7 @@ TEST_F(MethodInlineTest, delete_methods_keeps_encoded_method_handle_target) {
   walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
 
   UnorderedSet<DexMethod*> removable{helper};
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   auto deleted =
       delete_methods(scope, removable, std::ref(concurrent_method_resolver));
   EXPECT_TRUE(deleted.empty());
@@ -5436,7 +5436,7 @@ static std::optional<std::vector<DexMethod*>> inline_switch_through_wrappers(
   inliner_config.max_reduced_size = max_reduced_size;
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   MultiMethodInliner inliner(
       scope, init_classes_with_side_effects, stores, conf, candidates,
       std::ref(concurrent_method_resolver), inliner_config, /* min_sdk */ 0,
@@ -5622,7 +5622,7 @@ bool run_cross_store_inliner(DexStoresVector& stores,
       }
     }
     UnorderedSet<DexMethod*> candidates{callee};
-    ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+    ConcurrentMethodResolver concurrent_method_resolver;
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     MultiMethodInliner inliner(
@@ -6092,6 +6092,97 @@ TEST_F(
   EXPECT_GT(cross_store, 0u);
 }
 
+namespace {
+
+// With `rewrite_invoke_super`, an inlined callee's invoke-super becomes an
+// invoke-direct of its target, also when the caller is in the callee's class.
+// Here the invoke-super in `Foo.m()` names `super_ref` and runs the default
+// method `I.m()`, which an invoke-direct cannot name, for `super.m()`
+// (`super_ref` is `Base.m()`) and for `I.super.m()` (`super_ref` is `I.m()`),
+// so `Foo.m()` must not be inlined into `Caller.caller`.
+void check_invoke_super_is_not_relocated(ConfigFiles& conf,
+                                         const std::string& super_ref) {
+  create_object_class();
+  ClassCreator intf_creator(DexType::make_type("LI;"));
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  intf_creator.add_method(DexMethod::make_method("LI;.m:()V")
+                              ->make_concrete(ACC_PUBLIC,
+                                              assembler::ircode_from_string(R"(
+        ((load-param-object v0)
+         (invoke-static () "LHelper;.run:()V")
+         (return-void))
+      )"),
+                                              /* is_virtual */ true));
+  auto* intf_cls = intf_creator.create();
+  auto* base_cls = assembler::class_from_string(
+      R"((class (public) "LBase;" implements "LI;"))");
+  const auto* caller_str = R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LFoo;.m:()V")
+      (return-void)
+    )
+  )";
+  const auto caller_method =
+      std::string(R"((method (public static) "LCaller;.caller:(LFoo;)V" )") +
+      caller_str + ")";
+  auto* foo_cls = assembler::class_from_string(
+      std::string(
+          R"((class (public) "LFoo;" extends "LBase;" implements "LI;")") +
+      R"(
+           (method (public) "LFoo;.m:()V"
+             ((load-param-object v0)
+              (invoke-super (v0) ")" +
+      super_ref + R"(")
+              (return-void)))
+           ))");
+  auto* caller_cls = assembler::class_from_string(
+      R"((class (public) "LCaller;" )" + caller_method + ")");
+  std::vector<DexClass*> classes{intf_cls, base_cls, foo_cls, caller_cls};
+  auto* caller = caller_cls->get_dmethods().at(0);
+  auto* foo_m = foo_cls->get_vmethods().at(0);
+
+  DexStoresVector stores;
+  DexStore store("root");
+  store.add_classes(classes);
+  stores.push_back(std::move(store));
+  auto scope = build_class_scope(stores);
+  walk::parallel::code(scope, [&](auto*, IRCode& code) { code.build_cfg(); });
+  api::LevelChecker::init(0, scope);
+  inliner::InlinerConfig inliner_config;
+  inliner_config.populate(scope);
+  inliner_config.virtual_inline = true;
+  inliner_config.rewrite_invoke_super = true;
+  inliner_config.use_call_site_summaries = false;
+  inliner_config.shrinker.run_const_prop = false;
+  inliner_config.shrinker.compute_pure_methods = false;
+  ConcurrentMethodResolver concurrent_method_resolver;
+  UnorderedSet<DexMethod*> candidates{foo_m};
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  MultiMethodInliner inliner(scope, init_classes_with_side_effects, stores,
+                             conf, candidates,
+                             std::ref(concurrent_method_resolver),
+                             inliner_config, /* min_sdk */ 0, InterDex);
+  inliner.inline_methods();
+
+  EXPECT_EQ(inliner.get_inlined().count(foo_m), 0);
+  caller->get_code()->clear_cfg();
+  auto expected = assembler::ircode_from_string(caller_str);
+  EXPECT_CODE_EQ(caller->get_code(), expected.get());
+}
+
+} // namespace
+
+TEST_F(MethodInlineTest, invoke_super_of_inherited_default_is_not_relocated) {
+  check_invoke_super_is_not_relocated(conf, "LBase;.m:()V");
+}
+
+TEST_F(MethodInlineTest, interface_super_call_is_not_relocated) {
+  check_invoke_super_is_not_relocated(conf, "LI;.m:()V");
+}
+
 // class Base extends Missing {} // Missing is not in the input
 // class Sub extends Base { public int m() { return 1; } }
 // int use(Base b) { return b.m(); }
@@ -6427,4 +6518,29 @@ TEST_F(MethodInlineTest,
       });
 
   EXPECT_TRUE(deleted.empty());
+}
+
+// interface I { int get(int x); }
+// class D extends Missing implements I {} // Missing is not in the input
+// class E extends D { public int get(int x) { return Helper.choose(x); } }
+// int use(I i) { return i.get(1); }    // only runs E.get()
+// int use(D d) { return d.get(0); }    // target unknown, may run E.get()
+// E.get() is not specialized for x == 1.
+TEST_F(MethodInlineTest, true_virtual_target_of_unknown_call_keeps_callers) {
+  create_object_class();
+  auto* intf_cls = assembler::class_from_string(
+      R"((interface (public) "LI;" (method "LI;.get:(I)I")))");
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.add_interface(intf_cls->get_type());
+  auto* d_cls = d_creator.create();
+  auto* e_cls = make_choosing_impl("LE;", "extends \"LD;\"");
+
+  run_method_inline_pass_on(
+      {intf_cls, make_choose_helper(), make_other_choose_caller(), d_cls, e_cls,
+       make_constant_caller("LCaller;", 1),
+       make_zero_caller("LUnknownCaller;", "LD;", "invoke-virtual",
+                        "LD;.get:(I)I")});
+
+  EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
 }

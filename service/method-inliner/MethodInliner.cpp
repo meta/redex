@@ -145,8 +145,8 @@ static void filter_candidates_local_only(
       if (!opcode::is_a_method_invoke(mie.insn->opcode())) {
         continue;
       }
-      auto* callee = resolve_method_deprecated(
-          mie.insn->get_method(), opcode_to_search(mie.insn), caller);
+      auto* callee = resolve_method(mie.insn->get_method(),
+                                    opcode_to_search(mie.insn), caller);
       if (candidates.count(callee) != 0u) {
         relevant_invokes++;
       }
@@ -479,8 +479,10 @@ void gather_true_virtual_methods(
           continue;
         }
         auto* insn_method = insn->get_method();
-        auto* callee = resolve_invoke_method_deprecated(insn, method);
+        auto* callee = resolve_invoke_method(insn, method);
         if (callee == nullptr) {
+          // MultiMethodInliner counts every method that a call with an
+          // unknown target may run as called elsewhere.
           continue;
         }
         if (non_virtual.count_unsafe(callee) != 0) {
@@ -904,7 +906,7 @@ void run_inliner(
                 baseline_profiles::get_default_baseline_profile(scope, conf))
           : std::nullopt;
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   // inline candidates
   MultiMethodInliner inliner(
       scope, init_classes_with_side_effects, stores, conf, candidates,

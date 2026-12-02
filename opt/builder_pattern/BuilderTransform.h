@@ -49,7 +49,7 @@ class BuilderTransform {
   const DexType* m_root;
   std::unique_ptr<MultiMethodInliner> m_inliner;
   inliner::InlinerConfig m_inliner_config;
-  ConcurrentMethodResolverDeprecated m_concurrent_method_resolver;
+  ConcurrentMethodResolver m_concurrent_method_resolver;
 
   // Used for tracking changes that we need to restore.
   UnorderedMap<DexMethod*, DexMethod*> m_method_copy;

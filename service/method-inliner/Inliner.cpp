@@ -2460,11 +2460,15 @@ bool MultiMethodInliner::nonrelocatable_invoke_super(IRInstruction* insn,
   if (!depends_on_holder_class(insn)) {
     return false;
   }
-  // `CFGInliner::rewrite_invoke_supers` rewrites invoke-super instructions.
   if (insn->opcode() == OPCODE_INVOKE_SUPER && m_config.rewrite_invoke_super) {
-    auto* resolved_method = resolve_invoke_method_deprecated(insn, callee);
+    // `CFGInliner::rewrite_invoke_supers` turns it into an invoke-direct
+    // marker that ObjectEscapeAnalysis inlines away; that rewrite is built
+    // only for class methods. (The class of a resolved method is always
+    // defined.)
+    auto* resolved_method = resolve_invoke_method(insn, callee);
     if ((resolved_method != nullptr) && resolved_method->is_def() &&
-        (resolved_method->as_def()->get_code() != nullptr)) {
+        (resolved_method->as_def()->get_code() != nullptr) &&
+        !is_interface(type_class(resolved_method->get_class()))) {
       return false;
     }
   }

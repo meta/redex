@@ -276,7 +276,7 @@ class InlinerSetup {
   Scope m_scope;
   inliner::InlinerConfig m_config;
   init_classes::InitClassesWithSideEffects m_init_classes;
-  ConcurrentMethodResolverDeprecated m_resolver;
+  ConcurrentMethodResolver m_resolver;
   std::unique_ptr<MultiMethodInliner> m_inliner;
 };
 

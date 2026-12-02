@@ -2302,7 +2302,7 @@ void ObjectEscapeAnalysisPass::run_pass(DexStoresVector& stores,
       inline_anchors, &inlinable_methods_kept, &callees_cache,
       &method_summary_cache);
 
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   UnorderedSet<DexMethod*> no_default_inlinables;
   // customize shrinking options
   auto inliner_config =

@@ -1193,7 +1193,7 @@ void inline_updater_accessors(DexStoresVector& stores,
   auto method_override_graph = method_override_graph::build_graph(scope);
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, conf.create_init_class_insns(), method_override_graph.get());
-  ConcurrentMethodResolverDeprecated concurrent_method_resolver;
+  ConcurrentMethodResolver concurrent_method_resolver;
   auto inliner_config =
       *conf.get_global_config().get_config_by_name<InlinerConfig>("inliner");
   // The global config has `shrink_other_methods` on, which schedules *every*

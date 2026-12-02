@@ -3710,3 +3710,157 @@ TEST_F(FinalInlineTest, initDepsLevels) {
             (std::vector<Scope>{{a, f, d}, {b, e}, {c}}));
   EXPECT_EQ(possible_cycles, 1);
 }
+
+// Initializing `LSub;` first initializes its superclass `LBase;`, whose
+// initializer calls `copy`, which copies `LSub;.x` into `seen`. ART installs
+// the encoded values of `LSub;` only after that, so `copy` reads 0 whatever
+// the encoded value of `x` is: `x` can be encoded as 5, but the read in `copy`
+// must stay. If `LBase;` is initialized first, the read starts initializing
+// `LSub;`, which finishes before the read returns 5.
+TEST_F(FinalInlineTest, staticFinalReadBySuperclassInitializerEncodedButKept) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBase;.seen:I", &base_creator);
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LBase;.copy:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* copy = assembler::method_from_string(R"(
+    (method (public static) "LBase;.copy:()V"
+      (
+        (sget "LSub;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LBase;.seen:I")
+        (return-void)
+      )
+    )
+  )");
+  base_creator.add_method(copy);
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  auto* field_x = create_field_with_zero_value(
+      "LSub;.x:I", &sub_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LSub;.<clinit>:()V"
+      (
+        (const v0 5)
+        (sput v0 "LSub;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+  auto expected_copy =
+      assembler::ircode_from_string(assembler::to_string(copy->get_code()));
+
+  run({base, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+  EXPECT_CODE_EQ(copy->get_code(), expected_copy.get());
+}
+
+// Initializing `LSub;` first runs the initializer of its superinterface `LI;`,
+// which declares a default method and copies `LSub;.F` into `seen`. ART
+// installs the encoded values of `LSub;` only after that, so the copy reads 0,
+// not the encoded 3, and the read must stay. (`LSub;` has no initializer.)
+TEST_F(FinalInlineTest, staticFinalReadBeforeItsEncodedValueIsInstalledKept) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.set_super(type::java_lang_Object());
+  auto* field_seen = create_field_with_zero_value("LI;.seen:I", &i_creator);
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LI;.<clinit>:()V"
+      (
+        (sget "LSub;.F:I")
+        (move-result-pseudo v0)
+        (sput v0 "LI;.seen:I")
+        (return-void)
+      )
+    )
+  )"));
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LI;.defaultMethod:()V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* i_cls = i_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(type::java_lang_Object());
+  sub_creator.add_interface(DexType::make_type("LI;"));
+  auto* field_f = create_field_with_zero_value(
+      "LSub;.F:I", &sub_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  field_f->get_static_value()->value(3);
+  auto* sub = sub_creator.create();
+
+  run({i_cls, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_seen->get_static_value()->value(), 0);
+  ASSERT_NE(i_cls->get_clinit(), nullptr);
+  EXPECT_NE(assembler::to_string(i_cls->get_clinit()->get_code())
+                .find("(sget \"LSub;.F:I\")"),
+            std::string::npos);
+}
+
+// As above, but `LSub;` has an initializer, which does not write `F`.
+TEST_F(FinalInlineTest,
+       staticFinalReadBeforeItsEncodedValueIsInstalledInClassWithClinitKept) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.set_super(type::java_lang_Object());
+  auto* field_seen = create_field_with_zero_value("LI;.seen:I", &i_creator);
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LI;.<clinit>:()V"
+      (
+        (sget "LSub;.F:I")
+        (move-result-pseudo v0)
+        (sput v0 "LI;.seen:I")
+        (return-void)
+      )
+    )
+  )"));
+  i_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LI;.defaultMethod:()V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* i_cls = i_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(type::java_lang_Object());
+  sub_creator.add_interface(DexType::make_type("LI;"));
+  auto* field_f = create_field_with_zero_value(
+      "LSub;.F:I", &sub_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  field_f->get_static_value()->value(3);
+  create_field_with_zero_value("LSub;.g:I", &sub_creator);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LSub;.<clinit>:()V"
+      (
+        (const v0 1)
+        (sput v0 "LSub;.g:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+
+  run({i_cls, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_seen->get_static_value()->value(), 0);
+  ASSERT_NE(i_cls->get_clinit(), nullptr);
+  EXPECT_NE(assembler::to_string(i_cls->get_clinit()->get_code())
+                .find("(sget \"LSub;.F:I\")"),
+            std::string::npos);
+}

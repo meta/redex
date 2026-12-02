@@ -139,6 +139,11 @@ class StaticFieldReadAnalysis {
   // methods it calls and the class initializers it starts.
   Result analyze(const DexMethod* method);
 
+  // The static fields of `cls` that the class initializers that run before its
+  // own, those of its superclasses and of its superinterfaces that declare
+  // default methods, may read.
+  Result analyze_reads_before_clinit(const DexClass* cls);
+
  private:
   const call_graph::Graph& m_graph;
   UnorderedMap<const DexMethod*, Result> m_summaries;

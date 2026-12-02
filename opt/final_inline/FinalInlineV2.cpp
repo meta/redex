@@ -410,12 +410,29 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
   return ret;
 }
 
+StaticFieldReadAnalysis::Result
+StaticFieldReadAnalysis::analyze_reads_before_clinit(const DexClass* cls) {
+  Result own_fields;
+  for (const auto* field : cls->get_sfields()) {
+    own_fields.add(field);
+  }
+  if (own_fields.empty()) {
+    return own_fields;
+  }
+  Result reads;
+  for (const auto* before : get_clinits_run_before(cls)) {
+    reads.join_with(analyze(before));
+  }
+  reads.meet_with(own_fields);
+  return reads;
+}
+
 /*
  * This method determines the values of the static fields after the <clinit>
  * has finished running and generates their encoded_value equivalents.
  *
- * Additionally, for static final fields, this method collects and returns them
- * as part of the WholeProgramState object.
+ * Additionally, for static final fields, it returns, as a WholeProgramState,
+ * the values that code outside the <clinit> can see.
  */
 cp::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
@@ -496,7 +513,18 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         (*deleted_methods)++;
       }
     }
-    wps.collect_static_finals(cls, env.get_field_environment());
+    auto field_env = env.get_field_environment();
+    // The initializers that run before this one read the fields before ART
+    // installs their encoded values, so they see the default values. That
+    // holds whatever the encoded values are, so those reads do not prevent
+    // encoding.
+    const auto read_before_clinit = analysis.analyze_reads_before_clinit(cls);
+    for (const auto* field : read_before_clinit.elements()) {
+      field_env.update(field, [](const ConstantValue& value) {
+        return value.join(ConstantValue(SignedConstantDomain(0)));
+      });
+    }
+    wps.collect_static_finals(cls, field_env);
   }
   return wps;
 }

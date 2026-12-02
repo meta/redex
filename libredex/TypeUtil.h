@@ -104,6 +104,15 @@ bool is_enum_array(const DexType* type);
 bool is_reference_array(const DexType* type);
 
 /*
+ * Whether every array is an instance of the type `descriptor` names, which
+ * holds exactly for Object, Cloneable and Serializable. No other non-array type
+ * is a supertype of any array type (JLS 4.10.3). Callers pass an element
+ * descriptor, `t->str().substr(get_array_level(t))`, so the element type is
+ * neither looked up nor created.
+ */
+bool is_array_supertype(std::string_view descriptor);
+
+/*
  * Return the shorty char for this type.
  * int -> I
  * bool -> Z

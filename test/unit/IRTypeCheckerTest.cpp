@@ -4766,3 +4766,62 @@ TEST_F(IRTypeCheckerTest, objectAssignedToATypeRedexDoesNotSee) {
   checker.run();
   EXPECT_TRUE(checker.good()) << checker.what();
 }
+
+/*
+ * static void sink(Cloneable[] a) {}
+ * static void call(int[][] x) { sink(x); }
+ *
+ * Each `int[]` is a Cloneable, so `int[][]` is a `Cloneable[]`, though the
+ * two array types have different ranks. It is no `String[]`, and a
+ * `Cloneable[]` is no `Cloneable[][]`.
+ */
+TEST_F(IRTypeCheckerTest, arrayAssignedToAnArrayOfLowerRank) {
+  auto check = [](const std::string& from, const std::string& to) {
+    auto* method = DexMethod::make_method("LCaller;.call:(" + from + ")V")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    method->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (invoke-static (v0) \"LCaller;.sink:(" + to +
+        ")V\") (return-void))"));
+    IRTypeChecker checker(method);
+    checker.run();
+    return checker.good();
+  };
+  EXPECT_TRUE(check("[[I", "[Ljava/lang/Cloneable;"));
+  EXPECT_TRUE(check("[[I", "[Ljava/io/Serializable;"));
+  EXPECT_FALSE(check("[[I", "[Ljava/lang/String;"));
+  EXPECT_TRUE(check("[[[I", "[[Ljava/lang/Object;"));
+  EXPECT_TRUE(check("[[[I", "[[Ljava/io/Serializable;"));
+  EXPECT_FALSE(check("[[[I", "[[Ljava/lang/String;"));
+  EXPECT_FALSE(check("[Ljava/lang/Cloneable;", "[[Ljava/lang/Cloneable;"));
+}
+
+/*
+ * class FooOpen {}
+ * static void sink(FooOpen[] a) {}
+ * static void call(int[] x) { sink(x); }
+ *
+ * An array of primitives is an array of only the same primitives.
+ */
+TEST_F(IRTypeCheckerTest, arrayOfPrimitivesIsOnlyItself) {
+  if (type_class(DexType::make_type("LFooOpen;")) == nullptr) {
+    ClassCreator creator(DexType::make_type("LFooOpen;"));
+    creator.set_super(type::java_lang_Object());
+    creator.create();
+  }
+  auto check = [](const std::string& from, const std::string& to) {
+    auto* method = DexMethod::make_method("LCaller;.call:(" + from + ")V")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    method->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (invoke-static (v0) \"LCaller;.sink:(" + to +
+        ")V\") (return-void))"));
+    IRTypeChecker checker(method);
+    checker.run();
+    return checker.good();
+  };
+  EXPECT_FALSE(check("[I", "[LFooOpen;"));
+  EXPECT_FALSE(check("[LFooOpen;", "[I"));
+  EXPECT_FALSE(check("[I", "[J"));
+  EXPECT_FALSE(check("[[I", "[[Ljava/lang/Object;"));
+  EXPECT_TRUE(check("[[I", "[Ljava/lang/Object;"));
+  EXPECT_TRUE(check("[I", "[I"));
+}

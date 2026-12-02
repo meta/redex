@@ -193,6 +193,12 @@ bool is_reference_array(const DexType* type) {
   return (component_sig == 'L') || (component_sig == '[');
 }
 
+bool is_array_supertype(std::string_view descriptor) {
+  return descriptor == "Ljava/lang/Object;" ||
+         descriptor == "Ljava/lang/Cloneable;" ||
+         descriptor == "Ljava/io/Serializable;";
+}
+
 bool is_integral(const DexType* type) {
   char sig = type->get_name()->c_str()[0];
   switch (sig) {

@@ -182,11 +182,21 @@ bool check_is_assignable_from(const DexType* from,
     return type::is_reference_array(from);
   }
   if (type::is_array(from) && type::is_array(to)) {
-    if (type::get_array_level(from) != type::get_array_level(to)) {
-      return false;
+    auto from_level = type::get_array_level(from);
+    auto to_level = type::get_array_level(to);
+    if (from_level != to_level) {
+      // At `to`'s rank, `from`'s components are arrays, and every array is an
+      // Object, a Cloneable and a Serializable (JLS 4.10.3).
+      return from_level > to_level &&
+             type::is_array_supertype(to->str().substr(to_level));
     }
     auto* efrom = type::make_array_element_type(from);
     auto* eto = type::make_array_element_type(to);
+    if (type::is_primitive(efrom) || type::is_primitive(eto)) {
+      // An array of a primitive holds only that primitive, and `from` != `to`
+      // (checked above), so the element types differ.
+      return false;
+    }
     return check_cast_helper(efrom, eto);
   }
   if (!strict) {

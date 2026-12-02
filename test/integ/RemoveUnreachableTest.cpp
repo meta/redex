@@ -426,3 +426,75 @@ TEST_F(RemoveUnreachableTest, UnreferencedInterfaces) {
   interfaces = cls->get_interfaces();
   ASSERT_EQ(show(interfaces), "LReferencedInterface;");
 }
+
+namespace {
+
+Json::Value remove_unreachable_config(bool keep_class_in_string) {
+  Json::Value config(Json::objectValue);
+  config["redex"] = Json::objectValue;
+  config["redex"]["passes"] = Json::arrayValue;
+  config["redex"]["passes"].append("RemoveUnreachablePass");
+  config["RemoveUnreachablePass"] = Json::objectValue;
+  config["RemoveUnreachablePass"]["keep_class_in_string"] =
+      keep_class_in_string;
+  return config;
+}
+
+} // namespace
+
+TEST_F(RemoveUnreachableTest, ThreeArgumentForNameKeepsItsTarget) {
+  ASSERT_TRUE(find_class(*classes, "LForNameThreeArgumentTarget;"));
+
+  const auto& dexen = stores[0].get_dexen();
+  auto pg_config = process_and_get_proguard_config(dexen, R"(
+    -keepclasseswithmembers class ForNameRoot {
+      public static java.lang.Class threeArgumentForName();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()},
+             std::move(pg_config),
+             remove_unreachable_config(/* keep_class_in_string */ false));
+
+  EXPECT_TRUE(find_class(*classes, "LForNameThreeArgumentTarget;"));
+}
+
+TEST_F(RemoveUnreachableTest, ArrayForNameKeepsItsElementClass) {
+  ASSERT_TRUE(find_class(*classes, "LForNameArrayElement;"));
+  ASSERT_EQ(DexType::get_type("[LForNameArrayElement;"), nullptr);
+
+  const auto& dexen = stores[0].get_dexen();
+  auto pg_config = process_and_get_proguard_config(dexen, R"(
+    -keepclasseswithmembers class ForNameRoot {
+      public static java.lang.Class arrayForName();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()},
+             std::move(pg_config),
+             remove_unreachable_config(/* keep_class_in_string */ false));
+
+  EXPECT_TRUE(find_class(*classes, "LForNameArrayElement;"));
+}
+
+TEST_F(RemoveUnreachableTest,
+       ArrayForNameKeepsItsElementClassWithKeepClassInString) {
+  ASSERT_TRUE(find_class(*classes, "LForNameArrayElement;"));
+  ASSERT_EQ(DexType::get_type("[LForNameArrayElement;"), nullptr);
+
+  const auto& dexen = stores[0].get_dexen();
+  auto pg_config = process_and_get_proguard_config(dexen, R"(
+    -keepclasseswithmembers class ForNameRoot {
+      public static java.lang.Class arrayForName();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()},
+             std::move(pg_config),
+             remove_unreachable_config(/* keep_class_in_string */ true));
+
+  EXPECT_TRUE(find_class(*classes, "LForNameArrayElement;"));
+}

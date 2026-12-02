@@ -102,6 +102,9 @@
   FOR_EACH(java_lang_Class_forName,                                           \
            "Ljava/lang/Class;.forName:(Ljava/lang/String;)Ljava/"             \
            "lang/Class;")                                                     \
+  FOR_EACH(java_lang_Class_forName_with_loader,                               \
+           "Ljava/lang/Class;.forName:(Ljava/lang/String;Z"                   \
+           "Ljava/lang/ClassLoader;)Ljava/lang/Class;")                       \
   FOR_EACH(java_lang_Class_isInstance,                                        \
            "Ljava/lang/Class;.isInstance:(Ljava/lang/Object;)Z")              \
   FOR_EACH(java_lang_reflect_Array_newInstance,                               \

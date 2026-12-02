@@ -220,9 +220,9 @@ reachability::ObjectCounts RemoveUnreachablePassBase::before_metrics(
 void RemoveUnreachablePassBase::bind_config() {
   bind("ignore_string_literals", {}, m_ignore_sets.string_literals,
        "Skips class-name scanning of strings in the methods of the "
-       "listed classes, even in methods that call the one-argument "
-       "`Class.forName`. Use it when those strings look like class names "
-       "but are not used for reflection.");
+       "listed classes, even in methods that call `Class.forName`. Use it "
+       "when those strings look like class names but are not used for "
+       "reflection.");
   bind("ignore_string_literal_annos", {}, m_ignore_sets.string_literal_annos,
        "List annotation descriptors, such as "
        "`Lcom/example/NoReflection;`, to skip the class-name scan for "
@@ -230,9 +230,10 @@ void RemoveUnreachablePassBase::bind_config() {
        "also skips strings in method and parameter annotations.");
   bind("keep_class_in_string", true, m_ignore_sets.keep_class_in_string,
        "Treats strings in method code that spell a class's Java name, "
-       "such as `\"com.example.Foo\"`, as references that keep that class. "
-       "When off, only methods that call the one-argument "
-       "`Class.forName` are scanned; `ignore_string_literals` and "
+       "such as `\"com.example.Foo\"`, as references that keep that class; "
+       "an array name such as `\"[Lcom.example.Foo;\"` keeps its element "
+       "class. When off, only methods that call `Class.forName`, with or "
+       "without a class loader, are scanned; `ignore_string_literals` and "
        "`ignore_string_literal_annos` exempt classes either way.");
   bind("emit_graph_on_run", std::optional<uint32_t>{}, m_emit_graph_on_run,
        "Writes the `reachability-graph` and `method-override-graph` "

@@ -1248,15 +1248,19 @@ References TransitiveClosureMarkerWorker::gather(const DexField* field) const {
 
 bool TransitiveClosureMarkerWorker::has_class_forName(const DexMethod* meth) {
   const auto* code = meth->get_code();
-  auto* class_forName = method::java_lang_Class_forName();
-  if ((code == nullptr) || (class_forName == nullptr)) {
+  if (code == nullptr) {
     return false;
   }
   always_assert(code->cfg_built());
+  const auto* class_forName = method::java_lang_Class_forName();
+  const auto* class_forName_with_loader =
+      method::java_lang_Class_forName_with_loader();
   const auto& cfg = code->cfg();
   for (const auto& mie : InstructionIterable(cfg)) {
     auto* insn = mie.insn;
-    if (insn->has_method() && insn->get_method() == class_forName) {
+    if (insn->has_method() &&
+        (insn->get_method() == class_forName ||
+         insn->get_method() == class_forName_with_loader)) {
       return true;
     }
   }
@@ -1391,7 +1395,9 @@ template <class Parent>
 void TransitiveClosureMarkerWorker::push_typelike_strings(
     const Parent* parent, const std::vector<const DexString*>& strings) {
   for (auto const& str : strings) {
-    auto* type = java_names::get_type_from_external_name(str->str());
+    // An array name such as `[Lcom.foo.Bar;` names its element class too,
+    // whether or not the program has the array type.
+    auto* type = java_names::get_element_type_from_external_name(str->str());
     if (!type) {
       continue;
     }

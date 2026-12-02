@@ -97,6 +97,8 @@ constexpr const char* METRIC_CALLER_SIZE_REMOVED_METHODS =
     "num_caller_size_removed_methods";
 constexpr const char* METRIC_LATE_CALLER_TOO_LARGE_METHODS =
     "num_late_caller_too_large_methods";
+constexpr const char* METRIC_LATE_UNINLINABLE_METHODS =
+    "num_late_uninlinable_methods";
 constexpr const char* METRIC_REMOVED_VIRTUAL_METHODS =
     "num_removed_virtual_methods";
 
@@ -840,10 +842,12 @@ std::pair<std::vector<MethodData>, VirtualMergingStats> create_ordering(
                 size_t estimated_caller_size =
                     method_to_size.at(overridden_method);
 
+                inliner::BoundaryCasts boundary_casts;
                 if (!inliner.is_inlinable(
                         overridden_method, m, nullptr /* reduced_cfg */,
                         nullptr /* invoke_virtual_insn */,
-                        estimated_caller_size, estimated_callee_size)) {
+                        estimated_caller_size, estimated_callee_size,
+                        /* caller_too_large_ */ nullptr, &boundary_casts)) {
                   TRACE(VM,
                         3,
                         "[VM] Cannot inline %s into %s",
@@ -852,8 +856,9 @@ std::pair<std::vector<MethodData>, VirtualMergingStats> create_ordering(
                   stats.uninlinable_methods++;
                   return true;
                 }
-                method_to_size[overridden_method] =
-                    estimated_caller_size + estimated_callee_size;
+                method_to_size[overridden_method] = estimated_caller_size +
+                                                    estimated_callee_size +
+                                                    boundary_casts.code_units();
                 return false;
               }),
           q.second.end());
@@ -1169,26 +1174,44 @@ VirtualMergingStats apply_ordering(
             is_abstract(overridden_method)
                 ? 64 // we'll need some extra instruction; 64 is conservative
                 : overridden_method->get_code()->estimate_code_units();
+        inliner::BoundaryCasts boundary_casts;
         auto is_inlineable = inliner.is_inlinable(
             overridden_method, overriding_method, nullptr /* reduced_cfg */,
             nullptr /* invoke_virtual_insn */, estimated_insn_size,
-            estimated_callee_size);
+            estimated_callee_size, /* caller_too_large_ */ nullptr,
+            &boundary_casts);
         if (!is_inlineable) {
+          // Planning sized each pair before earlier merges changed the code.
+          // Methods merged into the overridden method can push it over the
+          // ARMv7 limit, which has no instruction-size buffer
+          // (kCallerTooLarge). Methods merged into the overriding method,
+          // which others override too, can give it returns of different
+          // values, whose result cast the overridden method may not add
+          // (kProblematicRefs) or has no room for under that limit.
+          using Decision = MultiMethodInliner::InlinableDecision::Decision;
           auto is_armv7_hard_limit_rejection =
-              is_inlineable.decision == MultiMethodInliner::InlinableDecision::
-                                            Decision::kCallerTooLarge &&
+              is_inlineable.decision == Decision::kCallerTooLarge &&
               inliner_config.is_over_armv7_hard_max_instruction_size(
-                  estimated_insn_size, estimated_callee_size);
-          always_assert_log(is_armv7_hard_limit_rejection,
+                  estimated_insn_size,
+                  estimated_callee_size + boundary_casts.code_units());
+          auto is_cast_rejection =
+              is_inlineable.decision == Decision::kProblematicRefs &&
+              !boundary_casts.empty();
+          always_assert_log(is_armv7_hard_limit_rejection || is_cast_rejection,
                             "[VM] Cannot inline %s into %s: %s",
                             SHOW(overriding_method), SHOW(overridden_method),
                             is_inlineable.to_str().c_str());
           TRACE(VM,
                 3,
-                "[VM] Skipping %s into %s at ARMv7 hard limit",
+                "[VM] Skipping %s into %s: %s",
                 SHOW(overriding_method),
-                SHOW(overridden_method));
-          stats.late_caller_too_large_methods++;
+                SHOW(overridden_method),
+                is_inlineable.to_str().c_str());
+          if (is_armv7_hard_limit_rejection) {
+            stats.late_caller_too_large_methods++;
+          } else {
+            stats.late_uninlinable_methods++;
+          }
           continue;
         }
         if (!sb_helper) {
@@ -1423,13 +1446,21 @@ VirtualMergingStats apply_ordering(
         // overriding_method->get_code()->build_cfg();
         always_assert(overriding_method->get_code()->cfg_built());
         always_assert(overridden_method->get_code()->cfg_built());
+        // is_inlinable above decided these casts, whose types visibility
+        // changes let the overridden method name. The overridden method
+        // returns the result as it is, merged with no other value.
         inliner::inline_with_cfg(
             overridden_method, overriding_method, invoke_virtual_insn,
             /* needs_receiver_cast */ nullptr, /* needs_init_class */ nullptr,
-            overridden_method->get_code()->cfg().get_registers_size());
+            overridden_method->get_code()->cfg().get_registers_size(),
+            /* reduced_cfg */ nullptr,
+            /* rewrite_invoke_super_callee */ nullptr,
+            /* needs_constructor_fence */ false, &boundary_casts);
+        auto visibility_changes = get_visibility_changes(
+            overriding_method, overridden_method->get_class());
+        visibility_changes.insert(boundary_casts.get_visibility_changes());
         inliner.visibility_changes_apply_and_record_make_static(
-            get_visibility_changes(overriding_method,
-                                   overridden_method->get_class()));
+            visibility_changes);
 
         // Check if everything was inlined.
         for (const auto& mie :
@@ -1473,6 +1504,7 @@ void VirtualMerging::merge_methods(
                 m_stats.huge_methods + m_stats.uninlinable_methods +
                     m_stats.caller_size_removed_methods +
                     m_stats.late_caller_too_large_methods +
+                    m_stats.late_uninlinable_methods +
                     m_stats.removed_virtual_methods);
 }
 
@@ -1692,6 +1724,8 @@ void VirtualMergingPass::run_pass(DexStoresVector& stores,
                   stats.caller_size_removed_methods);
   mgr.incr_metric(METRIC_LATE_CALLER_TOO_LARGE_METHODS,
                   stats.late_caller_too_large_methods);
+  mgr.incr_metric(METRIC_LATE_UNINLINABLE_METHODS,
+                  stats.late_uninlinable_methods);
   mgr.incr_metric(METRIC_REMOVED_VIRTUAL_METHODS,
                   stats.removed_virtual_methods);
 

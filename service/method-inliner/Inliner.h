@@ -28,8 +28,93 @@ namespace inliner {
 struct InlinerConfig;
 
 /*
+ * The casts inlining a call adds, so that ART's verifier still sees the
+ * declared types the callee's code relies on.
+ */
+struct BoundaryCasts {
+  // The invoke's source indices (0 is the receiver of an instance call), each
+  // with the declared parameter type its value is cast to.
+  std::vector<std::pair<src_index_t, const DexType*>> args;
+
+  // The declared return type of the callee the result is cast to, if any.
+  const DexType* result{nullptr};
+
+  // Whether inlining adds no cast.
+  bool empty() const { return args.empty() && result == nullptr; }
+
+  // The code units the casts add.
+  size_t code_units() const;
+
+  // Whether code added to `caller` may cast to every type cast to
+  // (inliner::can_add_cast).
+  bool can_be_added_by(const DexMethod* caller,
+                       bool app_classes_made_public_later,
+                       const RefChecker& ref_checker) const;
+
+  // The app classes cast to that are not public.
+  VisibilityChanges get_visibility_changes() const;
+};
+
+// Whether inlining may add a cast to `type`, a declared type of the callee
+// (inliner::get_callee_casts).
+bool may_need_boundary_cast(const DexType* type);
+
+/*
+ * Whether code added to a method of `accessor_class` may cast to `type`: the
+ * method may name it (type::can_name_type_from), and `ref_checker` shows that
+ * the device has it at the app's minimum SDK. A cast resolves its type even
+ * for null, so a cast to a type the device lacks throws where the code it
+ * replaces did not. A RefChecker without that SDK's API shows that for no
+ * class whose hierarchy reaches a class outside the app; with the framework
+ * loaded, `java.lang.Object` is one, so it allows no cast.
+ */
+bool can_add_cast(const DexType* accessor_class,
+                  const DexType* type,
+                  bool app_classes_made_public_later,
+                  const RefChecker& ref_checker);
+
+/*
+ * The casts inlining `callee`, whose code or reduced code is `callee_cfg`, adds
+ * at a call site that moves its result; add_call_site_casts drops the result
+ * cast at other call sites. They keep the declared types ART's verifier checks
+ * values against that are array types a merge of the verifier can lose
+ * (type::merge_can_lose_array_bound):
+ * - a parameter type, where the callee merges the parameter's value with other
+ *   values: inlining puts the argument, which may have a narrower type, in its
+ *   place;
+ * - the return type, where the callee returns different values other than
+ *   null: inlining merges them where the call returns.
+ */
+BoundaryCasts get_callee_casts(const DexMethod* callee,
+                               const cfg::ControlFlowGraph& callee_cfg,
+                               size_t* steps = nullptr);
+
+/*
+ * Completes `casts`, the casts inlining `callee` adds (get_callee_casts), for
+ * the call `callsite` in `caller`, whose code is `caller_cfg`: an argument that
+ * every definition reaching the call gives exactly the declared parameter type
+ * is not cast; without a move-result, the result is not cast; where the caller
+ * merges the result with other values, it is cast to the declared return type,
+ * for the same reason as an argument.
+ */
+void add_call_site_casts(const DexMethod* caller,
+                         const DexMethod* callee,
+                         const cfg::ControlFlowGraph& caller_cfg,
+                         const IRInstruction* callsite,
+                         BoundaryCasts* casts);
+
+/*
  * Use the CFG instead of IRCode to do the inlining. Return true on
- * success. Registers starting with next_caller_reg must be available
+ * success. Registers starting with next_caller_reg must be available.
+ *
+ * `boundary_casts` are the casts to add, which the caller of this function
+ * decided for this call site and whose types it lets the caller method name.
+ * Without them, this function decides them itself and adds those that
+ * can_add_cast allows without making classes public, checked by a RefChecker
+ * without a minimum SDK; where one is not allowed, it returns false before
+ * changing anything. That checker shows no class outside the app, nor one
+ * whose superclasses lead outside it: with java.lang.Object loaded as a
+ * framework class, as in an app, it allows no cast at all.
  */
 bool inline_with_cfg(DexMethod* caller_method,
                      DexMethod* callee_method,
@@ -39,7 +124,8 @@ bool inline_with_cfg(DexMethod* caller_method,
                      size_t next_caller_reg,
                      const cfg::ControlFlowGraph* reduced_cfg = nullptr,
                      DexMethod* rewrite_invoke_super_callee = nullptr,
-                     bool needs_constructor_fence = false);
+                     bool needs_constructor_fence = false,
+                     const BoundaryCasts* boundary_casts = nullptr);
 
 } // namespace inliner
 
@@ -427,15 +513,22 @@ class MultiMethodInliner {
    * `insn`, if given, must be the invoke in `caller` that is to be inlined.
    * With `respect_sketchy_methods`, it scopes the monitor and try-region check
    * to that call site; with nullptr, the check rejects inlining when it would
-   * reject it at any method invoke in `caller`.
+   * reject it at any method invoke in `caller`. With `insn`, the result cast
+   * and the refusals it may cause also consider how the caller uses the
+   * result. `boundary_casts`, if given, receives the casts that inlining adds,
+   * whose types visibility changes let the caller name; it receives them also
+   * where they are why inlining is refused, and is left unchanged where
+   * inlining is refused before the casts are decided.
    */
-  InlinableDecision is_inlinable(const DexMethod* caller,
-                                 const DexMethod* callee,
-                                 const cfg::ControlFlowGraph* reduced_cfg,
-                                 const IRInstruction* insn,
-                                 uint64_t estimated_caller_size,
-                                 uint64_t estimated_callee_size,
-                                 bool* caller_too_large_ = nullptr);
+  InlinableDecision is_inlinable(
+      const DexMethod* caller,
+      const DexMethod* callee,
+      const cfg::ControlFlowGraph* reduced_cfg,
+      const IRInstruction* insn,
+      uint64_t estimated_caller_size,
+      uint64_t estimated_callee_size,
+      bool* caller_too_large_ = nullptr,
+      inliner::BoundaryCasts* boundary_casts = nullptr);
 
   void visibility_changes_apply_and_record_make_static(
       const VisibilityChanges& visibility_changes);
@@ -582,6 +675,11 @@ class MultiMethodInliner {
                       uint64_t estimated_callee_size = 0);
 
   /**
+   * The checker of the references code in the store of `caller` may make.
+   */
+  const RefChecker& get_ref_checker(const DexMethod* caller);
+
+  /**
    * Return true if a caller is in a DEX in a store and any opcode in callee
    * refers to a problematic ref, i.e. one that directly or indirectly refers to
    * another store, or a non-min-sdk API.
@@ -666,6 +764,13 @@ class MultiMethodInliner {
    * Gets the number of instructions in a callee.
    */
   size_t get_callee_insn_size(const DexMethod* callee);
+
+  /**
+   * Gets the casts inlining a callee adds at any call site
+   * (inliner::get_callee_casts).
+   */
+  inliner::BoundaryCasts get_callee_casts(
+      const DexMethod* callee, const cfg::ControlFlowGraph* reduced_cfg);
 
   /**
    * Gets the set of referenced types in a callee.
@@ -796,6 +901,11 @@ class MultiMethodInliner {
 
   std::unique_ptr<InsertOnlyConcurrentMap<size_t, RefChecker>> m_ref_checkers;
 
+  // Checks the casts inlining adds where there is no minimum SDK to check
+  // them against.
+  const RefChecker m_ref_checker_without_sdk{
+      /* xstores */ nullptr, /* store_idx */ 0, /* min_sdk_api */ nullptr};
+
   /**
    * Resolver function to map a method reference to a method definition. Must be
    * thread-safe.
@@ -916,6 +1026,11 @@ class MultiMethodInliner {
   std::unique_ptr<InsertOnlyConcurrentMap<const DexMethod*, size_t>>
       m_callee_insn_sizes;
 
+  // Optional cache for get_callee_casts function
+  std::unique_ptr<
+      InsertOnlyConcurrentMap<const DexMethod*, inliner::BoundaryCasts>>
+      m_callee_casts;
+
   // Optional cache for get_partial_callee function
   std::unique_ptr<InsertOnlyConcurrentMap<const DexMethod*, PartialCode>>
       m_callee_partial_code;
@@ -987,6 +1102,9 @@ class MultiMethodInliner {
     std::atomic<size_t> api_level_mismatch{0};
     std::atomic<size_t> problematic_refs{0};
     std::atomic<size_t> caller_too_large{0};
+    std::atomic<size_t> boundary_arg_casts{0};
+    std::atomic<size_t> boundary_result_casts{0};
+    std::atomic<size_t> boundary_cast_refusals{0};
     std::atomic<size_t> constant_invoke_callees_analyzed{0};
     std::atomic<size_t> constant_invoke_callees_unused_results{0};
     std::atomic<size_t> constant_invoke_callees_no_return{0};

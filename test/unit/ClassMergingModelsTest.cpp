@@ -122,6 +122,41 @@ TEST_F(ClassMergingModelsTest, ModelRootMergedByAnotherModelIsRejected) {
   expect_overlap({model(base, "Outer"), model(mid, "Inner")}, "Lcom/z/Mid;");
 }
 
+/*
+ * Class merging inlines the constructors of the merged classes into one
+ * dispatch, which passes them its own parameters:
+ *
+ *   A(boolean b, I[] x, I[] y) { super(); sink(b ? x : y); }
+ *
+ * Each such constructor merges its I[] parameters, but every argument the
+ * dispatch passes already has the declared type, so inlining adds no cast and
+ * can inline every constructor, as class merging requires.
+ */
+TEST_F(ClassMergingModelsTest, ConstructorsMergingInterfaceArraysMerge) {
+  m_scope.push_back(create_internal_class(
+      DexType::make_type("Lcom/arr/I;"), type::java_lang_Object(), {},
+      ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT));
+  add_method(make_class("Lcom/arr/Sink;", type::java_lang_Object()),
+             "(method (public static) \"Lcom/arr/Sink;.sink:([Lcom/arr/I;)V\" "
+             "((load-param-object v0) (return-void)))");
+  auto* root = make_class("Lcom/arr/Root;", object_root()->get_type());
+  add_ctor(root);
+  for (const std::string name : {"Lcom/arr/A;", "Lcom/arr/B;"}) {
+    add_method(
+        make_class(name.c_str(), root->get_type()),
+        "(method (public constructor) \"" + name +
+            ".<init>:(Z[Lcom/arr/I;[Lcom/arr/I;)V\" ("
+            "(load-param-object v0) (load-param v1) "
+            "(load-param-object v2) (load-param-object v3) "
+            "(invoke-direct (v0) \"Lcom/arr/Root;.<init>:()V\") "
+            "(if-eqz v1 :join) (move-object v2 v3) (:join) "
+            "(invoke-static (v2) \"Lcom/arr/Sink;.sink:([Lcom/arr/I;)V\") "
+            "(return-void)))");
+  }
+  auto metrics = run_merging({model(root, "Arrays")});
+  EXPECT_EQ(metrics.at(" total_class_merged"), 2);
+}
+
 TEST_F(ClassMergingModelsTest, DisjointModelsMerge) {
   auto* left = make_hierarchy("Lcom/x/Left;", type::java_lang_Object(),
                               {"Lcom/x/Left1;", "Lcom/x/Left2;"});

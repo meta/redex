@@ -1036,6 +1036,11 @@ void run_inliner(
   mgr.incr_metric("api_level_mismatch", inliner.get_info().api_level_mismatch);
   mgr.incr_metric("problematic_refs", inliner.get_info().problematic_refs);
   mgr.incr_metric("caller_too_large", inliner.get_info().caller_too_large);
+  mgr.incr_metric("boundary_arg_casts", inliner.get_info().boundary_arg_casts);
+  mgr.incr_metric("boundary_result_casts",
+                  inliner.get_info().boundary_result_casts);
+  mgr.incr_metric("boundary_cast_refusals",
+                  inliner.get_info().boundary_cast_refusals);
   mgr.incr_metric("inlined_init_count", inlined_init_count);
   mgr.incr_metric("init_classes", inliner.get_info().init_classes);
   mgr.incr_metric("constructor_fences", inliner.get_info().constructor_fences);

@@ -357,12 +357,14 @@ inline bool can_access_type(const DexMethod* accessor, const DexType* type) {
  * cannot see is refused, because nothing shows that the device lets the method
  * name it. A class qualifies when it is public or in the method's package,
  * or, when `app_classes_made_public_later` is set, when it is defined in the
- * app: the pass runs while the `NeedsEverythingPublic` property is established
- * and a later pass destroys it (`MakePublicPass`, which makes every app class
- * public), so nothing checks access in between. A class Redex knows only as
- * external, such as one of the Android framework, must be public: another
- * class loader may define it, and then it is in another runtime package than
- * the method, whatever the names of their packages (JVMS 5.3, 5.4.4).
+ * app: the pass makes such a class public itself (as the inliner does with
+ * visibility changes), or it runs while the `NeedsEverythingPublic` property
+ * is established and a later pass destroys it (`MakePublicPass`, which makes
+ * every app class public), so nothing checks access in between. A class Redex
+ * knows only as external, such as one of the Android framework, must be
+ * public: another class loader may define it, and then it is in another
+ * runtime package than the method, whatever the names of their packages (JVMS
+ * 5.3, 5.4.4).
  */
 inline bool can_name_type_from(const DexType* accessor_class,
                                const DexType* type,

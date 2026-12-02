@@ -34,6 +34,7 @@
 #include "RecursionPruner.h"
 #include "SourceBlocks.h"
 #include "Timer.h"
+#include "TypeUtil.h"
 #include "UnknownVirtuals.h"
 #include "Walkers.h"
 #include "WorkQueue.h"
@@ -137,6 +138,15 @@ bool is_finalizable(const DexType* type) {
     }
   }
   return false;
+}
+
+// Whether inlining `callee` may add casts (inliner::get_callee_casts).
+bool callee_may_need_boundary_casts(const DexMethod* callee) {
+  const auto* proto = callee->get_proto();
+  const auto* args = proto->get_args();
+  return std::any_of(args->begin(), args->end(),
+                     inliner::may_need_boundary_cast) ||
+         inliner::may_need_boundary_cast(proto->get_rtype());
 }
 
 } // namespace
@@ -343,6 +353,8 @@ void MultiMethodInliner::inline_methods() {
       InsertOnlyConcurrentMap<const DexMethod*, PartialCode>>();
   m_callee_insn_sizes =
       std::make_unique<InsertOnlyConcurrentMap<const DexMethod*, size_t>>();
+  m_callee_casts = std::make_unique<
+      InsertOnlyConcurrentMap<const DexMethod*, inliner::BoundaryCasts>>();
   m_callee_type_refs = std::make_unique<InsertOnlyConcurrentMap<
       const DexMethod*, std::shared_ptr<UnorderedBag<const DexType*>>>>();
   if (m_ref_checkers) {
@@ -897,9 +909,11 @@ size_t MultiMethodInliner::inline_inlinables(
     const auto* reduced_cfg = reduced_code ? &reduced_code->cfg() : nullptr;
 
     bool caller_too_large_;
-    auto not_inlinable = !is_inlinable(
-        caller_method, callee_method, reduced_cfg, callsite_insn,
-        estimated_caller_size, inlinable.insn_size, &caller_too_large_);
+    inliner::BoundaryCasts boundary_casts;
+    auto not_inlinable =
+        !is_inlinable(caller_method, callee_method, reduced_cfg, callsite_insn,
+                      estimated_caller_size, inlinable.insn_size,
+                      &caller_too_large_, &boundary_casts);
     if (not_inlinable && caller_too_large_ &&
         inlined_callees.size() > last_intermediate_inlined_callees) {
       intermediate_remove_unreachable_blocks++;
@@ -920,7 +934,8 @@ size_t MultiMethodInliner::inline_inlinables(
       }
       not_inlinable = !is_inlinable(caller_method, callee_method, reduced_cfg,
                                     callsite_insn, estimated_caller_size,
-                                    inlinable.insn_size, &caller_too_large_);
+                                    inlinable.insn_size, &caller_too_large_,
+                                    &boundary_casts);
       if (!not_inlinable && m_config.intermediate_shrinking &&
           m_shrinker.enabled() && !caller_method->rstate.no_optimizations()) {
         intermediate_shrinkings++;
@@ -934,7 +949,8 @@ size_t MultiMethodInliner::inline_inlinables(
         }
         not_inlinable = !is_inlinable(caller_method, callee_method, reduced_cfg,
                                       callsite_insn, estimated_caller_size,
-                                      inlinable.insn_size, &caller_too_large_);
+                                      inlinable.insn_size, &caller_too_large_,
+                                      &boundary_casts);
       }
     }
     if (not_inlinable) {
@@ -978,7 +994,7 @@ size_t MultiMethodInliner::inline_inlinables(
         caller_method, callee_method, callsite_insn,
         inlinable.needs_receiver_cast, needs_init_class, *cfg_next_caller_reg,
         reduced_cfg, m_config.rewrite_invoke_super ? callee_method : nullptr,
-        needs_constructor_fence);
+        needs_constructor_fence, &boundary_casts);
     if (!success) {
       calls_not_inlined++;
       continue;
@@ -986,7 +1002,10 @@ size_t MultiMethodInliner::inline_inlinables(
     TRACE(INL, 2, "caller: %s\tcallee: %s",
           caller->cfg_built() ? SHOW(caller->cfg()) : SHOW(caller),
           SHOW(reduced_cfg ? *reduced_cfg : callee_method->get_code()->cfg()));
-    estimated_caller_size += inlinable.insn_size;
+    info.boundary_arg_casts += boundary_casts.args.size();
+    info.boundary_result_casts += boundary_casts.result != nullptr ? 1 : 0;
+    estimated_caller_size += inlinable.insn_size + boundary_casts.code_units();
+    visibility_changes.insert(boundary_casts.get_visibility_changes());
     if (reduced_cfg != nullptr) {
       visibility_changes.insert(get_visibility_changes(
           *reduced_cfg, caller_method->get_class(), callee_method));
@@ -1237,7 +1256,8 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
     const IRInstruction* insn,
     uint64_t estimated_caller_size,
     uint64_t estimated_callee_size,
-    bool* caller_too_large_) {
+    bool* caller_too_large_,
+    inliner::BoundaryCasts* boundary_casts) {
   TraceContext context{caller};
   if (caller_too_large_ != nullptr) {
     *caller_too_large_ = false;
@@ -1309,6 +1329,35 @@ MultiMethodInliner::InlinableDecision MultiMethodInliner::is_inlinable(
     if (caller->get_class() != callee->get_class() && m_ref_checkers &&
         problematic_refs(caller, callee, reduced_cfg)) {
       return InlinableDecision(InlinableDecision::Decision::kProblematicRefs);
+    }
+  }
+
+  auto casts = get_callee_casts(callee, reduced_cfg);
+  if (insn != nullptr) {
+    inliner::add_call_site_casts(caller, callee, caller->get_code()->cfg(),
+                                 insn, &casts);
+  }
+  if (boundary_casts != nullptr) {
+    *boundary_casts = casts;
+  }
+  if (!casts.empty()) {
+    // Even a forced inline needs these casts to verify, so it is refused where
+    // they cannot be added; SwitchOutlinePass decides this before outlining. A
+    // cast is a reference the inlined code makes, refused as problematic refs
+    // are. Visibility changes make the app classes cast to public.
+    if (!casts.can_be_added_by(caller, /* app_classes_made_public_later */ true,
+                               m_ref_checkers ? get_ref_checker(caller)
+                                              : m_ref_checker_without_sdk)) {
+      info.boundary_cast_refusals++;
+      return InlinableDecision(InlinableDecision::Decision::kProblematicRefs);
+    }
+    auto estimated_size = estimated_callee_size + casts.code_units();
+    if (m_config.is_over_armv7_hard_max_instruction_size(estimated_caller_size,
+                                                         estimated_size) ||
+        (!callee->rstate.force_inline() &&
+         caller_too_large(caller->get_class(), estimated_caller_size,
+                          estimated_size))) {
+      return caller_too_large_decision();
     }
   }
 
@@ -1426,6 +1475,27 @@ PartialCode MultiMethodInliner::get_callee_partial_code(
                         m_config.max_partially_inlined_code_units);
                   })
               .first;
+}
+
+inliner::BoundaryCasts MultiMethodInliner::get_callee_casts(
+    const DexMethod* callee, const cfg::ControlFlowGraph* reduced_cfg) {
+  if (reduced_cfg != nullptr) {
+    return inliner::get_callee_casts(callee, *reduced_cfg);
+  }
+  if (!callee_may_need_boundary_casts(callee)) {
+    return {};
+  }
+  if (m_callee_casts) {
+    const auto* res = m_callee_casts->get(callee);
+    if (res != nullptr) {
+      return *res;
+    }
+  }
+  auto casts = inliner::get_callee_casts(callee, callee->get_code()->cfg());
+  if (m_callee_casts) {
+    m_callee_casts->emplace(callee, casts);
+  }
+  return casts;
 }
 
 size_t MultiMethodInliner::get_callee_insn_size(const DexMethod* callee) {
@@ -2581,6 +2651,20 @@ CalleeCallerRefs MultiMethodInliner::get_callee_caller_refs(
   return callee_caller_refs;
 }
 
+const RefChecker& MultiMethodInliner::get_ref_checker(const DexMethod* caller) {
+  always_assert(m_ref_checkers);
+  size_t store_idx =
+      m_shrinker.get_xstores().get_store_idx(caller->get_class());
+  return *m_ref_checkers
+              ->get_or_create_and_assert_equal(
+                  store_idx,
+                  [&](auto) {
+                    const auto& xstores = m_shrinker.get_xstores();
+                    return RefChecker(&xstores, store_idx, m_min_sdk_api);
+                  })
+              .first;
+}
+
 bool MultiMethodInliner::problematic_refs(
     const DexMethod* caller,
     const DexMethod* callee,
@@ -2589,18 +2673,7 @@ bool MultiMethodInliner::problematic_refs(
   always_assert(m_ref_checkers);
   auto callee_code_refs = get_callee_code_refs(callee, reduced_cfg);
   always_assert(callee_code_refs);
-  size_t store_idx =
-      m_shrinker.get_xstores().get_store_idx(caller->get_class());
-  const auto* ref_checker =
-      m_ref_checkers
-          ->get_or_create_and_assert_equal(
-              store_idx,
-              [&](auto) {
-                const auto& xstores = m_shrinker.get_xstores();
-                return RefChecker(&xstores, store_idx, m_min_sdk_api);
-              })
-          .first;
-  if (!ref_checker->check_code_refs(*callee_code_refs)) {
+  if (!get_ref_checker(caller).check_code_refs(*callee_code_refs)) {
     info.problematic_refs++;
     return true;
   }
@@ -2902,6 +2975,71 @@ namespace inliner {
 
 namespace {
 
+// The type ART's verifier gives the value `def` defines, where `def` alone
+// tells it, or nullptr. `param_types` holds the declared types of the
+// caller's load-params.
+const DexType* get_defined_type(
+    const IRInstruction* def,
+    const UnorderedMap<const IRInstruction*, const DexType*>& param_types) {
+  auto op = def->opcode();
+  if (op == IOPCODE_LOAD_PARAM_OBJECT) {
+    auto it = param_types.find(def);
+    return it == param_types.end() ? nullptr : it->second;
+  }
+  if (op == OPCODE_CHECK_CAST || op == OPCODE_NEW_ARRAY ||
+      op == OPCODE_FILLED_NEW_ARRAY) {
+    return def->get_type();
+  }
+  if (op == OPCODE_IGET_OBJECT || op == OPCODE_SGET_OBJECT) {
+    return def->get_field()->get_type();
+  }
+  return opcode::is_an_invoke(op) ? def->get_method()->get_proto()->get_rtype()
+                                  : nullptr;
+}
+
+// Drops from `args` the casts of arguments of `callsite` that every
+// definition reaching it gives exactly the declared type: in the callee, such
+// an argument merges as the parameter did.
+void drop_casts_of_declared_types(const DexMethod* caller,
+                                  const cfg::ControlFlowGraph& caller_cfg,
+                                  const live_range::MoveAwareChains& chains,
+                                  const IRInstruction* callsite,
+                                  decltype(BoundaryCasts::args)* args) {
+  UnorderedMap<const IRInstruction*, const DexType*> param_types;
+  const auto* caller_args = caller->get_proto()->get_args();
+  size_t index = 0;
+  size_t first_arg = is_static(caller) ? 0 : 1;
+  for (const auto& mie :
+       InstructionIterable(caller_cfg.get_param_instructions())) {
+    param_types.emplace(mie.insn, index < first_arg
+                                      ? caller->get_class()
+                                      : caller_args->at(index - first_arg));
+    ++index;
+  }
+  // move_result_of and find_insn only read the graph.
+  auto& cfg = const_cast<cfg::ControlFlowGraph&>(caller_cfg);
+  auto* block = cfg.find_insn(callsite).block();
+  const auto& fp_iter = chains.get_fp_iter();
+  auto defs = fp_iter.get_entry_state_at(block);
+  for (const auto& mie : InstructionIterable(block)) {
+    if (mie.insn == callsite) {
+      break;
+    }
+    fp_iter.analyze_instruction(mie.insn, &defs);
+  }
+  if (defs.is_bottom()) {
+    return;
+  }
+  std::erase_if(*args, [&](const auto& arg) {
+    const auto& [src_index, type] = arg;
+    const auto& arg_defs = defs.get(callsite->src(src_index)).elements();
+    return !arg_defs.empty() &&
+           std::all_of(arg_defs.begin(), arg_defs.end(), [&](const auto* def) {
+             return get_defined_type(def, param_types) == type;
+           });
+  });
+}
+
 // Whether inlining the callee amounts to deleting the call: the callee does
 // nothing but load its parameters and return. Without branching instructions it
 // follows a single path from its entry, which must reach a return-void; an
@@ -2929,6 +3067,149 @@ bool is_trivial_callee(const cfg::ControlFlowGraph& cfg) {
 
 } // namespace
 
+size_t BoundaryCasts::code_units() const {
+  // A check-cast; its move-result-pseudo takes none.
+  return 2 * (args.size() + (result != nullptr ? 1 : 0));
+}
+
+bool may_need_boundary_cast(const DexType* type) {
+  return type::merge_can_lose_array_bound(type);
+}
+
+bool can_add_cast(const DexType* accessor_class,
+                  const DexType* type,
+                  bool app_classes_made_public_later,
+                  const RefChecker& ref_checker) {
+  return type::can_name_type_from(accessor_class, type,
+                                  app_classes_made_public_later) &&
+         ref_checker.check_type(type);
+}
+
+bool BoundaryCasts::can_be_added_by(const DexMethod* caller,
+                                    bool app_classes_made_public_later,
+                                    const RefChecker& ref_checker) const {
+  auto can_add = [&](const DexType* type) {
+    return can_add_cast(caller->get_class(), type,
+                        app_classes_made_public_later, ref_checker);
+  };
+  return std::all_of(args.begin(), args.end(),
+                     [&](const auto& arg) { return can_add(arg.second); }) &&
+         (result == nullptr || can_add(result));
+}
+
+VisibilityChanges BoundaryCasts::get_visibility_changes() const {
+  VisibilityChanges changes;
+  auto add = [&](const DexType* type) {
+    auto* cls = type_class(type::get_element_type_if_array(type));
+    if (cls != nullptr && !cls->is_external() && !is_public(cls)) {
+      changes.classes.insert(cls);
+    }
+  };
+  for (const auto& [index, type] : args) {
+    add(type);
+  }
+  if (result != nullptr) {
+    add(result);
+  }
+  return changes;
+}
+
+BoundaryCasts get_callee_casts(const DexMethod* callee,
+                               const cfg::ControlFlowGraph& callee_cfg,
+                               size_t* steps) {
+  const auto* args = callee->get_proto()->get_args();
+  const auto* rtype = callee->get_proto()->get_rtype();
+  BoundaryCasts casts;
+  if (!callee_may_need_boundary_casts(callee)) {
+    return casts;
+  }
+  live_range::MoveAwareChains chains(callee_cfg);
+  src_index_t index = 0;
+  src_index_t first_arg = is_static(callee) ? 0 : 1;
+  for (const auto& mie :
+       InstructionIterable(callee_cfg.get_param_instructions())) {
+    if (index >= first_arg) {
+      const auto* type = args->at(index - first_arg);
+      if (may_need_boundary_cast(type) &&
+          chains.reaches_merge(mie.insn, type::get_array_level(type) - 1,
+                               steps)) {
+        casts.args.emplace_back(index, type);
+      }
+    }
+    ++index;
+  }
+  if (may_need_boundary_cast(rtype)) {
+    const auto& fp_iter = chains.get_fp_iter();
+    // Returns mostly share the set of definitions reaching them, so each set
+    // is classified once.
+    live_range::NonNullDefs non_null_defs;
+    UnorderedSet<live_range::Def> returned;
+    for (auto* block : callee_cfg.return_blocks()) {
+      if (returned.size() > 1) {
+        break;
+      }
+      auto defs = fp_iter.get_entry_state_at(block);
+      if (defs.is_bottom()) {
+        continue;
+      }
+      for (const auto& mie : InstructionIterable(block)) {
+        // Reduced code for a call whose result is unused returns void.
+        if (mie.insn->opcode() == OPCODE_RETURN_VOID) {
+          break;
+        }
+        if (opcode::is_a_return(mie.insn->opcode())) {
+          for (auto* def : non_null_defs.find(
+                   defs.get(mie.insn->src(0)).elements(), steps)) {
+            returned.insert(def);
+          }
+          break;
+        }
+        fp_iter.analyze_instruction(mie.insn, &defs);
+      }
+    }
+    if (returned.size() > 1) {
+      casts.result = rtype;
+    }
+  }
+  return casts;
+}
+
+void add_call_site_casts(const DexMethod* caller,
+                         const DexMethod* callee,
+                         const cfg::ControlFlowGraph& caller_cfg,
+                         const IRInstruction* callsite,
+                         BoundaryCasts* casts) {
+  std::optional<live_range::MoveAwareChains> chains;
+  auto get_chains = [&]() -> const live_range::MoveAwareChains& {
+    if (!chains) {
+      chains.emplace(caller_cfg);
+    }
+    return *chains;
+  };
+  if (!casts->args.empty()) {
+    drop_casts_of_declared_types(caller, caller_cfg, get_chains(), callsite,
+                                 &casts->args);
+  }
+  const auto* rtype = callee->get_proto()->get_rtype();
+  if (!may_need_boundary_cast(rtype)) {
+    return;
+  }
+  // move_result_of only reads the graph.
+  auto& cfg = const_cast<cfg::ControlFlowGraph&>(caller_cfg);
+  if (cfg.move_result_of(cfg.find_insn(callsite)).is_end()) {
+    casts->result = nullptr;
+    return;
+  }
+  if (casts->result != nullptr) {
+    return;
+  }
+  // The call is the definition of its result.
+  if (get_chains().reaches_merge(const_cast<IRInstruction*>(callsite),
+                                 type::get_array_level(rtype) - 1)) {
+    casts->result = rtype;
+  }
+}
+
 // return true on successful inlining, false otherwise
 bool inline_with_cfg(DexMethod* caller_method,
                      DexMethod* callee_method,
@@ -2938,7 +3219,8 @@ bool inline_with_cfg(DexMethod* caller_method,
                      size_t next_caller_reg,
                      const cfg::ControlFlowGraph* reduced_cfg,
                      DexMethod* rewrite_invoke_super_callee,
-                     bool needs_constructor_fence) {
+                     bool needs_constructor_fence,
+                     const BoundaryCasts* boundary_casts) {
 
   auto* caller_code = caller_method->get_code();
   always_assert(caller_code->cfg_built());
@@ -2966,6 +3248,24 @@ bool inline_with_cfg(DexMethod* caller_method,
     return true;
   }
 
+  BoundaryCasts own_casts;
+  if (boundary_casts == nullptr) {
+    own_casts = get_callee_casts(callee_method, callee_cfg);
+    add_call_site_casts(caller_method, callee_method, caller_cfg, callsite,
+                        &own_casts);
+    // These callers make no class public for the casts and have no minimum
+    // SDK to check them against.
+    if (!own_casts.empty() &&
+        !own_casts.can_be_added_by(caller_method,
+                                   /* app_classes_made_public_later */ false,
+                                   RefChecker(/* xstores */ nullptr,
+                                              /* store_idx */ 0,
+                                              /* min_sdk_api */ nullptr))) {
+      return false;
+    }
+    boundary_casts = &own_casts;
+  }
+
   if (caller_code->get_debug_item() == nullptr) {
     // Create an empty item so that debug info of inlinee does not get lost.
     caller_code->set_debug_item(std::make_unique<DexDebugItem>());
@@ -2976,9 +3276,64 @@ bool inline_with_cfg(DexMethod* caller_method,
         DexPosition::make_synthetic_entry_position(caller_method));
   }
 
-  cfg::CFGInliner::inline_cfg(&caller_cfg, callsite_it, needs_receiver_cast,
-                              needs_init_class, callee_cfg, next_caller_reg,
-                              rewrite_invoke_super_callee,
+  // Each argument is cast before the call into a fresh register, which the call
+  // then passes: the cast throws to the call's handlers, and the caller's own
+  // registers keep their values.
+  for (const auto& [index, type] : boundary_casts->args) {
+    auto* cast = new IRInstruction(OPCODE_CHECK_CAST);
+    cast->set_type(type)->set_src(0, callsite->src(index));
+    auto* result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT);
+    auto reg = static_cast<reg_t>(next_caller_reg++);
+    result->set_dest(reg);
+    caller_cfg.insert_before(caller_cfg.find_insn(callsite), {cast, result});
+    callsite->set_src(index, reg);
+    if (caller_cfg.get_registers_size() <= reg) {
+      caller_cfg.set_registers_size(reg + 1);
+    }
+  }
+
+  if (boundary_casts->result != nullptr) {
+    auto call_it = caller_cfg.find_insn(callsite);
+    auto move_result = caller_cfg.move_result_of(call_it);
+    always_assert(!move_result.is_end());
+    // The cast belongs to the inlined callee, so it throws to the call's
+    // handlers, like the callee's other code, not to the move-result's: a try
+    // region may start or end at the move-result.
+    auto* call_block = call_it.block();
+    auto* block = move_result.block();
+    if (block != call_block) {
+      // The call has handlers, so the move-result starts a block, whose throw
+      // edges belong to the instructions after it. Split those off, and drop
+      // any throw edge left with the move-result, which cannot throw.
+      caller_cfg.split_block(move_result);
+      caller_cfg.delete_succ_edge_if(block, [](const cfg::Edge* e) {
+        return e->type() == cfg::EDGE_THROW;
+      });
+    }
+    // Until the cast succeeds, a handler sees the old value of the result's
+    // register, as when the call throws.
+    auto dest = move_result->insn->dest();
+    auto reg = static_cast<reg_t>(next_caller_reg++);
+    move_result->insn->set_dest(reg);
+    auto* cast = new IRInstruction(OPCODE_CHECK_CAST);
+    cast->set_type(boundary_casts->result)->set_src(0, reg);
+    auto* result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT);
+    result->set_dest(dest);
+    caller_cfg.insert_after(move_result, {cast, result});
+    if (block != call_block) {
+      // The cast now ends its block, with the call's throw edges; its
+      // move-result-pseudo starts the next block.
+      caller_cfg.split_block(std::next(move_result));
+      caller_cfg.copy_succ_edges_of_type(call_block, block, cfg::EDGE_THROW);
+    }
+    if (caller_cfg.get_registers_size() <= reg) {
+      caller_cfg.set_registers_size(reg + 1);
+    }
+  }
+
+  cfg::CFGInliner::inline_cfg(&caller_cfg, caller_cfg.find_insn(callsite),
+                              needs_receiver_cast, needs_init_class, callee_cfg,
+                              next_caller_reg, rewrite_invoke_super_callee,
                               needs_constructor_fence);
 
   return true;

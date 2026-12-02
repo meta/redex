@@ -90,6 +90,10 @@ class SwitchEquivFinder {
   const KeyToCase& key_to_case() const { return m_key_to_case; }
   const ExtraLoads& extra_loads() const { return m_extra_loads; }
   bool duplicate_case_keys() const { return m_duplicate_case_keys; }
+  // The register holding the value the structure decides on. The branches
+  // from the root branch to the leaves test it, and no instruction between
+  // them writes it.
+  reg_t switching_reg() const { return m_switching_reg; }
   // Returns if the keys in the cases are only of the specific kind or default
   // case. A method with only the default case will not be considered to be
   // uniform for other types (that is ambiguous).

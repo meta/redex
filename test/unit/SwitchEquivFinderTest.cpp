@@ -1937,3 +1937,30 @@ TEST_F(SwitchEquivFinderTest, created_finder_keeps_its_root_branch) {
   EXPECT_TRUE(unordered_any_of(visited, [&](auto* b) { return b == root1; }));
   EXPECT_FALSE(unordered_any_of(visited, [&](auto* b) { return b == root2; }));
 }
+
+// An if-chain's branches read both the value it decides on and a key; the
+// finder reports the register of the value decided on, in either operand
+// position.
+TEST_F(SwitchEquivFinderTest, switching_reg_is_the_value_decided_on) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (const v1 1)
+      (if-eq v1 v0 :one)
+      (const v1 2)
+      (if-eq v0 v1 :two)
+      (const v2 0)
+      (throw v2)
+      (:one)
+      (return v1)
+      (:two)
+      (return v1)
+    )
+  )");
+  code->build_cfg();
+  auto finder = create_switch_equiv_finder(&code->cfg(), 0,
+                                           SwitchEquivFinder::NOT_ALLOWED);
+  ASSERT_TRUE(finder);
+  ASSERT_TRUE(finder->success());
+  EXPECT_EQ(finder->switching_reg(), 0);
+}

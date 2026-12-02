@@ -12,9 +12,12 @@
 
 namespace constant_propagation {
 namespace definitely_assigned_ifields {
-// Computes the set of ifields which have are guaranteed to have been written to
-// before they are ever read. This method assumes that cfgs have been
-// build, and exit-blocks calculated.
+// Computes the set of ifields which every constructor of their class writes
+// before reading them or letting `this` escape, so that no read ordered after
+// construction sees their default value. A read that races with construction
+// still could; Redex assumes it does not ("Fields that every constructor sets"
+// in website/docs/fb/faq/specbreaker.md). This method assumes that cfgs have
+// been built, and exit-blocks calculated.
 UnorderedSet<const DexField*> get_definitely_assigned_ifields(
     const Scope& scope);
 } // namespace definitely_assigned_ifields

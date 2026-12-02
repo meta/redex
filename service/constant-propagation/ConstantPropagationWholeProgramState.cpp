@@ -156,8 +156,11 @@ void initialize_ifields(
     if (!is_eligible_ifield(field)) {
       return;
     }
-    // For instance fields that are always written to before they are read, the
-    // initial 0 value is not observable, so we don't even have to include it.
+    // For instance fields that every constructor stores before any read, code
+    // ordered after a constructor's store cannot see the initial 0 value, so we
+    // don't include it. A read that races with construction could see it; Redex
+    // assumes it does not ("Fields that every constructor sets" in
+    // website/docs/fb/faq/specbreaker.md).
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);

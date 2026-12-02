@@ -122,6 +122,44 @@ TEST_F(RenameClassesV2Test, keepsScopeWidthWithoutOverflow) {
   EXPECT_EQ(metrics.at("num_digits"), 3);
 }
 
+// An empty scope reports one digit and renames nothing.
+TEST_F(RenameClassesV2Test, emptyScopeReportsOneDigit) {
+  auto names = rename(0, /* avoid_collisions */ false);
+  EXPECT_TRUE(names.empty());
+  EXPECT_EQ(metrics.at("num_digits"), 1);
+}
+
+// A single class gets a one-digit name.
+TEST_F(RenameClassesV2Test, singleClassGetsOneDigit) {
+  auto names = rename(1, /* avoid_collisions */ false);
+  EXPECT_EQ(names.front(), "LX/0;");
+  EXPECT_EQ(metrics.at("num_digits"), 1);
+}
+
+// Scopes at the edges of a digit count get the same counts as before: 62 and
+// 3,844 (62^2) classes still fit one and two digits, and one more class needs
+// one more digit. Each test renames once, because the names of a second run in
+// the same test would collide with the first.
+TEST_F(RenameClassesV2Test, sixtyTwoClassesFitOneDigit) {
+  rename(62, /* avoid_collisions */ false);
+  EXPECT_EQ(metrics.at("num_digits"), 1);
+}
+
+TEST_F(RenameClassesV2Test, sixtyThreeClassesNeedTwoDigits) {
+  rename(63, /* avoid_collisions */ false);
+  EXPECT_EQ(metrics.at("num_digits"), 2);
+}
+
+TEST_F(RenameClassesV2Test, sixtyTwoSquaredClassesFitTwoDigits) {
+  rename(62 * 62, /* avoid_collisions */ false);
+  EXPECT_EQ(metrics.at("num_digits"), 2);
+}
+
+TEST_F(RenameClassesV2Test, oneMoreThanSixtyTwoSquaredNeedsThreeDigits) {
+  rename(62 * 62 + 1, /* avoid_collisions */ false);
+  EXPECT_EQ(metrics.at("num_digits"), 3);
+}
+
 // A scope of at most 62 classes gets one-digit names.
 TEST_F(RenameClassesV2Test, tinyScopeUsesOneDigit) {
   auto names = rename(10, /* avoid_collisions */ false);

@@ -11,6 +11,8 @@
 #include "DexAnnotation.h"
 #include "DexUtil.h"
 #include "IRAssembler.h"
+#include "ProguardConfiguration.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "TypeUtil.h"
@@ -64,6 +66,15 @@ TEST_F(MethodUtilTest, can_change_signature) {
   auto* kept = make("LA;.kept:()V", ACC_PUBLIC | ACC_STATIC);
   kept->rstate.set_root();
   EXPECT_FALSE(method::can_change_signature(kept));
+
+  // `-keep,allowobfuscation`: the method may be renamed, but it is kept.
+  auto* kept_obfuscatable =
+      make("LA;.keptObfuscatable:()V", ACC_PUBLIC | ACC_STATIC);
+  keep_rules::impl::KeepState::set_has_keep(kept_obfuscatable,
+                                            keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(kept_obfuscatable);
+  ASSERT_TRUE(can_rename(kept_obfuscatable));
+  EXPECT_FALSE(method::can_change_signature(kept_obfuscatable));
 
   auto* native = make("LA;.jni:()V", ACC_PUBLIC | ACC_STATIC | ACC_NATIVE);
   EXPECT_FALSE(method::can_change_signature(native));

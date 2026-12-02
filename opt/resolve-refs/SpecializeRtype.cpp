@@ -13,7 +13,6 @@
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
-#include "ReachableClasses.h"
 #include "Show.h"
 #include "Trace.h"
 #include "WorkQueue.h"
@@ -60,15 +59,10 @@ void RtypeStats::print(PassManager* mgr) const {
 
 namespace {
 
-// Whether keep rules and the method itself allow changing its return type.
-bool is_safe_to_specialize(const DexMethod* meth) {
-  return can_delete(meth) && method::can_change_signature(meth);
-}
-
 bool can_update_rtype_for(const SubtypeMaps& subtype_maps,
                           DexMethod* meth,
                           const DexProto* new_proto) {
-  if (!is_safe_to_specialize(meth)) {
+  if (!method::can_change_signature(meth)) {
     return false;
   }
   if (has_signature_collision(subtype_maps, meth, new_proto)) {
@@ -181,7 +175,7 @@ void RtypeCandidates::collect_inferred_rtype(
     const DexTypeDomain& inferred_rtype,
     DexTypeDomain& curr_rtype) {
   // Method itself is not qualified for proto rtype update
-  if (!is_safe_to_specialize(meth)) {
+  if (!method::can_change_signature(meth)) {
     return;
   }
 
@@ -318,7 +312,8 @@ void RtypeSpecialization::specialize_true_virtuals(
   if (overriddens.size() == 1) {
     // For now, we only focus on methods with one abstract overridden here.
     DexMethod* overridden = const_cast<DexMethod*>(*unordered_any(overriddens));
-    if (!is_safe_to_specialize(overridden) || overridden->is_external()) {
+    if (!method::can_change_signature(overridden) ||
+        overridden->is_external()) {
       // Overridden has code or is external. Give up
       TRACE(RESO, 4, "specialize bail on more complex overridden %s",
             SHOW(overridden));

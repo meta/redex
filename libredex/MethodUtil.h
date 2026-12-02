@@ -57,9 +57,13 @@ bool may_be_invoke_target(const DexMethod* method);
 
 /**
  * Whether the definition of `method` allows an optimization to change its
- * signature (its proto, possibly its name): keep rules allow renaming it, it
- * is not native, so JNI does not bind it by its signature, and it is not
- * marked `no_optimizations`. Whether its references, overrides and colliding
+ * signature (its proto, possibly its name): keep rules allow deleting and
+ * renaming it, it is not native, so JNI does not bind it by its signature, and
+ * it is not marked `no_optimizations`. Allowing renaming alone is not enough:
+ * `-keep,allowobfuscation` lets a method be renamed, but reflection may still
+ * find it by its parameter types and call it with arguments. ProGuard leaves
+ * such a method's proto alone unless the rule adds `allowoptimization`, which
+ * Redex does not implement. Whether its references, overrides and colliding
  * signatures allow the change is up to the caller.
  */
 bool can_change_signature(const DexMethod* method);

@@ -8,6 +8,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <sstream>
+
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Creators.h"
@@ -15,6 +17,11 @@
 #include "IRCode.h"
 #include "InitClassesWithSideEffects.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RemoveUnusedArgs.h"
 #include "ScopeHelper.h"
@@ -501,4 +508,57 @@ TEST_F(RemoveUnusedArgsTest, unknownTargetCallKeepsResultOfPossibleTarget) {
   auto* get = DexMethod::get_method("LE;.get:()I");
   ASSERT_NE(get, nullptr);
   EXPECT_NE(get->as_def(), nullptr);
+}
+
+// `-keep,allowobfuscation` lets `Kept.handle` be renamed but keeps it, so
+// reflection may still find it without its name, by its parameter types (for
+// example `getDeclaredMethods()` filtered on `getParameterTypes()`), and call
+// it with an argument. Its prototype must stay. `Free.handle` is the same
+// method without a keep rule, so it loses its unused parameter.
+TEST_F(RemoveUnusedArgsTest, keptObfuscatableMethodKeepsPrototype) {
+  auto make_handler_class = [](const std::string& name) {
+    const auto handle = "(method (public static) \"" + name + R"(.handle:(I)I"
+     (
+      (load-param v0)
+      (const v1 1)
+      (return v1)
+     )
+    ))";
+    const auto use = "(method (public static) \"" + name + R"(.use:()I"
+     (
+      (const v0 0)
+      (invoke-static (v0) ")" +
+                     name + R"(.handle:(I)I")
+      (move-result v0)
+      (return v0)
+     )
+    ))";
+    return make_class(name.c_str(), type::java_lang_Object(),
+                      {handle.c_str(), use.c_str()});
+  };
+  auto* unkept = make_handler_class("LFree;");
+  auto* kept = make_handler_class("LKept;");
+  Scope scope{unkept, kept};
+  const ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+
+  keep_rules::ProguardConfiguration pg_config;
+  std::istringstream rules(
+      "-keep,allowobfuscation class Kept { int handle(int); }");
+  keep_rules::proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                     pg_config,
+                                     /* keep_all_annotation_classes */ false);
+  auto* kept_handle = DexMethod::get_method("LKept;.handle:(I)I")->as_def();
+  ASSERT_TRUE(root(kept_handle));
+  ASSERT_TRUE(can_rename(kept_handle));
+
+  run_remove_unused_args(scope);
+
+  auto* free_handle = DexMethod::get_method("LFree;.handle:(I)I");
+  EXPECT_TRUE(free_handle == nullptr || free_handle->as_def() == nullptr);
+  auto* kept_handle_after = DexMethod::get_method("LKept;.handle:(I)I");
+  ASSERT_NE(kept_handle_after, nullptr);
+  EXPECT_NE(kept_handle_after->as_def(), nullptr);
 }

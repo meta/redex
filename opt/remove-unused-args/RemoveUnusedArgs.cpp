@@ -178,21 +178,14 @@ void RemoveArgs::compute_reordered_protos(const mog::Graph& override_graph) {
         } else if (caller->is_virtual()) {
           auto is_interface_method =
               is_interface(type_class(caller->get_class()));
-          if ((is_interface_method && (root(caller) || !can_rename(caller)))) {
-            // We cannot rule out that there are dynamically added classes,
-            // created via Proxy.newProxyInstance, that override this method. So
-            // we assume the worst.
+          const auto& node = override_graph.get_node(caller);
+          if (any_external(node.parents) ||
+              (is_interface_method && any_external(node.children))) {
+            // We can't change the signature of an overriding method when the
+            // overridden method is external, or when an interface defines a
+            // method whose only implementation is one that is inherited from
+            // an external base class.
             record_fixed_proto(caller_proto, 0);
-          } else {
-            const auto& node = override_graph.get_node(caller);
-            if (any_external(node.parents) ||
-                (is_interface_method && any_external(node.children))) {
-              // We can't change the signature of an overriding method when the
-              // overridden method is external, or when an interface defines a
-              // method whose only implementation is one that is inherited from
-              // an external base class.
-              record_fixed_proto(caller_proto, 0);
-            }
           }
         }
 

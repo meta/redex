@@ -65,8 +65,7 @@ bool is_eligible_definition(const DexMethod* nonreturning_method) {
   if (!is_static(nonreturning_method) ||
       nonreturning_method->get_code() == nullptr ||
       !nonreturning_method->get_proto()->is_void() ||
-      !method::can_change_signature(nonreturning_method) ||
-      !can_delete(nonreturning_method)) {
+      !method::can_change_signature(nonreturning_method)) {
     return false;
   }
   const auto* cls = type_class(nonreturning_method->get_class());

@@ -652,7 +652,7 @@ UnorderedMap<DexMethod*, InlinableTypes> compute_root_methods(
 size_t shrink_root_methods(
     const std::function<void(DexMethod*)>& apply_shrinking_plugins,
     MultiMethodInliner& inliner,
-    const ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>>& dependencies,
+    const Dependencies& dependencies,
     const UnorderedMap<DexMethod*, InlinableTypes>& root_methods,
     MethodSummaries* method_summaries,
     MethodSummaryCache* method_summary_cache) {
@@ -662,14 +662,10 @@ size_t shrink_root_methods(
     if (!methods_that_lost_allocation_insns.insert(method).second) {
       return;
     }
-    auto it = dependencies.find(method);
-    if (it == dependencies.end()) {
-      return;
-    }
-    for (auto* caller : UnorderedIterable(it->second)) {
+    dependencies.for_each_caller(method, [&](DexMethod* caller) {
       auto it2 = method_summaries->find(caller);
       if (it2 == method_summaries->end()) {
-        continue;
+        return;
       }
       const auto* allocation_insn = it2->second.allocation_insn();
       if ((allocation_insn != nullptr) &&
@@ -681,7 +677,7 @@ size_t shrink_root_methods(
           lose(caller);
         }
       }
-    }
+    });
   };
   workqueue_run<std::pair<DexMethod*, InlinableTypes>>(
       [&](const std::pair<DexMethod*, InlinableTypes>& p) {
@@ -2282,16 +2278,16 @@ void ObjectEscapeAnalysisPass::run_pass(DexStoresVector& stores,
   ConcurrentMap<const DexType*, Locations> new_instances;
   ConcurrentMap<DexMethod*, Locations> single_callee_invokes;
   InsertOnlyConcurrentSet<DexMethod*> multi_callee_invokes;
-  ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>> dependencies;
+  auto dependencies = std::make_unique<Dependencies>(scope);
   CalleesCache callees_cache;
   analyze_scope(scope, *method_override_graph, &new_instances,
-                &single_callee_invokes, &multi_callee_invokes, &dependencies,
-                &callees_cache);
+                &single_callee_invokes, &multi_callee_invokes,
+                dependencies.get(), &callees_cache);
 
   size_t analysis_iterations;
   MethodSummaryCache method_summary_cache;
   auto method_summaries = compute_method_summaries(
-      scope, dependencies, *method_override_graph, excluded_classes,
+      *dependencies, *method_override_graph, excluded_classes,
       &analysis_iterations, &callees_cache, &method_summary_cache);
   mgr.incr_metric("analysis_iterations", analysis_iterations);
 
@@ -2326,8 +2322,10 @@ void ObjectEscapeAnalysisPass::run_pass(DexStoresVector& stores,
       inliner_config, min_sdk, MultiMethodInlinerMode::None);
 
   auto lost_returns_through_shrinking = shrink_root_methods(
-      apply_shrinking_plugins, inliner, dependencies, root_methods,
+      apply_shrinking_plugins, inliner, *dependencies, root_methods,
       &method_summaries, &method_summary_cache);
+
+  dependencies.reset();
 
   Stats stats;
   reduce(scope, m_config, apply_shrinking_plugins, *method_override_graph,

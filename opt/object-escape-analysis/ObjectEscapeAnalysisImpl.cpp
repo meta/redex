@@ -6,6 +6,9 @@
  */
 
 #include "ObjectEscapeAnalysisImpl.h"
+
+#include <limits>
+
 #include "Debug.h"
 #include "Trace.h"
 
@@ -157,14 +160,134 @@ src_index_t get_param_index(const DexMethod* callee,
   not_reached();
 }
 
-void analyze_scope(
-    const Scope& scope,
-    const mog::Graph& method_override_graph,
-    ConcurrentMap<const DexType*, Locations>* new_instances,
-    ConcurrentMap<DexMethod*, Locations>* single_callee_invokes,
-    InsertOnlyConcurrentSet<DexMethod*>* multi_callee_invokes,
-    ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>>* dependencies,
-    CalleesCache* callees_cache) {
+Dependencies::Dependencies(const Scope& scope) {
+  walk::code(scope, [&](DexMethod* method, IRCode&) {
+    always_assert(m_methods.size() < std::numeric_limits<Id>::max());
+    m_methods.push_back(method);
+  });
+  m_method_ids.reserve(m_methods.size());
+  for (Id id = 0; id < m_methods.size(); ++id) {
+    m_method_ids.emplace(m_methods[id], id);
+  }
+  m_method_groups.resize(m_methods.size());
+  m_method_epochs.resize(m_methods.size());
+}
+
+void Dependencies::record(DexMethod* caller, const Callees* callees) {
+  if (callees->any_unknown || callees->with_code.empty()) {
+    return;
+  }
+  auto it = m_method_ids.find(caller);
+  always_assert_log(it != m_method_ids.end(), "Caller %s is not in scope",
+                    SHOW(caller));
+  auto caller_id = it->second;
+  m_group_callers.update(callees, [&](auto*, auto& callers, bool) {
+    callers.push_back(caller_id);
+  });
+}
+
+void Dependencies::finish() {
+  std::vector<std::pair<DexMethod*, Id>> callees_outside_scope;
+  for (auto& [callees, callers] : UnorderedIterable(m_group_callers)) {
+    always_assert(m_callers.size() < std::numeric_limits<Id>::max());
+    auto group_id = static_cast<Id>(m_callers.size());
+    std::sort(callers.begin(), callers.end());
+    m_callers.emplace_back(std::move(callers));
+    for (auto* callee : callees->with_code) {
+      auto it = m_method_ids.find(callee);
+      if (it == m_method_ids.end()) {
+        callees_outside_scope.emplace_back(callee, group_id);
+      } else {
+        m_method_groups[it->second].push_back(group_id);
+      }
+    }
+  }
+  // Number the callees outside the scope after its methods, in an order that
+  // does not depend on the iteration order of m_group_callers.
+  std::sort(callees_outside_scope.begin(), callees_outside_scope.end(),
+            [](const auto& p, const auto& q) {
+              return compare_dexmethods(p.first, q.first);
+            });
+  for (auto [callee, group_id] : callees_outside_scope) {
+    always_assert(m_methods.size() < std::numeric_limits<Id>::max());
+    auto [it, inserted] =
+        m_method_ids.emplace(callee, static_cast<Id>(m_methods.size()));
+    if (inserted) {
+      m_methods.push_back(callee);
+      m_method_groups.emplace_back();
+      m_method_epochs.push_back(0);
+    }
+    m_method_groups[it->second].push_back(group_id);
+  }
+  m_group_callers.clear();
+  m_group_epochs.resize(m_callers.size());
+}
+
+std::vector<DexMethod*> Dependencies::get_initial_frontier() const {
+  std::vector<DexMethod*> methods;
+  for (size_t id = 0; id < m_methods.size(); ++id) {
+    if (!m_method_groups[id].empty()) {
+      methods.push_back(m_methods[id]);
+    }
+  }
+  return methods;
+}
+
+std::vector<DexMethod*> Dependencies::compute_next_frontier(
+    const UnorderedSet<DexMethod*>& changed_methods) {
+  if (++m_epoch == 0) {
+    std::fill(m_group_epochs.begin(), m_group_epochs.end(), 0);
+    std::fill(m_method_epochs.begin(), m_method_epochs.end(), 0);
+    ++m_epoch;
+  }
+  std::vector<Id> ids;
+  for (auto* method : UnorderedIterable(changed_methods)) {
+    auto it = m_method_ids.find(method);
+    if (it == m_method_ids.end()) {
+      continue;
+    }
+    for (auto group : m_method_groups[it->second]) {
+      if (m_group_epochs[group] == m_epoch) {
+        continue;
+      }
+      m_group_epochs[group] = m_epoch;
+      for (auto caller : m_callers[group]) {
+        if (m_method_epochs[caller] != m_epoch) {
+          m_method_epochs[caller] = m_epoch;
+          ids.push_back(caller);
+        }
+      }
+    }
+  }
+  std::sort(ids.begin(), ids.end());
+  std::vector<DexMethod*> methods;
+  methods.reserve(ids.size());
+  for (auto id : ids) {
+    methods.push_back(m_methods[id]);
+  }
+  return methods;
+}
+
+void Dependencies::for_each_caller(
+    DexMethod* method, const std::function<void(DexMethod*)>& visitor) const {
+  auto method_it = m_method_ids.find(method);
+  if (method_it == m_method_ids.end()) {
+    return;
+  }
+  for (auto group : m_method_groups[method_it->second]) {
+    for (auto caller : m_callers[group]) {
+      visitor(m_methods[caller]);
+    }
+  }
+}
+
+void analyze_scope(const Scope& scope,
+                   const mog::Graph& method_override_graph,
+                   ConcurrentMap<const DexType*, Locations>* new_instances,
+                   ConcurrentMap<DexMethod*, Locations>* single_callee_invokes,
+                   InsertOnlyConcurrentSet<DexMethod*>* multi_callee_invokes,
+                   Dependencies* dependencies,
+                   CalleesCache* callees_cache) {
   Timer t("analyze_scope");
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     always_assert(code.cfg_built());
@@ -191,12 +314,7 @@ void analyze_scope(
           multi_callee_invokes->insert(callee);
         }
       }
-      if (!callees->any_unknown) {
-        for (auto* callee : callees->with_code) {
-          dependencies->update(
-              callee, [method](auto, auto& set, auto) { set.insert(method); });
-        }
-      }
+      dependencies->record(method, callees);
       return callees;
     };
     for (auto& mie : InstructionIterable(code.cfg())) {
@@ -218,6 +336,7 @@ void analyze_scope(
       }
     }
   });
+  dependencies->finish();
 }
 
 // A benign method invocation can be ignored during the escape analysis.
@@ -470,8 +589,7 @@ UnorderedSet<IRInstruction*> Analyzer::get_inlinables() const {
 }
 
 MethodSummaries compute_method_summaries(
-    const Scope&,
-    const ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>>& dependencies,
+    Dependencies& dependencies,
     const mog::Graph& method_override_graph,
     const UnorderedSet<DexClass*>& excluded_classes,
     size_t* analysis_iterations,
@@ -479,10 +597,7 @@ MethodSummaries compute_method_summaries(
     MethodSummaryCache* method_summary_cache) {
   Timer t("compute_method_summaries");
 
-  UnorderedSet<DexMethod*> impacted_methods;
-  for (auto&& [method, _] : UnorderedIterable(dependencies)) {
-    impacted_methods.insert(method);
-  }
+  auto impacted_methods = dependencies.get_initial_frontier();
 
   MethodSummaries method_summaries;
   *analysis_iterations = 0;
@@ -566,13 +681,7 @@ MethodSummaries compute_method_summaries(
         always_assert(!summary.returns_allocation_or_param());
       }
     }
-    impacted_methods.clear();
-    for (auto* method : UnorderedIterable(changed_methods)) {
-      auto it = dependencies.find(method);
-      if (it != dependencies.end()) {
-        insert_unordered_iterable(impacted_methods, it->second);
-      }
-    }
+    impacted_methods = dependencies.compute_next_frontier(changed_methods);
   }
   return method_summaries;
 }

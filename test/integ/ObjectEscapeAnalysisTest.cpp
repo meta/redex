@@ -5,12 +5,15 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <json/json.h>
+#include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "BaselineProfile.h"
 #include "BranchPrefixHoistingPass.h"
@@ -24,8 +27,10 @@
 #include "IROpcode.h"
 #include "MethodUtil.h"
 #include "ObjectEscapeAnalysis.h"
+#include "ObjectEscapeAnalysisImpl.h"
 #include "RedexTest.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 
 class ObjectEscapeAnalysisTest : public RedexIntegrationTest {
  public:
@@ -908,4 +913,262 @@ TEST_F(ObjectEscapeAnalysisTest, reduceInstanceOfUnloadedInterface) {
   // Whether an S3 is an AutoCloseable is unknown, so the test stays.
   EXPECT_NE(actual.str().find("instance-of"), std::string::npos)
       << actual.str();
+}
+
+// U.allocator is a root method whose return shrinking removes, so its summary
+// loses the returned allocation, and so does the summary of its caller
+// U.forward, which returns that allocation. Q.allocator loses its return the
+// same way.
+TEST_F(ObjectEscapeAnalysisTest, loseReturnsThroughShrinking) {
+  run();
+
+  const auto& metrics = pass_manager->get_pass_info().at(1).metrics;
+  EXPECT_EQ(metrics.at("lost_returns_through_shrinking"), 3);
+  auto actual = get_s_expr(
+      "Lcom/facebook/redextest/"
+      "ObjectEscapeAnalysisTest;.loseReturnsThroughShrinking:()V");
+  auto expected = assembler::ircode_from_string(R"(
+   (
+      (invoke-static () "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$U;.forward:()Lcom/facebook/redextest/ObjectEscapeAnalysisTest$U;")
+      (return-void)
+    )
+)");
+  ASSERT_EQ(actual.str(), assembler::to_s_expr(expected.get()).str());
+}
+
+namespace {
+
+// The distinct callers that `for_each_caller` visits, in `compare_dexmethods`
+// order. It may visit a caller more than once.
+std::vector<DexMethod*> get_callers(
+    const object_escape_analysis_impl::Dependencies& dependencies,
+    DexMethod* method) {
+  UnorderedSet<DexMethod*> callers;
+  dependencies.for_each_caller(
+      method, [&](DexMethod* caller) { callers.insert(caller); });
+  return unordered_to_ordered(callers, compare_dexmethods);
+}
+
+} // namespace
+
+TEST_F(ObjectEscapeAnalysisTest, FactoredDependencyFrontier) {
+  using namespace object_escape_analysis_impl;
+  // Static methods of one class, which walk::code visits in name order.
+  auto* a =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42A:()I")
+          ->as_def();
+  auto* b =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42B:()I")
+          ->as_def();
+  auto* c =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42C:()I")
+          ->as_def();
+  Dependencies dependencies({type_class(a->get_class())});
+  Callees first{{a, b}, false};
+  Callees second{{b, c}, false};
+  Callees unknown{{a}, true};
+  Callees empty;
+  dependencies.record(b, &first);
+  dependencies.record(c, &first);
+  dependencies.record(c, &first);
+  dependencies.record(a, &second);
+  dependencies.record(c, &second);
+  dependencies.record(a, &unknown);
+  dependencies.record(a, &empty);
+  dependencies.finish();
+
+  using Methods = std::vector<DexMethod*>;
+  EXPECT_EQ(dependencies.get_initial_frontier(), (Methods{a, b, c}));
+  EXPECT_EQ(dependencies.compute_next_frontier({a}), (Methods{b, c}));
+  EXPECT_EQ(dependencies.compute_next_frontier({c}), (Methods{a, c}));
+  EXPECT_EQ(dependencies.compute_next_frontier({a, b}), (Methods{a, b, c}));
+  EXPECT_EQ(dependencies.compute_next_frontier({}), Methods{});
+  EXPECT_EQ(dependencies.compute_next_frontier({nullptr}), Methods{});
+  EXPECT_EQ(dependencies.compute_next_frontier({a}), (Methods{b, c}));
+
+  // c, which was recorded twice for `first`, may be visited twice.
+  EXPECT_EQ(get_callers(dependencies, a), (Methods{b, c}));
+  EXPECT_EQ(get_callers(dependencies, b), (Methods{a, b, c}));
+  EXPECT_EQ(get_callers(dependencies, c), (Methods{a, c}));
+  EXPECT_EQ(get_callers(dependencies, nullptr), Methods{});
+}
+
+// Callees outside the scope are numbered after the methods of the scope, in
+// `compare_dexmethods` order, whatever order they are recorded in.
+TEST_F(ObjectEscapeAnalysisTest,
+       FactoredDependencyFrontierCalleesOutsideScope) {
+  using namespace object_escape_analysis_impl;
+  auto* a =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42A:()I")
+          ->as_def();
+  auto* b =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42B:()I")
+          ->as_def();
+  // Methods of nested classes, which are not in the scope below, in
+  // `compare_dexmethods` order.
+  auto* d_allocator =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$D;.allocator:(I)"
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$D;")
+          ->as_def();
+  auto* d_get_x =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$D;.getX:()I")
+          ->as_def();
+  auto* i_get_x =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$I;.getX:()I")
+          ->as_def();
+  Dependencies dependencies({type_class(a->get_class())});
+  Callees outside{{i_get_x, d_get_x}, false};
+  Callees mixed{{d_allocator, b, i_get_x}, false};
+  dependencies.record(a, &outside);
+  dependencies.record(b, &mixed);
+  dependencies.finish();
+
+  using Methods = std::vector<DexMethod*>;
+  EXPECT_EQ(dependencies.get_initial_frontier(),
+            (Methods{b, d_allocator, d_get_x, i_get_x}));
+  EXPECT_EQ(dependencies.compute_next_frontier({i_get_x}), (Methods{a, b}));
+  EXPECT_EQ(dependencies.compute_next_frontier({d_get_x}), (Methods{a}));
+  EXPECT_EQ(dependencies.compute_next_frontier({d_allocator}), (Methods{b}));
+  EXPECT_EQ(get_callers(dependencies, d_allocator), (Methods{b}));
+  EXPECT_EQ(get_callers(dependencies, d_get_x), (Methods{a}));
+  EXPECT_EQ(get_callers(dependencies, i_get_x), (Methods{a, b}));
+}
+
+namespace object_escape_analysis_impl {
+
+struct DependenciesTestHelper {
+  static void set_epoch(Dependencies& dependencies, uint32_t epoch) {
+    dependencies.m_epoch = epoch;
+  }
+};
+
+} // namespace object_escape_analysis_impl
+
+// The frontier after the largest epoch wraps the epoch counter. It must still
+// visit both the group of a, which the first frontier visited, and the group
+// of c, which no frontier visited before.
+TEST_F(ObjectEscapeAnalysisTest, FactoredDependencyFrontierWrapsEpochs) {
+  using namespace object_escape_analysis_impl;
+  // Static methods of one class, which walk::code visits in name order.
+  auto* a =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42A:()I")
+          ->as_def();
+  auto* b =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42B:()I")
+          ->as_def();
+  auto* c =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.reduceTo42C:()I")
+          ->as_def();
+  Dependencies dependencies({type_class(a->get_class())});
+  Callees to_a{{a}, false};
+  Callees to_c{{c}, false};
+  dependencies.record(b, &to_a);
+  dependencies.record(a, &to_c);
+  dependencies.finish();
+
+  using Methods = std::vector<DexMethod*>;
+  EXPECT_EQ(dependencies.compute_next_frontier({a}), (Methods{b}));
+  DependenciesTestHelper::set_epoch(dependencies,
+                                    std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(dependencies.compute_next_frontier({a, c}), (Methods{a, b}));
+  EXPECT_EQ(dependencies.compute_next_frontier({a, c}), (Methods{a, b}));
+}
+
+// Checks what analyze_scope records against the callers of each method as
+// computed directly from the callees of every invoke, that is, the expanded
+// caller graph that Dependencies factors by dispatch group.
+TEST_F(ObjectEscapeAnalysisTest, FactoredDependenciesMatchExpandedCallers) {
+  using namespace object_escape_analysis_impl;
+  auto scope = build_class_scope(stores);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  ConcurrentMap<const DexType*, Locations> new_instances;
+  ConcurrentMap<DexMethod*, Locations> single_callee_invokes;
+  InsertOnlyConcurrentSet<DexMethod*> multi_callee_invokes;
+  Dependencies dependencies(scope);
+  CalleesCache callees_cache;
+  analyze_scope(scope, *method_override_graph, &new_instances,
+                &single_callee_invokes, &multi_callee_invokes, &dependencies,
+                &callees_cache);
+
+  std::vector<DexMethod*> methods;
+  UnorderedMap<DexMethod*, size_t> walk_positions;
+  walk::code(scope, [&](DexMethod* method, IRCode&) {
+    walk_positions.emplace(method, methods.size());
+    methods.push_back(method);
+  });
+  auto in_walk_order = [&](DexMethod* x, DexMethod* y) {
+    return walk_positions.at(x) < walk_positions.at(y);
+  };
+  UnorderedMap<DexMethod*, UnorderedSet<DexMethod*>> expected_callers;
+  size_t multiple_callee_invokes = 0;
+  CalleesCache expected_callees_cache;
+  for (auto* caller : methods) {
+    for (const auto& mie :
+         cfg::InstructionIterable(caller->get_code()->cfg())) {
+      if (!opcode::is_a_method_invoke(mie.insn->opcode())) {
+        continue;
+      }
+      const auto* callees = resolve_invoke_callees(
+          *method_override_graph, mie.insn, caller, &expected_callees_cache);
+      if (callees->any_unknown) {
+        continue;
+      }
+      if (callees->with_code.size() > 1) {
+        multiple_callee_invokes++;
+      }
+      for (auto* callee : callees->with_code) {
+        expected_callers[callee].insert(caller);
+      }
+    }
+  }
+  // Calls with several callees are what Dependencies factors.
+  EXPECT_GT(multiple_callee_invokes, 0);
+
+  // Names rather than pointers, so that failures are readable.
+  auto show_all = [](const std::vector<DexMethod*>& methods_to_show) {
+    std::vector<std::string> names;
+    names.reserve(methods_to_show.size());
+    for (auto* method : methods_to_show) {
+      names.push_back(show(method));
+    }
+    return names;
+  };
+  auto show_in_walk_order = [&](const UnorderedSet<DexMethod*>& set) {
+    return show_all(unordered_to_ordered(set, in_walk_order));
+  };
+  EXPECT_EQ(
+      show_all(dependencies.get_initial_frontier()),
+      show_all(unordered_to_ordered_keys(expected_callers, in_walk_order)));
+  UnorderedSet<DexMethod*> all_callers;
+  for (auto* method : methods) {
+    UnorderedSet<DexMethod*> expected;
+    auto it = expected_callers.find(method);
+    if (it != expected_callers.end()) {
+      expected = it->second;
+    }
+    EXPECT_EQ(show_all(dependencies.compute_next_frontier({method})),
+              show_in_walk_order(expected))
+        << show(method);
+    UnorderedSet<DexMethod*> visited;
+    dependencies.for_each_caller(
+        method, [&](DexMethod* caller) { visited.insert(caller); });
+    EXPECT_EQ(show_in_walk_order(visited), show_in_walk_order(expected))
+        << show(method);
+    insert_unordered_iterable(all_callers, expected);
+  }
+  EXPECT_EQ(show_all(dependencies.compute_next_frontier(
+                UnorderedSet<DexMethod*>(methods.begin(), methods.end()))),
+            show_in_walk_order(all_callers));
 }

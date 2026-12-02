@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 
 #include <sparta/ConstantAbstractDomain.h>
 #include <sparta/PatriciaTreeMap.h>
@@ -15,6 +16,7 @@
 #include <sparta/PatriciaTreeSetAbstractDomain.h>
 
 #include "BaseIRAnalyzer.h"
+#include "ConcurrentContainers.h"
 #include "ControlFlow.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
@@ -60,18 +62,77 @@ DexMethod* resolve_invoke_inlinable_callee(
 
 using Locations = std::vector<std::pair<DexMethod*, const IRInstruction*>>;
 
+// The callers of each method with code, for the summary fixpoint and for
+// shrinking.
+//
+// Callers are kept per dispatch group, that is per `Callees` object, not per
+// target: a call with many targets stores its caller once. Groups are told
+// apart by address, so `record` takes the `Callees` owned by a `CalleesCache`,
+// which must outlive `finish`.
+//
+// Every recorded caller must be a method of the scope given to the
+// constructor, but recorded callees may lie outside it. Frontiers list the
+// methods of the scope in `walk::code` order, followed by the callees outside
+// the scope in `compare_dexmethods` order.
+//
+// `record` may run concurrently. After `finish`, `get_initial_frontier` and
+// `for_each_caller` may run concurrently; `compute_next_frontier` updates
+// visit marks, so it must not run concurrently with any other call.
+class Dependencies {
+ public:
+  explicit Dependencies(const Scope& scope);
+  Dependencies(const Dependencies&) = delete;
+  Dependencies& operator=(const Dependencies&) = delete;
+
+  // Records that `caller` invokes one of `callees`. Groups with an unknown
+  // callee, or without a callee with code, are ignored.
+  void record(DexMethod* caller, const Callees* callees);
+
+  // Call once, after the last `record`.
+  void finish();
+
+  // Every method that has a recorded caller.
+  [[nodiscard]] std::vector<DexMethod*> get_initial_frontier() const;
+
+  // The recorded callers of `changed_methods`, each listed once.
+  [[nodiscard]] std::vector<DexMethod*> compute_next_frontier(
+      const UnorderedSet<DexMethod*>& changed_methods);
+
+  // Calls `visitor` on each recorded caller of `method`, in no particular
+  // order. A caller can be visited more than once.
+  void for_each_caller(DexMethod* method,
+                       const std::function<void(DexMethod*)>& visitor) const;
+
+ private:
+  using Id = uint32_t;
+  std::vector<DexMethod*> m_methods;
+  UnorderedMap<DexMethod*, Id> m_method_ids;
+  // The callers of each group while recording; `finish` moves them out.
+  ConcurrentMap<const Callees*, std::vector<Id>> m_group_callers;
+  // The sorted callers of each group, and the groups of each callee.
+  std::vector<std::vector<Id>> m_callers;
+  std::vector<std::vector<Id>> m_method_groups;
+  // The epoch in which `compute_next_frontier` last visited each group and
+  // method. Each call starts a new epoch; when the counter wraps, the marks
+  // are cleared.
+  std::vector<uint32_t> m_group_epochs;
+  std::vector<uint32_t> m_method_epochs;
+  uint32_t m_epoch{0};
+
+  friend struct DependenciesTestHelper;
+};
+
 // Collect the allocations of internal classes, the invokes whose only callee
 // is one method with code, the callees with code of all other invokes, and
 // dependencies: for each invoke whose callees are all known, every callee with
 // code maps to the invoking method.
-void analyze_scope(
-    const Scope& scope,
-    const method_override_graph::Graph& method_override_graph,
-    ConcurrentMap<const DexType*, Locations>* new_instances,
-    ConcurrentMap<DexMethod*, Locations>* single_callee_invokes,
-    InsertOnlyConcurrentSet<DexMethod*>* multi_callee_invokes,
-    ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>>* dependencies,
-    CalleesCache* callees_cache);
+void analyze_scope(const Scope& scope,
+                   const method_override_graph::Graph& method_override_graph,
+                   ConcurrentMap<const DexType*, Locations>* new_instances,
+                   ConcurrentMap<DexMethod*, Locations>* single_callee_invokes,
+                   InsertOnlyConcurrentSet<DexMethod*>* multi_callee_invokes,
+                   Dependencies* dependencies,
+                   CalleesCache* callees_cache);
 
 // A benign method invocation can be ignored during the escape analysis.
 bool is_benign(const DexMethodRef* method_ref);
@@ -180,8 +241,7 @@ class Analyzer final : public ir_analyzer::BaseIRAnalyzer<Environment> {
 };
 
 MethodSummaries compute_method_summaries(
-    const Scope& scope,
-    const ConcurrentMap<DexMethod*, UnorderedSet<DexMethod*>>& dependencies,
+    Dependencies& dependencies,
     const method_override_graph::Graph& method_override_graph,
     const UnorderedSet<DexClass*>& excluded_classes,
     size_t* analysis_iterations,

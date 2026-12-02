@@ -36,51 +36,62 @@
 #include <dlfcn.h>
 #endif
 
-#include <array>
-
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include <map>
-#include <string>
 #include <vector>
 
 #include "Debug.h"
 
 namespace {
 
-// The tinyest PRNG ever.
-// http://www.woodmann.com/forum/showthread.php?3100-super-tiny-PRNG
-class TinyPRNG {
+// splitmix64, seeded with the FNV-1a hash of a string.
+class Prng {
  public:
-  explicit TinyPRNG(const std::string& randSeed) { seed(randSeed); }
+  explicit Prng(const char* seed) { reseed(seed); }
 
-  uint32_t next_rand() {
-    uint32_t result = 0;
-    for (int i = 0; i < 32; i++) {
-      // Advance the rand state.
-      m_next_rand += (m_next_rand * m_next_rand) | 5;
-      // pull out the high bit.
-      result |= (m_next_rand >> 31) << i;
-    }
-    return result;
+  uint64_t next() {
+    uint64_t z = (m_state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
   }
 
-  void seed(const std::string& randSeed) {
-    constexpr auto state_size = sizeof(m_next_rand);
-    std::array<unsigned char, state_size> state{};
-    std::string::size_type idx = 0;
-    for (const auto& e : randSeed) {
-      state[idx % state_size] ^= static_cast<unsigned char>(e);
-      idx++;
+  void reseed(const char* seed) {
+    m_state = 0xcbf29ce484222325ULL;
+    for (const char* c = seed; *c != '\0'; ++c) {
+      m_state ^= static_cast<unsigned char>(*c);
+      m_state *= 0x100000001b3ULL;
     }
-    memcpy(&m_next_rand, state.data(), state_size);
   }
 
  private:
-  uint32_t m_next_rand = 0;
+  uint64_t m_state{0};
 };
+
+// Fills [ptr, ptr + size) with a Weyl sequence starting at `start`: every
+// 8-byte word differs from its neighbors and depends on the seed, at the cost
+// of one add and one store per word. The word stores need `ptr` to be 8-byte
+// aligned whenever `size` is at least 8: every block comes from the system
+// allocator, which aligns blocks to 16 bytes on 64-bit Linux and macOS
+// whatever their size.
+void fill_garbage(void* ptr, size_t size, uint64_t start) {
+  constexpr uint64_t kStep = 0x9e3779b97f4a7c15ULL;
+  auto* words = static_cast<uint64_t*>(ptr);
+  const size_t num_words = size / sizeof(uint64_t);
+  uint64_t value = start;
+  for (size_t i = 0; i < num_words; ++i) {
+    words[i] = value;
+    value += kStep;
+  }
+  auto* tail = reinterpret_cast<unsigned char*>(words + num_words);
+  for (size_t i = 0; i < size % sizeof(uint64_t); ++i) {
+    tail[i] = static_cast<unsigned char>(value >> (8 * i));
+  }
+}
 
 } // namespace
 
@@ -138,7 +149,7 @@ class MallocDebug {
       if (PRINT_SEED) {
         printf("re-seeding with %s\n", seed_env);
       }
-      m_rand.seed(seed_env);
+      m_rand.reseed(seed_env);
     }
   }
 
@@ -232,7 +243,7 @@ class MallocDebug {
   using BlockCache = std::map<size_t, std::vector<Block>>;
   BlockCache m_blocks;
   std::map<size_t, BlockCache> m_aligned_blocks;
-  TinyPRNG m_rand;
+  Prng m_rand;
 
   template <bool ZERO, typename Fn, typename... Args>
   void* malloc_impl(bool randomize,
@@ -242,9 +253,11 @@ class MallocDebug {
                     Args... args) noexcept {
     size_t block_count = 8;
 
-    // Size scheme:
-    //   up to 1024, align by 4: this range has the highest alignment overhead
-    //   up to 64k, align by 1024: that may amortize
+    // Size scheme (this rounds block sizes; the system allocator picks the
+    // addresses):
+    //   up to 1024, round up to a multiple of 4: this range has the highest
+    //   padding overhead
+    //   up to 64k, round up to a multiple of 1024: that may amortize
     //   powers of 2 from here: not enough overlapping entries
 
     auto round_up = [](size_t n, size_t r) { return (n + r - 1) & ~(r - 1); };
@@ -271,7 +284,7 @@ class MallocDebug {
       vec.emplace_back(ptr, next_size);
     }
 
-    auto idx = m_rand.next_rand() % block_count;
+    auto idx = m_rand.next() % block_count;
     auto block_size = vec[idx].size;
     void* block_ptr = vec[idx].release();
     vec.erase(vec.begin() + idx);
@@ -282,12 +295,7 @@ class MallocDebug {
       // Zero out.
       memset(block_ptr, 0, size);
     } else if (ENABLE_RAND && randomize) {
-      // Fill with garbage. Assume we have at least 4-byte alignment, and at
-      // least 4-byte allocation (hence the std::max above).
-      size_t len = (size + sizeof(uint32_t) - 1) / sizeof(uint32_t);
-      for (size_t i = 0; i < len; ++i) {
-        (reinterpret_cast<uint32_t*>(block_ptr))[i] = m_rand.next_rand();
-      }
+      fill_garbage(block_ptr, size, m_rand.next());
     }
 
     return block_ptr;

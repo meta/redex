@@ -3599,6 +3599,29 @@ TEST_F(OptimizeEnumsTest,
             inline_enum_values::Result::kIneligible);
 }
 
+// javac calls `$values()` once, but other DEX producers may call it again in
+// <clinit>, as in this Java-like code (`make_tab_enum` emits the first call):
+//
+//   static {
+//     A = new Tab("A", 0);
+//     $VALUES = $values();
+//     ALL = Arrays.asList($values());
+//   }
+//
+// Inlining one call would leave the other calling the deleted method, and
+// inlining both would duplicate the array construction, so `$values()` stays.
+TEST_F(OptimizeEnumsTest, inlineEnumValuesKeepsValuesCalledTwiceByClinit) {
+  auto* tab = make_tab_enum(R"(
+        (invoke-static () "LTab;.$values:()[LTab;")
+        (move-result-object v4)
+        (invoke-static (v4) "Ljava/util/Arrays;.asList:([Ljava/lang/Object;)Ljava/util/List;")
+  )",
+                            "");
+  EXPECT_EQ(inline_enum_values::run(tab),
+            inline_enum_values::Result::kIneligible);
+  EXPECT_NE(DexMethod::get_method("LTab;.$values:()[LTab;"), nullptr);
+}
+
 // An Object parameter passed to a method handle call may reach any code, so an
 // enum passed for it cannot be boxed:
 //

@@ -10,14 +10,12 @@
 #include <atomic>
 
 #include "ControlFlow.h"
-#include "Debug.h"
 #include "DexClass.h"
 #include "IRInstruction.h"
 #include "Inliner.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
 #include "ScopedCFG.h"
-#include "Show.h"
 #include "Trace.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
@@ -119,11 +117,13 @@ Result run(DexClass* cls) {
           resolve_method(insn->get_method(), MethodSearch::Static) ==
               dollar_values) {
         // The above caller checks guarantee `<clinit>` is the sole caller of
-        // `$values()`; javac emits exactly one call. Fail loudly rather than
-        // silently inlining only the first if that ever stops holding.
-        always_assert_log(callsite == nullptr,
-                          "Multiple $values() callsites in %s.<clinit>",
-                          SHOW(cls->get_type()));
+        // `$values()`; javac emits exactly one call. Other DEX producers may
+        // call it more than once, and then `$values()` stays: inlining one
+        // call would leave the others calling the deleted method, and
+        // inlining all of them would duplicate the array construction.
+        if (callsite != nullptr) {
+          return Result::kIneligible;
+        }
         callsite = insn;
       }
     }

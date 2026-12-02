@@ -55,11 +55,18 @@ class InitClassForwardFixpointIterator final
                               field->get_class());
       }
     } else if (opcode::is_invoke_virtual(op)) {
-      auto* method =
-          resolve_method_deprecated(insn->get_method(), MethodSearch::Virtual);
+      // The receiver's class and its superclasses are initialized, but not
+      // necessarily the interface a method may be resolved to.
+      auto* method = resolve_method(insn->get_method(), MethodSearch::Virtual);
       if (method != nullptr) {
-        current_state->insert(m_init_classes_with_side_effects,
-                              method->get_class());
+        // The resolver returns only methods of defined classes, external ones
+        // included.
+        const auto* cls = type_class(method->get_class());
+        always_assert(cls != nullptr);
+        if (!is_interface(cls)) {
+          current_state->insert(m_init_classes_with_side_effects,
+                                method->get_class());
+        }
       }
     }
   }

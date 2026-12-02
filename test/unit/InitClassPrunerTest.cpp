@@ -70,9 +70,10 @@ struct InitClassPrunerTest : public RedexTest {
     type_class(type)->add_field(field);
   }
 
-  void run_init_class_pruner(IRCode* ircode) {
+  void run_init_class_pruner(IRCode* ircode, const Scope& more_classes = {}) {
     Scope scope{type_class(type::java_lang_Object()), type_class(a_type),
                 type_class(b_type), type_class(c_type), type_class(d_type)};
+    scope.insert(scope.end(), more_classes.begin(), more_classes.end());
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ true);
     ircode->build_cfg();
@@ -277,5 +278,34 @@ TEST_F(InitClassPrunerTest, remove_after_ifield_access) {
   )");
 
   run_init_class_pruner(code.get());
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+// `E.m()` resolves to the abstract `I.m()`, but calling it initializes only `E`
+// and its superclasses, not `I`.
+TEST_F(InitClassPrunerTest, keep_after_invoke_virtual_resolved_to_interface) {
+  auto* i_type = DexType::make_type("LI;");
+  ClassCreator i_creator(i_type);
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.add_method(DexMethod::make_method("LI;.m:()V")
+                           ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true));
+  auto* i_cls = i_creator.create();
+  add_clinit(i_type);
+  ClassCreator e_creator(DexType::make_type("LE;"));
+  e_creator.set_super(type::java_lang_Object());
+  e_creator.add_interface(i_type);
+  auto* e_cls = e_creator.create();
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (invoke-virtual (v0) "LE;.m:()V")
+      (init-class "LI;")
+      (return-void)
+    )
+  )");
+  auto expected_code = std::make_unique<IRCode>(*code);
+
+  run_init_class_pruner(code.get(), {i_cls, e_cls});
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }

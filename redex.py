@@ -1129,12 +1129,24 @@ def _get_baseline_profile_interactions(
         os.path.join(args.baseline_profile_config, "baseline_profile_configs.json")
     ) as f:
         json_config = json.load(f)
-        LOGGER.error(json_config)
-        return {
+        all_interactions = {
             interaction_id
             for _, config in json_config.items()
             for interaction_id in config.get("deep_data_interaction_config", {})
-        }, set(json_config["default"].get("deep_data_interaction_config", {}).keys())
+        }
+        default_interactions = set(
+            json_config["default"].get("deep_data_interaction_config", {}).keys()
+        )
+        LOGGER.info(
+            "Loaded baseline profile configs: %s (%d total interactions, %d default)",
+            ", ".join(
+                f"{name} ({len(config.get('deep_data_interaction_config', {}))})"
+                for name, config in sorted(json_config.items())
+            ),
+            len(all_interactions),
+            len(default_interactions),
+        )
+        return all_interactions, default_interactions
 
 
 def _handle_profiles(

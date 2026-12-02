@@ -4825,3 +4825,60 @@ TEST_F(IRTypeCheckerTest, arrayOfPrimitivesIsOnlyItself) {
   EXPECT_TRUE(check("[[I", "[Ljava/lang/Object;"));
   EXPECT_TRUE(check("[I", "[I"));
 }
+
+/*
+ * static int[] pick(boolean c, Object o) {
+ *   Object r = c ? new int[1] : o;
+ *   return r;  // bytecode: javac would require a cast
+ * }
+ *
+ * The verifier merges int[] and Object to Object, which is no int[].
+ */
+TEST_F(IRTypeCheckerTest, joinOfAnArrayAndObjectIsObject) {
+  auto* method = DexMethod::make_method("LFoo;.pick:(ZLjava/lang/Object;)[I")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (if-eqz v0 :use_param)
+      (const v2 1)
+      (new-array v2 "[I")
+      (move-result-pseudo-object v1)
+      (:use_param)
+      (return-object v1)
+    )
+  )"));
+
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(), HasSubstr("Ljava/lang/Object;"));
+}
+
+/*
+ * static Cloneable[] pick(boolean c, int[][][] a, Object[][] b) {
+ *   return c ? a : b;  // both are Object[][], and every Object[] is Cloneable
+ * }
+ */
+TEST_F(IRTypeCheckerTest, joinOfArraysOfDifferentRanks) {
+  auto* method =
+      DexMethod::make_method(
+          "LFoo;.pick:(Z[[[I[[Ljava/lang/Object;)[Ljava/lang/Cloneable;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (move-object v0 v2)
+      (if-eqz v1 :done)
+      (move-object v0 v3)
+      (:done)
+      (return-object v0)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+}

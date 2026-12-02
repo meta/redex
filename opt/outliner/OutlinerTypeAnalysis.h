@@ -300,8 +300,9 @@ class OutlinerTypeAnalysis {
   // What reaches `reg` where `anchor` reads it, with constants kept as
   // constants: the join of its definitions as ART types them
   // (`value_of_producers`). A reference keeps the value of each producer too,
-  // where its producers are known: ART merges arrays whose elements share an
-  // interface to `Object[]`, wider than type inference's join of them, and
+  // where its producers are known: for arrays of interfaces, as of `A[]`,
+  // `B[]` and `I[]` where classes A and B implement I, what ART merges them to
+  // depends on the order of merges, and type inference's join is unknown, so
   // `art::accepts_argument` must see each value. Floating-point and wide
   // values take the type that type inference gives the register. A register
   // that only constants define keeps those constants where their uses take

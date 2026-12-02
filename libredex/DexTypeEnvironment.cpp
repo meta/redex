@@ -7,6 +7,7 @@
 
 #include "DexTypeEnvironment.h"
 
+#include <algorithm>
 #include <ostream>
 #include <vector>
 
@@ -188,61 +189,90 @@ bool is_class_with_known_superclasses(const DexType* type) {
 }
 
 /*
- * The element type of the join of two arrays whose element types are the
- * different reference types `l` and `r`, or nullptr if there is none. ART's
- * verifier merges two arrays by their element types: to one of them if it is
- * assignable from the other, and otherwise two classes to their closest
- * common superclass. For classes, that superclass is the same in every order
- * of merges, so it is the join where Redex knows the superclasses of both.
- * Where Redex does not, it cannot tell that superclass, nor that a join with a
- * third array gives the same one.
- *
- * Where an interface is involved, the result depends on that order: for
- * classes C and D implementing I, merging C[] and D[] first gives Object[],
- * and Object[] with I[] stays Object[], but merging either with I[] first
- * gives I[]. No single type is right for every order, so there is none.
+ * Whether the innermost element type of array `type` is a primitive, or a
+ * class whose superclasses Redex all knows; otherwise the join of `type` with
+ * another type is Top. A dex file can name an array type without its element
+ * type, so element types are looked up, not created.
  */
-const DexType* find_common_array_element_type(const DexType* l,
-                                              const DexType* r) {
-  if (!is_class_with_known_superclasses(l) ||
-      !is_class_with_known_superclasses(r)) {
-    return nullptr;
-  }
-  return find_common_super_class(l, r);
+bool has_known_element_type(const DexType* type) {
+  const auto* element_type = type::get_array_element_type(type);
+  return element_type != nullptr &&
+         (type::is_primitive(element_type) ||
+          is_class_with_known_superclasses(element_type));
 }
 
 /*
- * Only covers the simple cases here:
- * 1. Reference type arrays with the same depth level => common type array with
- * the same level
- * 2. If there's primitive array or the levels don't match => Top.
- *
- * A dex file can name an array type without its element type, so the element
- * types are looked up, not created. No class names an element type that does
- * not exist, not even as a super class or interface, so find_common_type
- * would find nothing in common with it.
+ * The join of the array `array` with `type`, which is not an array: Object, as
+ * for a class without interfaces, where Redex knows both (an interface by its
+ * class, a class with all its superclasses), and nullptr otherwise. Every
+ * array is also a Cloneable and a Serializable, but joining an array and
+ * Cloneable to Cloneable would make the result depend on the order of joins:
+ * (int[] + byte[]) + Cloneable gives Object, int[] + (byte[] + Cloneable)
+ * would give Cloneable. Where Object, Cloneable and Serializable are defined,
+ * joining as a class without interfaces adds no order dependence beyond what
+ * the classes involved already have. Object is wider than what ART's verifier
+ * merges an array and Cloneable to, but IRTypeChecker accepts any reference
+ * where an interface is expected, so it rejects no code the verifier accepts.
  */
-const DexType* find_common_array_type(const DexType* l, const DexType* r) {
-  uint32_t level = type::get_array_level(l);
-  if (level != type::get_array_level(r)) {
+const DexType* find_common_type_with_array(const DexType* array,
+                                           const DexType* type) {
+  if (!has_known_element_type(array)) {
     return nullptr;
   }
-  const auto* l_elem_type = type::get_array_element_type(l);
-  const auto* r_elem_type = type::get_array_element_type(r);
-  if (l_elem_type == nullptr || r_elem_type == nullptr ||
-      type::is_primitive(l_elem_type) || type::is_primitive(r_elem_type)) {
-    return nullptr;
-  }
-  const auto* common_element_type =
-      find_common_array_element_type(l_elem_type, r_elem_type);
-  return common_element_type != nullptr
-             ? type::make_array_type(common_element_type, level)
+  const auto* cls = type_class(type);
+  return (cls != nullptr && is_interface(cls)) ||
+                 is_class_with_known_superclasses(type)
+             ? type::java_lang_Object()
              : nullptr;
 }
 
 /*
- * Partially mimicking the Dalvik bytecode structural verifier:
- * https://android.googlesource.com/platform/dalvik/+/android-cts-4.4_r4/vm/analysis/CodeVerify.cpp#2462
+ * The join of two different arrays `l` and `r` of classes or primitives, as
+ * ART's verifier merges them: by their component types, to one of them if it
+ * is assignable from the other, and otherwise two classes to their closest
+ * common superclass, with an array of primitives and any other array merged
+ * to Object. For classes, that superclass is the same in every order of
+ * merges, so it is the join where Redex knows the superclasses of both. Where
+ * Redex does not, it cannot tell that superclass, nor that a join with a third
+ * array gives the same one.
+ *
+ * An array of interfaces joins to Top (has_known_element_type): with another
+ * array, what ART's verifier merges it to can depend on that order. For
+ * classes C and D implementing I, merging C[] and D[] first gives Object[],
+ * and Object[] with I[] stays Object[], but merging either with I[] first
+ * gives I[]. No single type is right for every order.
+ *
+ * It works on the rank and the innermost element type, so it looks up no
+ * component type that the input may not name.
+ */
+const DexType* find_common_array_type(const DexType* l, const DexType* r) {
+  if (!has_known_element_type(l) || !has_known_element_type(r)) {
+    return nullptr;
+  }
+  auto l_level = type::get_array_level(l);
+  auto r_level = type::get_array_level(r);
+  const auto* l_element = type::get_array_element_type(l);
+  const auto* r_element = type::get_array_element_type(r);
+  // At the lower of the two ranks, the components of the lower-ranked array
+  // are its innermost elements; where the ranks differ, those of the other are
+  // arrays.
+  auto level = std::min(l_level, r_level);
+  if ((l_level == level && type::is_primitive(l_element)) ||
+      (r_level == level && type::is_primitive(r_element))) {
+    // `l` != `r`: an array of a primitive and any other array merge to Object.
+    return type::make_array_type(type::java_lang_Object(), level - 1);
+  }
+  // An array and a class, which no array extends, have Object in common.
+  const auto* common = l_level != r_level
+                           ? type::java_lang_Object()
+                           : find_common_super_class(l_element, r_element);
+  return common != nullptr ? type::make_array_type(common, level) : nullptr;
+}
+
+/*
+ * The join SingletonDexTypeDomain describes: arrays by find_common_array_type,
+ * an array and another type by find_common_type_with_array, other types by
+ * find_common_type, and Top where these give no type.
  */
 sparta::AbstractValueKind DexTypeValue::join_with(const DexTypeValue& other) {
   if (equals(other)) {
@@ -257,18 +287,19 @@ sparta::AbstractValueKind DexTypeValue::join_with(const DexTypeValue& other) {
 
   const auto* l = get_dex_type();
   const auto* r = other.get_dex_type();
+  const DexType* common_type;
   if (type::is_array(l) && type::is_array(r)) {
-    const auto* common_array_type = find_common_array_type(l, r);
-    if (common_array_type != nullptr) {
-      m_dex_type = common_array_type;
-      return sparta::AbstractValueKind::Value;
-    }
+    common_type = find_common_array_type(l, r);
+  } else if (type::is_array(l)) {
+    common_type = find_common_type_with_array(l, r);
+  } else if (type::is_array(r)) {
+    common_type = find_common_type_with_array(r, l);
   } else {
-    const auto* common_type = find_common_type(l, r);
-    if (common_type != nullptr) {
-      m_dex_type = common_type;
-      return sparta::AbstractValueKind::Value;
-    }
+    common_type = find_common_type(l, r);
+  }
+  if (common_type != nullptr) {
+    m_dex_type = common_type;
+    return sparta::AbstractValueKind::Value;
   }
 
   // Give up. Rewrite to top.

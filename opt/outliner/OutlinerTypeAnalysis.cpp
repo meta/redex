@@ -739,9 +739,10 @@ art::Value OutlinerTypeAnalysis::supply_at(const IRInstruction* anchor,
     return value;
   }
   case IRType::REFERENCE: {
-    // Type inference joins the references, and its join of arrays whose
-    // elements share an interface (`[LA;` and `[LB;` give `[LI;`) is narrower
-    // than ART's merge (`[Ljava/lang/Object;`), so keep each producer's value.
+    // Type inference joins the references, and for arrays of interfaces, as of
+    // `[LA;`, `[LB;` and `[LI;` where A and B implement I, it gives no type,
+    // while ART's merge depends on the order of merges: keep each producer's
+    // value.
     if (auto defs = known_defs_at(anchor, reg)) {
       return value_of_producers(*defs);
     }

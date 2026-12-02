@@ -122,8 +122,17 @@ class DexTypeValue final : public sparta::AbstractValue<DexTypeValue> {
  *
  * Singleton here means that we only track a single DexType value. The join of
  * two distinct SingletonDexTypeDomain will produce a single DexType value that
- * is guaranteed to be compatible with the two inputs. This is the most simple
- * data structure we can use to represent a DexType domain.
+ * is guaranteed to be compatible with the two inputs, or Top where Redex knows
+ * no such value that is right. This is the most simple data structure we can
+ * use to represent a DexType domain.
+ * - A join involving an array is never narrower than what ART's verifier
+ *   merges the values to on any supported Android version.
+ * - Joins of arrays only give the same result in every order: arrays of
+ *   interfaces, whose merge in ART can depend on that order, join to Top.
+ * - A join of an array with another type, as of other types, keeps the order
+ *   dependence that joins of classes and interfaces already have: those can
+ *   give an interface the two share, narrower than the class ART merges them
+ *   to (find_common_type).
  */
 class SingletonDexTypeDomain final
     : public sparta::AbstractDomainScaffolding<dtv_impl::DexTypeValue,

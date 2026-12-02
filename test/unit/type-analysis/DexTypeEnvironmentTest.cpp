@@ -728,18 +728,174 @@ TEST_F(DexTypeEnvironmentTest, ArrayJoinTest) {
   EXPECT_EQ(sub1_array, SingletonDexTypeDomain(m_sub1_array));
   EXPECT_FALSE(sub3_array.is_top());
 
-  auto str_array = SingletonDexTypeDomain(m_string_array);
+  // An array of primitives and another array join to Object. Both are also
+  // Cloneable and Serializable, but the join does not pick those: see
+  // ArrayJoinOrderTest.
+  sub1_array = SingletonDexTypeDomain(m_sub1_array);
   auto int_array = SingletonDexTypeDomain(m_int_array);
-  str_array.join_with(int_array);
-  EXPECT_TRUE(str_array.is_top());
+  sub1_array.join_with(int_array);
+  EXPECT_EQ(sub1_array, SingletonDexTypeDomain(type::java_lang_Object()));
   EXPECT_FALSE(int_array.is_top());
 
+  // Redex knows nothing of String here.
+  auto str_array = SingletonDexTypeDomain(m_string_array);
+  str_array.join_with(int_array);
+  EXPECT_TRUE(str_array.is_top());
+
+  // Every array is an Object.
+  auto object = SingletonDexTypeDomain(type::java_lang_Object());
+  int_array = SingletonDexTypeDomain(m_int_array);
+  object.join_with(int_array);
+  EXPECT_EQ(object, SingletonDexTypeDomain(type::java_lang_Object()));
+  int_array.join_with(SingletonDexTypeDomain(type::java_lang_Object()));
+  EXPECT_EQ(int_array, SingletonDexTypeDomain(type::java_lang_Object()));
+
+  // Arrays join by their component types: Sub1 and Sub3[] are Objects.
   sub1_array = SingletonDexTypeDomain(m_sub1_array);
   auto sub3_nested_array =
       SingletonDexTypeDomain(type::make_array_type(m_type_sub3, 2));
   sub1_array.join_with(sub3_nested_array);
-  EXPECT_TRUE(sub1_array.is_top());
+  EXPECT_EQ(
+      sub1_array,
+      SingletonDexTypeDomain(type::make_array_type(type::java_lang_Object())));
   EXPECT_FALSE(sub3_nested_array.is_top());
+
+  auto join = [](const DexType* l, const DexType* r) {
+    auto value = SingletonDexTypeDomain(l);
+    value.join_with(SingletonDexTypeDomain(r));
+    return value;
+  };
+  auto* object_array = type::make_array_type(type::java_lang_Object());
+  // Arrays of two primitives.
+  EXPECT_EQ(join(m_int_array, type::make_array_type(type::_byte())),
+            SingletonDexTypeDomain(type::java_lang_Object()));
+  // Their components, int[] and Sub1[], join to Object.
+  EXPECT_EQ(join(type::make_array_type(type::_int(), 2),
+                 type::make_array_type(m_type_sub1, 2)),
+            SingletonDexTypeDomain(object_array));
+  // Their components, int[][] and Object[], join to Object[].
+  EXPECT_EQ(join(type::make_array_type(type::_int(), 3),
+                 type::make_array_type(type::java_lang_Object(), 2)),
+            SingletonDexTypeDomain(
+                type::make_array_type(type::java_lang_Object(), 2)));
+}
+
+// The join gives the same result whichever of three types it joins first:
+// arrays of primitives, classes and interfaces of different ranks, and the
+// types every array is an instance of.
+TEST_F(DexTypeEnvironmentTest, ArrayJoinOrderTest) {
+  auto* cloneable = DexType::make_type("Ljava/lang/Cloneable;");
+  auto* serializable = DexType::make_type("Ljava/io/Serializable;");
+  for (auto* t : {cloneable, serializable}) {
+    if (type_class(t) == nullptr) {
+      ClassCreator creator(t);
+      creator.set_super(type::java_lang_Object());
+      creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+      creator.set_external();
+      creator.create();
+    }
+  }
+  auto* object = type::java_lang_Object();
+  // UnknownE and UnknownF extend a class Redex does not know.
+  auto* missing = DexType::make_type("LMissingForOrder;");
+  std::vector<const DexType*> unknown;
+  for (const auto* name : {"LUnknownE;", "LUnknownF;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(missing);
+    unknown.push_back(creator.create()->get_type());
+  }
+  std::vector<const DexType*> arrays;
+  std::vector<const DexType*> elements{
+      type::_int(), type::_byte(), m_type_base, m_type_sub1, m_type_sub2,
+      m_type_if1,   m_type_if2,    object,      cloneable,   serializable};
+  elements.insert(elements.end(), unknown.begin(), unknown.end());
+  for (const auto* element : elements) {
+    arrays.push_back(type::make_array_type(element));
+    arrays.push_back(type::make_array_type(element, 2));
+  }
+  // Types that are not arrays, which share no interface with each other:
+  // see ArrayJoinsLikeClassWithoutInterfacesTest for those that do.
+  std::vector<std::vector<const DexType*>> others{
+      {m_type_base, m_type_d, unknown[0]}, {cloneable}, {serializable}};
+  for (const auto& other : others) {
+    auto types = arrays;
+    types.push_back(object);
+    types.insert(types.end(), other.begin(), other.end());
+    for (const auto* a : types) {
+      for (const auto* b : types) {
+        auto ab = SingletonDexTypeDomain(a);
+        ab.join_with(SingletonDexTypeDomain(b));
+        auto ba = SingletonDexTypeDomain(b);
+        ba.join_with(SingletonDexTypeDomain(a));
+        EXPECT_EQ(ab, ba) << show(a) << " " << show(b);
+        for (const auto* c : types) {
+          auto left = ab;
+          left.join_with(SingletonDexTypeDomain(c));
+          auto bc = SingletonDexTypeDomain(b);
+          bc.join_with(SingletonDexTypeDomain(c));
+          auto right = SingletonDexTypeDomain(a);
+          right.join_with(bc);
+          EXPECT_EQ(left, right) << show(a) << " " << show(b) << " " << show(c);
+        }
+      }
+    }
+  }
+}
+
+// ImplIf1If2A and ImplIf1If2B share the interfaces If1 and If2, so their join
+// has no single answer and gives Top, which then absorbs a third type, while
+// either of them joins D, a class without interfaces, to Object. So the join
+// depends on the order of the joins for these three types. An array joins
+// with each of them as D does, so it adds no other dependence on the order.
+TEST_F(DexTypeEnvironmentTest, ArrayJoinsLikeClassWithoutInterfacesTest) {
+  auto join = [](const DexType* a, const DexType* b, const DexType* c,
+                 bool left_first) {
+    if (left_first) {
+      auto ab = SingletonDexTypeDomain(a);
+      ab.join_with(SingletonDexTypeDomain(b));
+      ab.join_with(SingletonDexTypeDomain(c));
+      return ab;
+    }
+    auto bc = SingletonDexTypeDomain(b);
+    bc.join_with(SingletonDexTypeDomain(c));
+    auto abc = SingletonDexTypeDomain(a);
+    abc.join_with(bc);
+    return abc;
+  };
+  // UnknownJ extends a class Redex does not know.
+  ClassCreator unknown_creator(DexType::make_type("LUnknownJ;"));
+  unknown_creator.set_super(DexType::make_type("LMissingForJoin;"));
+  const DexType* unknown = unknown_creator.create()->get_type();
+  for (const auto* array : {m_int_array, m_sub1_array}) {
+    for (const auto& [first, second] :
+         std::vector<std::pair<const DexType*, const DexType*>>{
+             {m_type_ij1, m_type_ij2}, {unknown, m_type_d2}}) {
+      std::vector<const DexType*> with_array{first, second, array};
+      std::vector<const DexType*> with_class{first, second, m_type_d};
+      for (size_t a = 0; a < 3; ++a) {
+        for (size_t b = 0; b < 3; ++b) {
+          for (size_t c = 0; c < 3; ++c) {
+            for (bool left_first : {true, false}) {
+              auto of_array =
+                  join(with_array[a], with_array[b], with_array[c], left_first);
+              auto of_class =
+                  join(with_class[a], with_class[b], with_class[c], left_first);
+              // The join of the array with itself is the array.
+              if (of_array == SingletonDexTypeDomain(array)) {
+                of_array = SingletonDexTypeDomain(m_type_d);
+              }
+              EXPECT_EQ(of_array, of_class) << show(array) << " " << show(first)
+                                            << " " << a << b << c << left_first;
+            }
+          }
+        }
+      }
+    }
+  }
+  // These three join to Top in one order and to Object in the other.
+  EXPECT_TRUE(join(m_type_ij1, m_type_ij2, m_int_array, true).is_top());
+  EXPECT_EQ(join(m_type_ij1, m_type_ij2, m_int_array, false),
+            SingletonDexTypeDomain(type::java_lang_Object()));
 }
 
 // ImplIf1If2A and ImplIf1Only extend Object and share only If1. Their join
@@ -778,6 +934,12 @@ TEST_F(DexTypeEnvironmentTest, ArrayWithInterfaceJoinsToTopTest) {
   EXPECT_TRUE(join(type::make_array_type(m_type_i_only), if2_array).is_top());
   // Object and an interface.
   EXPECT_TRUE(join(object_array, if1_array).is_top());
+  // An array of primitives, an array of other rank, and a type that is not an
+  // array.
+  EXPECT_TRUE(join(if1_array, m_int_array).is_top());
+  EXPECT_TRUE(
+      join(type::make_array_type(m_type_if1, 2), m_sub1_array).is_top());
+  EXPECT_TRUE(join(if1_array, type::java_lang_Object()).is_top());
   // An interface with itself.
   EXPECT_EQ(join(if1_array, if1_array), SingletonDexTypeDomain(if1_array));
 }
@@ -825,7 +987,8 @@ TEST_F(DexTypeEnvironmentTest, ArrayJoinCreatesNoElementTypeTest) {
   EXPECT_TRUE(missing.is_top());
   EXPECT_EQ(DexType::get_type("Lmissing/T;"), nullptr);
 
-  // Different levels join to Top without looking at the element types.
+  // Arrays of different ranks, one of an element type Redex does not know,
+  // join to Top, and the join creates no element type.
   auto missing_nested =
       SingletonDexTypeDomain(DexType::make_type("[[Lmissing/U;"));
   ASSERT_EQ(DexType::get_type("Lmissing/U;"), nullptr);
@@ -1217,6 +1380,7 @@ TEST_F(DexTypeEnvironmentTest, DexTypeDomainReduceProductTest) {
 
   domain.join_with(DexTypeDomain::create_not_null(
       type::make_array_type(type::java_lang_String())));
+  // Redex knows nothing of String here.
   EXPECT_TRUE(domain.get_single_domain().is_top());
   EXPECT_TRUE(domain.get_annotation_domain().is_top());
   EXPECT_FALSE(domain.get_set_domain().is_top());
@@ -1540,4 +1704,44 @@ TEST_F(DexTypeJoinWithoutObjectTest, ArrayOfClassesExtendingObject) {
   EXPECT_EQ(
       array,
       SingletonDexTypeDomain(type::make_array_type(type::java_lang_Object())));
+}
+
+// Without definitions of Object, Cloneable and Serializable, as when Redex
+// runs without the SDK, the join gives the same result whichever of three
+// arrays it joins first.
+TEST_F(DexTypeJoinWithoutObjectTest, ArrayJoinOrder) {
+  ASSERT_EQ(type_class(type::java_lang_Object()), nullptr);
+  auto* missing = DexType::make_type("LMissingWithoutObject;");
+  std::vector<const DexType*> elements{
+      type::_int(), type::java_lang_Object(),
+      DexType::make_type("Ljava/lang/Cloneable;")};
+  for (const auto& [name, super] :
+       std::vector<std::pair<const char*, DexType*>>{
+           {"LKnownG;", type::java_lang_Object()},
+           {"LKnownH;", type::java_lang_Object()},
+           {"LUnknownG;", missing},
+           {"LUnknownH;", missing}}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    elements.push_back(creator.create()->get_type());
+  }
+  std::vector<const DexType*> types;
+  for (const auto* element : elements) {
+    types.push_back(type::make_array_type(element));
+    types.push_back(type::make_array_type(element, 2));
+  }
+  for (const auto* a : types) {
+    for (const auto* b : types) {
+      for (const auto* c : types) {
+        auto left = SingletonDexTypeDomain(a);
+        left.join_with(SingletonDexTypeDomain(b));
+        left.join_with(SingletonDexTypeDomain(c));
+        auto bc = SingletonDexTypeDomain(b);
+        bc.join_with(SingletonDexTypeDomain(c));
+        auto right = SingletonDexTypeDomain(a);
+        right.join_with(bc);
+        EXPECT_EQ(left, right) << show(a) << " " << show(b) << " " << show(c);
+      }
+    }
+  }
 }

@@ -380,7 +380,8 @@ void AnalysisImpl::collect_method_defs() {
 
 /**
  * Find all opcodes that reference a single implemented interface in a typeref,
- * fieldref or methodref.
+ * fieldref or methodref, and the class literals outside code that name such an
+ * interface.
  */
 void AnalysisImpl::analyze_opcodes() {
   auto register_reference = [](SingleImplData& si, DexMethod* referrer,
@@ -455,9 +456,40 @@ void AnalysisImpl::analyze_opcodes() {
                               const_class_types.insert(insn->get_type());
                             }
                           });
+  // Class literals outside code: those in the annotation values that reflection
+  // reads (runtime-visible annotations and the defaults of annotation elements)
+  // and in static field values. The optimization does not rewrite them, so an
+  // interface they name stays, and the coarse safety check below counts them
+  // like const-class operands.
+  auto add_class_literals_outside_code = [&](const DexEncodedValue& value) {
+    std::vector<const DexType*> types;
+    value.gather_types(types);
+    for (const auto* type : types) {
+      const_class_types.insert(type);
+      // Safe from parallel walks: escape_interface locks the interface's
+      // entry, and the set of interfaces does not change during analysis.
+      escape_interface(type::get_element_type_if_array(type),
+                       CLASS_LITERAL_OUTSIDE_CODE);
+    }
+  };
+  auto* annotation_default =
+      DexType::get_type("Ldalvik/annotation/AnnotationDefault;");
+  walk::parallel::annotations(scope, [&](const DexAnnotation* anno) {
+    if (anno->runtime_visible() || anno->type() == annotation_default) {
+      for (const auto& elem : anno->anno_elems()) {
+        add_class_literals_outside_code(*elem.encoded_value);
+      }
+    }
+  });
+  walk::parallel::fields(scope, [&](const DexField* field) {
+    if (field->get_static_value() != nullptr) {
+      add_class_literals_outside_code(*field->get_static_value());
+    }
+  });
   // A coarse safety check: if intf is a single impl, and both it and its
-  // implementor are involved in const-class instructions, this should be
-  // considered unsafe (equality checks could be disrupted).
+  // implementor are involved in const-class instructions or other class
+  // literals, this should be considered unsafe (equality checks could be
+  // disrupted).
   auto implementor_used_as_const_class = [&](const DexType* intf) {
     auto search = single_impls.find(intf);
     if (search == single_impls.end()) {

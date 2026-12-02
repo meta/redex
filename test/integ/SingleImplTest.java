@@ -7,6 +7,9 @@
 
 package com.facebook.redextest;
 
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+
 interface Intf {
   public int get();
 }
@@ -92,5 +95,79 @@ class AAAImpl implements AOuter.AAA {
 interface Deep {
   class Middle {
     class Impl3 implements Deep {}
+  }
+}
+
+// Class literals that annotation values and static field values name.
+// Reflection reads them at runtime, so each named interface must stay.
+@Retention(RetentionPolicy.RUNTIME)
+@interface Names {
+  Class<?> value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface NamesAll {
+  Class<?>[] value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface NamesNested {
+  Names value();
+}
+
+@Retention(RetentionPolicy.RUNTIME)
+@interface NamesByDefault {
+  Class<?> value() default DefaultNamed.class;
+}
+
+interface ClassNamed {}
+
+class ClassNamedImpl implements ClassNamed {}
+
+interface FieldNamed {}
+
+class FieldNamedImpl implements FieldNamed {}
+
+interface MethodNamed {}
+
+class MethodNamedImpl implements MethodNamed {}
+
+interface ParamNamed {}
+
+class ParamNamedImpl implements ParamNamed {}
+
+interface DefaultNamed {}
+
+class DefaultNamedImpl implements DefaultNamed {}
+
+interface StaticNamed {}
+
+class StaticNamedImpl implements StaticNamed {}
+
+@Names(ClassNamed.class)
+class AnnotationUser {
+  @Names(FieldNamed[].class) Object field;
+
+  @NamesAll({MethodNamed.class})
+  void method(@NamesNested(@Names(ParamNamed.class)) Object param) {}
+
+  @NamesByDefault
+  void byDefault() {}
+}
+
+class StaticUser {
+  static final Class<?> NAMED = StaticNamed.class;
+}
+
+// `same(ComparedUser.class.getAnnotation(Names.class).value())` is false. If
+// `ComparedImpl` took the place of `Compared` in `same`, it would be true.
+interface Compared {}
+
+class ComparedImpl implements Compared {}
+
+@Names(ComparedImpl.class)
+class ComparedUser {
+  static boolean same(Class<?> c) {
+    return c == Compared.class;
   }
 }

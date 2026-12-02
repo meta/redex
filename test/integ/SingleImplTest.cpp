@@ -446,3 +446,72 @@ TEST_F(SingleImplTest, CastOfArrayMergedInRewrittenMethodStays) {
   }
   EXPECT_EQ(casts, 1u);
 }
+
+namespace {
+
+bool is_defined(const DexStoresVector& stores, std::string_view name) {
+  const auto* type = DexType::get_type(name);
+  auto scope = build_class_scope(stores);
+  return std::any_of(scope.begin(), scope.end(), [&](const DexClass* cls) {
+    return cls->get_type() == type;
+  });
+}
+
+} // namespace
+
+// Reflection on the annotations of `AnnotationUser` resolves the class
+// literals they name, so SingleImpl must keep each named interface: in a
+// class, field, method or parameter annotation, as an array type or array
+// element, inside a nested annotation, or as an element's default value.
+TEST_F(SingleImplTest, KeepsInterfacesThatAnnotationValuesName) {
+  auto si = std::make_unique<SingleImplPass>();
+  std::vector<Pass*> passes{si.get()};
+  run_passes(passes);
+
+  for (const auto* name : {
+           "Lcom/facebook/redextest/ClassNamed;",
+           "Lcom/facebook/redextest/FieldNamed;",
+           "Lcom/facebook/redextest/MethodNamed;",
+           "Lcom/facebook/redextest/ParamNamed;",
+           "Lcom/facebook/redextest/DefaultNamed;",
+       }) {
+    EXPECT_TRUE(is_defined(stores, name)) << name;
+  }
+}
+
+// A class value produced by an earlier pass can be the only reference to the
+// interface.
+TEST_F(SingleImplTest, KeepsInterfaceThatStaticValueNames) {
+  auto* named_field =
+      DexField::get_field(
+          "Lcom/facebook/redextest/StaticUser;.NAMED:Ljava/lang/"
+          "Class;")
+          ->as_def();
+  ASSERT_NE(named_field, nullptr);
+  named_field->set_value(std::make_unique<DexEncodedValueType>(
+      DexType::get_type("Lcom/facebook/redextest/StaticNamed;")));
+
+  auto si = std::make_unique<SingleImplPass>();
+  std::vector<Pass*> passes{si.get()};
+  run_passes(passes);
+
+  auto* named = DexField::get_field(
+                    "Lcom/facebook/redextest/StaticUser;.NAMED:Ljava/lang/"
+                    "Class;")
+                    ->as_def();
+  ASSERT_NE(named, nullptr);
+  ASSERT_NE(named->get_static_value(), nullptr);
+  EXPECT_EQ(show(named->get_static_value()),
+            "Lcom/facebook/redextest/StaticNamed;");
+  EXPECT_TRUE(is_defined(stores, "Lcom/facebook/redextest/StaticNamed;"));
+}
+
+// An annotation names `ComparedImpl`, so replacing `Compared.class` with
+// `ComparedImpl.class` in `ComparedUser.same` would make the two equal.
+TEST_F(SingleImplTest, KeepsInterfaceWhoseImplAnnotationValueNames) {
+  auto si = std::make_unique<SingleImplPass>();
+  std::vector<Pass*> passes{si.get()};
+  run_passes(passes);
+
+  EXPECT_TRUE(is_defined(stores, "Lcom/facebook/redextest/Compared;"));
+}

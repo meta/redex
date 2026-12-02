@@ -42,6 +42,7 @@ using facebook::Locator;
 static const char* METRIC_AVOIDED_COLLISIONS = "num_avoided_collisions";
 static const char* METRIC_SKIPPED_INDICES = "num_skipped_indices";
 static const char* METRIC_DIGITS = "num_digits";
+static const char* METRIC_WIDENED_NAMES = "num_widened_names";
 static const char* METRIC_CLASSES_IN_SCOPE = "num_classes_in_scope";
 static const char* METRIC_RENAMED_CLASSES = "**num_renamed**";
 static const char* METRIC_FORCE_RENAMED_CLASSES = "num_force_renamed";
@@ -1034,6 +1035,13 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
         // VoltronModuleMetadataHelper has certain assumptions about the
         // consecutiveness of the global class indices for non-root stores,
         // so we are not doing anything fancy here.
+        // A later pass records each module's lowest and highest decoded name
+        // as its range, and the runtime finds a renamed class's module by
+        // that range. `make_class_name` gives a larger index a larger decoded
+        // value, also across widths, so the range of the names this pass gives
+        // a module holds no name it gives another module or the root dexes;
+        // `RenameClassChecker` asserts this order. A range that crosses into
+        // wider names also holds values this layout never gives a name.
         if (!evolve_name_mapping(layout, dex, unrenamable_classes,
                                  &name_mapping, &next_index)) {
           return std::nullopt;
@@ -1215,16 +1223,20 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   auto avoid_type_lookup_table_collisions =
       m_avoid_type_lookup_table_collisions;
 
-  // When the indices run past the names of the current width, name every class
-  // again with one more digit.
+  // When the indices run past the names of the current layout, take one more
+  // top digit as a wide marker instead of lengthening every name: some class
+  // loaders recognize a class as renamed only by a name of at most four
+  // digits, and `with_one_more_marker` makes a retry reach five-digit names
+  // only after four-digit names without markers ran out.
   size_t avoided_collisions = 0;
   size_t skipped_indices = 0;
   std::optional<rewriter::TypeStringMap> maybe_name_mapping;
   while (true) {
+    // The runtime module lookup decodes names into a Java int.
     always_assert_log(
-        layout.min_digits <= Locator::global_class_index_digits_max,
-        "exceeded maximum number of digits for global class index: %zu",
-        layout.min_digits);
+        layout.values_fit_java_int(),
+        "class names of %zu digits can exceed what a Java int holds",
+        layout.max_digits());
     maybe_name_mapping =
         avoid_type_lookup_table_collisions
             ? get_name_mapping_avoiding_collisions(stores, unrenamable_classes,
@@ -1234,8 +1246,9 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
     if (maybe_name_mapping) {
       break;
     }
-    ++layout.min_digits;
-    TRACE(RENAME, 1, "Increasing digits to %zu", layout.min_digits);
+    layout = layout.with_one_more_marker();
+    TRACE(RENAME, 1, "Retrying with %zu minimum digits and %zu wide markers",
+          layout.min_digits, layout.wide_markers);
   }
   auto& name_mapping = *maybe_name_mapping;
 
@@ -1246,17 +1259,24 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
     mgr.incr_metric(METRIC_SKIPPED_INDICES, skipped_indices);
   }
 
+  // `assert_valid` keeps fewer than 62 wide markers, so index 0 always gets a
+  // name of the minimum width.
+  const size_t narrow_length = make_class_name(0, layout)->size();
+  size_t widened_names = 0;
   for (auto [_, dstring] : UnorderedIterable(name_mapping.get_class_map())) {
     always_assert_log(!DexType::get_type(dstring),
                       "Type name collision detected. %s already exists.",
                       dstring->c_str());
+    widened_names += dstring->size() > narrow_length ? 1 : 0;
   }
 
   mgr.incr_metric(METRIC_RENAMED_CLASSES, name_mapping.get_class_map().size());
 
   rename_classes(scope, name_mapping, mgr);
 
-  mgr.incr_metric(METRIC_DIGITS, layout.min_digits);
+  mgr.incr_metric(METRIC_DIGITS,
+                  widened_names > 0 ? layout.max_digits() : layout.min_digits);
+  mgr.incr_metric(METRIC_WIDENED_NAMES, widened_names);
 
   TRACE(RENAME, 1, "String savings, at least %u-%u = %u bytes ",
         m_base_strings_size, m_ren_strings_size,

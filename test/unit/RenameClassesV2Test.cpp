@@ -5,15 +5,19 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+#include <array>
 #include <gtest/gtest.h>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexClass.h"
+#include "DexEncoding.h"
 #include "DexUtil.h"
 #include "PassManager.h"
 #include "RedexTest.h"
@@ -95,6 +99,43 @@ class RenameClassesV2Test : public RedexTest {
     return names;
   }
 
+  static size_t count_digits(const std::string& name) {
+    EXPECT_TRUE(name.starts_with("LX/")) << name;
+    return name.size() - 4;
+  }
+
+  static uint32_t decode(const std::string& name) {
+    return facebook::Locator::decodeGlobalClassIndex(name.c_str());
+  }
+
+  static uint32_t bucket_hash(const std::string& name) {
+    return static_cast<uint32_t>(java_hashcode_of_utf8_string(name.c_str()));
+  }
+
+  // Expects that sorting `names` as strings also sorts their decoded values.
+  static void expect_values_grow_with_names(std::vector<std::string> names) {
+    std::sort(names.begin(), names.end());
+    for (size_t i = 1; i < names.size(); ++i) {
+      EXPECT_LT(decode(names[i - 1]), decode(names[i]))
+          << names[i - 1] << " " << names[i];
+    }
+  }
+
+  // Splits `classes` into dexes small enough to be real ones: a dex holds at
+  // most 65,535 type ids, and these classes also refer to java.lang.Object.
+  static std::vector<std::vector<DexClass*>> split_into_dexes(
+      const std::vector<DexClass*>& classes) {
+    constexpr size_t kMaxClassesPerDex = 65534;
+    std::vector<std::vector<DexClass*>> dexes;
+    for (size_t i = 0; i < classes.size(); ++i) {
+      if (i % kMaxClassesPerDex == 0) {
+        dexes.emplace_back();
+      }
+      dexes.back().push_back(classes[i]);
+    }
+    return dexes;
+  }
+
   std::map<std::string, int64_t> metrics;
 };
 
@@ -105,6 +146,7 @@ TEST_F(RenameClassesV2Test, smallScopeUsesFewDigits) {
   EXPECT_EQ(names.front(), "LX/00;");
   EXPECT_EQ(names.back(), "LX/1b;");
   EXPECT_EQ(metrics.at("num_digits"), 2);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
 }
 
 // The package prefix is not counted as digits.
@@ -117,6 +159,7 @@ TEST_F(RenameClassesV2Test, packagePrefixIsNotCountedAsDigits) {
   EXPECT_EQ(names.front(), "Lp/X/00;");
   EXPECT_EQ(names.back(), "Lp/X/1b;");
   EXPECT_EQ(metrics.at("num_digits"), 2);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
 }
 
 // Without collision avoidance every index fits the width the scope needs, so
@@ -126,6 +169,7 @@ TEST_F(RenameClassesV2Test, keepsScopeWidthWithoutOverflow) {
   EXPECT_EQ(names.front(), "LX/000;");
   EXPECT_EQ(names.back(), "LX/101;");
   EXPECT_EQ(metrics.at("num_digits"), 3);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
 }
 
 // An empty scope reports one digit and renames nothing.
@@ -172,17 +216,33 @@ TEST_F(RenameClassesV2Test, tinyScopeUsesOneDigit) {
   EXPECT_EQ(names.front(), "LX/0;");
   EXPECT_EQ(names.back(), "LX/9;");
   EXPECT_EQ(metrics.at("num_digits"), 1);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
 }
 
-// With collision avoidance, 60 classes in one dex run out of one-digit names
-// that reach a free bucket of its 64-bucket type lookup table, so the pass
-// names every class again with two digits.
-TEST_F(RenameClassesV2Test, collisionAvoidanceRetriesWithOneMoreDigit) {
+// One-digit names share buckets in a 64-bucket type lookup table, so 60
+// classes in one dex run out of one-digit names that reach a free bucket. The
+// rest get longer names, every name still lands on a free bucket, and names
+// sort in the order of their values.
+TEST_F(RenameClassesV2Test, oneDigitScopeWidensOnlyWhatItMust) {
   auto names = rename(60, /* avoid_collisions */ true);
+  ArtTypeLookupTable table(static_cast<uint32_t>(names.size()), {});
+  size_t widened = 0;
+  size_t widest = 0;
   for (const auto& name : names) {
-    EXPECT_EQ(name.size(), 6u) << name;
+    auto hash = bucket_hash(name);
+    EXPECT_FALSE(table.has_bucket(hash)) << name;
+    table.insert(hash);
+    widened += count_digits(name) > 1 ? 1 : 0;
+    widest = std::max(widest, count_digits(name));
   }
+  EXPECT_EQ(names[50], "LX/o;");
+  EXPECT_EQ(names[51], "LX/z0;");
+  EXPECT_EQ(names.back(), "LX/zQ;");
+  EXPECT_EQ(widened, 9u);
+  EXPECT_EQ(widest, 2u);
+  EXPECT_EQ(metrics.at("num_widened_names"), 9);
   EXPECT_EQ(metrics.at("num_digits"), 2);
+  expect_values_grow_with_names(names);
 }
 
 // A module dex fits when its renamed classes fit. Its kept classes still take
@@ -202,6 +262,180 @@ TEST_F(RenameClassesV2Test, moduleKeptClassesPastItsLastNameDoNotWiden) {
   EXPECT_EQ(module[139999]->get_name()->str(), "LX/yCo;");
   EXPECT_EQ(kept.back()->get_name()->str(), "Lkept/Kept9999;");
   EXPECT_EQ(metrics.at("num_digits"), 3);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
+}
+
+// A root dex whose skipped indices ran past the three-digit names keeps
+// three-digit names for most of its classes, and a module after it gets
+// consecutive wider names that sort after every root name.
+TEST_F(RenameClassesV2Test, moduleAfterOverflowStaysConsecutive) {
+  auto root = make_classes("Root", 60000);
+  auto module = make_classes("Mod", 4);
+  Json::Value pass_json(Json::objectValue);
+  pass_json["avoid_type_lookup_table_collisions"] = true;
+  run({{"classes", {root}}, {"module", {module}}}, pass_json);
+  uint32_t max_root_value = 0;
+  std::string max_root_name;
+  size_t root_widened = 0;
+  for (const auto& name : names_of(root)) {
+    max_root_name = std::max(max_root_name, name);
+    max_root_value = std::max(max_root_value, decode(name));
+    root_widened += count_digits(name) > 3 ? 1 : 0;
+  }
+  EXPECT_GT(root_widened, 0u);
+  EXPECT_LT(root_widened, root.size());
+  auto module_names = names_of(module);
+  for (size_t i = 0; i < module_names.size(); ++i) {
+    const auto& name = module_names[i];
+    EXPECT_GT(count_digits(name), 3u) << name;
+    EXPECT_GT(name, max_root_name);
+    EXPECT_GT(decode(name), max_root_value) << name;
+    if (i > 0) {
+      EXPECT_EQ(decode(name), decode(module_names[i - 1]) + 1) << name;
+    }
+  }
+}
+
+// Three-digit names share few Java hash codes, so a nearly full type lookup
+// table leaves some classes without a free bucket among them; only those get
+// four-digit names. The second dex first reuses three-digit indices that the
+// first dex skipped, below the highest one the first dex took, and then
+// continues past them with four-digit names. Every renamed class lands on a
+// bucket that neither a kept class (including its collision chain) nor
+// another renamed class of its dex occupies, and values grow in class order
+// within a dex.
+TEST_F(RenameClassesV2Test, collisionAvoidanceWidensOnlyWhatItMust) {
+  auto dex0 = make_classes("First", 30000);
+  auto kept = make_classes("kept/Kept", 2000, /* renamable */ false);
+  dex0.insert(dex0.end(), kept.begin(), kept.end());
+  auto dex1 = make_classes("Second", 30000);
+  Json::Value pass_json(Json::objectValue);
+  pass_json["avoid_type_lookup_table_collisions"] = true;
+  pass_json["dont_rename_packages"].append("kept/");
+  run({{"classes", {dex0, dex1}}}, pass_json);
+
+  std::vector<std::string> all_names;
+  std::array<size_t, 2> four_digit_names = {0, 0};
+  uint32_t max_narrow_value_in_dex0 = 0;
+  bool dex1_reuses_skipped_index = false;
+  for (size_t d = 0; d < 2; ++d) {
+    const auto& dex = d == 0 ? dex0 : dex1;
+    std::vector<uint32_t> kept_hashes;
+    for (auto* cls : dex) {
+      if (cls->get_name()->str().starts_with("Lkept/")) {
+        kept_hashes.push_back(bucket_hash(cls->get_name()->str_copy()));
+      }
+    }
+    EXPECT_EQ(kept_hashes.size(), d == 0 ? 2000u : 0u);
+    ArtTypeLookupTable table(static_cast<uint32_t>(dex.size()), kept_hashes);
+    uint32_t last_value = 0;
+    bool first = true;
+    for (auto* cls : dex) {
+      auto name = cls->get_name()->str_copy();
+      if (name.starts_with("Lkept/")) {
+        continue;
+      }
+      auto digits = count_digits(name);
+      ASSERT_TRUE(digits == 3 || digits == 4) << name;
+      EXPECT_EQ(name[3] == 'z', digits == 4) << name;
+      four_digit_names[d] += digits == 4 ? 1 : 0;
+      auto hash = bucket_hash(name);
+      EXPECT_FALSE(table.has_bucket(hash)) << name;
+      table.insert(hash);
+      auto value = decode(name);
+      EXPECT_TRUE(first || value > last_value) << name;
+      first = false;
+      last_value = value;
+      all_names.push_back(name);
+      if (digits == 3 && d == 0) {
+        max_narrow_value_in_dex0 = std::max(max_narrow_value_in_dex0, value);
+      } else if (digits == 3) {
+        dex1_reuses_skipped_index =
+            dex1_reuses_skipped_index || value < max_narrow_value_in_dex0;
+      }
+    }
+  }
+  EXPECT_EQ(four_digit_names[0], 5131u);
+  EXPECT_EQ(four_digit_names[1], 5178u);
+  EXPECT_TRUE(dex1_reuses_skipped_index);
+  expect_values_grow_with_names(all_names);
+  EXPECT_EQ(metrics.at("num_digits"), 4);
+  EXPECT_EQ(metrics.at("num_widened_names"), 5131 + 5178);
+}
+
+// The classes of a second dex reuse one-digit names that the first dex
+// skipped, although the first dex already needed two-digit names.
+TEST_F(RenameClassesV2Test, skippedIndicesAreReusedAfterNamesWiden) {
+  auto dex0 = make_classes("First", 60);
+  auto dex1 = make_classes("Second", 2);
+  Json::Value pass_json(Json::objectValue);
+  pass_json["avoid_type_lookup_table_collisions"] = true;
+  run({{"classes", {dex0, dex1}}}, pass_json);
+  EXPECT_EQ(names_of(dex0)[51], "LX/z0;");
+  EXPECT_EQ(names_of(dex1), (std::vector<std::string>{"LX/p;", "LX/q;"}));
+}
+
+// 20,000 root classes skip about 71,000 indices while avoiding collisions, so
+// the consecutive indices of a module of 150,000 classes, in three dexes, run
+// past the three-digit names: the module continues from 'yzz' into 'z000', and
+// the next module's range starts after its last name.
+TEST_F(RenameClassesV2Test, moduleCrossingWidthsAfterCollisionAvoidance) {
+  auto root = make_classes("Root", 20000);
+  auto module1 = make_classes("ModOne", 150000);
+  auto module2 = make_classes("ModTwo", 2);
+  Json::Value pass_json(Json::objectValue);
+  pass_json["avoid_type_lookup_table_collisions"] = true;
+  run({{"classes", {root}},
+       {"module1", split_into_dexes(module1)},
+       {"module2", {module2}}},
+      pass_json);
+  auto names1 = names_of(module1);
+  auto yzz = std::find(names1.begin(), names1.end(), "LX/yzz;");
+  ASSERT_NE(yzz, names1.end());
+  ASSERT_NE(yzz + 1, names1.end());
+  EXPECT_EQ(*(yzz + 1), "LX/z000;");
+  EXPECT_EQ(names1.front(), "LX/Nml;");
+  EXPECT_EQ(names1.back(), "LX/z1o6;");
+  EXPECT_EQ(names_of(module2),
+            (std::vector<std::string>{"LX/z1o7;", "LX/z1o8;"}));
+  EXPECT_EQ(metrics.at("num_widened_names"), 6953);
+  uint32_t max_root = 0;
+  for (const auto& name : names_of(root)) {
+    max_root = std::max(max_root, decode(name));
+  }
+  EXPECT_LT(max_root, decode(names1.front()));
+  EXPECT_LT(decode(names1.back()), decode(names_of(module2).front()));
+}
+
+// Wide names find free buckets only among the names their markers start. With
+// 3,000 classes in one dex, the attempts with one marker ('z') and with two
+// ('y' and 'z') run out of names that reach a free bucket, so the pass takes
+// 'x' as a third marker. All wide names assigned here start with 'x', the
+// lowest marker, the two-digit names with a lower digit, and no name gets
+// more than three digits.
+TEST_F(RenameClassesV2Test, moreWideMarkersWhenWideNamesRunOutToo) {
+  auto names = rename(3000, /* avoid_collisions */ true);
+  size_t two = 0;
+  size_t three = 0;
+  std::set<char> wide_leads;
+  char highest_narrow_lead = '0';
+  for (const auto& name : names) {
+    auto digits = count_digits(name);
+    ASSERT_TRUE(digits == 2 || digits == 3) << name;
+    if (digits == 2) {
+      ++two;
+      highest_narrow_lead = std::max(highest_narrow_lead, name[3]);
+    } else {
+      ++three;
+      wide_leads.insert(name[3]);
+    }
+  }
+  EXPECT_EQ(wide_leads, std::set<char>{'x'});
+  EXPECT_EQ(highest_narrow_lead, 'w');
+  EXPECT_EQ(two, 1698u);
+  EXPECT_EQ(three, 1302u);
+  EXPECT_EQ(metrics.at("num_digits"), 3);
+  EXPECT_EQ(metrics.at("num_widened_names"), 1302);
 }
 
 // Every layout with at most two minimum digits: names are ordered as strings

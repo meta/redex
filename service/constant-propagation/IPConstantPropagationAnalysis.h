@@ -17,6 +17,7 @@
 #include "ConstantPropagationAnalysis.h"
 #include "ConstantPropagationWholeProgramState.h"
 #include "DeterministicContainers.h"
+#include "WorkQueue.h"
 
 namespace constant_propagation {
 
@@ -103,7 +104,8 @@ class FixpointIterator : public sparta::ParallelMonotonicFixpointIterator<
       std::shared_ptr<const call_graph::Graph> call_graph,
       IntraproceduralAnalysisFactory proc_analysis_factory,
       std::shared_ptr<const call_graph::Graph> call_graph_for_wps = nullptr)
-      : ParallelMonotonicFixpointIterator(*call_graph),
+      : ParallelMonotonicFixpointIterator(
+            *call_graph, redex_parallel::default_num_threads()),
         m_proc_analysis_factory(std::move(proc_analysis_factory)),
         m_call_graph(std::move(call_graph)) {
     auto* wps = new WholeProgramState(std::move(call_graph_for_wps));

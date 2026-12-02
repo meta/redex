@@ -14,6 +14,7 @@
 #include "LocalTypeAnalyzer.h"
 #include "MethodOverrideGraph.h"
 #include "WholeProgramState.h"
+#include "WorkQueue.h"
 
 namespace type_analyzer {
 
@@ -70,7 +71,8 @@ class GlobalTypeAnalyzer : public sparta::ParallelMonotonicFixpointIterator<
       std::shared_ptr<const call_graph::Graph> call_graph,
       local_pointers::ConstructorAccessesMap constructor_accesses,
       UnorderedSet<const DexField*> constructor_only_fields)
-      : ParallelMonotonicFixpointIterator(*call_graph),
+      : ParallelMonotonicFixpointIterator(
+            *call_graph, redex_parallel::default_num_threads()),
         m_call_graph(std::move(call_graph)),
         m_constructor_accesses(std::move(constructor_accesses)),
         m_constructor_only_fields(std::move(constructor_only_fields)) {

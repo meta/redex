@@ -100,7 +100,34 @@ bool dont_rename_reason_to_metric_per_rule(DontRenameReasonCode reason) {
   }
 }
 
+uint64_t pow_base(size_t exponent) {
+  uint64_t result = 1;
+  for (size_t i = 0; i < exponent; i++) {
+    result *= Locator::global_class_index_digits_base;
+  }
+  return result;
+}
+
 } // namespace
+
+// Returns the class descriptor that writes `index` with `digits` base-62
+// digits, such as `LX/0a;`, or nullopt when `index` needs more digits.
+std::optional<std::string> RenameClassesPassV2::make_class_name(
+    uint32_t index, size_t digits) const {
+  if (index >= pow_base(digits)) {
+    return std::nullopt;
+  }
+  std::array<char, Locator::encoded_global_class_index_max> array;
+  char* descriptor = array.data();
+  always_assert(index != Locator::invalid_global_class_index);
+  Locator::encodeGlobalClassIndex(index, digits, descriptor);
+  always_assert_log(
+      facebook::Locator::decodeGlobalClassIndex(descriptor) == index,
+      "global class index didn't roundtrip; %s generated from "
+      "%u parsed to %u",
+      descriptor, index, facebook::Locator::decodeGlobalClassIndex(descriptor));
+  return prepend_package_prefix(descriptor);
+}
 
 // Returns idx of the vector of packages if the given class name matches, or -1
 // if not found.
@@ -699,7 +726,7 @@ UnorderedSet<DexClass*> RenameClassesPassV2::get_renamable_classes(
   return renamable_classes;
 }
 
-void RenameClassesPassV2::evolve_name_mapping(
+bool RenameClassesPassV2::evolve_name_mapping(
     size_t digits,
     const DexClasses& dex,
     const UnorderedSet<DexClass*>& unrenamable_classes,
@@ -715,26 +742,19 @@ void RenameClassesPassV2::evolve_name_mapping(
 
     uint32_t globalClassIndex =
         *nextGlobalClassIndex + static_cast<uint32_t>(i);
-    std::array<char, Locator::encoded_global_class_index_max> array;
-    char* descriptor = array.data();
-    always_assert(globalClassIndex != Locator::invalid_global_class_index);
-    Locator::encodeGlobalClassIndex(globalClassIndex, digits, descriptor);
-    always_assert_log(facebook::Locator::decodeGlobalClassIndex(descriptor) ==
-                          globalClassIndex,
-                      "global class index didn't roundtrip; %s generated from "
-                      "%u parsed to %u",
-                      descriptor, globalClassIndex,
-                      facebook::Locator::decodeGlobalClassIndex(descriptor));
-
-    std::string prefixed_descriptor = prepend_package_prefix(descriptor);
+    auto prefixed_descriptor = make_class_name(globalClassIndex, digits);
+    if (!prefixed_descriptor) {
+      return false;
+    }
 
     TRACE(RENAME, 3, "'%s' ->  %s (%u)'", oldname->c_str(),
-          prefixed_descriptor.c_str(), globalClassIndex);
+          prefixed_descriptor->c_str(), globalClassIndex);
 
-    const auto* dstring = DexString::make_string(prefixed_descriptor);
+    const auto* dstring = DexString::make_string(*prefixed_descriptor);
     name_mapping->add_type_name(oldname, dstring);
   }
   *nextGlobalClassIndex += dex.size();
+  return true;
 }
 
 UnorderedSet<DexClass*> RenameClassesPassV2::get_unrenamable_classes(
@@ -784,8 +804,10 @@ rewriter::TypeStringMap RenameClassesPassV2::get_name_mapping(
   uint32_t nextGlobalClassIndex = 0;
   for (const auto& store : stores) {
     for (const auto& dex : store.get_dexen()) {
-      evolve_name_mapping(digits, dex, unrenamable_classes, &name_mapping,
-                          &nextGlobalClassIndex);
+      bool fits = evolve_name_mapping(digits, dex, unrenamable_classes,
+                                      &name_mapping, &nextGlobalClassIndex);
+      always_assert_log(fits, "class indices need more than %zu digits",
+                        digits);
     }
   }
   return name_mapping;
@@ -844,7 +866,6 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
     size_t digits,
     const DexClasses& dex,
     const UnorderedSet<DexClass*>& unrenamable_classes,
-    uint64_t index_end,
     rewriter::TypeStringMap* name_mapping,
     uint32_t* next_index,
     std::set<uint32_t>* skipped_indices,
@@ -873,8 +894,6 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
     auto* dtype = clazz->get_type();
     const auto* oldname = dtype->get_name();
 
-    std::array<char, Locator::encoded_global_class_index_max> array;
-    char* descriptor = array.data();
     std::string prefixed_descriptor;
     while (true) {
       uint32_t index;
@@ -883,21 +902,13 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
         skipped_indices_it = skipped_indices->erase(skipped_indices_it);
       } else {
         index = (*next_index)++;
-        if (index == index_end) {
-          return false;
-        }
       }
 
-      always_assert(index != Locator::invalid_global_class_index);
-      Locator::encodeGlobalClassIndex(index, digits, descriptor);
-      always_assert_log(
-          facebook::Locator::decodeGlobalClassIndex(descriptor) == index,
-          "global class index didn't roundtrip; %s generated from "
-          "%u parsed to %u",
-          descriptor, index,
-          facebook::Locator::decodeGlobalClassIndex(descriptor));
-
-      prefixed_descriptor = prepend_package_prefix(descriptor);
+      auto name = make_class_name(index, digits);
+      if (!name) {
+        return false;
+      }
+      prefixed_descriptor = std::move(*name);
       int32_t java_hash =
           java_hashcode_of_utf8_string(prefixed_descriptor.c_str());
       uint32_t hash = static_cast<uint32_t>(java_hash);
@@ -939,10 +950,7 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
         "exceeded maximum number of digits for global class index: %zu",
         *digits);
 
-    uint64_t index_end = 1;
-    for (size_t i = 0; i < *digits; i++) {
-      index_end *= Locator::global_class_index_digits_base;
-    }
+    const uint64_t index_end = pow_base(*digits);
     rewriter::TypeStringMap name_mapping;
     *avoided_collisions = 0;
     auto try_evolve_all_dexes = [&]() {
@@ -957,12 +965,13 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
             if (next_index + dex.size() > index_end) {
               return false;
             }
-            evolve_name_mapping(*digits, dex, unrenamable_classes,
-                                &name_mapping, &next_index);
+            bool fits = evolve_name_mapping(*digits, dex, unrenamable_classes,
+                                            &name_mapping, &next_index);
+            always_assert_log(fits, "module classes need more than %zu digits",
+                              *digits);
           } else if (!evolve_name_mapping_avoiding_collisions(
-                         *digits, dex, unrenamable_classes, index_end,
-                         &name_mapping, &next_index, &skipped_indices,
-                         avoided_collisions)) {
+                         *digits, dex, unrenamable_classes, &name_mapping,
+                         &next_index, &skipped_indices, avoided_collisions)) {
             return false;
           }
         }
@@ -1099,7 +1108,7 @@ void RenameClassesPassV2::rename_classes_in_layouts(
 }
 
 std::string RenameClassesPassV2::prepend_package_prefix(
-    const char* descriptor) {
+    const char* descriptor) const {
   always_assert_log(*descriptor == 'L',
                     "Class descriptor \"%s\" did not start with L!\n",
                     descriptor);

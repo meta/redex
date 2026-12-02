@@ -7,6 +7,9 @@
 
 #include "StaticFieldReadAnalysis.h"
 
+#include <optional>
+#include <vector>
+
 #include "ControlFlow.h"
 #include "DexUtil.h"
 #include "EditableCfgAdapter.h"
@@ -90,73 +93,139 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
 
 StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
     const DexMethod* method, UnorderedSet<const DexMethod*>& pending_methods) {
-
-  if (method == nullptr) {
-    return {};
-  }
-
-  if (m_finalized.count(method) != 0u) {
-    return m_summaries.at(method);
-  }
-
-  auto* code = const_cast<IRCode*>(method->get_code());
-  if (code == nullptr) {
-    // The public `analyze` marks every method it is given as finalized, even
-    // one without code, and later answers it with `m_summaries.at`, so the
-    // method needs an entry.
-    m_summaries[method] = Result{};
-    return {};
-  }
-
-  ++m_num_method_analyses;
-  Result ret{};
-  cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    for_each_static_field_read(it->insn,
-                               [&](const DexField* field) { ret.add(field); });
-    return cfg_adapter::LOOP_CONTINUE;
-  });
-
-  pending_methods.emplace(method);
-  m_summaries[method] = ret;
-
-  bool callee_pending = false;
-
-  // Joins what `callees` read into `ret`; returns false once `ret` is top.
-  auto join_callees = [&](const call_graph::MethodSet& callees) {
-    for (const DexMethod* callee : UnorderedIterable(callees)) {
-      Result callee_result;
-      if (pending_methods.count(callee) != 0u) {
-        callee_pending = true;
-        callee_result = m_summaries.at(callee);
-      } else {
-        callee_result = analyze(callee, pending_methods);
-      }
-      ret.join_with(callee_result);
-      if (ret.is_top()) {
-        callee_pending = false;
-        return false;
-      }
-      if (pending_methods.count(callee) != 0u) {
-        callee_pending = true;
-      }
+  // The result for `m` when it needs no analysis of its own code.
+  auto known_result = [&](const DexMethod* m) -> std::optional<Result> {
+    if (m == nullptr) {
+      return Result{};
     }
-    return true;
+    if (m_finalized.count(m) != 0u) {
+      return m_summaries.at(m);
+    }
+    if (m->get_code() == nullptr) {
+      // The public `analyze` marks every method it is given as finalized, even
+      // one without code, and later answers it with `m_summaries.at`, so the
+      // method needs an entry.
+      m_summaries[m] = Result{};
+      return Result{};
+    }
+    return std::nullopt;
+  };
+  if (auto result = known_result(method)) {
+    return *result;
+  }
+
+  // A method whose code is being analyzed. Its callees are analyzed in turn
+  // on an explicit stack of frames rather than by recursion, since call
+  // chains can be deeper than the native stack.
+  struct Frame {
+    const DexMethod* method{nullptr};
+    Result ret;
+    bool callee_pending{false};
+    bool finished{false};
+    std::vector<const IRInstruction*> insns;
+    size_t next_insn{0};
+    // The sets of methods that the current instruction runs, each in the
+    // order it is joined, and whether the instruction also runs code the
+    // analysis cannot see.
+    std::vector<std::vector<const DexMethod*>> sets;
+    bool runs_unknown_code{false};
+    size_t next_set{0};
+    size_t next_callee{0};
+  };
+  std::vector<Frame> stack;
+
+  auto push = [&](const DexMethod* m) {
+    ++m_num_method_analyses;
+    Frame frame;
+    frame.method = m;
+    auto* code = const_cast<IRCode*>(m->get_code());
+    cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
+      for_each_static_field_read(
+          it->insn, [&](const DexField* field) { frame.ret.add(field); });
+      frame.insns.push_back(it->insn);
+      return cfg_adapter::LOOP_CONTINUE;
+    });
+    pending_methods.emplace(m);
+    m_summaries[m] = frame.ret;
+    stack.push_back(std::move(frame));
   };
 
-  cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    if (!for_each_method_set_run_by(method, it->insn, join_callees)) {
-      ret = Result::top();
-      callee_pending = false;
+  // Joins what `callee` reads into `frame`.
+  auto join = [&](Frame& frame, const DexMethod* callee,
+                  const Result& callee_result) {
+    ++frame.next_callee;
+    frame.ret.join_with(callee_result);
+    if (frame.ret.is_top()) {
+      frame.callee_pending = false;
+      frame.finished = true;
+      return;
     }
-    return ret.is_top() ? cfg_adapter::LOOP_BREAK : cfg_adapter::LOOP_CONTINUE;
-  });
-  if (!callee_pending) {
-    // Nothing this summary depends on is still being computed, so it is final.
-    pending_methods.erase(method);
-    m_finalized.emplace(method);
+    if (pending_methods.count(callee) != 0u) {
+      frame.callee_pending = true;
+    }
+  };
+
+  push(method);
+  while (true) {
+    auto& frame = stack.back();
+    if (!frame.finished) {
+      if (frame.next_set < frame.sets.size()) {
+        auto& callees = frame.sets[frame.next_set];
+        if (frame.next_callee == callees.size()) {
+          ++frame.next_set;
+          frame.next_callee = 0;
+          continue;
+        }
+        const auto* callee = callees[frame.next_callee];
+        if (pending_methods.count(callee) != 0u) {
+          frame.callee_pending = true;
+          join(frame, callee, m_summaries.at(callee));
+        } else if (auto result = known_result(callee)) {
+          join(frame, callee, *result);
+        } else {
+          // `frame` is resumed with the callee's result once it is popped.
+          push(callee);
+        }
+        continue;
+      }
+      if (frame.runs_unknown_code) {
+        frame.ret = Result::top();
+        frame.callee_pending = false;
+        frame.finished = true;
+        continue;
+      }
+      if (frame.next_insn < frame.insns.size()) {
+        const auto* insn = frame.insns[frame.next_insn++];
+        frame.sets.clear();
+        frame.next_set = 0;
+        frame.next_callee = 0;
+        frame.runs_unknown_code = !for_each_method_set_run_by(
+            frame.method, insn, [&](const call_graph::MethodSet& methods) {
+              auto& callees = frame.sets.emplace_back();
+              for (const DexMethod* m : UnorderedIterable(methods)) {
+                callees.push_back(m);
+              }
+              return true;
+            });
+        continue;
+      }
+      frame.finished = true;
+    }
+    if (!frame.callee_pending) {
+      // Nothing this summary depends on is still being computed, so it is
+      // final.
+      pending_methods.erase(frame.method);
+      m_finalized.emplace(frame.method);
+    }
+    m_summaries[frame.method] = frame.ret;
+    if (stack.size() == 1) {
+      return frame.ret;
+    }
+    const auto* callee = frame.method;
+    auto callee_result = frame.ret;
+    stack.pop_back();
+    join(stack.back(), callee, callee_result);
   }
-  m_summaries[method] = ret;
-  return ret;
 }
 
 template <typename F>

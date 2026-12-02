@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "DexUtil.h"
+#include "IRAssembler.h"
 #include "KotlinCompanionOptimizationPass.h"
 #include "LocalDcePass.h"
 #include "MethodDevirtualizationPass.h"
@@ -37,6 +38,35 @@ class KotlinCompanionOptimizationTest : public RedexIntegrationTest {
     auto* method = DexMethod::get_method(full_name)->as_def();
     ASSERT_NE(nullptr, method);
     method->rstate.set_root();
+  }
+
+  // Marks `marked` no_optimizations, runs the pass, and checks that `marked`
+  // keeps its code, if it has any, and the companion of
+  // CompanionWithNoOptimizationsUser keeps its method.
+  void expect_companion_kept_for_no_optimizations_method(
+      DexMethodRef* marked_ref) {
+    ASSERT_NE(nullptr, marked_ref);
+    auto* marked = marked_ref->as_def();
+    ASSERT_NE(nullptr, marked);
+    marked->rstate.set_no_optimizations();
+    auto show_code = [&]() {
+      return marked->get_code() == nullptr
+                 ? std::string()
+                 : assembler::to_s_expr(marked->get_code()).str();
+    };
+    auto before = show_code();
+
+    auto klr = std::make_unique<KotlinCompanionOptimizationPass>();
+    std::vector<Pass*> passes{klr.get()};
+    run_passes(passes);
+
+    EXPECT_EQ(before, show_code());
+    auto* compute = DexMethod::get_method(
+        "Lcom/facebook/redextest/objtest/"
+        "CompanionWithNoOptimizationsUser$Companion;.compute:(I)I");
+    ASSERT_NE(nullptr, compute);
+    ASSERT_TRUE(compute->is_def());
+    EXPECT_FALSE(is_static(compute->as_def()));
   }
 };
 namespace {
@@ -891,5 +921,64 @@ TEST_F(KotlinCompanionOptimizationTest, CompanionWithDefaultArgs) {
       << "greet$default not found on outer class";
   ASSERT_TRUE(is_static(default_method));
   ASSERT_NE(nullptr, default_method->get_code()) << "greet$default has no code";
+}
+
+// A method marked no_optimizations must keep its code. Relocating the
+// companion would rewrite this caller's call of compute() to an invoke-static
+// of the outer class and replace its load of the Companion field with null.
+TEST_F(KotlinCompanionOptimizationTest, NoOptimizationsCallerKeepsCompanion) {
+  set_root_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V");
+  expect_companion_kept_for_no_optimizations_method(DexMethod::get_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V"));
+}
+
+// Relocating the companion would remove the construction of the companion
+// from the outer class's <clinit>, which is marked no_optimizations here.
+TEST_F(KotlinCompanionOptimizationTest,
+       NoOptimizationsOuterClinitKeepsCompanion) {
+  set_root_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V");
+  auto* outer = type_class(DexType::get_type(
+      "Lcom/facebook/redextest/objtest/CompanionWithNoOptimizationsUser;"));
+  ASSERT_NE(nullptr, outer);
+  expect_companion_kept_for_no_optimizations_method(outer->get_clinit());
+}
+
+// Relocating the companion would remove its construction from the outer
+// class's <clinit>, so its constructor, which is marked no_optimizations here,
+// would no longer run.
+TEST_F(KotlinCompanionOptimizationTest,
+       NoOptimizationsCompanionInitKeepsCompanion) {
+  set_root_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V");
+  expect_companion_kept_for_no_optimizations_method(
+      DexMethod::get_method("Lcom/facebook/redextest/objtest/"
+                            "CompanionWithNoOptimizationsUser$Companion;.<init>"
+                            ":()V"));
+}
+
+// A marked method without code still names the companion in its signature:
+// a run-time implementation of it may call the companion's methods.
+TEST_F(KotlinCompanionOptimizationTest,
+       NoOptimizationsAbstractMethodKeepsCompanion) {
+  set_root_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V");
+  expect_companion_kept_for_no_optimizations_method(DexMethod::get_method(
+      "Lcom/facebook/redextest/objtest/CompanionConsumer;.consume:"
+      "(Lcom/facebook/redextest/objtest/"
+      "CompanionWithNoOptimizationsUser$Companion;)V"));
+}
+
+// The same for a marked method that names the companion only as the element
+// type of an array.
+TEST_F(KotlinCompanionOptimizationTest,
+       NoOptimizationsArrayParameterKeepsCompanion) {
+  set_root_method(
+      "Lcom/facebook/redextest/objtest/NoOptimizationsCaller;.main:()V");
+  expect_companion_kept_for_no_optimizations_method(DexMethod::get_method(
+      "Lcom/facebook/redextest/objtest/CompanionConsumer;.consumeAll:"
+      "([Lcom/facebook/redextest/objtest/"
+      "CompanionWithNoOptimizationsUser$Companion;)V"));
 }
 } // namespace

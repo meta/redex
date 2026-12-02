@@ -701,6 +701,28 @@ void filter_untrackable_usages(
   });
 
   walk::parallel::methods(scope, [&](DexMethod* method) {
+    // Relocating a companion moves its methods, rewrites the calls to them,
+    // replaces the reads of its instance field with null, deletes that field,
+    // and deletes the companion's construction, including the call of its
+    // constructor, from the outer <clinit>. A method marked no_optimizations
+    // must reach the output as Redex read it: its code at run time may differ
+    // from what Redex sees and still use the companion as it was. So every
+    // companion that such a method, with or without code, belongs to or names
+    // in its signature, code or annotations, also as an array element type,
+    // is rejected. DexMethod::gather_types includes the method's own class and
+    // proto.
+    if (method->rstate.no_optimizations()) {
+      std::vector<const DexType*> types;
+      method->gather_types(types);
+      for (const auto* type : types) {
+        if (auto* from = reject_indirectly_named(type)) {
+          TRACE(KOTLIN_COMPANION, 2,
+                "Adding cls %s to bad list due to no_optimizations method %s",
+                SHOW(from), SHOW(method));
+        }
+      }
+    }
+
     auto* code = method->get_code();
     if (code == nullptr) {
       return;

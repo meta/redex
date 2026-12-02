@@ -6,6 +6,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "PassManager.h"
 #include "RedexTest.h"
 #include "RenameClassesV2.h"
+#include <locator.h>
 
 namespace {
 
@@ -200,6 +202,127 @@ TEST_F(RenameClassesV2Test, moduleKeptClassesPastItsLastNameDoNotWiden) {
   EXPECT_EQ(module[139999]->get_name()->str(), "LX/yCo;");
   EXPECT_EQ(kept.back()->get_name()->str(), "Lkept/Kept9999;");
   EXPECT_EQ(metrics.at("num_digits"), 3);
+}
+
+// Every layout with at most two minimum digits: names are ordered as strings
+// and as decoded values, no name is a prefix of the next one (so, as they are
+// sorted, of any later one), a name is wide exactly when its index is past
+// the narrow ones, and the layout names exactly its capacity.
+TEST_F(RenameClassesV2Test, everySmallLayoutIsOrderedAndPrefixFree) {
+  RenameClassesPassV2 pass;
+  for (size_t m = 1; m <= 2; ++m) {
+    const uint64_t names_per_lead = m == 1 ? 1 : 62;
+    for (size_t k = 0; k < 62; ++k) {
+      const RenameClassesPassV2::NameLayout layout{m, k};
+      const uint64_t narrow = (62 - k) * names_per_lead;
+      std::string previous;
+      uint32_t previous_value = 0;
+      uint32_t index = 0;
+      for (; auto name = pass.make_class_name(index, layout); ++index) {
+        auto digits = name->substr(3, name->size() - 4);
+        auto value = facebook::Locator::decodeGlobalClassIndex(name->c_str());
+        ASSERT_EQ(digits.size(), index < narrow ? m : m + 1) << *name;
+        if (index > 0) {
+          ASSERT_LT(previous, digits) << *name;
+          ASSERT_FALSE(digits.starts_with(previous)) << *name;
+          ASSERT_LT(previous_value, value) << *name;
+        }
+        previous = digits;
+        previous_value = value;
+      }
+      ASSERT_EQ(index, narrow + k * names_per_lead * 62) << m << "," << k;
+      ASSERT_EQ(layout.narrow_capacity(), narrow) << m << "," << k;
+      ASSERT_EQ(layout.capacity(), index) << m << "," << k;
+    }
+  }
+}
+
+// Two-digit names without markers are plain base 62. With a three-digit
+// minimum and one marker, four-digit names start with 'z'; a second marker
+// also takes 'y' from the three-digit names.
+TEST_F(RenameClassesV2Test, markerBoundaries) {
+  RenameClassesPassV2 pass;
+  const RenameClassesPassV2::NameLayout plain{2, 0};
+  EXPECT_EQ(pass.make_class_name(0, plain).value_or(""), "LX/00;");
+  EXPECT_EQ(pass.make_class_name(61, plain).value_or(""), "LX/0z;");
+  EXPECT_EQ(pass.make_class_name(62, plain).value_or(""), "LX/10;");
+  EXPECT_EQ(pass.make_class_name(3843, plain).value_or(""), "LX/zz;");
+  EXPECT_FALSE(pass.make_class_name(3844, plain).has_value());
+
+  const RenameClassesPassV2::NameLayout one_marker{3, 1};
+  EXPECT_EQ(pass.make_class_name(234483, one_marker).value_or(""), "LX/yzz;");
+  EXPECT_EQ(pass.make_class_name(234484, one_marker).value_or(""), "LX/z000;");
+  EXPECT_EQ(pass.make_class_name(472811, one_marker).value_or(""), "LX/zzzz;");
+  EXPECT_FALSE(pass.make_class_name(472812, one_marker).has_value());
+
+  const RenameClassesPassV2::NameLayout two_markers{3, 2};
+  EXPECT_EQ(pass.make_class_name(230639, two_markers).value_or(""), "LX/xzz;");
+  EXPECT_EQ(pass.make_class_name(230640, two_markers).value_or(""), "LX/y000;");
+  EXPECT_EQ(pass.make_class_name(707295, two_markers).value_or(""), "LX/zzzz;");
+  EXPECT_FALSE(pass.make_class_name(707296, two_markers).has_value());
+}
+
+// The capacities of the layouts the retries go through: one wide marker adds
+// 62^3 - 62^2 names to a three-digit layout, and so does the rollover from
+// 61 markers to one more minimum digit.
+TEST_F(RenameClassesV2Test, layoutCapacities) {
+  using NameLayout = RenameClassesPassV2::NameLayout;
+  EXPECT_EQ((NameLayout{2, 0}.narrow_capacity()), 3844u);
+  EXPECT_EQ((NameLayout{2, 0}.capacity()), 3844u);
+  EXPECT_EQ((NameLayout{2, 0}.max_digits()), 2u);
+  EXPECT_EQ((NameLayout{3, 1}.narrow_capacity()), 234484u);
+  EXPECT_EQ((NameLayout{3, 1}.capacity()), 472812u);
+  EXPECT_EQ((NameLayout{3, 1}.max_digits()), 4u);
+  EXPECT_EQ((NameLayout{3, 2}.narrow_capacity()), 230640u);
+  EXPECT_EQ((NameLayout{3, 2}.capacity()), 707296u);
+  EXPECT_EQ((NameLayout{3, 61}.capacity()), 14541852u);
+  EXPECT_EQ((NameLayout{4, 0}.capacity()), 14776336u);
+}
+
+// Walking the layouts one marker at a time from one minimum digit, the
+// capacity always grows and names are at most one digit wider than the
+// minimum. After 61 markers the next layout has one more minimum digit and
+// no markers. Every layout up to five-digit names decodes into a Java int;
+// the next one would need six digits.
+TEST_F(RenameClassesV2Test, layoutsGrowUntilJavaIntRunsOut) {
+  RenameClassesPassV2::NameLayout layout{1, 0};
+  size_t layouts = 1;
+  while (layout.values_fit_java_int()) {
+    auto next = layout.with_one_more_marker();
+    if (layout.wide_markers == 61) {
+      EXPECT_EQ(next.min_digits, layout.min_digits + 1);
+      EXPECT_EQ(next.wide_markers, 0u);
+    } else {
+      EXPECT_EQ(next.min_digits, layout.min_digits);
+      EXPECT_EQ(next.wide_markers, layout.wide_markers + 1);
+    }
+    EXPECT_LE(next.max_digits(), next.min_digits + 1);
+    if (next.values_fit_java_int()) {
+      EXPECT_GT(next.capacity(), layout.capacity());
+    }
+    layout = next;
+    ++layouts;
+  }
+  EXPECT_EQ(layout.min_digits, 5u);
+  EXPECT_EQ(layout.wide_markers, 1u);
+  EXPECT_EQ(layout.max_digits(), 6u);
+  // {1, 0} through {5, 0}: 62 layouts for each of four minimum widths, then
+  // {5, 0}, then the rejected {5, 1}.
+  EXPECT_EQ(layouts, 4u * 62 + 2);
+}
+
+// The widest name of the last layout with five-digit names is "zzzzz", whose
+// value 62^5 - 1 a Java int holds.
+TEST_F(RenameClassesV2Test, widestFiveDigitNameFitsAJavaInt) {
+  RenameClassesPassV2 pass;
+  const RenameClassesPassV2::NameLayout layout{4, 61};
+  ASSERT_TRUE(layout.values_fit_java_int());
+  const auto last = static_cast<uint32_t>(layout.capacity() - 1);
+  auto name = pass.make_class_name(last, layout).value_or("");
+  EXPECT_EQ(name, "LX/zzzzz;");
+  EXPECT_LE(facebook::Locator::decodeGlobalClassIndex(name.c_str()),
+            static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+  EXPECT_FALSE(pass.make_class_name(last + 1, layout).has_value());
 }
 
 } // namespace

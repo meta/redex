@@ -107,6 +107,33 @@ CseLocation get_read_location(const IRInstruction* insn);
  */
 UnorderedSet<DexMethodRef*> get_pure_methods();
 
+/*
+ * The calls that run no code of the app, so they can neither read nor write a
+ * field of the app: calls all of whose possible targets are external methods
+ * whose bodies run no app code, the pure methods (`get_pure_methods`) and
+ * impure ones such as `Object.<init>` and `System.currentTimeMillis`. The
+ * targets of a virtual or interface call are its callee and the callee's
+ * overrides in the classes the receiver may be, which must all be known. So
+ * `method_override_graph` must cover the whole app: an override in a class it
+ * leaves out, such as an enum constant's `toString`, is taken to run no app
+ * code.
+ */
+class CallsRunningNoAppCode {
+ public:
+  explicit CallsRunningNoAppCode(
+      const method_override_graph::Graph& method_override_graph);
+
+  // Whether a call `op` of `method_ref`, which resolves to `callee` (null if
+  // it does not resolve), runs no app code.
+  bool contains(IROpcode op,
+                const DexMethodRef* method_ref,
+                const DexMethod* callee) const;
+
+ private:
+  const method_override_graph::Graph& m_method_override_graph;
+  UnorderedSet<const DexMethodRef*> m_methods;
+};
+
 UnorderedSet<DexMethod*> get_immutable_getters(const Scope& scope);
 
 struct LocationsAndDependencies {

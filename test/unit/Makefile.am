@@ -49,6 +49,7 @@ check_PROGRAMS = \
     call_graph_unresolved_calls_test \
     call_site_summary_reductions_test \
     call_targets_test \
+    calls_running_no_app_code_test \
     callsite_never_inline_cloning_end_to_end_test \
     callsite_never_inline_cloning_test \
     cfg_inliner_test \
@@ -350,6 +351,8 @@ call_graph_unresolved_calls_test_SOURCES = CallGraphUnresolvedCallsTest.cpp
 call_site_summary_reductions_test_SOURCES = CallSiteSummaryReductionsTest.cpp
 
 call_targets_test_SOURCES = CallTargetsTest.cpp
+
+calls_running_no_app_code_test_SOURCES = CallsRunningNoAppCodeTest.cpp
 
 callsite_never_inline_cloning_end_to_end_test_SOURCES = \
     CallsiteNeverInlineCloningEndToEndTest.cpp

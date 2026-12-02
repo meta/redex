@@ -328,6 +328,113 @@ UnorderedSet<DexMethodRef*> get_pure_methods() {
   return pure_methods;
 }
 
+/*
+ * Impure external methods that run no code of the app. Each of them calls no
+ * method that the app can override or implement (they call no method on their
+ * receiver or arguments other than ones of final library classes), calls no
+ * listener or callback the app may have registered, and loads or initializes
+ * no class by name.
+ */
+static const std::string_view impure_methods_that_run_no_app_code_names[] = {
+    "Ljava/lang/Class;.desiredAssertionStatus:()Z",
+    "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V",
+    "Ljava/lang/Object;.<init>:()V",
+    "Ljava/lang/StringBuilder;.<init>:()V",
+    "Ljava/lang/StringBuilder;.<init>:(I)V",
+    "Ljava/lang/StringBuilder;.<init>:(Ljava/lang/String;)V",
+    "Ljava/lang/StringBuilder;.append:(C)Ljava/lang/StringBuilder;",
+    "Ljava/lang/StringBuilder;.append:(I)Ljava/lang/StringBuilder;",
+    "Ljava/lang/StringBuilder;.append:(J)Ljava/lang/StringBuilder;",
+    // NOLINTNEXTLINE(bugprone-suspicious-missing-comma)
+    "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)"
+    "Ljava/lang/StringBuilder;",
+    "Ljava/lang/StringBuilder;.append:(Z)Ljava/lang/StringBuilder;",
+    "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;",
+    "Ljava/lang/System;.currentTimeMillis:()J",
+    "Ljava/lang/System;.nanoTime:()J",
+    "Ljava/lang/ThreadLocal;.<init>:()V",
+    "Ljava/util/ArrayList;.<init>:()V",
+    "Ljava/util/ArrayList;.<init>:(I)V",
+    "Ljava/util/Arrays;.asList:([Ljava/lang/Object;)Ljava/util/List;",
+    "Ljava/util/Collections;.emptyList:()Ljava/util/List;",
+    "Ljava/util/Collections;.emptyMap:()Ljava/util/Map;",
+    "Ljava/util/Collections;.emptySet:()Ljava/util/Set;",
+    "Ljava/util/Collections;.unmodifiableList:(Ljava/util/List;)"
+    "Ljava/util/List;",
+    "Ljava/util/Collections;.unmodifiableMap:(Ljava/util/Map;)Ljava/util/Map;",
+    "Ljava/util/Collections;.unmodifiableSet:(Ljava/util/Set;)Ljava/util/Set;",
+    "Ljava/util/HashMap;.<init>:()V",
+    "Ljava/util/HashMap;.<init>:(I)V",
+    "Ljava/util/HashSet;.<init>:()V",
+    "Ljava/util/HashSet;.<init>:(I)V",
+    "Ljava/util/concurrent/ConcurrentHashMap;.<init>:()V",
+    "Ljava/util/concurrent/atomic/AtomicBoolean;.<init>:()V",
+    "Ljava/util/concurrent/atomic/AtomicBoolean;.<init>:(Z)V",
+    "Ljava/util/concurrent/atomic/AtomicInteger;.<init>:()V",
+    "Ljava/util/concurrent/atomic/AtomicInteger;.<init>:(I)V",
+    "Ljava/util/concurrent/atomic/AtomicLong;.<init>:()V",
+    "Ljava/util/concurrent/atomic/AtomicLong;.<init>:(J)V",
+    "Ljava/util/concurrent/atomic/AtomicReference;.<init>:()V",
+    "Ljava/util/concurrent/atomic/AtomicReference;.<init>:"
+    "(Ljava/lang/Object;)V",
+    "Ljava/util/regex/Pattern;.compile:(Ljava/lang/String;)"
+    "Ljava/util/regex/Pattern;",
+};
+
+CallsRunningNoAppCode::CallsRunningNoAppCode(
+    const method_override_graph::Graph& method_override_graph)
+    : m_method_override_graph(method_override_graph) {
+  insert_unordered_iterable(m_methods, get_pure_methods());
+  for (auto name : impure_methods_that_run_no_app_code_names) {
+    auto* method_ref = DexMethod::get_method(name);
+    if (method_ref != nullptr) {
+      m_methods.insert(method_ref);
+    }
+  }
+}
+
+bool CallsRunningNoAppCode::contains(IROpcode op,
+                                     const DexMethodRef* method_ref,
+                                     const DexMethod* callee) const {
+  if (callee == nullptr) {
+    // An unresolved static or direct call runs the method that the class its
+    // reference names declares or inherits, and each listed reference names
+    // the class that declares the listed method. Any other unresolved call
+    // may select a method missing from the input: a super call of
+    // `Enum.toString` from a class whose superclass is missing may run that
+    // superclass's override.
+    return (opcode::is_invoke_static(op) || opcode::is_invoke_direct(op)) &&
+           m_methods.count(method_ref) != 0u;
+  }
+  if (m_methods.count(callee) == 0u) {
+    return false;
+  }
+  if (!opcode::is_invoke_virtual(op) && !opcode::is_invoke_interface(op)) {
+    return true;
+  }
+  const auto* callee_cls = type_class(callee->get_class());
+  if (is_final(callee) || is_final(callee_cls)) {
+    return true;
+  }
+  // The call may also run the methods that override `callee` in the classes
+  // the receiver may be. Redex assumes that the receiver is an instance of the
+  // class `method_ref` names (JVMS 4.10.1.9), and that no type missing from
+  // the input extends a class of the app (liberty "Types missing from the
+  // input"), so for a receiver of an app class the override graph has every
+  // such method. A class's method wins over any default method, so interface
+  // methods need no visit. An interface's implementations are never all
+  // known: a class created at run time, such as a `Proxy`, may implement it.
+  const auto* receiver_cls = type_class(method_ref->get_class());
+  if (is_interface(callee_cls) || receiver_cls == nullptr ||
+      receiver_cls->is_external() || is_interface(receiver_cls)) {
+    return false;
+  }
+  return method_override_graph::all_overriding_methods(
+      m_method_override_graph, callee,
+      [](const DexMethod* overriding) { return is_abstract(overriding); },
+      /* include_interfaces */ false, receiver_cls->get_type());
+}
+
 UnorderedSet<DexMethod*> get_immutable_getters(const Scope& scope) {
   UnorderedSet<DexMethod*> pure_methods;
   walk::methods(scope, [&](DexMethod* method) {

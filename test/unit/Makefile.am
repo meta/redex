@@ -111,6 +111,7 @@ check_PROGRAMS = \
     init_class_test \
     init_class_pruner_test \
     init_class_lowering_pass_test \
+    insert_debug_info_pass_test \
     instruction_sequence_outliner_test \
     int_type_patcher_test \
     interprocedural_constant_propagation_test \
@@ -405,6 +406,8 @@ init_class_test_SOURCES = InitClassTest.cpp
 init_class_pruner_test_SOURCES = InitClassPrunerTest.cpp
 
 init_class_lowering_pass_test_SOURCES = InitClassLoweringPassTest.cpp
+
+insert_debug_info_pass_test_SOURCES = InsertDebugInfoPassTest.cpp
 
 unreachable_lowering_pass_test_SOURCES = UnreachableLoweringPassTest.cpp
 

@@ -7,6 +7,9 @@
 
 #include "InsertDebugInfoPass.h"
 
+#include <array>
+#include <functional>
+
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "DexUtil.h"
@@ -102,20 +105,45 @@ CoverResult maybe_insert(DexMethod* method, cfg::ControlFlowGraph& cfg) {
   }
 
   auto smallest_pos = [&cfg, method]() -> FindResultType {
-    // Restrict to matching method.
-    {
-      auto name = show(method);
-      std::string_view name_view(name);
-      auto smallest_matching_method =
-          find_smallest_pos_filtered(cfg, [&name_view](const DexPosition* pos) {
-            return pos->method != nullptr && pos->method->str() == name_view;
-          });
-      if (std::holds_alternative<const DexPosition*>(
-              smallest_matching_method)) {
-        const auto* pos =
-            std::get<const DexPosition*>(smallest_matching_method);
-        redex_assert(pos != nullptr);
-        return pos;
+    // Not input to validate: the walk hands over only the methods of the
+    // scope's classes, so `get_class()` names a class in scope, which
+    // `type_class` always finds.
+    const auto* cls = type_class(method->get_class());
+    redex_assert(cls != nullptr);
+    // Null when the class has no SourceFile; then no position matches it.
+    const auto* own_file = cls->get_source_file();
+    auto name = show(method);
+    std::string_view name_view(name);
+    auto is_own_name = [&name_view](const DexPosition* pos) {
+      return pos->method != nullptr && pos->method->str() == name_view;
+    };
+    // Only outermost positions (no parent) can be the method's own line: the
+    // chosen position is copied without its parent, so an inlined frame would
+    // become a frame of this method. Among them, prefer
+    // - the method's name in the file that declares it: decoding Kotlin
+    //   SourceDebugExtension gives the method's name to every position,
+    //   including lines kotlinc mapped to another file without a call site
+    //   (lambdas copied into a regenerated object, `fake.kt` markers);
+    // - the method's name in any file: a regenerated object declares the
+    //   inline function's file but holds lambda code from the caller's file,
+    //   and an input ProGuard map can replace a position's file with one
+    //   guessed from its method's class;
+    // - any name: an input ProGuard map renames positions to the original
+    //   methods.
+    const std::array<std::function<bool(const DexPosition*)>, 3> filters{{
+        [&](const DexPosition* pos) {
+          return pos->parent == nullptr && pos->file == own_file &&
+                 is_own_name(pos);
+        },
+        [&](const DexPosition* pos) {
+          return pos->parent == nullptr && is_own_name(pos);
+        },
+        [](const DexPosition* pos) { return pos->parent == nullptr; },
+    }};
+    for (const auto& filter : filters) {
+      auto smallest = find_smallest_pos_filtered(cfg, filter);
+      if (std::holds_alternative<const DexPosition*>(smallest)) {
+        return smallest;
       }
     }
 

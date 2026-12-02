@@ -844,7 +844,7 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
     size_t digits,
     const DexClasses& dex,
     const UnorderedSet<DexClass*>& unrenamable_classes,
-    uint32_t index_end,
+    uint64_t index_end,
     rewriter::TypeStringMap* name_mapping,
     uint32_t* next_index,
     std::set<uint32_t>* skipped_indices,
@@ -939,7 +939,7 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
         "exceeded maximum number of digits for global class index: %zu",
         *digits);
 
-    uint32_t index_end = 1;
+    uint64_t index_end = 1;
     for (size_t i = 0; i < *digits; i++) {
       index_end *= Locator::global_class_index_digits_base;
     }

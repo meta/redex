@@ -57,6 +57,9 @@ class StaticFieldReadAnalysis {
   // methods it calls and the class initializers it starts.
   Result analyze(const DexMethod* method);
 
+  // How many times the analysis has analyzed the code of a method.
+  size_t num_method_analyses() const { return m_num_method_analyses; }
+
   // The static fields of `cls` that the class initializers that run before its
   // own, those of its superclasses and of its superinterfaces that declare
   // default methods, may read.
@@ -69,6 +72,7 @@ class StaticFieldReadAnalysis {
   const call_graph::Graph& m_graph;
   UnorderedMap<const DexMethod*, Result> m_summaries;
   UnorderedSet<const DexMethod*> m_finalized;
+  size_t m_num_method_analyses{0};
   UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
 
   Result analyze(const DexMethod* method,

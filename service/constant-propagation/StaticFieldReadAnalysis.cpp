@@ -108,6 +108,7 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
     return {};
   }
 
+  ++m_num_method_analyses;
   Result ret{};
   cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
     for_each_static_field_read(it->insn,
@@ -150,7 +151,9 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
     return ret.is_top() ? cfg_adapter::LOOP_BREAK : cfg_adapter::LOOP_CONTINUE;
   });
   if (!callee_pending) {
+    // Nothing this summary depends on is still being computed, so it is final.
     pending_methods.erase(method);
+    m_finalized.emplace(method);
   }
   m_summaries[method] = ret;
   return ret;

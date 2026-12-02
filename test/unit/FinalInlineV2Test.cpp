@@ -20,6 +20,7 @@
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Show.h"
+#include "StaticFieldReadAnalysis.h"
 #include "Walkers.h"
 
 struct FinalInlineTest : public RedexTest {
@@ -3017,6 +3018,168 @@ TEST_F(FinalInlineTest, clinitWithNothingToEncodeIsStillSimplified) {
 
   ASSERT_EQ(cls->get_clinit(), clinit);
   EXPECT_CODE_EQ(clinit->get_code(), expected.get());
+}
+
+// `LFoo;.<clinit>` calls `d0`, and each `di` calls `ai` and `bi`, which both
+// call `d(i+1)`. Every method is analyzed once, not once per path to it.
+TEST_F(FinalInlineTest, staticFieldReadAnalysisAnalyzesSharedCalleesOnce) {
+  constexpr size_t kLevels = 10;
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.d0:()V")
+        (return-void)
+      )
+    )
+  )"));
+  for (size_t i = 0; i < kLevels; ++i) {
+    auto next = std::to_string(i + 1);
+    auto level = std::to_string(i);
+    m_cc->add_method(assembler::method_from_string(
+        "(method (public static) \"LFoo;.d" + level +
+        ":()V\" ((invoke-static () \"LFoo;.a" + level +
+        ":()V\") (invoke-static () \"LFoo;.b" + level +
+        ":()V\") (return-void)))"));
+    for (const auto* name : {"a", "b"}) {
+      m_cc->add_method(assembler::method_from_string(
+          "(method (public static) \"LFoo;." + std::string(name) + level +
+          ":()V\" ((invoke-static () \"LFoo;.d" + next +
+          ":()V\") (return-void)))"));
+    }
+  }
+  m_cc->add_method(assembler::method_from_string(
+      "(method (public static) \"LFoo;.d" + std::to_string(kLevels) +
+      ":()V\" ((sget \"LFoo;.x:I\") (move-result-pseudo v0) "
+      "(return-void)))"));
+  auto* cls = m_cc->create();
+  Scope scope{cls};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto graph = constant_propagation::build_class_init_graph(scope);
+  constant_propagation::StaticFieldReadAnalysis analysis(graph, {});
+
+  auto reads = analysis.analyze(cls->get_clinit());
+
+  EXPECT_TRUE(reads.contains(DexField::get_field("LFoo;.x:I")->as_def()));
+  // The initializer, `d0` to `d10`, and `a0` to `a9` and `b0` to `b9`.
+  EXPECT_EQ(analysis.num_method_analyses(), 3 * kLevels + 2);
+}
+
+// Java, where `C`'s initializer calls `N.n` only on a branch that its own
+// constant propagation proves dead:
+//   class E { static int e; static { M.m(); } }
+//   class M { static void m() { int t = C.c; } }
+//   class C extends E {
+//     static int c;
+//     static {
+//       touch();
+//       int z = 0;
+//       if (z != 0) { ((N) null).n(); }
+//       c = 1;
+//     }
+//     static void touch() {}
+//   }
+//   class D extends E {
+//     static final int X;
+//     static { int t = C.c; X = 5; }
+//   }
+//   class N extends D { void n() { int t = D.X; } }
+// Analyzing `E`'s initializer summarizes `C`'s, whose call of `N.n` reads
+// `X`. Simplifying `C`'s initializer then removes that call, but `D`'s
+// initializer starts `C`'s through that summary, so `X` stays unencoded,
+// where a summary of the simplified initializer would let it be 5.
+// Summaries are cached before the pass simplifies the initializers they
+// describe. That is sound: a stale summary holds only extra reads, which
+// can only keep a field unencoded.
+TEST_F(FinalInlineTest, summaryOfSimplifiedInitializerKeepsFieldUnencoded) {
+  ClassCreator e_creator(DexType::make_type("LE;"));
+  e_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LE;.e:I", &e_creator);
+  e_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LE;.<clinit>:()V"
+      (
+        (invoke-static () "LM;.m:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* e_cls = e_creator.create();
+
+  ClassCreator m_creator(DexType::make_type("LM;"));
+  m_creator.set_super(type::java_lang_Object());
+  m_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LM;.m:()V"
+      (
+        (sget "LC;.c:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* m_cls = m_creator.create();
+
+  ClassCreator c_creator(DexType::make_type("LC;"));
+  c_creator.set_super(DexType::make_type("LE;"));
+  create_field_with_zero_value("LC;.c:I", &c_creator);
+  c_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LC;.<clinit>:()V"
+      (
+        (invoke-static () "LC;.touch:()V")
+        (const v0 0)
+        (if-nez v0 :dead)
+        (const v1 1)
+        (sput v1 "LC;.c:I")
+        (return-void)
+        (:dead)
+        (const v2 0)
+        (invoke-virtual (v2) "LN;.n:()V")
+        (return-void)
+      )
+    )
+  )"));
+  c_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LC;.touch:()V"
+      (
+        (return-void)
+      )
+    )
+  )"));
+  auto* c_cls = c_creator.create();
+
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LE;"));
+  auto* field_x = create_field_with_zero_value(
+      "LD;.X:I", &d_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  d_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LD;.<clinit>:()V"
+      (
+        (sget "LC;.c:I")
+        (move-result-pseudo v0)
+        (const v1 5)
+        (sput v1 "LD;.X:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* d_cls = d_creator.create();
+
+  ClassCreator n_creator(DexType::make_type("LN;"));
+  n_creator.set_super(DexType::make_type("LD;"));
+  n_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LN;.n:()V"
+      (
+        (load-param-object v1)
+        (sget "LD;.X:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* n_cls = n_creator.create();
+
+  run({e_cls, m_cls, c_cls, d_cls, n_cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
 
 TEST_F(FinalInlineTest, initClassIsADep) {

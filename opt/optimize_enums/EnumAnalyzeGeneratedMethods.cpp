@@ -215,8 +215,7 @@ void EnumAnalyzeGeneratedMethods::process_invocation(
     }
   } break;
   case OPCODE_INVOKE_STATIC:
-    keep_generated_method(
-        resolve_method_deprecated(callee_ref, MethodSearch::Static));
+    keep_generated_method(resolve_method(callee_ref, MethodSearch::Static));
     break;
   default:
     break;

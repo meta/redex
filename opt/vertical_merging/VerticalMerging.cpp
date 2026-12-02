@@ -580,8 +580,7 @@ size_t record_code_reference(const Scope& scope,
                                   dont_merge_status);
           TRACE(VMERGE, 9, "dont_merge %s for pure ref %s",
                 SHOW(callee_ref->get_class()), SHOW(callee_ref));
-          DexMethod* callee =
-              resolve_method_deprecated(callee_ref, MethodSearch::Any);
+          DexMethod* callee = resolve_method(callee_ref, MethodSearch::Any);
           if (callee != nullptr) {
             record_dont_merge_state(callee->get_class(), kStrict,
                                     dont_merge_status);

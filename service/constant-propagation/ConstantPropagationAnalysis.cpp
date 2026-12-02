@@ -1535,8 +1535,7 @@ bool EnumFieldAnalyzer::analyze_invoke(const EnumFieldAnalyzerState& state,
                                        ConstantEnvironment* env) {
   auto op = insn->opcode();
   if (op == OPCODE_INVOKE_VIRTUAL) {
-    auto* method =
-        resolve_method_deprecated(insn->get_method(), MethodSearch::Virtual);
+    auto* method = resolve_method(insn->get_method(), MethodSearch::Virtual);
     if (method == nullptr) {
       return false;
     }

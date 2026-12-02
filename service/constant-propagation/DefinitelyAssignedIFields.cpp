@@ -312,8 +312,8 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
       for (const auto& use : UnorderedIterable(uses)) {
         if (opcode::is_invoke_direct(use.insn->opcode()) &&
             use.src_index == 0 && method::is_init(use.insn->get_method())) {
-          auto* resolved = resolve_method_deprecated(use.insn->get_method(),
-                                                     MethodSearch::Direct);
+          auto* resolved =
+              resolve_method(use.insn->get_method(), MethodSearch::Direct);
           if (resolved == nullptr || resolved->get_class() != def->get_type()) {
             classes_with_relaxed_invoke_init.insert(def->get_type());
           }

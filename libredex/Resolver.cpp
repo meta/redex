@@ -616,7 +616,7 @@ NonvirtualHandleTargets resolve_nonvirtual_handle_targets(
   }
   const auto* name = method_ref->get_name();
   const auto* proto = method_ref->get_proto();
-  auto* named = resolve_method_deprecated(named_cls, name, proto);
+  auto* named = resolve_method(named_cls, name, proto);
   if (named == nullptr || !named->is_virtual()) {
     return targets;
   }

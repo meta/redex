@@ -264,9 +264,9 @@ void collect_generated_switch_cases(
     GeneratedSwitchCases& generated_switch_cases) {
   mf::flow_t f;
 
-  DexMethod* Enum_ordinal = resolve_method_deprecated(
-      DexMethod::get_method("Ljava/lang/Enum;.ordinal:()I"),
-      MethodSearch::Virtual);
+  DexMethod* Enum_ordinal =
+      resolve_method(DexMethod::get_method("Ljava/lang/Enum;.ordinal:()I"),
+                     MethodSearch::Virtual);
   always_assert(Enum_ordinal);
 
   auto m_generated_field = m::has_field(

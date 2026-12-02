@@ -94,7 +94,7 @@ std::vector<const IRInstruction*> ReachableNativesPass::gather_load_library(
     if (!opcode::is_invoke_static(insn->opcode())) {
       continue;
     }
-    auto* callee = resolve_invoke_method_deprecated(insn, caller);
+    auto* callee = resolve_invoke_method(insn, caller);
     if (callee == nullptr) {
       continue;
     }

@@ -58,8 +58,7 @@ size_t ResolveMethodRefs::analyze_method(
         continue;
       }
       auto* insn_method = insn->get_method();
-      auto* intf = resolve_method_deprecated(insn_method,
-                                             opcode_to_search(insn), method);
+      auto* intf = resolve_method(insn_method, opcode_to_search(insn), method);
       if (intf == nullptr) {
         continue;
       }

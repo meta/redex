@@ -34,8 +34,7 @@ const DexType* get_init_class_type_demand(const IRInstruction* insn,
   switch (insn->opcode()) {
   case OPCODE_INVOKE_STATIC: {
     // It's the resolved method that counts
-    auto* method =
-        resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+    auto* method = resolve_method(insn->get_method(), opcode_to_search(insn));
     return ((method != nullptr) &&
             !(skip_assumenosideeffects && assumenosideeffects(method)))
                ? method->get_class()

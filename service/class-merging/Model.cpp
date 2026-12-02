@@ -1012,8 +1012,8 @@ void Model::add_interface_scope(MergerType& merger,
         const auto* intf_cls = type_class(intf);
         always_assert(intf_cls);
         const auto* meth = intf_meth.methods.front();
-        auto* intf_method = resolve_interface_method_deprecated(
-            intf_cls, meth->get_name(), meth->get_proto());
+        auto* intf_method = resolve_interface_method(intf_cls, meth->get_name(),
+                                                     meth->get_proto());
         if ((intf_method != nullptr) && !is_abstract(intf_method)) {
           intf_meth.overridden_meth = intf_method;
           TRACE(CLMG, 8, "Update InterfaceMethod.overridden_meth %s",

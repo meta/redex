@@ -337,8 +337,7 @@ static bool is_throw_delegating_helper(const DexMethodRef* m) {
   // external methods loaded from JARs like kotlin-stdlib).
   const DexMethod* def = m->is_def() ? m->as_def() : nullptr;
   if (def == nullptr) {
-    def = resolve_method_deprecated(const_cast<DexMethodRef*>(m),
-                                    MethodSearch::Static);
+    def = resolve_method(const_cast<DexMethodRef*>(m), MethodSearch::Static);
   }
   if (def != nullptr) {
     auto deob = def->get_deobfuscated_name_or_empty();

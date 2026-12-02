@@ -239,7 +239,7 @@ bool is_trivial_builder_constructor(DexMethod* method) {
     return false;
   } else {
     auto* invoked =
-        resolve_method_deprecated(it->insn->get_method(), MethodSearch::Direct);
+        resolve_method(it->insn->get_method(), MethodSearch::Direct);
     if (invoked == nullptr || !method::is_constructor(invoked)) {
       return false;
     }
@@ -828,7 +828,7 @@ std::vector<cfg::InstructionIterator> get_invokes_for_method(
     auto* insn = it->insn;
     if (opcode::is_a_method_invoke(insn->opcode())) {
       auto* invoked = insn->get_method();
-      auto* def = resolve_method_deprecated(invoked, MethodSearch::Any);
+      auto* def = resolve_method(invoked, MethodSearch::Any);
       if (def != nullptr) {
         invoked = def;
       }
@@ -978,7 +978,7 @@ void transfer_object_reach(const DexType* obj,
   } else if (opcode::writes_result_register(op)) {
     if (opcode::is_a_method_invoke(op)) {
       auto* invoked = insn->get_method();
-      auto* def = resolve_method_deprecated(invoked, MethodSearch::Any);
+      auto* def = resolve_method(invoked, MethodSearch::Any);
       if (def != nullptr) {
         invoked = def;
       }

@@ -258,8 +258,7 @@ struct EnumUtil {
     if (method_ref == nullptr) {
       return add_substitute_of_name(enum_type, prev_sb);
     } else {
-      auto* method =
-          resolve_method_deprecated(method_ref, MethodSearch::Virtual);
+      auto* method = resolve_method(method_ref, MethodSearch::Virtual);
       always_assert(method);
       return method_ref;
     }

@@ -790,8 +790,8 @@ MethodReferencesGatherer::get_returning_dependency(
   };
   if (opcode::is_invoke_static(op) || opcode::is_invoke_direct(op)) {
     always_assert(refs->methods.size() == 1);
-    const auto* resolved_callee = resolve_method_deprecated(
-        insn->get_method(), opcode_to_search(insn), m_method);
+    const auto* resolved_callee =
+        resolve_method(insn->get_method(), opcode_to_search(insn), m_method);
     if (resolved_callee != nullptr) {
       always_assert(!resolved_callee->is_virtual());
       always_assert(!is_abstract(resolved_callee));

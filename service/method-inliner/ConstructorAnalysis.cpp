@@ -174,8 +174,7 @@ class Analyzer final : public BaseIRAnalyzer<ConstructorAnalysisEnvironment> {
     } else if (opcode == OPCODE_INVOKE_DIRECT) {
       auto* method_ref = insn->get_method();
       if (method::is_init(method_ref)) {
-        DexMethod* method =
-            resolve_method_deprecated(method_ref, MethodSearch::Direct);
+        DexMethod* method = resolve_method(method_ref, MethodSearch::Direct);
         if (method == nullptr) {
           current_state->set_uninlinable(BoolDomain(true));
           return;
@@ -365,8 +364,8 @@ std::vector<RelaxedInit> find_relaxed_inits(
           !method::is_init(use_insn->get_method())) {
         continue;
       }
-      auto* resolved_init = resolve_method_deprecated(
-          use_insn->get_method(), opcode_to_search(use_insn), method);
+      auto* resolved_init = resolve_method(use_insn->get_method(),
+                                           opcode_to_search(use_insn), method);
       if (resolved_init != nullptr && resolved_init->get_class() == type) {
         continue;
       }

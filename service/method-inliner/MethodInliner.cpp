@@ -70,8 +70,8 @@ static void filter_candidates_bridge_synth_only(
         }
       } else if (insn->has_method()) {
         if (opcode::is_invoke_static(op) || opcode::is_invoke_direct(op)) {
-          auto* callee = resolve_method_deprecated(
-              insn->get_method(), opcode_to_search(insn), method);
+          auto* callee = resolve_method(insn->get_method(),
+                                        opcode_to_search(insn), method);
           if (callee != nullptr) {
             invoked_methods.insert(callee);
             continue;

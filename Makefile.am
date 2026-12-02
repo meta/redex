@@ -275,6 +275,7 @@ libredex_la_SOURCES = \
 	service/class-merging/Model.cpp \
 	service/class-merging/TypeTagUtils.cpp \
 	service/cross-dex-ref-minimizer/CrossDexRefMinimizer.cpp \
+	service/constant-propagation/ClassInitStrategy.cpp \
 	service/constant-propagation/ConstantPropagation.cpp \
 	service/constant-propagation/ConstantPropagationAnalysis.cpp \
 	service/constant-propagation/ConstantPropagationState.cpp \
@@ -288,6 +289,7 @@ libredex_la_SOURCES = \
 	service/constant-propagation/ObjectDomain.cpp \
 	service/constant-propagation/SignDomain.cpp \
 	service/constant-propagation/SignedConstantDomain.cpp \
+	service/constant-propagation/StaticFieldReadAnalysis.cpp \
 	service/copy-propagation/AliasedRegisters.cpp \
 	service/copy-propagation/CanonicalizeLocks.cpp \
 	service/copy-propagation/CopyPropagation.cpp \

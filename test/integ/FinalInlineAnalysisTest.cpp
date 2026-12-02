@@ -8,15 +8,17 @@
 #include <gtest/gtest.h>
 #include <sstream>
 
-#include "FinalInlineV2.h"
+#include "DexClass.h"
 #include "RedexTest.h"
+#include "Show.h"
+#include "StaticFieldReadAnalysis.h"
 
 class FinalInlineAnalysisTest : public RedexIntegrationTest {};
 
 TEST_F(FinalInlineAnalysisTest, test_all) {
   auto scope = build_class_scope(stores);
-  auto call_graph = final_inline::build_class_init_graph(scope);
-  final_inline::StaticFieldReadAnalysis analysis(call_graph, {});
+  auto call_graph = constant_propagation::build_class_init_graph(scope);
+  constant_propagation::StaticFieldReadAnalysis analysis(call_graph, {});
 
   std::vector<std::pair<std::string, size_t>> expected_entries{
       {"Lcom/facebook/redextest/InitReadsNothing;.<clinit>:()V", 0},

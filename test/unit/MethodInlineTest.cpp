@@ -27,6 +27,7 @@
 #include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "Walkers.h"
 
@@ -6089,4 +6090,341 @@ TEST_F(
       /* helper_in_caller_class */ false, /* caller_in_primary_dex */ false,
       &cross_store));
   EXPECT_GT(cross_store, 0u);
+}
+
+// class Base extends Missing {} // Missing is not in the input
+// class Sub extends Base { public int m() { return 1; } }
+// int use(Base b) { return b.m(); }
+// `b.m()` has an unknown target (`Missing` could declare `m()`), but it runs
+// `Sub.m()` for a `Sub`, so `Sub.m()` is not deleted.
+TEST_F(MethodInlineTest, delete_methods_keeps_subclass_target_of_unknown_call) {
+  create_object_class();
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LMissing;"));
+  auto* base_cls = base_creator.create();
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base_cls->get_type());
+  auto* sub_m = assembler::method_from_string(R"(
+    (method (public) "LSub;.m:()I"
+      ((load-param-object v0) (const v1 1) (return v1)))
+  )");
+  sub_creator.add_method(sub_m);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LSub;.use:(LBase;)I"
+      ((load-param-object v0)
+       (invoke-virtual (v0) "LBase;.m:()I")
+       (move-result v1)
+       (return v1)))
+  )"));
+  auto* sub_cls = sub_creator.create();
+  Scope scope{base_cls, sub_cls};
+  UnorderedSet<DexMethod*> removable{sub_m};
+
+  auto deleted = delete_methods(
+      scope, removable,
+      [](DexMethodRef* ref, MethodSearch search, const DexMethod* caller) {
+        return resolve_method(ref, search, caller);
+      });
+
+  EXPECT_TRUE(deleted.empty());
+}
+
+// class Base extends Missing {} // Missing is not in the input
+// class Sub extends Base { public int m() { return 1; } }
+// int use(Base b) { return (int) BASE_M.invokeExact(b); }
+// `BASE_M` is a method handle (tool-generated here) of the virtual method
+// `Base.m()`. Like `b.m()`, its call has an unknown target but runs `Sub.m()`
+// for a `Sub`, so `Sub.m()` is not deleted.
+TEST_F(MethodInlineTest,
+       delete_methods_keeps_subclass_target_of_unknown_handle_call) {
+  create_object_class();
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LMissing;"));
+  auto* base_cls = base_creator.create();
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base_cls->get_type());
+  auto* sub_m = assembler::method_from_string(R"(
+    (method (public) "LSub;.m:()I"
+      ((load-param-object v0) (const v1 1) (return v1)))
+  )");
+  sub_creator.add_method(sub_m);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LSub;.use:(LBase;)I"
+      ((load-param-object v0)
+       (const-method-handle invoke-instance "LBase;.m:()I")
+       (move-result-pseudo-object v1)
+       (invoke-polymorphic (v1 v0) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(LBase;)I")
+       (move-result v2)
+       (return v2)))
+  )"));
+  auto* sub_cls = sub_creator.create();
+  Scope scope{base_cls, sub_cls};
+  UnorderedSet<DexMethod*> removable{sub_m};
+
+  auto deleted = delete_methods(
+      scope, removable,
+      [](DexMethodRef* ref, MethodSearch search, const DexMethod* caller) {
+        return resolve_method(ref, search, caller);
+      });
+
+  EXPECT_TRUE(deleted.empty());
+}
+
+namespace {
+
+// A static `LOther;.run:()I` that returns `LHelper;.choose(5)`, so that the
+// helper has more than one caller and is inlined per call site.
+DexClass* make_other_choose_caller() {
+  return assembler::class_from_string(R"(
+    (class (public) "LOther;"
+      (method (public static) "LOther;.run:()I"
+        (
+          (const v0 5)
+          (invoke-static (v0) "LHelper;.choose:(I)I")
+          (move-result v1)
+          (return v1)
+        )
+      )
+    )
+  )");
+}
+
+// A static `use:(<param_type>)I` that returns `<ref>(0)` on its argument.
+DexClass* make_zero_caller(const std::string& type,
+                           const std::string& param_type,
+                           const std::string& invoke,
+                           const std::string& ref) {
+  return assembler::class_from_string(
+      "(class (public) \"" + type + "\" (method (public static) \"" + type +
+      ".use:(" + param_type + ")I\" ((load-param-object v0) (const v1 0) (" +
+      invoke + " (v0 v1) \"" + ref + "\") (move-result v2) (return v2))))");
+}
+
+void run_method_inline_pass_on(const std::vector<DexClass*>& classes) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes(classes);
+  stores.push_back(std::move(store));
+  auto scope = build_class_scope(stores);
+  walk::parallel::code(scope, [&](auto*, IRCode& code) { code.build_cfg(); });
+  api::LevelChecker::init(0, scope);
+  run_method_inline_pass(stores, /* normal_primary_dex */ false);
+}
+
+} // namespace
+
+// class D extends Missing {} // Missing is not in the input
+// class E extends D { public int get(int x) { return Helper.choose(x); } }
+// int use(E e) { return e.get(1); }
+// int use(D d) { return d.get(0); } // target unknown, may run E.get()
+// E.get() overrides nothing in the input, but it is neither deleted nor
+// specialized for x == 1.
+TEST_F(MethodInlineTest,
+       possible_target_of_unknown_call_is_kept_unspecialized) {
+  create_object_class();
+  auto* d_cls = assembler::class_from_string(
+      R"((class (public) "LD;" extends "LMissing;"))");
+  auto* e_cls = assembler::class_from_string(R"(
+    (class (public) "LE;" extends "LD;"
+      (method (public) "LE;.get:(I)I"
+        ((load-param-object v0)
+         (load-param v1)
+         (invoke-static (v1) "LHelper;.choose:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+  auto* caller_cls = assembler::class_from_string(R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.use:(LE;)I"
+        ((load-param-object v0)
+         (const v1 1)
+         (invoke-virtual (v0 v1) "LE;.get:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+
+  run_method_inline_pass_on(
+      {make_choose_helper(), make_other_choose_caller(), d_cls, e_cls,
+       caller_cls,
+       make_zero_caller("LUnknownCaller;", "LD;", "invoke-virtual",
+                        "LD;.get:(I)I")});
+
+  ASSERT_EQ(e_cls->get_vmethods().size(), 1u);
+  EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
+}
+
+// class D extends Missing {} // Missing is not in the input
+// class E extends D { public int get(int x) { return Helper.choose(x); } }
+// int use(E e) { return e.get(1); }
+// int use(D d) { return (int) D_GET.invokeExact(d, 0); }
+// `D_GET` is a method handle (tool-generated here) of the virtual method
+// `D.get(int)`. Like `d.get(0)`, its call has an unknown target and may run
+// E.get(), so E.get() is neither deleted nor specialized for x == 1.
+TEST_F(MethodInlineTest,
+       possible_target_of_unknown_handle_call_is_kept_unspecialized) {
+  create_object_class();
+  auto* d_cls = assembler::class_from_string(
+      R"((class (public) "LD;" extends "LMissing;"))");
+  auto* e_cls = assembler::class_from_string(R"(
+    (class (public) "LE;" extends "LD;"
+      (method (public) "LE;.get:(I)I"
+        ((load-param-object v0)
+         (load-param v1)
+         (invoke-static (v1) "LHelper;.choose:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+  auto* caller_cls = assembler::class_from_string(R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.use:(LE;)I"
+        ((load-param-object v0)
+         (const v1 1)
+         (invoke-virtual (v0 v1) "LE;.get:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+  auto* handle_caller_cls = assembler::class_from_string(R"(
+    (class (public) "LHandleCaller;"
+      (method (public static) "LHandleCaller;.use:(LD;)I"
+        ((load-param-object v0)
+         (const v1 0)
+         (const-method-handle invoke-instance "LD;.get:(I)I")
+         (move-result-pseudo-object v2)
+         (invoke-polymorphic (v2 v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(LD;I)I")
+         (move-result v3)
+         (return v3))))
+  )");
+
+  run_method_inline_pass_on({make_choose_helper(), make_other_choose_caller(),
+                             d_cls, e_cls, caller_cls, handle_caller_cls});
+
+  ASSERT_EQ(e_cls->get_vmethods().size(), 1u);
+  EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
+}
+
+// interface I { default int m() { return 1; } }
+// class D extends Missing implements I {} // Missing is not in the input
+// int viaD(D d) { return d.m(); }
+// `d.m()` has an unknown target (`Missing` could declare `m()`), but it runs
+// `I.m()` unless it does, so `I.m()` is not deleted.
+TEST_F(MethodInlineTest,
+       delete_methods_keeps_interface_target_of_unknown_call) {
+  create_object_class();
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_m = assembler::method_from_string(R"(
+    (method (public) "LI;.m:()I"
+      ((load-param-object v0) (const v1 1) (return v1)))
+  )");
+  i_creator.add_method(i_m);
+  auto* i_cls = i_creator.create();
+  auto* d_cls = assembler::class_from_string(
+      R"((class (public) "LD;" extends "LMissing;" implements "LI;"))");
+  auto* x_cls = assembler::class_from_string(R"(
+    (class (public) "LX;"
+      (method (public static) "LX;.viaD:(LD;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "LD;.m:()I")
+         (move-result v1)
+         (return v1))))
+  )");
+  Scope scope{i_cls, d_cls, x_cls};
+  UnorderedSet<DexMethod*> removable{i_m};
+
+  auto deleted = delete_methods(
+      scope, removable,
+      [](DexMethodRef* ref, MethodSearch search, const DexMethod* caller) {
+        return resolve_method(ref, search, caller);
+      });
+
+  EXPECT_TRUE(deleted.empty());
+}
+
+// interface I { int get(int x); }
+// class D extends Missing implements I {} // Missing is not in the input
+// class E extends D { public int get(int x) { return Helper.choose(x); } }
+// int use(E e) { return e.get(1); }
+// int use(D d) { return d.get(0); } // target unknown, may run E.get()
+// E.get() is neither deleted nor specialized for x == 1.
+TEST_F(
+    MethodInlineTest,
+    possible_target_of_unknown_call_through_interface_is_kept_unspecialized) {
+  create_object_class();
+  auto* i_cls = assembler::class_from_string(R"(
+    (interface (public) "LI;"
+      (method "LI;.get:(I)I"))
+  )");
+  auto* d_cls = assembler::class_from_string(
+      R"((class (public abstract) "LD;" extends "LMissing;" implements "LI;"))");
+  auto* e_cls = assembler::class_from_string(R"(
+    (class (public) "LE;" extends "LD;"
+      (method (public) "LE;.get:(I)I"
+        ((load-param-object v0)
+         (load-param v1)
+         (invoke-static (v1) "LHelper;.choose:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+  auto* caller_cls = assembler::class_from_string(R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.use:(LE;)I"
+        ((load-param-object v0)
+         (const v1 1)
+         (invoke-virtual (v0 v1) "LE;.get:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+
+  run_method_inline_pass_on(
+      {make_choose_helper(), make_other_choose_caller(), i_cls, d_cls, e_cls,
+       caller_cls,
+       make_zero_caller("LUnknownCaller;", "LD;", "invoke-virtual",
+                        "LD;.get:(I)I")});
+
+  ASSERT_EQ(e_cls->get_vmethods().size(), 1u);
+  EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
+}
+
+// interface I { default int m() { return 1; } }
+// class D extends Missing implements I {} // Missing is not in the input
+// int use(D d) { return (int) D_M.invokeExact(d); }
+// `D_M` is a method handle (tool-generated here) of the virtual method
+// `D.m()`. Like `d.m()`, its call has an unknown target but runs `I.m()`
+// unless `Missing` declares `m()`, so `I.m()` is not deleted.
+TEST_F(MethodInlineTest,
+       delete_methods_keeps_interface_target_of_unknown_handle_call) {
+  create_object_class();
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_m = assembler::method_from_string(R"(
+    (method (public) "LI;.m:()I"
+      ((load-param-object v0) (const v1 1) (return v1)))
+  )");
+  i_creator.add_method(i_m);
+  auto* i_cls = i_creator.create();
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.add_interface(i_cls->get_type());
+  d_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LD;.use:(LD;)I"
+      ((load-param-object v0)
+       (const-method-handle invoke-instance "LD;.m:()I")
+       (move-result-pseudo-object v1)
+       (invoke-polymorphic (v1 v0) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(LD;)I")
+       (move-result v2)
+       (return v2)))
+  )"));
+  auto* d_cls = d_creator.create();
+  Scope scope{i_cls, d_cls};
+  UnorderedSet<DexMethod*> removable{i_m};
+
+  auto deleted = delete_methods(
+      scope, removable,
+      [](DexMethodRef* ref, MethodSearch search, const DexMethod* caller) {
+        return resolve_method(ref, search, caller);
+      });
+
+  EXPECT_TRUE(deleted.empty());
 }

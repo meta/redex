@@ -22,18 +22,35 @@ std::vector<DexMethod*> delete_methods(
                              const DexMethod*)> concurrent_resolver) {
 
   // if a removable candidate is invoked do not delete
+  PossibleCallTargets possible_targets(scope);
   ConcurrentSet<DexMethod*> removable_to_erase;
   walk::parallel::opcodes(
       scope, [](DexMethod* /*meth*/) { return true; },
       [&](DexMethod* meth, IRInstruction* insn) {
+        auto keep = [&](DexMethod* callee) {
+          if (callee != nullptr && (removable.count(callee) != 0u)) {
+            removable_to_erase.insert(callee);
+          }
+        };
+        // A method handle whose target is unknown may run any of these; the
+        // handles' resolved targets are kept below.
+        for_each_method_handle(insn, [&](const DexMethodHandle* method_handle) {
+          if (DexMethodHandle::isInvokeType(method_handle->type()) &&
+              resolve_method_handle_callees(method_handle, meth).empty()) {
+            possible_targets.for_each(
+                method_handle->methodref(),
+                opcode_to_search(method_handle_opcode(method_handle)),
+                /* resolved */ nullptr, keep);
+          }
+        });
         if (!opcode::is_a_method_invoke(insn->opcode())) {
           return;
         }
-        auto* callee = concurrent_resolver(insn->get_method(),
-                                           opcode_to_search(insn), meth);
-        if (callee != nullptr && (removable.count(callee) != 0u)) {
-          removable_to_erase.insert(callee);
-        }
+        auto* method_ref = insn->get_method();
+        auto search = opcode_to_search(insn);
+        possible_targets.for_each(method_ref, search,
+                                  concurrent_resolver(method_ref, search, meth),
+                                  keep);
       });
   for (auto* method : UnorderedIterable(removable_to_erase)) {
     removable.erase(method);

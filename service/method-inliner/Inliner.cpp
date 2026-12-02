@@ -229,7 +229,7 @@ MultiMethodInliner::MultiMethodInliner(
   for (const auto& callee_callers : UnorderedIterable(true_virtual_callers)) {
     auto* callee = callee_callers.first;
     if (callee_callers.second.other_call_sites) {
-      m_true_virtual_callees_with_other_call_sites.insert(callee);
+      m_callees_with_other_call_sites.insert(callee);
     }
     for (const auto& caller_insns :
          UnorderedIterable(callee_callers.second.caller_insns)) {
@@ -247,22 +247,45 @@ MultiMethodInliner::MultiMethodInliner(
     m_x_dex = std::make_unique<XDexMethodRefs>(stores);
   }
   // Walk every opcode in scope looking for calls to inlinable candidates and
-  // build a map of callers to callees and the reverse callees to callers.
+  // build a map of callers to callees and the reverse callees to callers, and
+  // the candidates that calls with an unknown target may run.
   if (min_sdk_api != nullptr) {
     m_ref_checkers =
         std::make_unique<InsertOnlyConcurrentMap<size_t, RefChecker>>();
   }
 
+  PossibleCallTargets possible_targets(scope);
+  InsertOnlyConcurrentSet<const DexMethod*> targets_of_unknown_calls;
   walk::parallel::opcodes(
       scope, [](DexMethod*) { return true; },
       [&](DexMethod* caller, IRInstruction* insn) {
+        // A call with an unknown target may run any of these, so inlining
+        // their recorded call sites does not leave them uncalled.
+        auto add_target = [&](DexMethod* target) {
+          if (candidates.count(target) != 0u ||
+              true_virtual_callers.count(target) != 0u) {
+            targets_of_unknown_calls.insert(target);
+          }
+        };
+        for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* ref,
+                                  const DexMethodHandle* method_handle) {
+          if (method_handle != nullptr &&
+              resolve_method_handle_callees(method_handle, caller).empty()) {
+            possible_targets.for_each(ref, opcode_to_search(opcode),
+                                      /* resolved */ nullptr, add_target);
+          }
+        });
         if (!opcode::is_a_method_invoke(insn->opcode())) {
           return;
         }
-        auto* callee = m_concurrent_resolver(insn->get_method(),
-                                             opcode_to_search(insn), caller);
-        if (callee == nullptr || !callee->is_concrete() ||
-            (candidates.count(callee) == 0u)) {
+        auto* ref = insn->get_method();
+        auto search = opcode_to_search(insn);
+        auto* callee = m_concurrent_resolver(ref, search, caller);
+        if (callee == nullptr) {
+          possible_targets.for_each(ref, search, nullptr, add_target);
+          return;
+        }
+        if (!callee->is_concrete() || (candidates.count(callee) == 0u)) {
           return;
         }
         m_callee_caller.update(callee,
@@ -274,6 +297,8 @@ MultiMethodInliner::MultiMethodInliner(
                                         UnorderedMap<DexMethod*, size_t>& v,
                                         bool) { ++v[callee]; });
       });
+  insert_unordered_iterable(m_callees_with_other_call_sites,
+                            targets_of_unknown_calls);
   for (const auto& callee_callers : UnorderedIterable(true_virtual_callers)) {
     auto* callee = callee_callers.first;
     for (const auto& caller_insns :
@@ -400,8 +425,7 @@ void MultiMethodInliner::inline_methods() {
         [this](DexMethod* callee) -> bool {
           return (m_recursive_callees.count(callee) != 0u) || root(callee) ||
                  !can_rename(callee) ||
-                 (m_true_virtual_callees_with_other_call_sites.count(callee) !=
-                  0u) ||
+                 (m_callees_with_other_call_sites.count(callee) != 0u) ||
                  (m_speed_excluded_callees.count(callee) != 0u);
         },
         /* filter_fn */ nullptr, &info.call_site_summary_stats);
@@ -1432,7 +1456,7 @@ bool MultiMethodInliner::should_inline_fast(const DexMethod* callee) {
   return callers.size() == 1 && unordered_any(callers)->second == 1 &&
          !root(callee) && !method::is_argless_init(callee) &&
          (m_recursive_callees.count(callee) == 0u) &&
-         (m_true_virtual_callees_with_other_call_sites.count(callee) == 0u) &&
+         (m_callees_with_other_call_sites.count(callee) == 0u) &&
          !cross_hot_cold(unordered_any(callers)->first, callee);
 }
 
@@ -2031,7 +2055,7 @@ bool MultiMethodInliner::too_many_callers(const DexMethod* callee) {
   bool can_delete_callee = true;
   if (root(callee) || (m_recursive_callees.count(callee) != 0u) ||
       method::is_argless_init(callee) ||
-      (m_true_virtual_callees_with_other_call_sites.count(callee) != 0u) ||
+      (m_callees_with_other_call_sites.count(callee) != 0u) ||
       !m_config.multiple_callers) {
     if (m_config.use_call_site_summaries) {
       return true;

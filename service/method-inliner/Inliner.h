@@ -974,7 +974,9 @@ class MultiMethodInliner {
   // contributes its whole map once, not once per caller.
   UnorderedMap<IRInstruction*, const DexType*> m_inlined_invokes_need_cast;
 
-  UnorderedSet<const DexMethod*> m_true_virtual_callees_with_other_call_sites;
+  // Callees that may also be called from call sites outside of
+  // m_callee_caller, e.g. calls whose target is unknown.
+  UnorderedSet<const DexMethod*> m_callees_with_other_call_sites;
 
   UnorderedSet<const DexMethod*> m_recursive_callees;
   UnorderedSet<const DexMethod*> m_speed_excluded_callees;

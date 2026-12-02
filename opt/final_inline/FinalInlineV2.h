@@ -152,6 +152,16 @@ class StaticFieldReadAnalysis {
 
   Result analyze(const DexMethod* method,
                  UnorderedSet<const DexMethod*>& pending_methods);
+
+  // Calls `f` on the sets of methods that `insn` in `method` may run: first
+  // the class initializers it starts, then its callees, until `f` returns
+  // false. Returns false if what `insn` runs is unknown. If `f` stops first,
+  // it returns true without looking at the rest, which is safe because every
+  // caller's `f` stops only once its result is top.
+  template <typename F>
+  bool for_each_method_set_run_by(const DexMethod* method,
+                                  const IRInstruction* insn,
+                                  F&& f);
 };
 
 call_graph::Graph build_class_init_graph(const Scope& scope);

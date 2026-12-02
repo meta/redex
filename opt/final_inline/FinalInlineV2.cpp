@@ -310,104 +310,110 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
   };
 
   cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    auto* insn = it->insn;
-    if (opcode::is_invoke_polymorphic(insn->opcode()) ||
-        opcode::is_invoke_custom(insn->opcode()) ||
-        (opcode::is_a_method_invoke(insn->opcode()) &&
-         method::runs_method_handle_target(insn->get_method()))) {
-      // The method handle or call site decides at run time what runs.
+    if (!for_each_method_set_run_by(method, it->insn, join_callees)) {
       ret = Result::top();
       callee_pending = false;
-      return cfg_adapter::LOOP_BREAK;
     }
-    // The class initializers an instruction starts run whatever else it runs,
-    // even when it calls a method assumed to read nothing.
-    call_graph::MethodSet clinits;
-    for (auto* clinit : get_clinits_run_by(method, insn)) {
-      clinits.insert(clinit);
-    }
-    if (!clinits.empty() && !join_callees(clinits)) {
-      return cfg_adapter::LOOP_BREAK;
-    }
-    bool keep_going = true;
-    for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
-                              const DexMethodHandle* method_handle) {
-      if (!keep_going) {
-        return;
-      }
-      // Like the callee of an invoke, a method that is external or allowed to
-      // be opaque is assumed to read none of the fields.
-      auto reads_nothing = [&](const DexMethod* callee) {
-        return is_external_call(method_ref, callee) ||
-               (callee != nullptr &&
-                (!callee->is_concrete() ||
-                 m_allowed_opaque_callees.count(callee) != 0u));
-      };
-      auto give_up = [&]() {
-        TRACE(FINALINLINE, 2, "%s has opaque callees %s", SHOW(method),
-              SHOW(method_ref));
-        ret = Result::top();
-        callee_pending = false;
-        keep_going = false;
-      };
-      bool dispatches =
-          opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
-      if (method_handle != nullptr && !dispatches) {
-        // The call graph has no edges for the calls that method handles make.
-        // A handle that does not dispatch runs one of these methods, which for
-        // an invoke-direct handle can depend on the ART version.
-        auto handle_callees =
-            resolve_method_handle_callees(method_handle, method);
-        if (handle_callees.empty()) {
-          // Its target is unknown, unless it is external.
-          if (!reads_nothing(nullptr)) {
-            give_up();
-          }
-          return;
-        }
-        call_graph::MethodSet analyzed_callees;
-        for (auto* callee : handle_callees) {
-          if (!reads_nothing(callee)) {
-            analyzed_callees.insert(callee);
-          }
-        }
-        keep_going = join_callees(analyzed_callees);
-        return;
-      }
-      auto* callee_method_def =
-          method_handle == nullptr
-              ? resolve_method_deprecated(method_ref, opcode_to_search(op),
-                                          method)
-              : resolve_method_handle(method_handle, method);
-      if (reads_nothing(callee_method_def)) {
-        return;
-      }
-      // A call whose target is unknown, and a method handle that dispatches,
-      // have no callees in the graph, so the analysis gives up on them. The
-      // graph also links the call to the class initializers it may start,
-      // which are joined above and are not callees.
-      call_graph::MethodSet callees;
-      if (method_handle == nullptr) {
-        for (const auto* callee :
-             UnorderedIterable(resolve_callees_in_graph(m_graph, insn))) {
-          if (!method::is_clinit(callee)) {
-            callees.insert(callee);
-          }
-        }
-      }
-      if (callees.empty()) {
-        give_up();
-        return;
-      }
-      keep_going = join_callees(callees);
-    });
-    return keep_going ? cfg_adapter::LOOP_CONTINUE : cfg_adapter::LOOP_BREAK;
+    return ret.is_top() ? cfg_adapter::LOOP_BREAK : cfg_adapter::LOOP_CONTINUE;
   });
   if (!callee_pending) {
     pending_methods.erase(method);
   }
   m_summaries[method] = ret;
   return ret;
+}
+
+template <typename F>
+bool StaticFieldReadAnalysis::for_each_method_set_run_by(
+    const DexMethod* method, const IRInstruction* insn, F&& f) {
+  if (opcode::is_invoke_polymorphic(insn->opcode()) ||
+      opcode::is_invoke_custom(insn->opcode()) ||
+      (opcode::is_a_method_invoke(insn->opcode()) &&
+       method::runs_method_handle_target(insn->get_method()))) {
+    // The method handle or call site decides at run time what runs.
+    return false;
+  }
+  // The class initializers an instruction starts run whatever else it runs,
+  // even when it calls a method assumed to read nothing.
+  call_graph::MethodSet clinits;
+  for (auto* clinit : get_clinits_run_by(method, insn)) {
+    clinits.insert(clinit);
+  }
+  if (!clinits.empty() && !f(clinits)) {
+    return true;
+  }
+  bool known = true;
+  bool keep_going = true;
+  for_each_invoke(insn, [&](IROpcode op, DexMethodRef* method_ref,
+                            const DexMethodHandle* method_handle) {
+    if (!keep_going) {
+      return;
+    }
+    // Like the callee of an invoke, a method that is external or allowed to
+    // be opaque is assumed to read none of the fields.
+    auto reads_nothing = [&](const DexMethod* callee) {
+      return is_external_call(method_ref, callee) ||
+             (callee != nullptr &&
+              (!callee->is_concrete() ||
+               m_allowed_opaque_callees.count(callee) != 0u));
+    };
+    auto give_up = [&]() {
+      TRACE(FINALINLINE, 2, "%s has opaque callees %s", SHOW(method),
+            SHOW(method_ref));
+      known = false;
+      keep_going = false;
+    };
+    bool dispatches =
+        opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
+    if (method_handle != nullptr && !dispatches) {
+      // The call graph has no edges for the calls that method handles make.
+      // A handle that does not dispatch runs one of these methods, which for
+      // an invoke-direct handle can depend on the ART version.
+      auto handle_callees =
+          resolve_method_handle_callees(method_handle, method);
+      if (handle_callees.empty()) {
+        // Its target is unknown, unless it is external.
+        if (!reads_nothing(nullptr)) {
+          give_up();
+        }
+        return;
+      }
+      call_graph::MethodSet analyzed_callees;
+      for (auto* callee : handle_callees) {
+        if (!reads_nothing(callee)) {
+          analyzed_callees.insert(callee);
+        }
+      }
+      keep_going = f(analyzed_callees);
+      return;
+    }
+    auto* callee_method_def =
+        method_handle == nullptr ? resolve_method_deprecated(
+                                       method_ref, opcode_to_search(op), method)
+                                 : resolve_method_handle(method_handle, method);
+    if (reads_nothing(callee_method_def)) {
+      return;
+    }
+    // A call whose target is unknown, and a method handle that dispatches,
+    // have no callees in the graph, so the analysis gives up on them. The
+    // graph also links the call to the class initializers it may start,
+    // which are joined above and are not callees.
+    call_graph::MethodSet callees;
+    if (method_handle == nullptr) {
+      for (const auto* callee :
+           UnorderedIterable(resolve_callees_in_graph(m_graph, insn))) {
+        if (!method::is_clinit(callee)) {
+          callees.insert(callee);
+        }
+      }
+    }
+    if (callees.empty()) {
+      give_up();
+      return;
+    }
+    keep_going = f(callees);
+  });
+  return known;
 }
 
 StaticFieldReadAnalysis::Result

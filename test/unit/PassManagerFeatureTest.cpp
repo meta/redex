@@ -108,6 +108,51 @@ TEST_F(PassManagerFeatureTest, default_interface_methods_still_reject) {
                 true);
 }
 
+// Static interface methods are dex 037 code too: before 037, an interface
+// holds code only in its static initializer, and a call may not name an
+// interface method except through invoke-interface.
+TEST_F(PassManagerFeatureTest, static_interface_methods_reject) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFeatureStaticInterface;.body:()V"
+      ((return-void))))");
+  run_rejecting(method, 37,
+                "Input APK has dex37 features that this pass FeatureCheckPass "
+                "doesn't support",
+                true);
+}
+
+// Dex 035 interfaces may have a static initializer.
+TEST_F(PassManagerFeatureTest, interface_static_initializers_pass) {
+  auto* clinit = assembler::method_from_string(R"(
+    (method (static constructor) "LFeatureInterfaceClinit;.<clinit>:()V"
+      ((return-void))))");
+  auto input = stores(clinit, /* is_interface */ true);
+  FeatureCheckPass pass("FeatureCheckPass");
+  ClassReorderingPass reorder;
+  ConfigFiles config(Json::nullValue);
+  config.parse_global_config();
+  RedexOptions options;
+  options.input_dex_version = 37;
+  PassManager manager({&pass, &reorder}, config, options);
+  EXPECT_NO_THROW(manager.run_passes(input, config));
+  EXPECT_EQ(1, pass.runs);
+}
+
+TEST_F(PassManagerFeatureTest, invoke_static_of_interface_methods_reject) {
+  auto* caller = assembler::method_from_string(R"(
+    (method (public static) "LFeatureStaticCaller;.call:()V"
+      ((invoke-static () "LFeatureStaticCallee;.body:()V")
+       (return-void))))");
+  auto input = stores(caller);
+  ClassCreator callee(DexType::make_type("LFeatureStaticCallee;"));
+  callee.set_super(type::java_lang_Object());
+  callee.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  input[0].get_dexen()[0].push_back(callee.create());
+  run_rejecting(std::move(input), 37,
+                "Input APK has dex37 features that this pass FeatureCheckPass "
+                "doesn't support");
+}
+
 TEST_F(PassManagerFeatureTest,
        earlier_features_in_newer_versions_still_reject) {
   for (int version : {38, 39}) {

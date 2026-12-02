@@ -38,6 +38,7 @@
 #include "IRTypeChecker.h"
 #include "JemallocUtil.h"
 #include "MethodProfiles.h"
+#include "MethodUtil.h"
 #include "Native.h"
 #include "Pass.h"
 #include "PrintSeeds.h"
@@ -1522,8 +1523,10 @@ class PassManager::RunPassesContext {
       auto classes = build_class_scope(stores);
       walk::parallel::classes(classes, [&](DexClass* cls) {
         if (is_interface(cls)) {
-          for (auto* m : cls->get_vmethods()) {
-            if (m->get_code() != nullptr) {
+          // Before dex 037, only the static initializer of an interface has
+          // code.
+          for (auto* m : cls->get_all_methods()) {
+            if (m->get_code() != nullptr && !method::is_clinit(m)) {
               found_dex37_features = true;
             }
           }
@@ -1542,9 +1545,10 @@ class PassManager::RunPassesContext {
                 op == OPCODE_CONST_METHOD_TYPE) {
               found_dex39_features = true;
             }
-            if (op == OPCODE_INVOKE_SUPER || op == OPCODE_INVOKE_DIRECT) {
-              // invoke-super and invoke-direct on interface methods need
-              // additional support.
+            if (op == OPCODE_INVOKE_SUPER || op == OPCODE_INVOKE_DIRECT ||
+                op == OPCODE_INVOKE_STATIC) {
+              // invoke-super, invoke-direct and invoke-static on interface
+              // methods need additional support.
               if (insn->get_method() == nullptr) {
                 continue;
               }

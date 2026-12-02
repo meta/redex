@@ -675,6 +675,25 @@ bool MethodHandleFields::contains(const DexField* definition) const {
   return it != undefined.end() && it->second.contains(definition->get_type());
 }
 
+InsertOnlyConcurrentSet<const DexMethod*>
+gather_possible_targets_of_unknown_calls(const Scope& scope) {
+  PossibleCallTargets possible_targets(scope);
+  InsertOnlyConcurrentSet<const DexMethod*> targets;
+  walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
+    if (!opcode::is_a_method_invoke(insn->opcode())) {
+      return;
+    }
+    auto* ref = insn->get_method();
+    auto search = opcode_to_search(insn);
+    if (resolve_method(ref, search, caller) == nullptr) {
+      possible_targets.for_each(
+          ref, search, /* resolved */ nullptr,
+          [&](DexMethod* method) { targets.insert(method); });
+    }
+  });
+  return targets;
+}
+
 InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
     const Scope& scope) {
   InsertOnlyConcurrentSet<const DexField*> fields;

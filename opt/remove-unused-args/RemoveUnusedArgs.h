@@ -49,6 +49,8 @@ class RemoveArgs {
       : m_scope(scope),
         m_methods_named_by_method_handles(
             method::gather_methods_named_by_method_handles(scope)),
+        m_possible_targets_of_unknown_calls(
+            method::gather_possible_targets_of_unknown_calls(scope)),
         m_init_classes_with_side_effects(init_classes_with_side_effects),
         m_blocklist(blocklist),
         m_iteration(iteration),
@@ -59,6 +61,8 @@ class RemoveArgs {
   const Scope& m_scope;
   const InsertOnlyConcurrentSet<const DexMethod*>
       m_methods_named_by_method_handles;
+  const InsertOnlyConcurrentSet<const DexMethod*>
+      m_possible_targets_of_unknown_calls;
   InsertOnlyConcurrentMap<const DexMethod*, const DexMethod*>
       m_method_representative_map;
   InsertOnlyConcurrentMap<const DexMethod*, UnorderedSet<const DexMethod*>>

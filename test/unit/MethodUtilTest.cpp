@@ -9,6 +9,7 @@
 
 #include "Creators.h"
 #include "DexAnnotation.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -479,6 +480,62 @@ TEST_F(MethodUtilTest, gather_method_handle_fields_named_through_subclass) {
 
   EXPECT_TRUE(fields.contains(DexField::get_field("LBase;.slot:I")->as_def()));
   EXPECT_TRUE(fields.undefined.empty());
+}
+
+// class Base extends Missing {} // Missing is not in the input
+// class Sub extends Base { public void m() {} }
+// class Other { public void m() {} }
+// class Known { static void known(Sub s) { s.m(); } }
+// class Unknown { static void unknown(Base b) { b.m(); } }
+//
+// `s.m()` resolves, so it contributes nothing. `b.m()` resolves to no method,
+// so it contributes the methods with its name and prototype that may run on a
+// `Base`: `Sub.m()`, but not `Other.m()`.
+TEST_F(MethodUtilTest, gather_possible_targets_of_unknown_calls) {
+  create_object_class();
+  auto make_class = [](const char* name, DexType* super,
+                       const std::vector<const char*>& methods) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    for (const auto* method : methods) {
+      creator.add_method(assembler::method_from_string(method));
+    }
+    return creator.create();
+  };
+  auto* base = make_class("LBase;", DexType::make_type("LMissing;"), {});
+  auto* sub = make_class("LSub;", base->get_type(), {R"(
+    (method (public) "LSub;.m:()V" ((return-void)))
+  )"});
+  auto* other = make_class("LOther;", type::java_lang_Object(), {R"(
+    (method (public) "LOther;.m:()V" ((return-void)))
+  )"});
+  auto* known = make_class("LKnown;", type::java_lang_Object(), {R"(
+    (method (public static) "LKnown;.known:(LSub;)V"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LSub;.m:()V")
+      (return-void)
+     )
+    )
+  )"});
+  auto* unknown = make_class("LUnknown;", type::java_lang_Object(), {R"(
+    (method (public static) "LUnknown;.unknown:(LBase;)V"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LBase;.m:()V")
+      (return-void)
+     )
+    )
+  )"});
+
+  EXPECT_EQ(method::gather_possible_targets_of_unknown_calls(
+                {base, sub, other, known})
+                .size(),
+            0);
+  auto targets = method::gather_possible_targets_of_unknown_calls(
+      {base, sub, other, known, unknown});
+  EXPECT_EQ(targets.size(), 1);
+  EXPECT_EQ(targets.count(DexMethod::get_method("LSub;.m:()V")->as_def()), 1);
 }
 
 TEST_F(MethodUtilTest, runs_method_handle_target) {

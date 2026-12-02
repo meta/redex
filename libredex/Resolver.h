@@ -52,7 +52,10 @@ struct SubtypeMaps;
  * read it as "no such method". Nor is such a call external unless the class the
  * method reference names is not internal (see `is_external_call`). Code that
  * needs every method a call may run visits what `PossibleCallTargets` lists for
- * a call that does not resolve, or treats the call as calling unknown code.
+ * a call that does not resolve, or treats the call as calling unknown code. A
+ * pass that changes a method's name, prototype or staticness leaves alone the
+ * methods such calls may run
+ * (`method::gather_possible_targets_of_unknown_calls`).
  *
  * An invoke-direct (a Direct search) has no dispatch: its reference resolves
  * to the instance method it names in the class it names, a constructor, a

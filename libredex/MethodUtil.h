@@ -116,6 +116,16 @@ InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
     const Scope& scope);
 
 /**
+ * Every method that an invoke in `scope` that resolves to no method may run
+ * (see `PossibleCallTargets`). Such a call names none of these methods, so a
+ * pass cannot rewrite it when it changes how one of them is called (its name,
+ * its prototype or whether it is static): it must leave these methods as they
+ * are.
+ */
+InsertOnlyConcurrentSet<const DexMethod*>
+gather_possible_targets_of_unknown_calls(const Scope& scope);
+
+/**
  * The fields that the method handles in `scope` get or put: for every method
  * handle that code, a static field value or an annotation in `scope` holds, the
  * field that it names and the field that it resolves to

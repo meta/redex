@@ -8,6 +8,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "IRAssembler.h"
@@ -361,4 +362,143 @@ TEST_F(RemoveUnusedArgsTest, virtualMethodNamedByMethodHandleKeepsPrototype) {
   auto* run = DexMethod::get_method("LBase;.run:(I)V");
   ASSERT_NE(run, nullptr);
   ASSERT_NE(run->as_def(), nullptr);
+}
+
+// interface I { int m(); }
+// abstract class C implements I {}
+// class D extends C { public int m() { return 1; } }
+// int use(C c) { return c.m(); }
+// The result of D.m() is used through C.m(), which resolves only to I.m().
+TEST_F(RemoveUnusedArgsTest, resultUsedThroughInterfaceMethodStays) {
+  create_object_class();
+  auto* obj_t = type::java_lang_Object();
+  auto* i_t = DexType::make_type("LI;");
+  auto* c_t = DexType::make_type("LC;");
+  auto* d_t = DexType::make_type("LD;");
+  auto* i_cls = create_internal_class(
+      i_t, obj_t, {}, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_cls->add_method(DexMethod::make_method("LI;.m:()I")
+                        ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                        /* is_virtual */ true));
+  auto* c_cls =
+      create_internal_class(c_t, obj_t, {i_t}, ACC_PUBLIC | ACC_ABSTRACT);
+  auto* d_cls = create_internal_class(d_t, c_t, {});
+  auto* d_m = assembler::method_from_string(R"(
+    (method (public) "LD;.m:()I"
+      (
+        (load-param-object v0)
+        (const v1 1)
+        (return v1)
+      )
+    )
+  )");
+  d_cls->add_method(d_m);
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LD;.use:(LC;)I"
+      (
+        (load-param-object v0)
+        (invoke-virtual (v0) "LC;.m:()I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )");
+  d_cls->add_method(use);
+  Scope scope{i_cls, c_cls, d_cls};
+  for (auto* m : {d_m, use}) {
+    m->get_code()->build_cfg();
+  }
+
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  remove_unused_args::RemoveArgs remove_args(
+      scope, init_classes_with_side_effects, m_blocklist, m_pure_methods);
+  ConfigFiles conf(Json::nullValue);
+  remove_args.run(conf);
+
+  EXPECT_EQ(d_m->get_proto()->get_rtype(), type::_int());
+}
+
+namespace {
+
+// interface I { <decl> }
+// abstract class D extends Missing implements I {} // Missing is not in the
+//                                                  // input
+// class E extends D { <impl> }
+// `Missing` could declare the method, so a call of it on a `D` has an unknown
+// target, yet it runs `E`'s method for an `E`. The call names `D`'s
+// reference, which the pass cannot rewrite, so the methods the call may run
+// keep their prototypes.
+std::vector<DexClass*> make_unknown_target_classes(const char* intf_method,
+                                                   const char* impl,
+                                                   const char* user) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.add_method(DexMethod::make_method(intf_method)
+                           ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                           /* is_virtual */ true));
+  auto* i = i_creator.create();
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  d_creator.add_interface(i->get_type());
+  auto* d = d_creator.create();
+  auto* e = make_class("LE;", d->get_type(), {impl});
+  auto* u = make_class("LUser;", type::java_lang_Object(), {user});
+  return {i, d, e, u};
+}
+
+} // namespace
+
+TEST_F(RemoveUnusedArgsTest, unknownTargetCallKeepsArgumentsOfPossibleTarget) {
+  run_remove_unused_args(make_unknown_target_classes("LI;.m:(I)V", R"(
+    (method (public) "LE;.m:(I)V"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (return-void)
+     )
+    )
+  )",
+                                                     R"(
+    (method (public static) "LUser;.use:(LD;)V"
+     (
+      (load-param-object v0)
+      (const v1 0)
+      (invoke-virtual (v0 v1) "LD;.m:(I)V")
+      (return-void)
+     )
+    )
+  )"));
+
+  auto* m = DexMethod::get_method("LE;.m:(I)V");
+  ASSERT_NE(m, nullptr);
+  EXPECT_NE(m->as_def(), nullptr);
+}
+
+TEST_F(RemoveUnusedArgsTest, unknownTargetCallKeepsResultOfPossibleTarget) {
+  run_remove_unused_args(make_unknown_target_classes("LI;.get:()I", R"(
+    (method (public) "LE;.get:()I"
+     (
+      (load-param-object v0)
+      (const v1 1)
+      (return v1)
+     )
+    )
+  )",
+                                                     R"(
+    (method (public static) "LUser;.use:(LD;)I"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LD;.get:()I")
+      (move-result v1)
+      (return v1)
+     )
+    )
+  )"));
+
+  auto* get = DexMethod::get_method("LE;.get:()I");
+  ASSERT_NE(get, nullptr);
+  EXPECT_NE(get->as_def(), nullptr);
 }

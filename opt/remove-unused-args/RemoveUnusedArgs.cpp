@@ -84,7 +84,7 @@ RemoveArgs::PassStats RemoveArgs::run(ConfigFiles& config) {
  */
 void RemoveArgs::gather_results_used() {
   walk::parallel::code(
-      m_scope, [&result_used = m_result_used](DexMethod*, IRCode& code) {
+      m_scope, [&result_used = m_result_used](DexMethod* caller, IRCode& code) {
         always_assert(code.cfg_built());
         auto& cfg = code.cfg();
         auto ii = InstructionIterable(cfg);
@@ -97,11 +97,13 @@ void RemoveArgs::gather_results_used() {
           if (move_result.is_end()) {
             continue;
           }
-          auto* method = resolve_method_deprecated(
-              insn->get_method(), opcode_to_search(insn->opcode()));
-          // The above should return any callee for a virtual callsite. Because
-          // we only remove results for groups of related methods where every
-          // result can be removed, the logic works for true virtuals.
+          auto* method = resolve_method(
+              insn->get_method(), opcode_to_search(insn->opcode()), caller);
+          // nullptr: the target is unknown. The methods such a call may run
+          // keep their signatures (`can_change_signature`), so their results
+          // stay. Because we only remove results for groups of related methods
+          // where every result can be removed, the logic works for true
+          // virtuals.
           if (method == nullptr) {
             continue;
           }
@@ -376,11 +378,12 @@ std::deque<uint16_t> live_args(const DexMethod* method,
 
 /**
  * Whether the definition of `method` allows changing its signature, and no
- * method handle fixes its prototype.
+ * method handle or call with an unknown target fixes its prototype.
  */
 bool RemoveArgs::can_change_signature(const DexMethod* method) const {
   return method::can_change_signature(method) &&
-         m_methods_named_by_method_handles.count(method) == 0;
+         m_methods_named_by_method_handles.count(method) == 0 &&
+         m_possible_targets_of_unknown_calls.count(method) == 0;
 }
 
 bool RemoveArgs::compute_remove_result(const DexMethod* method) {

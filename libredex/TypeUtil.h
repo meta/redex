@@ -270,7 +270,10 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
  * `base_type` and is not loaded itself, or when no class or interface above
  * `type` leads to `base_type` and one of those it visited is not loaded. For a
  * loaded `base_type` that is neither an interface nor Object, only superclasses
- * are visited.
+ * are visited. For arrays, it follows Java's array rules (JLS 4.10.3): an array
+ * is an instance of Object, Cloneable and Serializable, of an array of those of
+ * lower rank, and of no other type that is not an array; arrays of the same
+ * rank compare by their element types.
  */
 std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);

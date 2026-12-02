@@ -1782,8 +1782,11 @@ bool NewObjectAnalyzer::analyze_instance_of(
       (cls->is_external() && obj_type != insn->get_type())) {
     return false;
   }
-  auto res = type::check_cast(obj_type, insn->get_type());
-  env->set(RESULT_REGISTER, SignedConstantDomain(res ? 1 : 0));
+  auto res = type::is_instance_of_if_known(obj_type, insn->get_type());
+  if (!res) {
+    return false;
+  }
+  env->set(RESULT_REGISTER, SignedConstantDomain(*res ? 1 : 0));
   return true;
 }
 

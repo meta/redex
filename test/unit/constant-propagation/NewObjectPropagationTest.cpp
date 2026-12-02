@@ -240,6 +240,111 @@ TEST_F(NewObjectTest, array_instance_of_serializable) {
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
 
+// class Foo2 extends LibBase2 {}  // LibBase2 is not in the input
+//   Object o = new Foo2();
+//   return o instanceof Runnable;  // true if LibBase2 implements Runnable
+TEST_F(NewObjectTest, instance_of_through_unknown_superclass_is_not_folded) {
+  ClassCreator creator(DexType::make_type("LFoo2;"));
+  creator.set_super(DexType::make_type("LLibBase2;"));
+  creator.create();
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (new-instance "LFoo2;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "Ljava/lang/Runnable;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (new-instance "LFoo2;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "Ljava/lang/Runnable;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+
+  do_const_prop(code.get(), m_analyzer);
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+// The same for an array of such a class:
+//   Object o = new Foo2[10];
+//   return o instanceof Runnable[];
+TEST_F(NewObjectTest,
+       array_instance_of_through_unknown_superclass_is_not_folded) {
+  ClassCreator creator(DexType::make_type("LFoo2;"));
+  creator.set_super(DexType::make_type("LLibBase2;"));
+  creator.create();
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 10)
+      (new-array v0 "[LFoo2;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "[Ljava/lang/Runnable;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 10)
+      (new-array v0 "[LFoo2;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "[Ljava/lang/Runnable;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+
+  do_const_prop(code.get(), m_analyzer);
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+// A known answer is still folded, a negative one included:
+//   Object o = new A();
+//   return o instanceof B;  // false: A extends Object
+TEST_F(NewObjectTest, instance_of_known_negative_is_folded) {
+  ClassCreator object_creator(type::java_lang_Object());
+  object_creator.set_external();
+  object_creator.create();
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  a_creator.create();
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(type::java_lang_Object());
+  b_creator.create();
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (new-instance "LA;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "LB;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+
+  do_const_prop(code.get(), m_analyzer);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (new-instance "LA;")
+      (move-result-pseudo-object v0)
+      (const v0 0)
+      (return v0)
+    )
+)");
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
 TEST_F(NewObjectTest, new_array_length) {
   auto code = assembler::ircode_from_string(R"(
     (

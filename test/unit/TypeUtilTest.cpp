@@ -576,3 +576,74 @@ TEST_F(TypeUtilTest, can_name_external_class_only_if_public) {
   EXPECT_TRUE(
       type::can_name_type(in_p, DexType::make_type("Lp/AppHidden;"), false));
 }
+
+TEST_F(TypeUtilTest, is_instance_of_if_known_arrays) {
+  using namespace type;
+  auto* object = java_lang_Object();
+  auto* number = DexType::make_type("Ljava/lang/Number;");
+  auto* integer = java_lang_Integer();
+  auto* integer_array = make_array_type(integer);
+  auto* number_array = make_array_type(number);
+  // Every array is an Object, a Cloneable and a Serializable.
+  EXPECT_EQ(is_instance_of_if_known(DexType::make_type("[I"), object), true);
+  EXPECT_EQ(is_instance_of_if_known(
+                integer_array, DexType::make_type("Ljava/lang/Cloneable;")),
+            true);
+  EXPECT_EQ(is_instance_of_if_known(
+                make_array_type(integer_array),
+                make_array_type(DexType::make_type("Ljava/io/Serializable;"))),
+            true);
+  // Arrays of primitives are only themselves.
+  EXPECT_EQ(is_instance_of_if_known(DexType::make_type("[I"),
+                                    DexType::make_type("[J")),
+            false);
+  // Component types decide, unknown while Integer's hierarchy is.
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number_array), std::nullopt);
+  // An array is no other class, and only an array is an array, whatever lies
+  // above Integer.
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number), false);
+  EXPECT_EQ(is_instance_of_if_known(integer, number_array), false);
+  EXPECT_EQ(
+      is_instance_of_if_known(integer_array, make_array_type(number_array)),
+      false);
+
+  ClassCreator(object).create();
+  ClassCreator nc(number);
+  nc.set_super(object);
+  nc.create();
+  ClassCreator ic(integer);
+  ic.set_super(number);
+  ic.create();
+
+  EXPECT_EQ(is_instance_of_if_known(integer_array, number_array), true);
+  EXPECT_EQ(is_instance_of_if_known(number_array, integer_array), false);
+
+  // Arrays of arrays compare by their element types, also where a dex file
+  // names no array of lower rank.
+  auto* integers4 = DexType::make_type("[[[[Ljava/lang/Integer;");
+  auto* numbers4 = DexType::make_type("[[[[Ljava/lang/Number;");
+  ASSERT_EQ(DexType::get_type("[[[Ljava/lang/Integer;"), nullptr);
+  ASSERT_EQ(DexType::get_type("[[[Ljava/lang/Number;"), nullptr);
+  EXPECT_EQ(is_instance_of_if_known(integers4, integers4), true);
+  EXPECT_EQ(is_instance_of_if_known(integers4, numbers4), true);
+  EXPECT_EQ(is_instance_of_if_known(numbers4, integers4), false);
+  EXPECT_EQ(DexType::get_type("[[[Ljava/lang/Integer;"), nullptr);
+}
+
+// Whether an array of a known class is an array of a type that the input does
+// not define, does not depend on whether some code named that type.
+TEST_F(TypeUtilTest, is_instance_of_if_known_array_of_unnamed_type) {
+  if (type_class(type::java_lang_Object()) == nullptr) {
+    ClassCreator(type::java_lang_Object()).create();
+  }
+  ClassCreator creator(DexType::make_type("LKnownX;"));
+  creator.set_super(type::java_lang_Object());
+  auto* known = creator.create()->get_type();
+  auto* known_array = type::make_array_type(known);
+  auto* missing_array = DexType::make_type("[Lmissing/Leaf;");
+  ASSERT_EQ(DexType::get_type("Lmissing/Leaf;"), nullptr);
+  auto unnamed = type::is_instance_of_if_known(known_array, missing_array);
+  DexType::make_type("Lmissing/Leaf;");
+  EXPECT_EQ(unnamed, type::is_instance_of_if_known(known_array, missing_array));
+  EXPECT_EQ(unnamed, false);
+}

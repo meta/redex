@@ -110,6 +110,7 @@ check_PROGRAMS = \
     field_op_tracker_test \
     final_inline_v2_test \
     fp_ev_test \
+    framework_api_test \
     global_type_analysis_test \
     graph_util_test \
     hierarchy_util_test \
@@ -504,6 +505,10 @@ field_op_tracker_test_SOURCES = FieldOpTrackerTest.cpp
 final_inline_v2_test_SOURCES = FinalInlineV2Test.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 fp_ev_test_SOURCES = FpEvTest.cpp
+
+framework_api_test_SOURCES = FrameworkApiTest.cpp
+EXTRA_framework_api_test_DEPENDENCIES = framework_api_test.env
+$(eval $(call make_env,framework_api_test,api_levels_dir=$(top_srcdir)/service/api-levels))
 
 global_type_analysis_test_SOURCES = type-analysis/GlobalTypeAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 

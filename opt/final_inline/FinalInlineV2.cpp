@@ -190,6 +190,54 @@ void encode_values(DexClass* cls,
   }
 }
 
+// Joins into `values` each field's value on entry to every initializer
+// instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
+// has run on `cfg`.
+void join_values_seen_during_clinit(
+    const final_inline::StaticFieldReadAnalysis::ClinitReads& reads,
+    const cp::intraprocedural::FixpointIterator& fp_iter,
+    const cfg::ControlFlowGraph& cfg,
+    cp::ConstantFieldPartition* values) {
+  if (reads.at_insn.empty()) {
+    return;
+  }
+  for (cfg::Block* b : cfg.blocks()) {
+    auto env = fp_iter.get_entry_state_at(b);
+    auto last_insn = b->get_last_insn();
+    for (const auto& mie : InstructionIterable(b)) {
+      auto* insn = mie.insn;
+      auto it = reads.at_insn.find(insn);
+      if (it != reads.at_insn.end()) {
+        for (const auto* field : it->second.elements()) {
+          values->update(field, [&](ConstantValue* value) {
+            value->join_with(env.get_field_environment().get(field));
+          });
+        }
+      }
+      fp_iter.analyze_instruction(insn, &env, insn == last_insn->insn);
+    }
+  }
+}
+
+// Calls `f` on each static field that `insn` reads. A read is recorded as the
+// field it resolves to, as writes are; a handle reads the field that ART
+// resolves for it.
+template <typename F>
+void for_each_static_field_read(const IRInstruction* insn, F&& f) {
+  for_each_field_access(insn, [&](IROpcode op, DexFieldRef* field_ref,
+                                  const DexMethodHandle* method_handle) {
+    if (!opcode::is_an_sget(op)) {
+      return;
+    }
+    auto* field = method_handle == nullptr
+                      ? resolve_field(field_ref, FieldSearch::Static)
+                      : resolve_field_handle(method_handle);
+    if (field != nullptr) {
+      f(field);
+    }
+  });
+}
+
 } // namespace
 
 namespace final_inline {
@@ -218,13 +266,6 @@ StaticFieldReadAnalysis::StaticFieldReadAnalysis(
 }
 
 /*
- * If a field is both read and written to in its initializer, then we can
- * update its encoded value with the value at exit only if the reads (sgets) are
- * are dominated by the writes (sputs) -- otherwise we may change program
- * semantics. Checking for dominance takes some work, and static fields are
- * rarely read in their class' <clinit>, so we simply avoid inlining all fields
- * that are read in their class' <clinit>.
- *
  * This analysis is an interprocedural analysis that collects all static field
  * reads from the current method, the methods it calls and the class
  * initializers its instructions start.
@@ -260,25 +301,17 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
 
   auto* code = const_cast<IRCode*>(method->get_code());
   if (code == nullptr) {
+    // The public `analyze` marks every method it is given as finalized, even
+    // one without code, and later answers it with `m_summaries.at`, so the
+    // method needs an entry.
+    m_summaries[method] = Result{};
     return {};
   }
 
   Result ret{};
   cfg_adapter::iterate_with_iterator(code, [&](const IRList::iterator& it) {
-    for_each_field_access(it->insn, [&](IROpcode op, DexFieldRef* field_ref,
-                                        const DexMethodHandle* method_handle) {
-      if (!opcode::is_an_sget(op)) {
-        return;
-      }
-      // Reads are recorded as the field they resolve to, as writes are; a
-      // handle reads the field that ART resolves for it.
-      auto* field = method_handle == nullptr
-                        ? resolve_field(field_ref, FieldSearch::Static)
-                        : resolve_field_handle(method_handle);
-      if (field != nullptr) {
-        ret.add(field);
-      }
-    });
+    for_each_static_field_read(it->insn,
+                               [&](const DexField* field) { ret.add(field); });
     return cfg_adapter::LOOP_CONTINUE;
   });
 
@@ -416,6 +449,56 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
   return known;
 }
 
+StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze_code_run_by(
+    const DexMethod* method, const IRInstruction* insn) {
+  Result ret;
+  bool known =
+      for_each_method_set_run_by(method, insn, [&](const auto& methods) {
+        for (const DexMethod* m : UnorderedIterable(methods)) {
+          ret.join_with(analyze(m));
+          if (ret.is_top()) {
+            return false;
+          }
+        }
+        return true;
+      });
+  return known ? ret : Result::top();
+}
+
+StaticFieldReadAnalysis::ClinitReads StaticFieldReadAnalysis::analyze_clinit(
+    const DexClass* cls) {
+  const auto* clinit = cls->get_clinit();
+  always_assert_log(clinit != nullptr && clinit->get_code() != nullptr,
+                    "%s has no class initializer with code", SHOW(cls));
+  ClinitReads reads;
+  Result own_fields;
+  for (const auto* field : cls->get_sfields()) {
+    own_fields.add(field);
+  }
+  if (own_fields.empty()) {
+    return reads;
+  }
+  for (const auto& mie :
+       cfg::ConstInstructionIterable(clinit->get_code()->cfg())) {
+    const auto* insn = mie.insn;
+    // Code that is unknown (top) may read every field of the class.
+    auto at_insn = analyze_code_run_by(clinit, insn);
+    at_insn.meet_with(own_fields);
+    // The initializer's own reads are modeled by its own constant propagation
+    // and only keep the field unencoded.
+    for_each_static_field_read(insn, [&](const DexField* field) {
+      if (field->get_class() == cls->get_type()) {
+        reads.read_during_clinit.add(field);
+      }
+    });
+    reads.read_during_clinit.join_with(at_insn);
+    if (!at_insn.empty()) {
+      reads.at_insn.emplace(insn, std::move(at_insn));
+    }
+  }
+  return reads;
+}
+
 StaticFieldReadAnalysis::Result
 StaticFieldReadAnalysis::analyze_reads_before_clinit(const DexClass* cls) {
   Result own_fields;
@@ -468,6 +551,9 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     }
     ConstantEnvironment env;
     cp::set_encoded_values(cls, &env);
+    // The values that code other than the initializer may read from the
+    // fields, besides their values at its end in `env`.
+    cp::ConstantFieldPartition seen;
     if (clinit != nullptr) {
       auto* code = clinit->get_code();
       {
@@ -484,16 +570,20 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         const ConstantEnvironment entry_env = env;
         intra_cp.run(entry_env);
         env = intra_cp.get_exit_state_at(cfg.exit_block());
+        // Compute this before the re-run and the transform below, which
+        // replace the constant-propagation states and the instructions
+        // `reads.at_insn` is keyed by. The pass keeps the encoded values of the
+        // fields in `reads.at_insn` as they are, so the values this
+        // constant-propagation run computed for them are the values those
+        // reads see.
+        const auto reads = analysis.analyze_clinit(cls);
+        join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
 
         // Generate the new encoded_values and, if needed, re-run the analysis.
-        StaticFieldReadAnalysis::Result res = analysis.analyze(clinit);
-
-        if (res.is_bottom() || res.is_top()) {
-          TRACE(FINALINLINE, 1, "Skipped encoding for class %s.", SHOW(cls));
-        } else {
-          encode_values(cls, env.get_field_environment(), res.elements(),
-                        xstores);
-        }
+        // When what a clinit instruction runs is unknown, read_during_clinit
+        // holds every field of the class, so nothing is encoded.
+        encode_values(cls, env.get_field_environment(),
+                      reads.read_during_clinit.elements(), xstores);
         auto fresh_env = ConstantEnvironment();
         cp::set_encoded_values(cls, &fresh_env);
         // Encoding changes nothing else the analysis reads, so from the same
@@ -520,6 +610,11 @@ cp::WholeProgramState analyze_and_simplify_clinits(
       }
     }
     auto field_env = env.get_field_environment();
+    for (const auto* field : cls->get_sfields()) {
+      field_env.update(field, [&](const ConstantValue& value) {
+        return value.join(seen.get(field));
+      });
+    }
     // The initializers that run before this one read the fields before ART
     // installs their encoded values, so they see the default values. That
     // holds whatever the encoded values are, so those reads do not prevent

@@ -3864,3 +3864,381 @@ TEST_F(FinalInlineTest,
                 .find("(sget \"LSub;.F:I\")"),
             std::string::npos);
 }
+
+// Java:
+//   class Foo {
+//     static final int x;
+//     static { helper(); x = 5; }
+//     static int helper() { return x; }
+//   }
+// `helper` runs before `x` is written and returns 0, so its read of `x` must
+// not become 5, the value at the end of `<clinit>`, and `x` stays unencoded.
+TEST_F(FinalInlineTest, staticFinalReadWhileItsClassInitializerRunsKept) {
+  auto* field_x = create_field_with_zero_value(
+      "LFoo;.x:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.helper:()I")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* helper = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:()I"
+      (
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )");
+  m_cc->add_method(helper);
+  auto* cls = m_cc->create();
+  auto expected_helper =
+      assembler::ircode_from_string(assembler::to_string(helper->get_code()));
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+  EXPECT_CODE_EQ(helper->get_code(), expected_helper.get());
+}
+
+// Where `LFoo;.<clinit>` writes its final field, relative to the instruction
+// that runs the code reading it.
+enum class WriteTiming {
+  ReadBeforeWrite,
+  WriteBeforeRead,
+};
+
+class FinalInlineWriteTimingTest
+    : public FinalInlineTest,
+      public ::testing::WithParamInterface<WriteTiming> {
+ protected:
+  // Joins `trigger`, which runs the reading code, and `write` in the order
+  // the parameter names.
+  std::string in_param_order(const std::string& trigger,
+                             const std::string& write) const {
+    return GetParam() == WriteTiming::ReadBeforeWrite ? trigger + write
+                                                      : write + trigger;
+  }
+};
+
+// Java:
+//   class Foo {
+//     static final int X;
+//     static {
+//       int unused = Bar.y;  // WriteBeforeRead: after `X = 5;`
+//       X = 5;
+//     }
+//   }
+//   class Bar {
+//     static int y;
+//     static { observe(); }
+//     static void observe() { Log.v(Foo.X); }
+//   }
+// A class initializer that `LFoo;.<clinit>` starts runs inside it. Started
+// before the write, `observe` reads 0, so its read of `X` must not become 5.
+// Started after the write, `observe` reads 5 in either initialization order,
+// so its read becomes 5. `X` stays unencoded either way.
+TEST_P(FinalInlineWriteTimingTest,
+       staticFinalReadByClassInitializerItsInitializerStarts) {
+  auto* field_x = create_field_with_zero_value(
+      "LFoo;.X:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(
+      R"((method (public static constructor) "LFoo;.<clinit>:()V" ()" +
+      in_param_order(R"(
+        (sget "LBar;.y:I")
+        (move-result-pseudo v0)
+      )",
+                     R"(
+        (const v0 5)
+        (sput v0 "LFoo;.X:I")
+      )") +
+      R"(
+        (return-void)
+      ))
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.y:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (invoke-static () "LBar;.observe:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* observe = assembler::method_from_string(R"(
+    (method (public static) "LBar;.observe:()V"
+      (
+        (sget "LFoo;.X:I")
+        (move-result-pseudo v0)
+        (invoke-static (v0) "LLog;.v:(I)V")
+        (return-void)
+      )
+    )
+  )");
+  bar_creator.add_method(observe);
+  auto* bar = bar_creator.create();
+  auto expected_observe = GetParam() == WriteTiming::ReadBeforeWrite
+                              ? assembler::ircode_from_string(
+                                    assembler::to_string(observe->get_code()))
+                              : assembler::ircode_from_string(R"(
+    (
+      (const v0 5)
+      (invoke-static (v0) "LLog;.v:(I)V")
+      (return-void)
+    )
+  )");
+
+  run({foo, bar}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+  EXPECT_CODE_EQ(observe->get_code(), expected_observe.get());
+}
+
+// `LFoo;.<clinit>` calls `observe` only after it assigns 5 to the final field
+// `X`, so every read of `X` sees 5 and the read in `observe` becomes 5.
+TEST_F(FinalInlineTest, staticFinalReadAfterItsInitializerWritesItInlined) {
+  create_field_with_zero_value("LFoo;.X:I", m_cc.get(),
+                               ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (const v0 5)
+        (sput v0 "LFoo;.X:I")
+        (invoke-static () "LFoo;.observe:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* observe = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.observe:()V"
+      (
+        (sget "LFoo;.X:I")
+        (move-result-pseudo v0)
+        (invoke-static (v0) "LLog;.v:(I)V")
+        (return-void)
+      )
+    )
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  auto expected_observe = assembler::ircode_from_string(R"(
+    (
+      (const v0 5)
+      (invoke-static (v0) "LLog;.v:(I)V")
+      (return-void)
+    )
+  )");
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_CODE_EQ(observe->get_code(), expected_observe.get());
+}
+
+// `LFoo;.<clinit>` calls the native method `nativeNoop` twice before it
+// assigns 5 to `x`. The first call finalizes `nativeNoop`; the second reads
+// its summary, which must exist for a method without code, so `x` is encoded.
+TEST_F(FinalInlineTest, nativeCalleeCalledTwiceInClassInitializerEncoded) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.nativeNoop:()V")
+        (invoke-static () "LFoo;.nativeNoop:()V")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* native = DexMethod::make_method("LFoo;.nativeNoop:()V")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                                     /* is_virtual */ false);
+  m_cc->add_method(native);
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+}
+
+// Java:
+//   // `LibListener` is not defined, so `onEvent`'s targets are unknown.
+//   interface Listener extends LibListener, Known {}
+//   class Impl implements Listener {
+//     public void onEvent() { Bar.seen = Foo.y; }
+//   }
+//   class Foo {
+//     static final int y;
+//     static {
+//       Listener l = new Impl();
+//       l.onEvent();  // WriteBeforeRead: after `y = 5;`
+//       y = 5;
+//     }
+//   }
+// The `<clinit>` calls code whose target is unknown, which may run anything, so
+// `y` stays unencoded either way. Called before the write, that code may read
+// every field of `LFoo;` and see 0, so reads of `y` outside the `<clinit>` keep
+// their `sget`. Called after the write, every such read sees 5 and becomes 5.
+TEST_P(FinalInlineWriteTimingTest,
+       staticFinalReadByUnknownCalleeOfItsClassInitializer) {
+  ClassCreator listener_cc(DexType::make_type("LListener;"));
+  listener_cc.set_super(type::java_lang_Object());
+  listener_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  listener_cc.add_interface(DexType::make_type("LLibListener;"));
+  listener_cc.add_interface(DexType::make_type("LKnown;"));
+  ClassCreator known_cc(DexType::make_type("LKnown;"));
+  known_cc.set_super(type::java_lang_Object());
+  known_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  known_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LKnown;.onEvent:()V"
+     (
+      (load-param-object v0)
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator impl_cc(DexType::make_type("LImpl;"));
+  impl_cc.set_super(type::java_lang_Object());
+  impl_cc.add_interface(DexType::make_type("LListener;"));
+  impl_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LImpl;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void)
+     )
+    )
+  )"));
+  auto* on_event = assembler::method_from_string(R"(
+    (method (public) "LImpl;.onEvent:()V"
+     (
+      (load-param-object v0)
+      (sget "LFoo;.y:I")
+      (move-result-pseudo v1)
+      (sput v1 "LBar;.seen:I")
+      (return-void)
+     )
+    )
+  )");
+  impl_cc.add_method(on_event);
+  ClassCreator bar_cc(DexType::make_type("LBar;"));
+  bar_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.seen:I", &bar_cc);
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(
+      R"((method (public static constructor) "LFoo;.<clinit>:()V" ()" +
+      in_param_order(R"(
+      (new-instance "LImpl;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LImpl;.<init>:()V")
+      (invoke-interface (v0) "LListener;.onEvent:()V")
+      )",
+                     R"(
+      (const v1 5)
+      (sput v1 "LFoo;.y:I")
+      )") +
+      R"(
+      (return-void)
+     ))
+  )"));
+  auto* cls = m_cc->create();
+  auto expected_on_event = GetParam() == WriteTiming::ReadBeforeWrite
+                               ? assembler::ircode_from_string(
+                                     assembler::to_string(on_event->get_code()))
+                               : assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v1 5)
+      (sput v1 "LBar;.seen:I")
+      (return-void)
+    )
+  )");
+
+  run({known_cc.create(), listener_cc.create(), impl_cc.create(),
+       bar_cc.create(), cls},
+      /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+  EXPECT_CODE_EQ(on_event->get_code(), expected_on_event.get());
+}
+
+INSTANTIATE_TEST_SUITE_P(WriteTiming,
+                         FinalInlineWriteTimingTest,
+                         ::testing::Values(WriteTiming::ReadBeforeWrite,
+                                           WriteTiming::WriteBeforeRead),
+                         [](const ::testing::TestParamInfo<WriteTiming>& info) {
+                           switch (info.param) {
+                           case WriteTiming::ReadBeforeWrite:
+                             return "ReadBeforeWrite";
+                           case WriteTiming::WriteBeforeRead:
+                             return "WriteBeforeRead";
+                           }
+                           return "Unknown";
+                         });
+
+// `helper` runs before either final field is written but reads only `x`, so
+// only `x` is kept; the read of `y` in `observe` still becomes 7.
+TEST_F(FinalInlineTest, staticFinalNotReadWhileItsClassInitializerRunsInlined) {
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get(),
+                               ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  create_field_with_zero_value("LFoo;.y:I", m_cc.get(),
+                               ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (invoke-static () "LFoo;.helper:()I")
+        (const v0 5)
+        (sput v0 "LFoo;.x:I")
+        (const v0 7)
+        (sput v0 "LFoo;.y:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* helper = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:()I"
+      (
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )");
+  m_cc->add_method(helper);
+  auto* observe = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.observe:()V"
+      (
+        (sget "LFoo;.y:I")
+        (move-result-pseudo v0)
+        (invoke-static (v0) "LLog;.v:(I)V")
+        (return-void)
+      )
+    )
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  auto expected_helper =
+      assembler::ircode_from_string(assembler::to_string(helper->get_code()));
+  auto expected_observe = assembler::ircode_from_string(R"(
+    (
+      (const v0 7)
+      (invoke-static (v0) "LLog;.v:(I)V")
+      (return-void)
+    )
+  )");
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_CODE_EQ(helper->get_code(), expected_helper.get());
+  EXPECT_CODE_EQ(observe->get_code(), expected_observe.get());
+}

@@ -3534,3 +3534,142 @@ TEST_F(FinalInlineTest, clinitCycleWithoutRootIsCounted) {
   EXPECT_EQ(stats.possible_cycles, 1);
   EXPECT_EQ(stats.left_out_classes, 2);
 }
+
+TEST_F(FinalInlineTest, staticFieldOfInterfaceReadThroughImplementorIsADep) {
+  // Java:
+  //   interface I { int X = A.Y + 1; }
+  //   class Impl implements I {}
+  //   class A { static int t = Impl.X; static final int Y = A.five(); }
+  // Reading Impl.X initializes I, the interface that declares X, so A and I
+  // form an initialization cycle. When A is initialized first, I's <clinit>
+  // reads A.Y while it is still 0 and sets X to 1, not 6.
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* field_x = create_field_with_zero_value(
+      "LI;.X:I", &i_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  auto* i_clinit = assembler::method_from_string(R"(
+    (method (public static constructor) "LI;.<clinit>:()V"
+     (
+      (sget "LA;.Y:I")
+      (move-result-pseudo v0)
+      (add-int/lit v0 v0 1)
+      (sput v0 "LI;.X:I")
+      (return-void)
+     )
+    )
+  )");
+  i_creator.add_method(i_clinit);
+  auto* i_cls = i_creator.create();
+
+  ClassCreator impl_creator(DexType::make_type("LImpl;"));
+  impl_creator.set_super(type::java_lang_Object());
+  impl_creator.add_interface(i_cls->get_type());
+  auto* impl_cls = impl_creator.create();
+
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.t:I", &a_creator);
+  create_field_with_zero_value("LA;.Y:I", &a_creator,
+                               ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+     (
+      (sget "LImpl;.X:I")
+      (move-result-pseudo v0)
+      (sput v0 "LA;.t:I")
+      (const v1 5)
+      (sput v1 "LA;.Y:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+  auto expected =
+      assembler::ircode_from_string(assembler::to_string(i_clinit->get_code()));
+
+  run({i_cls, impl_cls, a_cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+  ASSERT_EQ(i_cls->get_clinit(), i_clinit);
+  EXPECT_CODE_EQ(i_clinit->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, inheritedInstanceFieldReadThroughSubclassIsADep) {
+  // Java:
+  //   class Base { final int f; Base() { f = 7; } }
+  //   class Sub extends Base {}
+  //   class Foo { final int g; Foo(Sub s) { g = s.f; } int getG() { return g; }
+  //   }
+  // `s.f` reads Base.f, so Foo's constructor is analyzed after Base's and
+  // knows that g is 7.
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.add_field(DexField::make_field("LBase;.f:I")
+                             ->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 7)
+      (iput v1 v0 "LBase;.f:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base->get_type());
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LSub;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "LBase;.<init>:()V")
+      (return-void)
+     )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+
+  m_cc->add_field(
+      DexField::make_field("LFoo;.g:I")->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LSub;)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (iget v1 "LSub;.f:I")
+      (move-result-pseudo v2)
+      (iput v2 v0 "LFoo;.g:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* get_g = assembler::method_from_string(R"(
+    (method (public) "LFoo;.getG:()I"
+     (
+      (load-param-object v0)
+      (iget v0 "LFoo;.g:I")
+      (move-result-pseudo v1)
+      (return v1)
+     )
+    )
+  )");
+  m_cc->add_method(get_g);
+  auto* cls = m_cc->create();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v1 7)
+      (return v1)
+    )
+  )");
+
+  // Foo comes first, so the old order analyzed it before Base.
+  run({cls, sub, base}, nullptr);
+
+  EXPECT_CODE_EQ(get_g->get_code(), expected.get());
+}

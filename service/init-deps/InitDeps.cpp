@@ -41,6 +41,15 @@ std::ostream& operator<<(std::ostream& o,
   return o;
 }
 
+// The class that declares the field `ref` accesses. Accessing a static field
+// initializes only that class (JLS 12.4.1), and constant propagation reads the
+// value of either kind of field from it. A field that does not resolve is
+// declared in no class in scope.
+DexClass* declaring_class(const DexFieldRef* ref) {
+  auto* field = resolve_field(ref);
+  return field == nullptr ? nullptr : type_class(field->get_class());
+}
+
 auto compute_deps(const Scope& scope,
                   const UnorderedSet<const DexClass*>& scope_set) {
   InsertOnlyConcurrentMap<DexClass*, std::vector<DexClass*>> deps_parallel;
@@ -81,7 +90,7 @@ auto compute_deps(const Scope& scope,
                                   [&](IROpcode op, DexFieldRef* field,
                                       const DexMethodHandle* /* handle */) {
                                     if (opcode::is_an_sfield_op(op)) {
-                                      add_dep(type_class(field->get_class()));
+                                      add_dep(declaring_class(field));
                                     }
                                   });
             for_each_invoke(insn,
@@ -253,7 +262,7 @@ Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
             ctor->get_code(), [&](const IRList::iterator& it) {
               auto* insn = it->insn;
               if (opcode::is_an_iget(insn->opcode())) {
-                auto* dependee_cls = type_class(insn->get_field()->get_class());
+                auto* dependee_cls = declaring_class(insn->get_field());
                 if (dependee_cls == nullptr || dependee_cls == cls) {
                   return cfg_adapter::LOOP_CONTINUE;
                 }

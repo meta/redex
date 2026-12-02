@@ -21,8 +21,12 @@ StyleAnalysis create_style_analysis(const boost::filesystem::path& tmp_path,
   dex_stores.emplace_back(store);
   resources::ReachabilityOptions options;
   ResourceConfig global_resource_config;
-  return StyleAnalysis{tmp_path.string(), global_resource_config, options,
-                       dex_stores, UnorderedSet<uint32_t>()};
+  auto r_class_arrays = resources::RClassReader(global_resource_config)
+                            .analyze_r_class_arrays(classes);
+  always_assert(r_class_arrays);
+  return StyleAnalysis{tmp_path.string(), global_resource_config,
+                       options,           dex_stores,
+                       *r_class_arrays,   UnorderedSet<uint32_t>()};
 }
 
 const UnorderedMap<std::string, UnorderedSet<uint32_t>> INITIAL_OPTIMIZATIONS =

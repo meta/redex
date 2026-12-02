@@ -20,23 +20,27 @@ class StyleAnalysis {
                 const GlobalConfig& global_config,
                 const resources::ReachabilityOptions& options,
                 DexStoresVector& stores,
+                const resources::RClassArrayValues& r_class_arrays,
                 const UnorderedSet<uint32_t>& additional_roots)
       : StyleAnalysis(
             zip_dir,
             *global_config.get_config_by_name<ResourceConfig>("resources"),
             options,
             stores,
+            r_class_arrays,
             additional_roots) {}
   StyleAnalysis(const std::string& zip_dir,
                 const ResourceConfig& global_resources_config,
                 resources::ReachabilityOptions options,
                 DexStoresVector& stores,
+                const resources::RClassArrayValues& r_class_arrays,
                 const UnorderedSet<uint32_t>& additional_roots)
       : m_options(std::move(options)), m_roots(additional_roots) {
     m_options.granular_style_reachability = true;
     m_reachable_resources = std::make_unique<resources::ReachableResources>(
         zip_dir, global_resources_config, m_options);
-    auto code_roots = m_reachable_resources->get_resource_roots(stores);
+    auto code_roots =
+        m_reachable_resources->get_resource_roots(stores, r_class_arrays);
     for (auto root : UnorderedIterable(code_roots)) {
       m_roots.insert(root);
     }

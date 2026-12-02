@@ -461,6 +461,17 @@ void DedupResourcesPass::run_pass(DexStoresVector& stores,
   conf.get_json_config().get("apk_dir", "", apk_dir);
   always_assert(!apk_dir.empty());
 
+  // Before changing anything, read the resource ids in R class arrays, which
+  // step 8 rewrites.
+  resources::RClassReader r_class_reader(conf.get_global_config());
+  auto r_class_arrays =
+      r_class_reader.analyze_r_class_arrays(build_class_scope(stores));
+  if (!r_class_arrays) {
+    OptimizeResourcesPass::report_metric(
+        DEDUP_RES, resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY, 1, mgr);
+    return;
+  }
+
   // 1. Basic information about what shoudln't be operate on.
   UnorderedSet<uint32_t> disallowed_types;
   UnorderedSet<uint32_t> disallowed_ids;
@@ -506,7 +517,7 @@ void DedupResourcesPass::run_pass(DexStoresVector& stores,
 
   // 8. Fix up the arrays in the base R class, as well as R$styleable- any
   //    deleted entries are removed, the rest are remapped.
-  r_class_writer.remap_resource_class_arrays(stores, old_to_new);
+  r_class_writer.remap_resource_class_arrays(*r_class_arrays, old_to_new);
 
   // 9. Renumber all resource references within the resource table. And write
   // out result

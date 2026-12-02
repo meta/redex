@@ -268,7 +268,7 @@ using ArrayAnalyzer = InstructionAnalyzerCombiner<cp::ClinitFieldAnalyzer,
                                                   cp::HeapEscapeAnalyzer,
                                                   cp::PrimitiveAnalyzer>;
 
-FieldArrayValues RClassReader::analyze_clinit(
+std::optional<FieldArrayValues> RClassReader::analyze_clinit(
     DexClass* cls, const FieldArrayValues& known_field_values) const {
   FieldArrayValues values;
   auto* clinit = cls->get_clinit();
@@ -279,6 +279,12 @@ FieldArrayValues RClassReader::analyze_clinit(
   auto& cfg = clinit->get_code()->cfg();
   cfg.calculate_exit_block();
 
+  auto unknown = [&](const IRInstruction* store, const char* reason) {
+    TRACE(OPTRES, 1, "Unknown R class array value in %s: %s, stored by %s",
+          SHOW(cls), reason, SHOW(store));
+    return std::nullopt;
+  };
+
   cp::intraprocedural::FixpointIterator intra_cp(
       cfg, ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type()), nullptr,
                          nullptr, nullptr));
@@ -287,7 +293,9 @@ FieldArrayValues RClassReader::analyze_clinit(
   Lazy<live_range::UseDefChains> udchain(
       [&]() { return live_range::Chains(cfg).get_use_def_chains(); });
 
-  UnorderedSet<DexField*> locally_built_fields;
+  // Each field whose array the clinit builds, and an instruction storing it.
+  std::map<DexField*, const IRInstruction*, dexfields_comparator>
+      locally_built_fields;
   for (auto* block : cfg.blocks()) {
     auto env = intra_cp.get_entry_state_at(block);
     auto last_insn = block->get_last_insn();
@@ -299,44 +307,46 @@ FieldArrayValues RClassReader::analyze_clinit(
         // Some day.
         auto* field_type = insn->get_field()->get_type();
         auto* field_def = insn->get_field()->as_def();
-        always_assert(type::is_array(field_type));
-        const DexType* element_type =
-            type::make_array_component_type(field_type);
-        always_assert_log(type::is_int(element_type),
-                          "R clinit array are expected to be [I. Got %s",
-                          SHOW(field_type));
+        if (!type::is_array(field_type) ||
+            !type::is_int(type::make_array_component_type(field_type))) {
+          return unknown(insn, "the field is not an int[]");
+        }
+        if (field_def == nullptr) {
+          return unknown(insn, "the field is not defined");
+        }
 
-        auto array_domain =
-            env.get_pointee<ConstantValueArrayDomain>(insn->src(0));
-        if (!array_domain.is_value()) {
-          // assert that this is coming from a different array that is already
-          // known; if so then this "reuse" does not need to be tracked
+        // Arrays joined at a merge point are no longer one heap pointer.
+        auto heap_ptr = env.get(insn->src(0)).maybe_get<AbstractHeapPointer>();
+        if (!heap_ptr ||
+            !env.get_pointee<ConstantValueArrayDomain>(*heap_ptr).is_value()) {
+          // The array may come unchanged from a different array that is
+          // already known; if so then this "reuse" does not need to be tracked
           // specially.
           const auto& defs = udchain->at((live_range::Use){insn, 0});
-          always_assert_log(defs.size() == 1,
-                            "Expecting single def flowing into field %s in %s ",
-                            SHOW(insn->get_field()), SHOW(cfg));
+          if (defs.size() != 1) {
+            return unknown(insn, "the array has more than one definition");
+          }
           IRInstruction* def = *defs.begin();
           if (opcode::is_move_result_pseudo_object(def->opcode())) {
             auto it =
                 cfg.primary_instruction_of_move_result(cfg.find_insn(def));
             def = it->insn;
           }
-          always_assert_log(def->opcode() == OPCODE_SGET_OBJECT,
-                            "Unsupported array definition at %s in %s",
-                            SHOW(def), SHOW(cfg));
+          if (def->opcode() != OPCODE_SGET_OBJECT) {
+            return unknown(insn, "the array is neither built nor read here");
+          }
           auto* source_field = def->get_field();
           if (!is_external_ref(source_field)) {
-            always_assert_log(known_field_values.count(source_field) > 0,
-                              "Field %s was not analyzed",
-                              SHOW(source_field));
+            auto known = known_field_values.find(source_field);
+            if (known == known_field_values.end()) {
+              return unknown(insn, "the array is read from an unknown field");
+            }
             // Give callers a consistent view of the used IDs for fields that
             // reference other fields.
-            auto known_values = known_field_values.at(source_field);
-            values.emplace(field_def, known_values);
+            values.emplace(field_def, known->second);
           }
         } else {
-          locally_built_fields.emplace(field_def);
+          locally_built_fields.emplace(field_def, insn);
         }
       }
       intra_cp.analyze_instruction(insn, &env, insn == last_insn->insn);
@@ -344,29 +354,56 @@ FieldArrayValues RClassReader::analyze_clinit(
   }
 
   auto env = intra_cp.get_exit_state_at(cfg.exit_block());
-  for (auto* f : UnorderedIterable(locally_built_fields)) {
+  for (auto&& [f, store] : locally_built_fields) {
     auto field_value = env.get(f);
     auto heap_ptr = field_value.maybe_get<AbstractHeapPointer>();
-    always_assert_log(heap_ptr && heap_ptr->is_value(),
-                      "Could not determine field value %s", SHOW(f));
+    if (!heap_ptr || !heap_ptr->is_value()) {
+      return unknown(store, "the field's array is unknown at the exit");
+    }
     auto array_domain = env.get_pointee<ConstantValueArrayDomain>(*heap_ptr);
-    always_assert(array_domain.is_value());
+    if (!array_domain.is_value()) {
+      return unknown(store, "the array's content is unknown at the exit");
+    }
     std::vector<uint32_t> array_content;
     auto len = array_domain.length();
     for (size_t i = 0; i < len; ++i) {
       auto value = array_domain.get(static_cast<uint32_t>(i))
                        .maybe_get<SignedConstantDomain>();
-      always_assert_log(value,
-                        "%s is not in the SignedConstantDomain, "
-                        "stored at %zu in %s:\n%s",
-                        SHOW(array_domain.get(i)), i, SHOW(clinit), SHOW(cfg));
-      auto cst = value->get_constant();
-      always_assert_log(cst, "%s is not a constant", SHOW(*value));
+      auto cst = value ? value->get_constant() : std::nullopt;
+      if (!cst) {
+        return unknown(store, "an array element is not a constant");
+      }
       array_content.emplace_back(static_cast<uint32_t>(*cst));
     }
     values.emplace(f, std::move(array_content));
   }
   return values;
+}
+
+std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
+    const Scope& scope) const {
+  Timer t("analyze_r_class_arrays");
+  RClassArrayValues class_states;
+  // State of all R class fields before remapping
+  FieldArrayValues all_field_values;
+  bool all_known = true;
+  ordered_r_class_iteration(scope, [&](DexClass* cls) {
+    if (!all_known) {
+      return;
+    }
+    TRACE(OPTRES, 3, "analyze_r_class_arrays, considering class %s", SHOW(cls));
+    auto values = analyze_clinit(cls, all_field_values);
+    if (!values) {
+      all_known = false;
+      return;
+    }
+    all_field_values.insert(values->begin(), values->end());
+    class_states.emplace_back(cls, std::move(*values));
+  });
+  if (!all_known) {
+    return std::nullopt;
+  }
+  return class_states;
 }
 
 void RClassReader::ordered_r_class_iteration(
@@ -389,19 +426,15 @@ void RClassReader::ordered_r_class_iteration(
 }
 
 void RClassReader::extract_resource_ids_from_static_arrays(
-    const Scope& scope,
+    const RClassArrayValues& r_class_arrays,
     const UnorderedSet<DexField*>& array_fields,
-    UnorderedSet<uint32_t>* out_values) const {
-  Timer t("extract_resource_ids_from_static_arrays");
-  FieldArrayValues field_values;
-  ordered_r_class_iteration(scope, [&](DexClass* cls) {
-    auto class_state = analyze_clinit(cls, field_values);
-    field_values.insert(class_state.begin(), class_state.end());
-  });
-  for (auto&& [f, vec] : field_values) {
-    auto* field_def = f->as_def();
-    if (field_def != nullptr && array_fields.count(field_def) > 0) {
-      out_values->insert(vec.begin(), vec.end());
+    UnorderedSet<uint32_t>* out_values) {
+  for (const auto& [cls, field_values] : r_class_arrays) {
+    for (auto&& [f, vec] : field_values) {
+      auto* field_def = f->as_def();
+      if (field_def != nullptr && array_fields.count(field_def) > 0) {
+        out_values->insert(vec.begin(), vec.end());
+      }
     }
   }
 }
@@ -592,27 +625,12 @@ size_t RClassWriter::remap_resource_class_clinit(
 }
 
 void RClassWriter::remap_resource_class_arrays(
-    DexStoresVector& stores,
+    const RClassArrayValues& r_class_arrays,
     const std::map<uint32_t, uint32_t>& old_to_remapped_ids) const {
   Timer t("remap_resource_class_arrays");
-  // State of all R class fields before remapping
-  FieldArrayValues all_field_values;
-  RClassReader r_class_reader(m_global_resources_config);
-
-  std::vector<std::pair<DexClass*, FieldArrayValues>> class_states;
-  auto scope = build_class_scope(stores);
-
-  r_class_reader.ordered_r_class_iteration(scope, [&](DexClass* cls) {
-    TRACE(OPTRES, 3, "remap_resource_class_arrays, considering class %s",
-          SHOW(cls));
-    auto values = r_class_reader.analyze_clinit(cls, all_field_values);
-    class_states.emplace_back(cls, values);
-    all_field_values.insert(values.begin(), values.end());
-  });
-
   // Actually remap the values in arrays.
   Scope cleanup_scope;
-  for (auto& [cls, field_values] : class_states) {
+  for (const auto& [cls, field_values] : r_class_arrays) {
     cleanup_scope.emplace_back(cls);
     if (!field_values.empty()) {
       auto changes =

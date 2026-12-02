@@ -183,15 +183,16 @@ TEST_F(RClassTest, extractStaticArrayValues) {
   // Basic check on returning only IDs related to given fields.
   {
     UnorderedSet<uint32_t> values;
-    r_class_reader.extract_resource_ids_from_static_arrays({base_r_class}, {},
-                                                           &values);
+    resources::RClassReader::extract_resource_ids_from_static_arrays(
+        *r_class_reader.analyze_r_class_arrays({base_r_class}), {}, &values);
     EXPECT_EQ(values.size(), 0);
   }
   {
     DexFieldRef* ref = DexField::get_field("Lcom/redextest/R;.one:[I");
     UnorderedSet<uint32_t> values;
-    r_class_reader.extract_resource_ids_from_static_arrays(
-        {base_r_class}, {ref->as_def()}, &values);
+    resources::RClassReader::extract_resource_ids_from_static_arrays(
+        *r_class_reader.analyze_r_class_arrays({base_r_class}), {ref->as_def()},
+        &values);
     EXPECT_THAT(unordered_unsafe_unwrap(values),
                 testing::UnorderedElementsAre(0x7f010000, 0x7f010001,
                                               0x7f010002, 0x7f010003));
@@ -200,8 +201,9 @@ TEST_F(RClassTest, extractStaticArrayValues) {
     DexFieldRef* ref_a = DexField::get_field("Lcom/redextest/R;.two:[I");
     DexFieldRef* ref_b = DexField::get_field("Lcom/redextest/R;.three:[I");
     UnorderedSet<uint32_t> values;
-    r_class_reader.extract_resource_ids_from_static_arrays(
-        {base_r_class}, {ref_a->as_def(), ref_b->as_def()}, &values);
+    resources::RClassReader::extract_resource_ids_from_static_arrays(
+        *r_class_reader.analyze_r_class_arrays({base_r_class}),
+        {ref_a->as_def(), ref_b->as_def()}, &values);
     EXPECT_THAT(unordered_unsafe_unwrap(values),
                 testing::UnorderedElementsAre(0x7f020000, 0x7f020001,
                                               0x7f020002, 0x7f020003,
@@ -214,8 +216,9 @@ TEST_F(RClassTest, extractStaticArrayValues) {
     DexFieldRef* ref =
         DexField::get_field("Lcom/redextest/R$styleable2;.five:[I");
     UnorderedSet<uint32_t> values;
-    r_class_reader.extract_resource_ids_from_static_arrays(
-        {another_styleable_r_class}, {ref->as_def()}, &values);
+    resources::RClassReader::extract_resource_ids_from_static_arrays(
+        *r_class_reader.analyze_r_class_arrays({another_styleable_r_class}),
+        {ref->as_def()}, &values);
     EXPECT_THAT(unordered_unsafe_unwrap(values),
                 testing::UnorderedElementsAre(0x7f050000,
                                               0x7f050001,
@@ -233,8 +236,9 @@ TEST_F(RClassTest, extractStaticArrayValues) {
     DexFieldRef* ref =
         DexField::get_field("Lcom/redextest/R$styleable_sgets;.seven:[I");
     UnorderedSet<uint32_t> values;
-    r_class_reader.extract_resource_ids_from_static_arrays(
-        *classes, {ref->as_def()}, &values);
+    resources::RClassReader::extract_resource_ids_from_static_arrays(
+        *r_class_reader.analyze_r_class_arrays(*classes), {ref->as_def()},
+        &values);
     EXPECT_THAT(unordered_unsafe_unwrap(values),
                 testing::UnorderedElementsAre(0x7f040000, 0x7f040001))
         << "seven is incorrect";
@@ -249,7 +253,7 @@ TEST_F(RClassTest, analyzeStaticInitializers) {
 
   resources::RClassReader r_class_reader(global_resources_config);
 
-  auto field_values = r_class_reader.analyze_clinit(base_r_class, {});
+  auto field_values = *r_class_reader.analyze_clinit(base_r_class, {});
   dump_field_values(field_values);
 
   EXPECT_EQ(field_values.size(), 4);
@@ -285,7 +289,7 @@ TEST_F(RClassTest, analyzeStaticInitializers) {
   field_values.clear();
 
   auto styleable_field_values =
-      r_class_reader.analyze_clinit(styleable_class, {});
+      *r_class_reader.analyze_clinit(styleable_class, {});
   dump_field_values(styleable_field_values);
 
   EXPECT_EQ(styleable_field_values.size(), 1);
@@ -346,8 +350,11 @@ TEST_F(RClassTest, remapResourceClassArrays) {
     old_to_remapped_ids.emplace(i, i);
   }
 
+  resources::RClassReader r_class_reader(global_resources_config);
   resources::RClassWriter r_class_writer(global_resources_config);
-  r_class_writer.remap_resource_class_arrays(stores, old_to_remapped_ids);
+  r_class_writer.remap_resource_class_arrays(
+      *r_class_reader.analyze_r_class_arrays(build_class_scope(stores)),
+      old_to_remapped_ids);
 
   // Take the string representation of the field, and its expected array size to
   // ensure that a sensible SPUT was emitted.
@@ -425,8 +432,11 @@ TEST_F(RClassTest, noDoubleRemappingArrays) {
   constexpr uint32_t TARGET_ID = 0x7f090000;
   std::map<uint32_t, uint32_t> old_to_remapped_ids{{0x7f040000, TARGET_ID},
                                                    {TARGET_ID, 0x7f099999}};
+  resources::RClassReader r_class_reader(global_resources_config);
   resources::RClassWriter r_class_writer(global_resources_config);
-  r_class_writer.remap_resource_class_arrays(stores, old_to_remapped_ids);
+  r_class_writer.remap_resource_class_arrays(
+      *r_class_reader.analyze_r_class_arrays(build_class_scope(stores)),
+      old_to_remapped_ids);
 
   DexClass* sget_r_class = get_r_class(*classes, styleable_sgets_r_class_name);
   auto* clinit = sget_r_class->get_clinit();
@@ -475,17 +485,11 @@ TEST_F(RClassTest, bePermissiveWhenInInstrumentationMode) {
     )
   )");
 
-  // Build up a totally separate store, scope of the specially instrumented
-  // class, so that this example, and the config options can be tested in
-  // isolation from eachother.
+  // Build up a totally separate scope of the specially instrumented class, so
+  // that this example, and the config options can be tested in isolation from
+  // eachother.
   Scope test_scope{instrumented_r_cls};
   prepare_methods_for_test(test_scope);
-
-  DexMetadata temp_metadata;
-  temp_metadata.set_id("classes");
-  DexStore temp_store(temp_metadata);
-  temp_store.add_classes(test_scope);
-  std::vector<DexStore> temp_stores{temp_store};
 
   auto* code = instrumented_r_cls->get_clinit()->get_code();
   std::cout << "Instrumented R clinit:" << "\n";
@@ -494,8 +498,10 @@ TEST_F(RClassTest, bePermissiveWhenInInstrumentationMode) {
   std::map<uint32_t, uint32_t> old_to_remapped_ids{{0x7f080000, 0x7f090000},
                                                    {0x7f080001, 0x7f090001}};
 
+  resources::RClassReader r_class_reader(instrumented_global_resources_config);
   resources::RClassWriter r_class_writer(instrumented_global_resources_config);
-  r_class_writer.remap_resource_class_arrays(temp_stores, old_to_remapped_ids);
+  r_class_writer.remap_resource_class_arrays(
+      *r_class_reader.analyze_r_class_arrays(test_scope), old_to_remapped_ids);
 
   std::cout << "Remapped Instrumented R clinit:" << "\n";
   dump_code_verbose(code);
@@ -541,4 +547,95 @@ TEST_F(RClassTest, methodHandleCallInClinitIsRejectedLikeACall) {
 
   resources::RClassReader r_class_reader(global_resources_config);
   EXPECT_THROW((void)r_class_reader.is_r_class(r_cls), RedexException);
+}
+
+namespace {
+// Analyzes the arrays of the given R class, next to an app class it may use.
+std::optional<resources::RClassArrayValues> analyze_r_class_arrays(
+    const ResourceConfig& config, const char* r_class_s_expr) {
+  auto* hook_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/Hook;"
+      (field (public static) "Lcom/redextest/Hook;.id:I")
+      (method (public static) "Lcom/redextest/Hook;.track:()V"
+        (
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{hook_cls, assembler::class_from_string(r_class_s_expr)};
+  prepare_methods_for_test(test_scope);
+  resources::RClassReader r_class_reader(config);
+  return r_class_reader.analyze_r_class_arrays(test_scope);
+}
+} // namespace
+
+// In instrumented builds, a call into app code after the store may replace the
+// array, so its value is unknown.
+TEST_F(RClassTest, arrayUnknownAfterCallIsReported) {
+  EXPECT_FALSE(analyze_r_class_arrays(instrumented_global_resources_config, R"(
+    (class (public final) "Lcom/redextest/R$styleable_hook;"
+      (field (public static) "Lcom/redextest/R$styleable_hook;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_hook;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f010000))
+          (sput-object v1 "Lcom/redextest/R$styleable_hook;.ids:[I")
+          (invoke-static () "Lcom/redextest/Hook;.track:()V")
+          (return-void)
+        )
+      )
+    )
+  )"));
+}
+
+TEST_F(RClassTest, eitherOfTwoArraysIsReported) {
+  EXPECT_FALSE(analyze_r_class_arrays(global_resources_config, R"(
+    (class (public final) "Lcom/redextest/R$styleable_either;"
+      (field (public static) "Lcom/redextest/R$styleable_either;.ids:[I")
+      (field (public static) "Lcom/redextest/R$styleable_either;.flag:Z")
+      (method (static constructor) "Lcom/redextest/R$styleable_either;.<clinit>:()V"
+        (
+          (sget-boolean "Lcom/redextest/R$styleable_either;.flag:Z")
+          (move-result-pseudo v0)
+          (const v1 1)
+          (if-eqz v0 :other)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (7f010000))
+          (goto :store)
+          (:other)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (7f010001))
+          (:store)
+          (sput-object v2 "Lcom/redextest/R$styleable_either;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )"));
+}
+
+TEST_F(RClassTest, nonConstantElementIsReported) {
+  EXPECT_FALSE(analyze_r_class_arrays(global_resources_config, R"(
+    (class (public final) "Lcom/redextest/R$styleable_element;"
+      (field (public static) "Lcom/redextest/R$styleable_element;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_element;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/Hook;.id:I")
+          (move-result-pseudo v0)
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (const v3 0)
+          (aput v0 v2 v3)
+          (sput-object v2 "Lcom/redextest/R$styleable_element;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )"));
 }

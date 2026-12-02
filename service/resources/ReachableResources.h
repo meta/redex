@@ -44,8 +44,10 @@ class ReachableResources {
 
   // Establishes reachable entry points from the given classes,
   // AndroidManifest.xml files in the unpack dir, and IDs matching any
-  // configured resource name prefixes.
-  UnorderedSet<uint32_t> get_resource_roots(DexStoresVector& stores);
+  // configured resource name prefixes. `r_class_arrays` holds the array values
+  // of the R classes in `stores`, see `RClassReader::analyze_r_class_arrays`.
+  UnorderedSet<uint32_t> get_resource_roots(
+      DexStoresVector& stores, const RClassArrayValues& r_class_arrays);
   UnorderedSet<uint32_t> compute_transitive_closure(
       const UnorderedSet<uint32_t>& roots);
 

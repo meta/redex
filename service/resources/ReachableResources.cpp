@@ -58,6 +58,7 @@ UnorderedSet<uint32_t> get_disallowed_resources(
 UnorderedSet<uint32_t> find_code_resource_references(
     DexStoresVector& stores,
     const resources::RClassReader& r_class_reader,
+    const resources::RClassArrayValues& r_class_arrays,
     const std::map<std::string, std::vector<uint32_t>>& name_to_ids,
     bool check_string_for_name,
     bool assume_id_inlined) {
@@ -174,8 +175,8 @@ UnorderedSet<uint32_t> find_code_resource_references(
     }
   }
 
-  r_class_reader.extract_resource_ids_from_static_arrays(scope, array_fields,
-                                                         &ids_from_code);
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      r_class_arrays, array_fields, &ids_from_code);
   insert_unordered_iterable(ids_from_code, potential_ids_from_code);
   insert_unordered_iterable(ids_from_code, potential_ids_from_strings);
   return ids_from_code;
@@ -205,10 +206,10 @@ UnorderedSet<uint32_t> get_resources_by_prefix_and_name(
 }
 
 UnorderedSet<uint32_t> ReachableResources::get_resource_roots(
-    DexStoresVector& stores) {
+    DexStoresVector& stores, const RClassArrayValues& r_class_arrays) {
   // Roots from dex code.
   auto ids_from_code = find_code_resource_references(
-      stores, *m_r_class_reader, m_res_table->name_to_ids,
+      stores, *m_r_class_reader, r_class_arrays, m_res_table->name_to_ids,
       m_options.check_string_for_name, m_options.assume_id_inlined);
   const auto& sorted_res_ids = m_res_table->sorted_res_ids;
   UnorderedSet<uint32_t> existing_resids;

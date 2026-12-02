@@ -188,8 +188,20 @@ void OptimizeResourcesPass::run_pass(DexStoresVector& stores,
   auto* resources = reachable_resources.get_android_resources();
   auto* res_table = reachable_resources.get_res_table();
 
+  // Before changing anything, read the resource ids in R class arrays. If one
+  // is unknown, so are the resources code uses and the rewriting of the arrays.
+  resources::RClassReader r_class_reader(conf.get_global_config());
+  auto r_class_arrays =
+      r_class_reader.analyze_r_class_arrays(build_class_scope(stores));
+  if (!r_class_arrays) {
+    report_metric(OPTRES, resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY,
+                  1, mgr);
+    return;
+  }
+
   // 2. Read entry points from the app code and manifest to resource ids.
-  auto initial_reachable_ids = reachable_resources.get_resource_roots(stores);
+  auto initial_reachable_ids =
+      reachable_resources.get_resource_roots(stores, *r_class_arrays);
   report_metric(OPTRES, "num_ids_from_code",
                 reachable_resources.code_roots_size(), mgr);
   TRACE(OPTRES, 2, "Total manifest_roots count: %zu",
@@ -244,7 +256,8 @@ void OptimizeResourcesPass::run_pass(DexStoresVector& stores,
 
     // 8. Fix up the arrays in the base R class, as well as R$styleable- any
     //    deleted entries are removed, the rest are remapped.
-    r_class_writer.remap_resource_class_arrays(stores, kept_to_remapped_ids);
+    r_class_writer.remap_resource_class_arrays(*r_class_arrays,
+                                               kept_to_remapped_ids);
 
     // 9. Renumber all resource references and write out the new resource table
     // to disk.
@@ -261,7 +274,8 @@ void OptimizeResourcesPass::run_pass(DexStoresVector& stores,
         kept_ids_to_itself[id] = id;
       }
     }
-    r_class_writer.remap_resource_class_arrays(stores, kept_ids_to_itself);
+    r_class_writer.remap_resource_class_arrays(*r_class_arrays,
+                                               kept_ids_to_itself);
     const auto& res_files = resources->find_resources_files();
     res_table->nullify_res_ids_and_serialize(res_files);
   }

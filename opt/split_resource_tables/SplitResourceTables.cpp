@@ -332,6 +332,18 @@ void SplitResourceTablesPass::run_pass(DexStoresVector& stores,
   always_assert(!zip_dir.empty());
 
   TRACE(SPLIT_RES, 2, "Begin SplitResourceTablesPass");
+
+  // Before changing anything, read the resource ids in R class arrays, which
+  // get rewritten below.
+  resources::RClassReader r_class_reader(cfg.get_global_config());
+  auto r_class_arrays =
+      r_class_reader.analyze_r_class_arrays(build_class_scope(stores));
+  if (!r_class_arrays) {
+    TRACE(SPLIT_RES, 1, "Skipping: the value of an R class array is unknown");
+    mgr.set_metric(resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY, 1);
+    return;
+  }
+
   auto resources = create_resource_reader(zip_dir);
   auto res_table = resources->load_res_table();
   auto initial_arsc_length = get_arsc_file_size(zip_dir);
@@ -433,7 +445,8 @@ void SplitResourceTablesPass::run_pass(DexStoresVector& stores,
     resources->remap_xml_reference_attributes(f, old_to_remapped_ids);
   }
 
-  r_class_writer.remap_resource_class_arrays(stores, old_to_remapped_ids);
+  r_class_writer.remap_resource_class_arrays(*r_class_arrays,
+                                             old_to_remapped_ids);
 
   // Set up the new types that will actually be created by the next step.
   for (const auto& t : new_types) {

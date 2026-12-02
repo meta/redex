@@ -17,6 +17,7 @@
 #include "ApkResources.h"
 #include "ConfigFiles.h"
 #include "Creators.h"
+#include "DedupResources.h"
 #include "DexAnnotation.h"
 #include "DexClass.h"
 #include "GlobalConfig.h"
@@ -28,8 +29,10 @@
 #include "RedexResources.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "ResourceValueMergingPass.h"
 #include "ResourcesTestDefs.h"
 #include "ResourcesValidationHelper.h"
+#include "SplitResourceTables.h"
 #include "Styles.h"
 #include "androidfw/ResourceTypes.h"
 #include "arsc/TestStructures.h"
@@ -456,7 +459,7 @@ TEST(ApkResources, TestReachableRoots) {
             temp_dir_path, global_resources_config, options);
         // For this test, no roots from code are applicable.
         DexStoresVector stores = make_empty_stores();
-        auto roots = reachable_resources.get_resource_roots(stores);
+        auto roots = reachable_resources.get_resource_roots(stores, {});
         for (const auto& name : expected_resource_roots) {
           auto expected_id = res_table->name_to_ids.at(name).at(0);
           EXPECT_EQ(roots.count(expected_id), 1)
@@ -537,6 +540,7 @@ TEST(ApkResources, StyleAnalysis) {
                                      global_resource_config,
                                      options,
                                      stores,
+                                     {},
                                      additional_roots);
         auto ambiguous = style_analysis.ambiguous_styles();
         EXPECT_EQ(ambiguous.size(), ambiguous_style_names.size());
@@ -562,7 +566,7 @@ TEST_F(ApkResourcesCodeRootsTest, RFieldReadThroughMethodHandleIsRoot) {
         auto get_roots = [&](DexStoresVector& stores) {
           resources::ReachableResources reachable_resources(
               temp_dir_path, global_resources_config, options);
-          return reachable_resources.get_resource_roots(stores);
+          return reachable_resources.get_resource_roots(stores, {});
         };
         auto stores_without_code = make_empty_stores();
         auto roots_without_code = get_roots(stores_without_code);
@@ -620,7 +624,7 @@ TEST_F(ApkResourcesCodeRootsTest, CallSiteArgumentsAreRoots) {
     auto get_roots = [&](DexStoresVector& stores) {
       resources::ReachableResources reachable_resources(
           temp_dir_path, global_resources_config, options);
-      return reachable_resources.get_resource_roots(stores);
+      return reachable_resources.get_resource_roots(stores, {});
     };
     auto stores_without_code = make_empty_stores();
     auto roots_without_code = get_roots(stores_without_code);
@@ -819,4 +823,109 @@ TEST_F(ApkResourcesPassTest, OptimizeResourcesLeavesUnnamedFilesAlone) {
 
         EXPECT_EQ(read_file(leftover_file), leftover_contents);
       });
+}
+
+namespace {
+
+// In instrumented builds (`cleanup_r_class_rewriting` off), an R class
+// <clinit> may call app code. Here the call comes after the store, so the
+// array the field holds at the end of the <clinit> is unknown:
+//
+//   public final class R$styleable {
+//     public static int[] ids;
+//     static {
+//       int[] a = {0x7f010000};
+//       ids = a;
+//       Hook.track();
+//     }
+//   }
+//
+// Without the array's ids, which resources the code uses is unknown, so
+// `pass`, which changes resources based on the R class arrays, changes
+// nothing.
+void expect_unknown_r_class_array_declines(Pass* pass) {
+  setup_resources_and_run([&](const std::string& temp_dir_path,
+                              ApkResources* /* unused */) {
+    auto* hook_cls = assembler::class_from_string(R"(
+      (class (public) "Lcom/example/Hook;"
+        (method (public static) "Lcom/example/Hook;.track:()V"
+          (
+            (return-void)
+          )
+        )
+      )
+    )");
+    auto* r_cls = assembler::class_from_string(R"(
+      (class (public final) "Lcom/example/R$styleable;"
+        (field (public static) "Lcom/example/R$styleable;.ids:[I")
+        (method (static constructor) "Lcom/example/R$styleable;.<clinit>:()V"
+          (
+            (const v0 1)
+            (new-array v0 "[I")
+            (move-result-pseudo-object v1)
+            (fill-array-data v1 #4 (7f010000))
+            (sput-object v1 "Lcom/example/R$styleable;.ids:[I")
+            (invoke-static () "Lcom/example/Hook;.track:()V")
+            (return-void)
+          )
+        )
+      )
+    )");
+    auto* clinit_code = r_cls->get_clinit()->get_code();
+    const auto clinit_before = assembler::to_string(clinit_code);
+    const auto arsc_path = temp_dir_path + "/resources.arsc";
+    const auto arsc_before = read_file(arsc_path);
+
+    DexStoresVector stores;
+    DexStore store("classes");
+    store.add_classes({hook_cls, r_cls});
+    stores.emplace_back(std::move(store));
+
+    Json::Value json_conf;
+    json_conf["apk_dir"] = temp_dir_path;
+    json_conf["redex"]["passes"].append(pass->name());
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    conf.get_global_config()
+        .get_config_by_name<ResourceConfig>("resources")
+        ->cleanup_r_class_rewriting = false;
+    auto out_dir = redex::make_tmp_dir("ApkResourcesTestOut%%%%%%%%");
+    boost::filesystem::create_directories(
+        boost::filesystem::path(out_dir.path) / "meta");
+    conf.set_outdir(out_dir.path);
+
+    PassManager manager({pass}, conf);
+    manager.run_passes(stores, conf);
+
+    const auto& pass_info = manager.get_pass_info();
+    ASSERT_EQ(pass_info.size(), 1);
+    EXPECT_EQ(pass_info.front().metrics.at("skipped_for_unknown_r_class_array"),
+              1);
+    EXPECT_EQ(assembler::to_string(clinit_code), clinit_before);
+    EXPECT_EQ(read_file(arsc_path), arsc_before);
+  });
+}
+
+} // namespace
+
+TEST_F(ApkResourcesCodeRootsTest, UnknownRClassArrayDeclinesOptimizeResources) {
+  OptimizeResourcesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest, UnknownRClassArrayDeclinesDedupResources) {
+  DedupResourcesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest,
+       UnknownRClassArrayDeclinesSplitResourceTables) {
+  SplitResourceTablesPass pass;
+  expect_unknown_r_class_array_declines(&pass);
+}
+
+TEST_F(ApkResourcesCodeRootsTest,
+       UnknownRClassArrayDeclinesResourceValueMerging) {
+  ResourceValueMergingPass pass;
+  expect_unknown_r_class_array_declines(&pass);
 }

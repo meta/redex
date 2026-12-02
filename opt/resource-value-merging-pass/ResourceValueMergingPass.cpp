@@ -87,7 +87,7 @@ void print_resources(
 
 void ResourceValueMergingPass::run_pass(DexStoresVector& stores,
                                         ConfigFiles& conf,
-                                        PassManager& /*mgr*/) {
+                                        PassManager& mgr) {
   TRACE(RES, 1, "ResourceValueMergingPass excluded_resources count: %zu",
         m_excluded_resources.size());
 
@@ -103,9 +103,21 @@ void ResourceValueMergingPass::run_pass(DexStoresVector& stores,
   auto resource_files = resources->find_resources_files();
   auto style_info = res_table->load_style_info();
 
+  // Without the resource ids in R class arrays, the styles code uses are
+  // unknown.
+  resources::RClassReader r_class_reader(conf.get_global_config());
+  auto r_class_arrays =
+      r_class_reader.analyze_r_class_arrays(build_class_scope(stores));
+  if (!r_class_arrays) {
+    TRACE(RES, 1, "Skipping: the value of an R class array is unknown");
+    mgr.set_metric(resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY, 1);
+    return;
+  }
+
   resources::ReachabilityOptions options;
   StyleAnalysis style_analysis(apk_dir, conf.get_global_config(), options,
-                               stores, UnorderedSet<uint32_t>());
+                               stores, *r_class_arrays,
+                               UnorderedSet<uint32_t>());
 
   const auto& ambiguous_styles = style_analysis.ambiguous_styles();
   const auto& directly_reachable_styles =
@@ -154,7 +166,8 @@ void ResourceValueMergingPass::run_pass(DexStoresVector& stores,
 
   if (traceEnabled(RES, 5)) {
     StyleAnalysis style_analysis_end(apk_dir, conf.get_global_config(), options,
-                                     stores, UnorderedSet<uint32_t>());
+                                     stores, *r_class_arrays,
+                                     UnorderedSet<uint32_t>());
     TRACE(RES, 5, "%s", style_analysis_end.dot(false, true).c_str());
   }
 }

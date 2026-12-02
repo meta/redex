@@ -14,6 +14,7 @@
 
 #include "ArtTypeCheck.h"
 #include "BigBlocks.h"
+#include "ClassReorderingPass.h"
 #include "DeterministicContainers.h"
 #include "DexAsm.h"
 #include "DexClass.h"
@@ -35,7 +36,8 @@ namespace {
 
 void run_passes(const std::vector<Pass*>& passes,
                 std::vector<DexClass*> classes,
-                bool type_check) {
+                bool type_check,
+                const RedexOptions& options = {}) {
   std::vector<DexStore> stores;
   DexMetadata dm;
   dm.set_id("classes");
@@ -54,7 +56,8 @@ void run_passes(const std::vector<Pass*>& passes,
     return all;
   };
   const method_splitting_test::ArtTypeCheckOfOutput art_check(methods());
-  PassManager manager(passes);
+  PassManager manager(passes, ConfigFiles(Json::Value(Json::objectValue)),
+                      options);
   if (!type_check) {
     manager.disable_checker();
   }
@@ -146,6 +149,64 @@ struct InstructionSequenceOutlinerTest : public RedexTest {
   void run(bool type_check = true) {
     std::vector<Pass*> passes = {new InstructionSequenceOutliner()};
     run_passes(passes, m_classes, type_check);
+  }
+
+  // Unrelated classes whose static methods share one sequence of calls on the
+  // interface `LItf;`. The outliner hosts that code at a type it references,
+  // and the only one is the interface. Returns the class that ends up holding
+  // the outlined method.
+  const DexClass* outline_interface_calls(int32_t min_sdk,
+                                          int32_t dex_version) {
+    DexType* itf = DexType::make_type("LItf;");
+    DexClass* itf_cls = create_class(itf, type::java_lang_Object(), {},
+                                     ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    m_classes.push_back(itf_cls);
+    for (const auto* name : {"LItf;.a:()V", "LItf;.b:()V"}) {
+      itf_cls->add_method(DexMethod::make_method(name)->make_concrete(
+          ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+    }
+
+    std::ostringstream oss;
+    oss << "(\n(load-param-object v0)\n";
+    for (int i = 0; i < 7; i++) {
+      oss << R"((invoke-interface (v0) "LItf;.a:()V"))" << "\n";
+    }
+    for (int i = 0; i < 7; i++) {
+      oss << R"((invoke-interface (v0) "LItf;.b:()V"))" << "\n";
+    }
+    oss << "(return-void)\n)";
+    std::vector<DexMethod*> methods;
+    for (int i = 0; i < 6; i++) {
+      auto caller = "LCaller" + std::to_string(i) + ";";
+      DexClass* cls = create_class(DexType::make_type(caller),
+                                   type::java_lang_Object(), {}, ACC_PUBLIC);
+      m_classes.push_back(cls);
+      auto* m = DexMethod::make_method(caller + ".m:(LItf;)V")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+      m->set_code(assembler::ircode_from_string(oss.str()));
+      cls->add_method(m);
+      methods.push_back(m);
+    }
+
+    RedexOptions options;
+    options.min_sdk = min_sdk;
+    options.input_dex_version = dex_version;
+    std::vector<Pass*> passes = {new InstructionSequenceOutliner()};
+    if (dex_version >= 37) {
+      // Dex 037 input needs its stricter class order.
+      passes.push_back(new ClassReorderingPass());
+    }
+    run_passes(passes, m_classes, /* type_check */ true, options);
+
+    cfg::ScopedCFG cfg(methods[0]->get_code());
+    for (auto& mie : cfg::InstructionIterable(*cfg)) {
+      auto* insn = mie.insn;
+      if (insn->has_method() && insn->get_method()->get_name()->str().find(
+                                    "$outlined") != std::string::npos) {
+        return type_class(insn->get_method()->get_class());
+      }
+    }
+    return nullptr;
   }
 
   // Gives several methods one body, an outlinable sequence with `middle` in
@@ -972,4 +1033,21 @@ TEST_F(InstructionSequenceOutlinerTest,
 
   run(/* type_check */ false);
   EXPECT_GT(check_caught_results(methods, exception), 0u);
+}
+
+// Dex files before version 037 may not call a static method of an interface
+// (constraint A24), whatever the app's min SDK. The outlined code goes to a
+// class instead.
+TEST_F(InstructionSequenceOutlinerTest, NoInterfaceHostBeforeDex037) {
+  const auto* host = outline_interface_calls(/* min_sdk */ 26,
+                                             /* dex_version */ 35);
+  ASSERT_NE(host, nullptr) << "nothing was outlined";
+  EXPECT_FALSE(is_interface(host)) << show(host);
+}
+
+TEST_F(InstructionSequenceOutlinerTest, InterfaceHostFromDex037) {
+  const auto* host = outline_interface_calls(/* min_sdk */ 26,
+                                             /* dex_version */ 37);
+  ASSERT_NE(host, nullptr) << "nothing was outlined";
+  EXPECT_EQ(host->get_type(), DexType::get_type("LItf;")) << show(host);
 }

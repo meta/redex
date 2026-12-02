@@ -2235,7 +2235,7 @@ class HostClassSelector {
   size_t m_hosted_base_count{0};
   size_t m_hosted_at_refs_count{0};
   size_t m_hosted_helper_count{0};
-  int m_min_sdk;
+  int32_t m_dex_version;
   size_t m_iteration;
 
  public:
@@ -2245,12 +2245,12 @@ class HostClassSelector {
   HostClassSelector(const Config& config,
                     PassManager& mgr,
                     DexState& dex_state,
-                    int min_sdk,
+                    int32_t dex_version,
                     size_t iteration)
       : m_config(config),
         m_mgr(mgr),
         m_dex_state(dex_state),
-        m_min_sdk(min_sdk),
+        m_dex_version(dex_version),
         m_iteration(iteration) {}
   ~HostClassSelector() {
     m_mgr.incr_metric("num_hosted_direct_count", m_hosted_direct_count);
@@ -2353,12 +2353,13 @@ class HostClassSelector {
     auto declaring_types = get_declaring_types(ci);
     always_assert(!declaring_types.empty());
 
-    auto can_be_host_class = [min_sdk = m_min_sdk](const DexType* type) {
+    auto can_be_host_class = [dex_version =
+                                  m_dex_version](const DexType* type) {
       auto* cls = type_class(type);
-      // Before Android 7, invoking static methods defined in interfaces was
-      // not supported. See rule A24 in
+      // Dex files before version 037 may not invoke static methods defined in
+      // interfaces, whatever the min SDK. See rule A24 in
       // https://source.android.com/devices/tech/dalvik/constraints
-      return min_sdk >= 24 || ((cls != nullptr) && !is_interface(cls));
+      return dex_version >= 37 || ((cls != nullptr) && !is_interface(cls));
     };
 
     // Whether this type will not trigger a clinit
@@ -2548,7 +2549,7 @@ static NewlyOutlinedMethods outline(
     const DexStore* store,
     const DexStoreDependencies& store_dependencies,
     DexState& dex_state,
-    int min_sdk,
+    int32_t dex_version,
     std::vector<CandidateWithInfo>* candidates_with_infos,
     UnorderedMap<DexMethod*, UnorderedSet<CandidateId>>*
         candidate_ids_by_methods,
@@ -2558,7 +2559,7 @@ static NewlyOutlinedMethods outline(
   MethodNameGenerator method_name_generator(mgr, iteration);
   OutlinedMethodCreator outlined_method_creator(config, mgr,
                                                 method_name_generator);
-  HostClassSelector host_class_selector(config, mgr, dex_state, min_sdk,
+  HostClassSelector host_class_selector(config, mgr, dex_state, dex_version,
                                         iteration);
   // While we have a set of beneficial candidates, many are overlapping each
   // other. We are using a priority queue to iteratively outline the most
@@ -3475,8 +3476,10 @@ void InstructionSequenceOutliner::run_pass(DexStoresVector& stores,
       // something and the other doesn't. Affects around 1.5% of candidates.
       DexState dex_state(mgr, init_classes_with_side_effects, dex, dex_id++,
                          reserved_trefs, reserved_mrefs);
+      // Redex writes its output in the input's dex version.
       auto newly_outlined_methods =
-          outline(m_config, mgr, store, store_dependencies, dex_state, min_sdk,
+          outline(m_config, mgr, store, store_dependencies, dex_state,
+                  mgr.get_redex_options().input_dex_version,
                   &candidates_with_infos, &candidate_ids_by_methods,
                   &outlined_methods, iteration, &num_reused_methods);
       outlined_methods_to_reorder.emplace_back(&dex, newly_outlined_methods);

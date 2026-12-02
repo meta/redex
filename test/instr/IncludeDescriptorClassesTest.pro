@@ -6,6 +6,7 @@
 -keepclasseswithmembers,includedescriptorclasses class redex.IncludeDescriptorClassesTest {
     ** preservedField;
     void methodWithPreservedArgs(...);
+    void methodWithPreservedArrayArgs(...);
 }
 
 -keepclasseswithmembers class redex.IncludeDescriptorClassesTest {

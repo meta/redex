@@ -853,7 +853,7 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
       std::vector<const DexType*> types;
       member->gather_types_shallow(types);
       for (const auto* type : types) {
-        if (auto* cls = type_class(type)) {
+        if (auto* cls = type_class(type::get_element_type_if_array(type))) {
           impl::KeepState::set_has_keep(cls, &m_keep_rule);
           if (cls->rstate.report_whyareyoukeeping()) {
             TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(cls),

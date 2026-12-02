@@ -27,6 +27,11 @@ class PreservedArgClass {
 class RenamedArgClass {
 }
 
+// PRECHECK: class: redex.PreservedArrayArgClass
+// POSTCHECK: class: redex.PreservedArrayArgClass
+class PreservedArrayArgClass {
+}
+
 public class IncludeDescriptorClassesTest {
     PreservedFieldClass preservedField;
     RenamedFieldClass renamedField;
@@ -34,6 +39,11 @@ public class IncludeDescriptorClassesTest {
     // PRECHECK: method: virtual redex.IncludeDescriptorClassesTest.methodWithPreservedArgs:(redex.PreservedArgClass)void (PUBLIC)
     // POSTCHECK: method: virtual redex.IncludeDescriptorClassesTest.methodWithPreservedArgs:(redex.PreservedArgClass)void (PUBLIC)
     public void methodWithPreservedArgs(PreservedArgClass arg) {
+    }
+
+    // PRECHECK: method: virtual redex.IncludeDescriptorClassesTest.methodWithPreservedArrayArgs:(redex.PreservedArrayArgClass[])void (PUBLIC)
+    // POSTCHECK: method: virtual redex.IncludeDescriptorClassesTest.methodWithPreservedArrayArgs:(redex.PreservedArrayArgClass[])void (PUBLIC)
+    public void methodWithPreservedArrayArgs(PreservedArrayArgClass[] arg) {
     }
 
     // PRECHECK: method: virtual redex.IncludeDescriptorClassesTest.methodWithRenamedArgs:(redex.RenamedArgClass)void (PUBLIC)

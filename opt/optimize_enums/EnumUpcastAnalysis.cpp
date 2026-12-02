@@ -14,6 +14,7 @@
 
 #include "ConstructorAnalysis.h"
 #include "Debug.h"
+#include "DexStore.h"
 #include "EnumClinitAnalysis.h"
 #include "Lazy.h"
 #include "LiveRange.h"
@@ -733,6 +734,11 @@ class EnumUpcastDetector {
         if (this_types.size() > 1) {
           reject(insn, this_types, UnsafeType::kUsageMultiEnumTypes);
         }
+        if (method::signatures_match(method, ENUM_TOSTRING_METHOD) ||
+            method::signatures_match(method, ENUM_HASHCODE_METHOD) ||
+            method::signatures_match(method, ENUM_NAME_METHOD)) {
+          reject_unless_referenceable(insn, this_types);
+        }
         return;
       }
     } else if (method == STRINGBUILDER_APPEND_METHOD) {
@@ -789,6 +795,28 @@ class EnumUpcastDetector {
     } else if (that_types.size() == 1 &&
                type::is_array(*unordered_any(that_types))) {
       reject(insn, that_types, UnsafeType::kUsageCastEnumArrayToObject);
+    }
+    reject_unless_referenceable(insn, that_types);
+  }
+
+  /**
+   * The transformation replaces `toString()`, `name()` and `hashCode()` of a
+   * candidate, and `String.valueOf` and `StringBuilder.append` of one, by calls
+   * of helper methods on the candidate's class. Rejects each candidate in
+   * `types` whose class the method being analyzed may not reference (see
+   * `XStoreRefs`), like root-store code and an enum of a feature module.
+   */
+  void reject_unless_referenceable(
+      const IRInstruction* insn,
+      const UnorderedSet<const DexType*>& types) const {
+    if (m_config->xstores == nullptr) {
+      return;
+    }
+    for (const auto* type : UnorderedIterable(types)) {
+      if (is_candidate(type) &&
+          m_config->xstores->illegal_ref(m_method->get_class(), type)) {
+        reject(insn, type, UnsafeType::kUsageReferencedFromAnotherStore);
+      }
     }
   }
 

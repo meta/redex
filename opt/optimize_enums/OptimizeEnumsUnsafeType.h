@@ -52,6 +52,7 @@ enum class UnsafeType {
   kUsagePassedToCallSiteOrMethodHandle,
   kUsageNamedByCallSiteOrMethodHandle,
   kUsageInheritedFieldRef,
+  kUsageReferencedFromAnotherStore,
 };
 
 inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
@@ -163,6 +164,9 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
     break;
   case UnsafeType::kUsageInheritedFieldRef:
     os << "UsageInheritedFieldRef";
+    break;
+  case UnsafeType::kUsageReferencedFromAnotherStore:
+    os << "UsageReferencedFromAnotherStore";
     break;
   }
   return os;

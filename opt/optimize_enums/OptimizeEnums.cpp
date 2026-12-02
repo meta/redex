@@ -1105,6 +1105,8 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.skip_sanity_check = m_skip_sanity_check;
     config.support_kt_19_enum_entries = m_support_kt_19_enum_entries;
     config.box_enums_with_interfaces = m_box_enums_with_interfaces;
+    const XStoreRefs xstores(stores, conf.normal_primary_dex());
+    config.xstores = &xstores;
     config.breaking_reference_equality_allowlist.insert(
         m_enum_to_integer_allowlist.begin(), m_enum_to_integer_allowlist.end());
     opt_enums.replace_enum_with_int(mgr, config, conf, unsafe_counts);

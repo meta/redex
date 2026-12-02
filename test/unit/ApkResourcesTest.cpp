@@ -1177,3 +1177,98 @@ TEST_F(OptimizeResourcesRClassArraysTest, RClassInitCycleLeavesResourcesAlone) {
   EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
   EXPECT_TRUE(outcome.arsc_unchanged);
 }
+
+// Synthetic example:
+//   class R {
+//     static class id { static int[] ids; }
+//     static class styleable { static { id.ids = new int[] {ID}; } }
+//   }
+// R.id has no <clinit>: the initializer of another R class stores the array.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       ArrayStoredOutsideItsClinitLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.ids:[I")
+    )
+  )");
+  auto* r_styleable = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$styleable;"
+      (method (static constructor) "Lcom/fb/bundles/R$styleable;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                                    id);
+
+  auto outcome = run_optimize_resources({r_id, r_styleable, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+}
+
+// Synthetic example of code that stores R.id.ids through a setter method handle
+// that the <clinit> of R.id creates:
+//   class R { static class id { static int[] ids = {0};
+//     static { Holder.setter = <static-put handle of R.id.ids>; } } }
+//   class Setter {
+//     static void set() { Holder.setter.invokeExact(new int[] {ID}); }
+//   }
+// The array R.id.ids holds after set() runs is not in the <clinit>.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       ArrayStoredThroughMethodHandleLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* holder = assembler::class_from_string(R"(
+    (class (public) "Lcom/fb/bundles/Holder;"
+      (field (public static) "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+    )
+  )");
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (0))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (const-method-handle static-put "Lcom/fb/bundles/R$id;.ids:[I")
+          (move-result-pseudo-object v0)
+          (sput-object v0 "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* setter = class_with_id(R"(
+    (class (public) "Lcom/fb/bundles/Setter;"
+      (method (public static) "Lcom/fb/bundles/Setter;.set:()V"
+        (
+          (sget-object "Lcom/fb/bundles/Holder;.setter:Ljava/lang/invoke/MethodHandle;")
+          (move-result-pseudo-object v0)
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (invoke-polymorphic (v0 v2) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "([I)V")
+          (return-void)
+        )
+      )
+    )
+  )",
+                               id);
+
+  auto outcome =
+      run_optimize_resources({holder, r_id, setter, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+}

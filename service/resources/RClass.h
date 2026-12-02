@@ -86,8 +86,9 @@ class RClassReader {
   // Analyzes the clinit of every R class in `scope`, each after the R classes
   // it depends on. Returns std::nullopt when the array values of any of them
   // are unknown, including when an R class is in, or depends on, an
-  // initialization cycle. `scope` must be the whole app, since the code that
-  // may start the R classes is searched only in it, and its classes must be
+  // initialization cycle, or code outside its <clinit> stores one of its
+  // arrays. `scope` must be the whole app, since the code that may start or
+  // store into the R classes is searched only in it, and its classes must be
   // loaded with their code.
   [[nodiscard]] std::optional<RClassArrayValues> analyze_r_class_arrays(
       const Scope& scope) const;

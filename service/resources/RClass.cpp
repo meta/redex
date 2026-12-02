@@ -796,6 +796,33 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
     }
   }
 
+  // An array that code outside the <clinit> of its R class stores, directly or
+  // through a method handle, is not seen by the analysis of that <clinit>.
+  // `get_static_fields_written_outside_clinit` counts only static put
+  // instructions, so a field that any method handle names, even a static-get
+  // handle, counts too: code outside the app may use the handle, as through
+  // reflection.
+  const auto written_outside_clinit =
+      cp::get_static_fields_written_outside_clinit(scope);
+  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  for (auto* cls : r_classes) {
+    for (auto* field : cls->get_sfields()) {
+      if (!type::is_array(field->get_type())) {
+        continue;
+      }
+      if (written_outside_clinit.count(field) != 0) {
+        return report_unknown_array(
+            cls, show(field) + " is stored outside the <clinit> of its class");
+      }
+      if (method_handle_fields.contains(field)) {
+        return report_unknown_array(
+            cls, show(field) +
+                     " is named by a method handle, which code outside "
+                     "the app may use");
+      }
+    }
+  }
+
   RClassArrayValues class_states;
   // State of all R class fields before remapping
   FieldArrayValues all_field_values;

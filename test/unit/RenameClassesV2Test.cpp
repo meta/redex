@@ -26,6 +26,11 @@
 
 namespace {
 
+// Without a wide marker, three-digit names cover 62^3 indices; with one, the
+// three-digit names start with any digit but 'z'.
+constexpr uint32_t kThreeDigitIndices = 62 * 62 * 62;
+constexpr uint32_t kThreeDigitNames = 61 * 62 * 62;
+
 struct StoreSpec {
   std::string name;
   std::vector<std::vector<DexClass*>> dexes;
@@ -79,13 +84,13 @@ class RenameClassesV2Test : public RedexTest {
     }
   }
 
-  // Renames `count` classes in one root-store dex and returns their new names
-  // in dex order.
+  // Renames `count` classes in the root store, split into dexes of legal size,
+  // and returns their new names in class order.
   std::vector<std::string> rename(uint32_t count, bool avoid_collisions) {
     auto classes = make_classes("Foo", count);
     Json::Value pass_json(Json::objectValue);
     pass_json["avoid_type_lookup_table_collisions"] = avoid_collisions;
-    run({{"classes", {classes}}}, pass_json);
+    run({{"classes", split_into_dexes(classes)}}, pass_json);
     return names_of(classes);
   }
 
@@ -162,8 +167,8 @@ TEST_F(RenameClassesV2Test, packagePrefixIsNotCountedAsDigits) {
   EXPECT_EQ(metrics.at("num_widened_names"), 0);
 }
 
-// Without collision avoidance every index fits the width the scope needs, so
-// names keep that width.
+// Without collision avoidance, a scope of at most 62^3 classes fits the width
+// its size needs, so names keep that width.
 TEST_F(RenameClassesV2Test, keepsScopeWidthWithoutOverflow) {
   auto names = rename(62 * 62 + 2, /* avoid_collisions */ false);
   EXPECT_EQ(names.front(), "LX/000;");
@@ -263,6 +268,53 @@ TEST_F(RenameClassesV2Test, moduleKeptClassesPastItsLastNameDoNotWiden) {
   EXPECT_EQ(kept.back()->get_name()->str(), "Lkept/Kept9999;");
   EXPECT_EQ(metrics.at("num_digits"), 3);
   EXPECT_EQ(metrics.at("num_widened_names"), 0);
+}
+
+// Exactly 62^3 classes fit three-digit names without a wide marker.
+TEST_F(RenameClassesV2Test, sixtyTwoCubedClassesKeepThreeDigitsWithoutMarker) {
+  auto names = rename(kThreeDigitIndices, /* avoid_collisions */ false);
+  EXPECT_EQ(names.back(), "LX/zzz;");
+  EXPECT_EQ(metrics.at("num_digits"), 3);
+  EXPECT_EQ(metrics.at("num_widened_names"), 0);
+}
+
+// One class more than 62^3 keeps three digits for most classes, and only the
+// classes past them get four-digit names, which start with the marker 'z' so
+// that they sort after every three-digit name.
+TEST_F(RenameClassesV2Test, onlyIndicesPastThreeDigitsWiden) {
+  auto names = rename(kThreeDigitIndices + 1, /* avoid_collisions */ false);
+  EXPECT_EQ(names.front(), "LX/000;");
+  EXPECT_EQ(names[kThreeDigitNames - 1], "LX/yzz;");
+  EXPECT_EQ(names[kThreeDigitNames], "LX/z000;");
+  EXPECT_EQ(names.back(), "LX/z100;");
+  EXPECT_EQ(metrics.at("num_digits"), 4);
+  EXPECT_EQ(metrics.at("num_widened_names"),
+            kThreeDigitIndices + 1 - kThreeDigitNames);
+}
+
+// A module whose consecutive indices cross from three into four digits keeps
+// them consecutive, and the next module continues after it. The root ends two
+// names before the last three-digit name of a layout with one marker, so the
+// first module crosses it; the third module pushes the scope past 62^3
+// classes, so the names need that marker.
+TEST_F(RenameClassesV2Test, moduleCrossingThreeDigitsStaysConsecutive) {
+  auto root = make_classes("Root", kThreeDigitNames - 2);
+  auto module1 = make_classes("ModOne", 4);
+  auto module2 = make_classes("ModTwo", 2);
+  auto module3 = make_classes("ModThree", 4000);
+  run({{"classes", split_into_dexes(root)},
+       {"module1", {module1}},
+       {"module2", {module2}},
+       {"module3", {module3}}},
+      Json::Value(Json::objectValue));
+  EXPECT_EQ(
+      names_of(module1),
+      (std::vector<std::string>{"LX/yzy;", "LX/yzz;", "LX/z000;", "LX/z001;"}));
+  EXPECT_EQ(names_of(module2),
+            (std::vector<std::string>{"LX/z002;", "LX/z003;"}));
+  EXPECT_EQ(names_of(module3).front(), "LX/z004;");
+  EXPECT_EQ(metrics.at("num_digits"), 4);
+  EXPECT_EQ(metrics.at("num_widened_names"), 2 + 2 + 4000);
 }
 
 // A root dex whose skipped indices ran past the three-digit names keeps

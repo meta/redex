@@ -7,6 +7,7 @@
 
 #include "RenameClassesV2.h"
 
+#include <algorithm>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/regex.hpp>
 #include <limits>
@@ -101,6 +102,13 @@ bool dont_rename_reason_to_metric_per_rule(DontRenameReasonCode reason) {
     return false;
   }
 }
+
+// The first layout tried has at most three minimum digits, so scopes of at
+// most 62^3 classes keep the width their size needs. A start at three never
+// gives a longer name than a start at four: before `NameLayout{4, 0}` it
+// tries {3, 0} through {3, 61}, whose names have at most four digits, and
+// from {4, 0} on it tries exactly the layouts a start at four would.
+constexpr size_t MAX_STARTING_DIGITS = 3;
 
 constexpr uint64_t pow_base(size_t exponent) {
   uint64_t result = 1;
@@ -1208,9 +1216,10 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
                                    PassManager& mgr) {
   auto scope = build_class_scope(stores);
 
-  // encode the whole sequence as base 62: [0 - 9], [A - Z], [a - z]
+  // Scopes past 62^3 classes usually run out on the first attempt, and the
+  // retries below then take wide markers.
   size_t last_index = scope.empty() ? 0 : scope.size() - 1;
-  NameLayout layout{count_digits(last_index), 0};
+  NameLayout layout{std::min(count_digits(last_index), MAX_STARTING_DIGITS), 0};
   TRACE(RENAME, 1,
         "Total classes in scope for renaming: %zu minimum number of digits: "
         "%zu",

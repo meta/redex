@@ -758,6 +758,17 @@ class PossibleCallTargets {
 };
 
 /**
+ * The vmethod with `name` and `proto` that `cls` declares or inherits from a
+ * superclass, or nullptr. Unlike the virtual searches above, it ignores
+ * interfaces: it answers which class of the chain defines the method, which is
+ * not always the method a call runs. Like `find_top_impl`, it stops at the
+ * first superclass without a definition, so nullptr can also mean unknown.
+ */
+DexMethod* find_class_chain_vmethod(const DexClass* cls,
+                                    const DexString* name,
+                                    const DexProto* proto);
+
+/**
  * Given a scope defined by DexClass, a name and a proto look for the vmethod
  * on the top ancestor. Essentially finds where the method was introduced.
  * Stop the search when the type is unknown.

@@ -638,11 +638,10 @@ NonvirtualHandleTargets resolve_nonvirtual_handle_targets(
     targets.callees = std::move(candidates);
     return targets;
   }
-  targets.caller_impl =
-      resolve_method_deprecated(caller_cls, name, proto, MethodSearch::Virtual);
+  targets.caller_impl = find_class_chain_vmethod(caller_cls, name, proto);
   if (named_super_cls != nullptr) {
-    targets.named_super_impl = resolve_method_deprecated(
-        named_super_cls, name, proto, MethodSearch::Virtual);
+    targets.named_super_impl =
+        find_class_chain_vmethod(named_super_cls, name, proto);
   }
   targets.agree = targets.caller_impl != nullptr &&
                   (targets.caller_impl->get_class() == named_cls->get_type() ||
@@ -884,6 +883,19 @@ UnorderedSet<const DexType*> PossibleCallTargets::supertypes_of_subtypes(
     }
   }
   return supertypes;
+}
+
+DexMethod* find_class_chain_vmethod(const DexClass* cls,
+                                    const DexString* name,
+                                    const DexProto* proto) {
+  for (; cls != nullptr; cls = type_class(cls->get_super_class())) {
+    for (auto* vmeth : cls->get_vmethods()) {
+      if (match(name, proto, vmeth)) {
+        return vmeth;
+      }
+    }
+  }
+  return nullptr;
 }
 
 DexMethod* find_top_impl(const DexClass* cls,

@@ -134,7 +134,7 @@ struct Rebinder {
   DexMethod* bind_to_visible_ancestor(const DexClass* cls,
                                       const DexString* name,
                                       const DexProto* proto) {
-    auto* leaf_impl = resolve_virtual_deprecated(cls, name, proto);
+    auto* leaf_impl = find_class_chain_vmethod(cls, name, proto);
     if (leaf_impl == nullptr) {
       return nullptr;
     }

@@ -86,8 +86,8 @@ bool implements_all_intf_methods(const DexClass* impl_cls,
                                  const DexClass* intf_cls) {
   // Check if the class hierarchy implements all interface methods
   for (auto* intf_meth : intf_cls->get_vmethods()) {
-    auto* resolved = resolve_virtual_deprecated(impl_cls, intf_meth->get_name(),
-                                                intf_meth->get_proto());
+    auto* resolved = find_class_chain_vmethod(impl_cls, intf_meth->get_name(),
+                                              intf_meth->get_proto());
     if (resolved == nullptr) {
       // method not found (probably optimized away)
       // => exclude pair from possible merging

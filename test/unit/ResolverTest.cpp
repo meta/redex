@@ -1546,3 +1546,18 @@ TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetSkipNonVirtualMethods) {
   EXPECT_EQ(possible_call_targets({base, sub, other}, ref),
             std::vector<DexMethod*>{});
 }
+
+TEST_F(ResolverTest, FindClassChainVmethodIgnoresInterfaces) {
+  create_object_class();
+  make_interface("LI;", {}, ACC_PUBLIC);
+  auto* b =
+      make_class_with_intfs("LB;", type::java_lang_Object(), {}, ACC_PUBLIC);
+  auto* c = make_class_with_intfs("LC;", b->get_type(), {"LI;"});
+  auto* d = make_class_with_intfs("LD;", type::java_lang_Object(), {"LI;"});
+  const auto* name = DexString::make_string("m");
+
+  EXPECT_EQ(find_class_chain_vmethod(c, name, DexProto::make_proto("()V")),
+            m_of(b));
+  EXPECT_EQ(find_class_chain_vmethod(d, name, DexProto::make_proto("()V")),
+            nullptr);
+}

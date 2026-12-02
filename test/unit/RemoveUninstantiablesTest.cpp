@@ -1097,6 +1097,45 @@ TEST_F(RemoveUninstantiablesTest, RemovePackagePrivateVMethod) {
   EXPECT_NO_METHOD_DEF("LFooBar;.baz:()V");
 }
 
+// interface I { default void m() {} }
+// abstract class B implements I {}
+// class C extends B { public void m() {} }
+//
+// The superclass method that an uncallable `C.m()` overrides would replace it
+// in every reference. Here a Super search finds only the default method
+// `I.m()`, and `invoke-virtual I.m()` does not verify, so `C.m()` becomes
+// abstract instead.
+TEST_F(RemoveUninstantiablesTest,
+       UncallableOverrideOfDefaultMethodBecomesAbstract) {
+  auto* i = def_class("LI;", R"(
+(method (public) "LI;.m:()V"
+  ((load-param-object v0)
+   (return-void))
+))");
+  i->set_access(i->get_access() | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* b = def_class("LB;");
+  b->set_access(b->get_access() | ACC_ABSTRACT);
+  b->set_interfaces(DexTypeList::make_type_list({i->get_type()}));
+  auto* c = def_class("LC;", R"(
+(method (public) "LC;.m:()V"
+  ((load-param-object v0)
+   (return-void))
+))");
+  c->set_super_class(b->get_type());
+
+  auto* c_m = DexMethod::get_method("LC;.m:()V")->as_def();
+  c_m->get_code()->build_cfg();
+  ConcurrentSet<DexMethod*> uncallable_instance_methods;
+  uncallable_instance_methods.insert(c_m);
+  auto stats = remove_uninstantiables_impl::reduce_uncallable_instance_methods(
+      {i, b, c}, uncallable_instance_methods,
+      [](const DexMethod*) { return false; });
+
+  EXPECT_EQ(0, stats.removed_vmethods);
+  EXPECT_EQ(1, stats.abstracted_vmethods);
+  EXPECT_ABSTRACT_METHOD("LC;.m:()V");
+}
+
 TEST_F(RemoveUninstantiablesTest, NpeStubsGetSourceBlocks) {
   g_redex->instrument_mode = true;
 

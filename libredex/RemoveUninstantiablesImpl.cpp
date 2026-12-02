@@ -243,11 +243,16 @@ Stats reduce_uncallable_instance_methods(
   Stats stats;
   workqueue_run<DexMethod*>(
       [&](DexMethod* method) {
-        auto* overridden_method =
-            method->is_virtual()
-                ? resolve_method_deprecated(method, MethodSearch::Super, method)
-                : nullptr;
         auto* method_cls = type_class(method->get_class());
+        // The class method that `method` overrides in its superclass chain.
+        const auto* super_cls = method->is_virtual()
+                                    ? type_class(method_cls->get_super_class())
+                                    : nullptr;
+        auto* overridden_method =
+            super_cls != nullptr
+                ? find_class_chain_vmethod(super_cls, method->get_name(),
+                                           method->get_proto())
+                : nullptr;
         if (overridden_method == nullptr && method->is_virtual() &&
             !is_implementation_method(method)) {
           class_post_processing.update(

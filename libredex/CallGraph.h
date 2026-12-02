@@ -31,11 +31,11 @@ namespace call_graph {
 class Graph;
 
 /*
- * Currently, we only add edges in the graph when we know the exact callee
- * an invoke instruction refers to.  That means only invoke-static and
- * invoke-direct calls, as well as invoke-virtual calls that refer
- * unambiguously to a single method. This keeps the graph smallish and
- * easier to analyze.
+ * Edges go only to a callee that a call surely runs: the method an
+ * invoke-static or invoke-direct resolves to, or the one an invoke-super,
+ * virtual or interface call resolves to when nothing may override it. A call
+ * whose target the input does not determine gets no edge. This keeps the graph
+ * smallish and easier to analyze.
  *
  * TODO: Once we have points-to information, we should expand the callgraph
  * to include invoke-virtuals that refer to sets of methods.
@@ -317,7 +317,8 @@ class SingleCalleeStrategy : public BuildStrategy {
   bool is_definitely_virtual(DexMethod* method) const;
 
   // The callee of an invoke, as get_callsites() and get_unresolved_calls() of
-  // this strategy and of those derived from it resolve it.
+  // this strategy and of those derived from it resolve it: nullptr when the
+  // input does not determine it, never a guessed method.
   static DexMethod* resolve_callee(const IRInstruction* insn,
                                    const DexMethod* caller);
 
@@ -446,6 +447,10 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 const MethodBag& get_callee_to_callers(const Graph& graph,
                                        const DexMethod* callee);
 
+// Whether the graph cannot name the one method `insn` runs: its target is
+// unknown, it is a virtual or interface call of one of the graph's dynamic
+// methods, or its callee is marked DoNotInline. It resolves an invoke-super
+// without its caller.
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn);
 
 struct CallgraphStats {

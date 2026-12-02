@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "CallGraph.h"
+#include "Creators.h"
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "IRAssembler.h"
@@ -388,4 +389,74 @@ TEST_F(CallGraphTest, test_complete_callers_reach_unresolved_call_targets) {
       EXPECT_EQ(expected, actual) << show(method);
     }
   }
+}
+
+// As above, with the method that the call may run in an interface of the
+// class the call names:
+//
+// interface UnresolvedIntf {
+//   default int m() { return helper(); }
+//   static int helper() { return 0; }
+// }
+// class UnresolvedImpl extends MissingLibraryClass implements UnresolvedIntf {}
+// class UnresolvedImplUser {
+//   static int run(UnresolvedImpl b) { return b.m(); }
+// }
+TEST_F(CallGraphTest,
+       test_complete_callers_reach_unresolved_call_targets_in_interfaces) {
+  ClassCreator intf_creator(
+      DexType::make_type("Lcom/facebook/redextest/UnresolvedIntf;"));
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  intf_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "Lcom/facebook/redextest/UnresolvedIntf;.m:()I"
+      ((load-param-object v0)
+       (invoke-static () "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I")
+       (move-result v1)
+       (return v1)))
+  )"));
+  intf_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I"
+      ((const v0 0)
+       (return v0)))
+  )"));
+  auto* intf = intf_creator.create();
+  auto* impl = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedImpl;"
+      extends "Lcom/facebook/redextest/MissingLibraryClass;"
+      implements "Lcom/facebook/redextest/UnresolvedIntf;")
+  )");
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "Lcom/facebook/redextest/UnresolvedImplUser;"
+      (method (public static) "Lcom/facebook/redextest/UnresolvedImplUser;.run:(Lcom/facebook/redextest/UnresolvedImpl;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "Lcom/facebook/redextest/UnresolvedImpl;.m:()I")
+         (move-result v1)
+         (return v1)))
+    )
+  )");
+  auto* run = DexMethod::get_method(
+                  "Lcom/facebook/redextest/UnresolvedImplUser;.run:(Lcom/"
+                  "facebook/redextest/UnresolvedImpl;)I")
+                  ->as_def();
+  run->rstate.set_root();
+  auto* intf_m =
+      DexMethod::get_method("Lcom/facebook/redextest/UnresolvedIntf;.m:()I")
+          ->as_def();
+  auto* helper = DexMethod::get_method(
+                     "Lcom/facebook/redextest/UnresolvedIntf;.helper:()I")
+                     ->as_def();
+  Scope extended_scope = scope;
+  extended_scope.push_back(intf);
+  extended_scope.push_back(impl);
+  extended_scope.push_back(user);
+  auto mog = method_override_graph::build_graph(extended_scope);
+  call_graph::CompleteCallers complete_callers(*mog, extended_scope);
+
+  auto callers = complete_callers.get_callers(helper);
+  EXPECT_THAT(unordered_to_ordered(callers, compare_dexmethods),
+              ::testing::ElementsAre(intf_m));
+  auto intf_m_callers = complete_callers.get_callers(intf_m);
+  EXPECT_THAT(unordered_to_ordered(intf_m_callers, compare_dexmethods),
+              ::testing::ElementsAre(run));
 }

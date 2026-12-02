@@ -116,7 +116,7 @@ std::vector<const DexMethodRef*> find_unresolved_calls(
 
 DexMethod* SingleCalleeStrategy::resolve_callee(const IRInstruction* insn,
                                                 const DexMethod* caller) {
-  return resolve_invoke_method_deprecated(insn, caller);
+  return resolve_invoke_method(insn, caller);
 }
 
 std::vector<const DexMethodRef*> SingleCalleeStrategy::get_unresolved_calls(
@@ -640,7 +640,7 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 }
 
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn) {
-  auto* callee = resolve_invoke_method_deprecated(insn);
+  auto* callee = resolve_invoke_method(insn);
   if (callee == nullptr) {
     return true;
   }

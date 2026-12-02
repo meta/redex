@@ -206,6 +206,40 @@ TEST_F(NewObjectTest, instance_of) {
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
 
+// Every array is Serializable and Cloneable:
+//   Object o = new Foo[10];
+//   return o instanceof Serializable;  // true
+TEST_F(NewObjectTest, array_instance_of_serializable) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.create();
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 10)
+      (new-array v0 "[LFoo;")
+      (move-result-pseudo-object v0)
+      (instance-of v0 "Ljava/io/Serializable;")
+      (move-result-pseudo v0)
+      (return v0)
+    )
+)");
+
+  do_const_prop(code.get(), m_analyzer);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 10)
+      (new-array v0 "[LFoo;")
+      (move-result-pseudo-object v0)
+      (const v0 1)
+      (return v0)
+    )
+)");
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
 TEST_F(NewObjectTest, new_array_length) {
   auto code = assembler::ircode_from_string(R"(
     (

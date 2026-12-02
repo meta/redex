@@ -127,6 +127,11 @@ char type_shorty(const DexType* type);
  * However, if this function returns false, `type` may still be castable to
  * `base_type`.
  *
+ * An array is castable to java.lang.Object, Cloneable and Serializable, and
+ * to an array of one of them of lower rank; it is castable to an array of the
+ * same rank whose element type its own element type is castable to, judged
+ * only for element types that exist, and to no array of higher rank.
+ *
  * A return value of false indicates uncastability if `base_type` is
  * app-internal.
  */
@@ -424,8 +429,12 @@ bool is_kotlin_internal_type(const DexType* type);
  * Whether `source_type`, which the caller guarantees is a subtype of
  * `target_type` in the current hierarchy (`check_cast`), is one at the min SDK
  * that `api` describes too: the relation is checked, not only that the types
- * exist. Arrays are compared by element type, and `java.lang.Object` as the
- * target is always accepted.
+ * exist. An array is accepted as an Object, a Cloneable or a Serializable, or
+ * as an array of one of them of lower rank; a source of lower rank than the
+ * target is refused; arrays of the same rank are compared by element type, and
+ * refused where one has no `DexType`. `java.lang.Object` as the target is
+ * always accepted. For a source that is not an array, or for the element
+ * types of arrays of the same rank:
  *
  * - False when the target has no class, or is external and missing from
  *   `api`. Without an API file `api` is empty.

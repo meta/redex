@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "Creators.h"
+#include "FrameworkApi.h"
 #include "RedexTest.h"
 
 class TypeUtilTest : public RedexTest {
@@ -154,6 +155,59 @@ TEST_F(TypeUtilTest, check_cast_array) {
                           DexType::make_type("[[Ljava/lang/Object;")));
   EXPECT_TRUE(check_cast(DexType::make_type("[[Ljava/lang/Object;"),
                          DexType::make_type("[Ljava/lang/Object;")));
+
+  // Every array is Cloneable and Serializable, and so is every element of an
+  // array of arrays.
+  EXPECT_TRUE(check_cast(DexType::make_type("[I"),
+                         DexType::make_type("Ljava/lang/Cloneable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[Ljava/lang/String;"),
+                         DexType::make_type("Ljava/io/Serializable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[[I"),
+                         DexType::make_type("[Ljava/lang/Cloneable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[I"),
+                          DexType::make_type("Ljava/lang/Comparable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[I"),
+                          DexType::make_type("[Ljava/lang/Cloneable;")));
+  EXPECT_TRUE(check_cast(DexType::make_type("[[[I"),
+                         DexType::make_type("[[Ljava/io/Serializable;")));
+  EXPECT_FALSE(check_cast(DexType::make_type("[[[I"),
+                          DexType::make_type("[[Ljava/lang/String;")));
+}
+
+// An array of an app class cast to its own type is acceptable at any API
+// level; an array whose element type the input never names is not, except
+// cast to an array of Object of the same rank, and the element type is not
+// created.
+TEST_F(TypeUtilTest, is_min_sdk_acceptable_for_an_array_of_arrays) {
+  ClassCreator creator(DexType::make_type("LSeenComponent;"));
+  creator.set_super(type::java_lang_Object());
+  creator.create();
+  const auto* nested = DexType::make_type("[[[LSeenComponent;");
+  const auto api = api::AndroidSDK::from_string(
+      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0");
+  EXPECT_TRUE(type::is_min_sdk_acceptable(nested, nested, api));
+  const auto* missing = DexType::make_type("[[Lmissing/Elem;");
+  ASSERT_EQ(DexType::get_type("Lmissing/Elem;"), nullptr);
+  EXPECT_FALSE(type::is_min_sdk_acceptable(missing, missing, api));
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      missing, DexType::make_type("[[Ljava/lang/Object;"), api));
+  EXPECT_EQ(DexType::get_type("Lmissing/Elem;"), nullptr);
+  // Each `int[]` is a Cloneable and a Serializable at every API level, even
+  // one whose SDK lists neither.
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      DexType::make_type("[[I"), DexType::make_type("[Ljava/lang/Cloneable;"),
+      api));
+  EXPECT_TRUE(type::is_min_sdk_acceptable(
+      DexType::make_type("[[[I"),
+      DexType::make_type("[[Ljava/io/Serializable;"), api));
+}
+
+// A dex file can name an array type without its element type.
+TEST_F(TypeUtilTest, check_cast_to_array_of_missing_type) {
+  auto* missing_array = DexType::make_type("[Lmissing/T;");
+  ASSERT_EQ(DexType::get_type("Lmissing/T;"), nullptr);
+  EXPECT_FALSE(type::check_cast(DexType::make_type("[[I"), missing_array));
+  EXPECT_EQ(DexType::get_type("Lmissing/T;"), nullptr);
 }
 
 // Like a dex whose code uses `Cell[][]` but never `Cell[]`.

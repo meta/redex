@@ -8,10 +8,12 @@
 #include <gtest/gtest.h>
 
 #include "CheckCastAnalysis.h"
+#include "CheckCastTransform.h"
 #include "Creators.h"
 #include "DexUtil.h"
 #include "FrameworkApi.h"
 #include "IRAssembler.h"
+#include "IRTypeChecker.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 
@@ -163,6 +165,59 @@ TEST_F(CheckCastAnalysisTest, array_parameter) {
   EXPECT_EQ(insn->get_type()->get_name()->str(), "Ljava/lang/Object;");
   EXPECT_NE(it->replacement_insn, std::nullopt);
   EXPECT_EQ(it->replacement_type, std::nullopt);
+  method->get_code()->clear_cfg();
+}
+
+// Every array is a Cloneable and a Serializable, at every API level, so casting
+// one to either interface is redundant.
+TEST_F(CheckCastAnalysisTest, array_to_cloneable_and_serializable) {
+  for (const auto* name : {"Ljava/lang/Cloneable;", "Ljava/io/Serializable;"}) {
+    auto* type = DexType::make_type(name);
+    if (type_class(type) == nullptr) {
+      ClassCreator cc(type);
+      cc.set_super(type::java_lang_Object());
+      cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+      cc.set_external();
+      cc.create();
+    }
+  }
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.bar:([LBar;[[I)V"
+      (
+        (load-param-object v1)
+        (load-param-object v2)
+        (check-cast v1 "Ljava/io/Serializable;")
+        (move-result-pseudo-object v3)
+        (invoke-static (v3) "LFoo;.keep:(Ljava/io/Serializable;)V")
+        (check-cast v2 "Ljava/lang/Cloneable;")
+        (move-result-pseudo-object v4)
+        (invoke-static (v4) "LFoo;.keep:(Ljava/lang/Cloneable;)V")
+        (check-cast v2 "[Ljava/lang/Cloneable;")
+        (move-result-pseudo-object v5)
+        (invoke-static (v5) "LFoo;.keep:([Ljava/lang/Cloneable;)V")
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = api::AndroidSDK::from_string(R"(
+    Ljava/lang/Cloneable; 1537 Ljava/lang/Object; 0 0
+    Ljava/io/Serializable; 1537 Ljava/lang/Object; 0 0
+  )");
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
+  EXPECT_EQ(replacements.size(), 3);
+  for (const auto& replacement : replacements) {
+    EXPECT_NE(replacement.replacement_insn, std::nullopt);
+  }
+  // The code without the casts is still well typed.
+  check_casts::impl::apply(method->get_code()->cfg(), replacements);
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
   method->get_code()->clear_cfg();
 }
 
@@ -811,7 +866,7 @@ TEST_F(CheckCastAnalysisTest, do_not_weaken_to_unrelated_interface_parameter) {
 //
 // The result of a cast to Child[][] is passed as a Cloneable[] and a
 // Serializable[], as any array of arrays may be. A Base[] would meet both
-// demands, but a Child[][] is no Base[], so the cast stays.
+// demands, but a Child[][] is no Base[]; the cast is weakened to Base[][].
 TEST_F(CheckCastAnalysisTest, weaken_array_keeps_its_rank) {
   std::vector<DexType*> interfaces;
   for (const auto* name : {"Ljava/lang/Cloneable;", "Ljava/io/Serializable;"}) {
@@ -852,7 +907,9 @@ TEST_F(CheckCastAnalysisTest, weaken_array_keeps_its_rank) {
       check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
   auto replacements = analysis.collect_redundant_checks_replacement();
 
-  EXPECT_TRUE(replacements.empty());
+  ASSERT_EQ(replacements.size(), 1);
+  ASSERT_TRUE(replacements[0].replacement_type);
+  EXPECT_EQ(*replacements[0].replacement_type, type::make_array_type(base, 2));
   method->get_code()->clear_cfg();
 }
 

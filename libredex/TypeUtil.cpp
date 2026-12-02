@@ -282,10 +282,9 @@ bool check_cast(const DexType* type, const DexType* base_type) {
     auto base_level = get_array_level(base_type);
     if (level > base_level) {
       // `type` has more array levels, so the base, or the base's element type
-      // if it is an array, must be a supertype of an array. Of those
-      // (java.lang.Object, Cloneable, Serializable), `check_cast` proves only
-      // java.lang.Object.
-      return get_element_type_if_array(base_type) == java_lang_Object();
+      // if it is an array, must be a supertype of an array: java.lang.Object,
+      // Cloneable or Serializable.
+      return is_array_supertype(base_type->str().substr(base_level));
     }
     if (level < base_level) {
       // The base has more array levels, so the element type of `type` would
@@ -764,13 +763,33 @@ bool is_min_sdk_acceptable_sdk_chain(const DexType* cur_type,
 bool is_min_sdk_acceptable(const DexType* source_type,
                            const DexType* target_type,
                            const api::AndroidSDK& api) {
-  // For arrays, this is really about the element types.
-  source_type = type::make_element_type_if_array(source_type);
-  target_type = type::make_element_type_if_array(target_type);
+  // At the target's rank, the components of a source of higher rank are
+  // arrays, and every array is an Object, a Cloneable and a Serializable at
+  // every API level: these three are in every SDK, so the refusal below of
+  // external types that the minimum SDK lacks does not apply to them. Between
+  // arrays of the same rank, this is about their element types. Types are only
+  // looked up: creating them would make the set of existing types depend on the
+  // order of queries.
+  auto source_level = type::get_array_level(source_type);
+  auto target_level = type::get_array_level(target_type);
+  if (source_level > target_level) {
+    return type::is_array_supertype(target_type->str().substr(target_level));
+  }
+  if (source_level > 0) {
+    if (source_level < target_level) {
+      return false;
+    }
+    source_type = type::get_array_element_type(source_type);
+    target_type = type::get_array_element_type(target_type);
+  }
 
-  // Early cutout: always accept target-type = Object.
+  // Early cutout: always accept target-type = Object, also for an element
+  // type the input never names.
   if (target_type == type::java_lang_Object()) {
     return true;
+  }
+  if (source_type == nullptr || target_type == nullptr) {
+    return false;
   }
 
   auto* cls = type_class(target_type);

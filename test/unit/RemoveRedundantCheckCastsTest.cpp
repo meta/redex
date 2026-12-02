@@ -952,3 +952,51 @@ TEST_F(CheckCastsAtArrayMergeTest,
   )")
                   .empty());
 }
+
+/*
+ * static void sink(Cloneable[] x) {}
+ * static void f(boolean b, byte[][] bytes, int[][] ints) {
+ *   int[][] r = b ? (int[][]) (Object) bytes : ints;
+ *   sink(r);
+ * }
+ *
+ * `sink` needs only a Cloneable[], which `bytes` is, but without a cast
+ * ART's verifier merges byte[][] and int[][] to Object[], which is no
+ * Cloneable[]. The same holds for Serializable[]. A cast stays, weakened to
+ * what `sink` needs.
+ */
+struct CheckCastsAtMergeWithMarkerDemandTest
+    : public CheckCastsAtArrayMergeTest {
+  std::vector<std::string> remaining_casts_for(const char* marker) {
+    auto* type = DexType::make_type(marker);
+    ClassCreator creator(type);
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    creator.set_external();
+    creator.create();
+    const std::string sink = std::string("LCaller;.sink:([") + marker + ")V";
+    return remaining_casts(new RemoveRedundantCheckCastsPass(),
+                           "LCaller;.f:(Z[[B[[I)V", R"(
+      (load-param v5)
+      (load-param-object v6)
+      (load-param-object v7)
+      (move-object v0 v7)
+      (if-eqz v5 :join)
+      (check-cast v6 "[[I")
+      (move-result-pseudo-object v0)
+      (:join)
+      (invoke-static (v0) ")" + sink + R"(")
+      (return-void)
+    )");
+  }
+};
+
+TEST_F(CheckCastsAtMergeWithMarkerDemandTest, castToCloneableArrayStays) {
+  EXPECT_EQ(remaining_casts_for("Ljava/lang/Cloneable;"),
+            (std::vector<std::string>{"[Ljava/lang/Cloneable;"}));
+}
+
+TEST_F(CheckCastsAtMergeWithMarkerDemandTest, castToSerializableArrayStays) {
+  EXPECT_EQ(remaining_casts_for("Ljava/io/Serializable;"),
+            (std::vector<std::string>{"[Ljava/io/Serializable;"}));
+}

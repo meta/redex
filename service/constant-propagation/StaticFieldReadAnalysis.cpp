@@ -98,6 +98,10 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
     if (m == nullptr) {
       return Result{};
     }
+    if (m->rstate.no_optimizations()) {
+      // Its code at run time may differ from the code Redex sees.
+      return Result::top();
+    }
     if (m_finalized.count(m) != 0u) {
       return m_summaries.at(m);
     }
@@ -268,6 +272,17 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
       known = false;
       keep_going = false;
     };
+    // True if the caller need not analyze `callee`: it is assumed to read
+    // nothing, or the call is now taken to read any field (`give_up`). A
+    // method excluded from optimization may run other code at run time than
+    // the code Redex sees, so it may read any field.
+    auto skip_unseen = [&](const DexMethod* callee) {
+      if (callee != nullptr && callee->rstate.no_optimizations()) {
+        give_up();
+        return true;
+      }
+      return reads_nothing(callee);
+    };
     bool dispatches =
         opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);
     if (method_handle != nullptr && !dispatches) {
@@ -278,25 +293,27 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
           resolve_method_handle_callees(method_handle, method);
       if (handle_callees.empty()) {
         // Its target is unknown, unless it is external.
-        if (!reads_nothing(nullptr)) {
+        if (!skip_unseen(nullptr)) {
           give_up();
         }
         return;
       }
       call_graph::MethodSet analyzed_callees;
       for (auto* callee : handle_callees) {
-        if (!reads_nothing(callee)) {
+        if (!skip_unseen(callee)) {
           analyzed_callees.insert(callee);
         }
       }
-      keep_going = f(analyzed_callees);
+      if (keep_going) {
+        keep_going = f(analyzed_callees);
+      }
       return;
     }
     auto* callee_method_def =
         method_handle == nullptr ? resolve_method_deprecated(
                                        method_ref, opcode_to_search(op), method)
                                  : resolve_method_handle(method_handle, method);
-    if (reads_nothing(callee_method_def)) {
+    if (skip_unseen(callee_method_def)) {
       return;
     }
     // A call whose target is unknown, and a method handle that dispatches,

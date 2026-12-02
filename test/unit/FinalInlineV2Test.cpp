@@ -4488,3 +4488,74 @@ TEST_F(FinalInlineTest, staticFinalNotReadWhileItsClassInitializerRunsInlined) {
   EXPECT_CODE_EQ(helper->get_code(), expected_helper.get());
   EXPECT_CODE_EQ(observe->get_code(), expected_observe.get());
 }
+
+// As below, but `readX` is a native method excluded from optimization: it may
+// also read `x`.
+TEST_F(FinalInlineTest, fieldReadThroughNativeMethodNotOptimizedNotEncoded) {
+  ClassCreator shim_creator(DexType::make_type("LShimNative;"));
+  shim_creator.set_super(type::java_lang_Object());
+  auto* read_x = DexMethod::make_method("LShimNative;.readX:()I")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                                     /* is_virtual */ false);
+  read_x->rstate.set_no_optimizations();
+  shim_creator.add_method(read_x);
+  auto* shim = shim_creator.create();
+  auto* field_x = create_field_with_zero_value(
+      "LFoo;.x:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  create_field_with_zero_value("LFoo;.y:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (invoke-static () "LShimNative;.readX:()I")
+      (move-result v0)
+      (sput v0 "LFoo;.y:I")
+      (const v0 5)
+      (sput v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({shim, foo}, nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// `Shim.readX` is excluded from optimization, so the code it runs may read
+// `x` although the code Redex sees does not. It runs before `x = 5`, so `x`
+// keeps its encoded value 0 rather than being encoded as 5.
+TEST_F(FinalInlineTest, fieldReadThroughMethodNotOptimizedNotEncoded) {
+  auto* shim = assembler::class_from_string(R"(
+    (class (public) "LShimRead;"
+      (method (public static) "LShimRead;.readX:()I"
+        (
+          (const v0 0)
+          (return v0)
+        )
+      )
+    )
+  )");
+  shim->find_method_from_simple_deobfuscated_name("readX")
+      ->rstate.set_no_optimizations();
+  auto* field_x = create_field_with_zero_value(
+      "LFoo;.x:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  create_field_with_zero_value("LFoo;.y:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (invoke-static () "LShimRead;.readX:()I")
+      (move-result v0)
+      (sput v0 "LFoo;.y:I")
+      (const v0 5)
+      (sput v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({shim, foo}, nullptr);
+
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}

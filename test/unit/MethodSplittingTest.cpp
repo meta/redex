@@ -334,6 +334,32 @@ TEST_F(MethodSplitterTest, NothingToDo) {
   ASSERT_TRUE(res);
 }
 
+TEST_F(MethodSplitterTest, NoOptimizationsMethodIsLeftUnchanged) {
+  auto [cls, m] = create("(I)I", R"((
+      (load-param v0)
+      (if-eqz v0 :a)
+      (const v1 1)
+      (goto :join)
+      (:a)
+      (const v1 2)
+      (:join)
+      (return v1)
+    ))");
+  m->rstate.set_no_optimizations();
+  m->get_code()->build_cfg();
+  const auto before = show(m->get_code()->cfg());
+  DexStoresVector stores;
+  stores.emplace_back("test_store");
+  stores.front().get_dexen().push_back({cls});
+  auto env = method_splitting_test::split_environment(
+      stores, /* normal_primary_dex */ true);
+  method_splitting_impl::Stats stats;
+  method_splitting_impl::split_methods_in_stores(stores, env, defaultConfig(),
+                                                 &stats);
+  EXPECT_TRUE(stats.added_methods.empty());
+  EXPECT_EQ(show(m->get_code()->cfg()), before);
+}
+
 TEST_F(MethodSplitterTest, NoOutliningPreventsSuffixExtraction) {
   const auto* before = R"((
       (load-param v0)

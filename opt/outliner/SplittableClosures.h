@@ -255,6 +255,9 @@ struct SplittableClosure {
 
 // Selects splittable closures for a given set of methods based of configured
 // costs. `stats` receives the fate of every candidate dropped on the way.
+// Methods marked `no_optimizations` are left unchanged; when
+// `concurrent_splittable_no_optimizations_methods` is not null, it receives
+// each such method large enough to be considered, with its size in code units.
 ConcurrentMap<DexType*, std::vector<SplittableClosure>>
 select_splittable_closures_based_on_costs(
     const ConcurrentSet<DexMethod*>& methods,

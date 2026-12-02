@@ -2822,28 +2822,37 @@ select_splittable_closures_based_on_costs(
     if (method->rstate.should_not_outline()) {
       return;
     }
-    normalize_cfg_for_splitting(method, config.split_block_size);
-    auto rcfg = reduce_cfg(method);
     // One probe of the shared hot set per method: nothing inserts into it
     // during selection, so all three uses below see the same answer.
     const bool baseline_hot = (concurrent_hot_methods != nullptr) &&
                               (concurrent_hot_methods->count(method) != 0u);
-    auto is_sufficiently_large = [&]() {
-      if (rcfg->code_size() >= config.min_original_size) {
+    auto is_sufficiently_large = [&](size_t code_size) {
+      if (code_size >= config.min_original_size) {
         return true;
       }
-      if (baseline_hot &&
-          rcfg->code_size() >= config.min_original_size_hot_method) {
+      if (baseline_hot && code_size >= config.min_original_size_hot_method) {
         return true;
       }
       if (method->rstate.too_large_for_inlining_into() &&
-          rcfg->code_size() >=
-              config.min_original_size_too_large_for_inlining) {
+          code_size >= config.min_original_size_too_large_for_inlining) {
         return true;
       }
       return false;
     };
-    if (!is_sufficiently_large()) {
+    if (method->rstate.no_optimizations()) {
+      // The pass leaves such a method unchanged, and normalizing its CFG for
+      // splitting would already rewrite it: only report how large it is.
+      auto code_size = method->get_code()->cfg().estimate_code_units();
+      if (concurrent_splittable_no_optimizations_methods != nullptr &&
+          is_sufficiently_large(code_size)) {
+        concurrent_splittable_no_optimizations_methods->emplace(method,
+                                                                code_size);
+      }
+      return;
+    }
+    normalize_cfg_for_splitting(method, config.split_block_size);
+    auto rcfg = reduce_cfg(method);
+    if (!is_sufficiently_large(rcfg->code_size())) {
       return;
     }
 
@@ -2851,9 +2860,7 @@ select_splittable_closures_based_on_costs(
     // Region discovery runs alongside suffix discovery and adds its own
     // `Closure` candidates. `score_region_candidates` scores them, and phase 2
     // selects them together with the suffixes (see `SelectionRank`).
-    // A method marked `no_optimizations` is never split, so no region is
-    // looked for in it.
-    if (config.enable_region_splitting && !method->rstate.no_optimizations()) {
+    if (config.enable_region_splitting) {
       RegionStrategy region_strategy(config, stats);
       auto region_closures = region_strategy.discover(method, *rcfg);
       if (!region_closures.empty()) {
@@ -2900,13 +2907,6 @@ select_splittable_closures_based_on_costs(
                            std::make_move_iterator(suffixes.begin()),
                            std::make_move_iterator(suffixes.end()));
     if (scored_closures.empty()) {
-      return;
-    }
-    if (method->rstate.no_optimizations()) {
-      if (concurrent_splittable_no_optimizations_methods != nullptr) {
-        concurrent_splittable_no_optimizations_methods->emplace(
-            method, mcs->original_size + adjustment);
-      }
       return;
     }
     // A host compiled from the baseline profile is the only one whose cold

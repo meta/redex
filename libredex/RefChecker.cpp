@@ -46,10 +46,9 @@ CodeRefs::CodeRefs(const DexMethod* method,
     // holds are checked like those of the instructions they act like.
     for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* callee_ref,
                               const DexMethodHandle* method_handle) {
-      auto* callee =
-          method_handle == nullptr
-              ? resolve_invoke_method_deprecated(opcode, callee_ref, method)
-              : resolve_method_handle(method_handle, method);
+      auto* callee = method_handle == nullptr
+                         ? resolve_invoke_method(opcode, callee_ref, method)
+                         : resolve_method_handle(method_handle, method);
       if (callee == nullptr) {
         invalid_refs = true;
         return;
@@ -62,8 +61,8 @@ CodeRefs::CodeRefs(const DexMethod* method,
     if (insn->has_signature_polymorphic()) {
       // A method handle call invokes its signature-polymorphic method, such as
       // `MethodHandle.invokeExact`, virtually.
-      auto* callee = resolve_method_deprecated(
-          insn->get_signature_polymorphic()->method(), MethodSearch::Virtual);
+      auto* callee = resolve_method(insn->get_signature_polymorphic()->method(),
+                                    MethodSearch::Virtual);
       if (callee == nullptr) {
         invalid_refs = true;
       } else {

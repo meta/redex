@@ -587,6 +587,12 @@ DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                  const DexMethod* caller = nullptr,
                                  bool* resolved_virtual_to_interface = nullptr);
 
+// Resolves `callee_ref` as an invoke instruction with `opcode` would.
+DexMethod* resolve_invoke_method(IROpcode opcode,
+                                 DexMethodRef* callee_ref,
+                                 const DexMethod* caller = nullptr,
+                                 bool* resolved_virtual_to_interface = nullptr);
+
 /**
  * The method that calling `method_handle` from code in `caller` runs, or
  * nullptr when the handle gets or puts a field, the method is unknown, or the

@@ -544,6 +544,14 @@ DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                     resolved_virtual_to_interface, true);
 }
 
+DexMethod* resolve_invoke_method(IROpcode opcode,
+                                 DexMethodRef* callee_ref,
+                                 const DexMethod* caller,
+                                 bool* resolved_virtual_to_interface) {
+  return resolve_invoke_method_impl(opcode, callee_ref, caller,
+                                    resolved_virtual_to_interface, true);
+}
+
 namespace {
 
 // What ART versions run for an invoke-direct handle of `method_ref`, a method
@@ -682,7 +690,7 @@ DexMethod* resolve_method_handle(const DexMethodHandle* method_handle,
     auto targets = resolve_nonvirtual_handle_targets(method_ref, caller);
     return targets.agree ? targets.caller_impl : nullptr;
   }
-  return resolve_invoke_method_deprecated(opcode, method_ref, caller);
+  return resolve_invoke_method(opcode, method_ref, caller);
 }
 
 std::vector<DexMethod*> resolve_method_handle_callees(

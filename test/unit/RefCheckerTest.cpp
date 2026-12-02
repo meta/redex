@@ -10,11 +10,13 @@
 #include <algorithm>
 
 #include "Creators.h"
+#include "DexClass.h"
 #include "DexStore.h"
 #include "IRAssembler.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "RefChecker.h"
+#include "ScopeHelper.h"
 #include "Show.h"
 #include "TypeUtil.h"
 
@@ -47,6 +49,11 @@ DexMethod* define_in_own_class(const char* method) {
   creator.add_method(def);
   creator.create();
   return def;
+}
+
+bool refers_to(const CodeRefs& refs, const DexMethod* method) {
+  return std::find(refs.methods.begin(), refs.methods.end(), method) !=
+         refs.methods.end();
 }
 
 } // namespace
@@ -349,4 +356,82 @@ TEST_F(RefCheckerTest, directMethodHandleOfOverriddenMethodIsInvalid) {
   auto refs = code_refs(holder);
 
   EXPECT_TRUE(refs.invalid_refs);
+}
+
+// interface I { default void m() {} }
+// class C implements I { void caller() { I.super.m(); } }
+//
+// The invoke-super runs the default method I.m().
+TEST_F(RefCheckerTest, InvokeSuperOfInheritedDefaultMethod) {
+  create_empty_scope();
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_m = DexMethod::make_method("LI;.m:()V")
+                  ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  i_creator.add_method(i_m);
+  i_creator.create();
+  ClassCreator c_creator(DexType::make_type("LC;"));
+  c_creator.set_super(type::java_lang_Object());
+  c_creator.add_interface(DexType::make_type("LI;"));
+  auto* c = c_creator.create();
+  auto* caller = DexMethod::make_method("LC;.caller:()V")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  caller->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-super (v0) "LI;.m:()V")
+      (return-void)
+    )
+  )"));
+  c->add_method(caller);
+  caller->get_code()->build_cfg();
+
+  CodeRefs refs(caller);
+
+  EXPECT_FALSE(refs.invalid_refs);
+  EXPECT_TRUE(refers_to(refs, i_m));
+}
+
+// interface I { default void m() {} }
+// class Base { public void m() {} }
+// class C extends Base implements I { void caller() { I.super.m(); } }
+//
+// The invoke-super runs I.m(), not the superclass's Base.m().
+TEST_F(RefCheckerTest, InvokeSuperOfInterfaceNotSuperclassMethod) {
+  create_empty_scope();
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_m = DexMethod::make_method("LI;.m:()V")
+                  ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  i_creator.add_method(i_m);
+  i_creator.create();
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  auto* base_m = DexMethod::make_method("LBase;.m:()V")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  base_creator.add_method(base_m);
+  base_creator.create();
+  ClassCreator c_creator(DexType::make_type("LC;"));
+  c_creator.set_super(DexType::make_type("LBase;"));
+  c_creator.add_interface(DexType::make_type("LI;"));
+  auto* c = c_creator.create();
+  auto* caller = DexMethod::make_method("LC;.caller:()V")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  caller->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-super (v0) "LI;.m:()V")
+      (return-void)
+    )
+  )"));
+  c->add_method(caller);
+  caller->get_code()->build_cfg();
+
+  CodeRefs refs(caller);
+
+  EXPECT_FALSE(refs.invalid_refs);
+  EXPECT_TRUE(refers_to(refs, i_m));
+  EXPECT_FALSE(refers_to(refs, base_m));
 }

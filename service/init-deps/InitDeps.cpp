@@ -230,13 +230,15 @@ ClinitOrder reverse_tsort_by_clinit_deps(const Scope& scope) {
   return result;
 }
 
-Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
+std::vector<Scope> group_by_init_deps(const Scope& scope,
+                                      size_t& possible_cycles) {
   UnorderedSet<const DexClass*> scope_set(scope.begin(), scope.end());
-  Scope result;
   UnorderedSet<const DexClass*> visiting;
-  UnorderedSet<const DexClass*> visited;
+  // The level of each class grouped so far.
+  UnorderedMap<const DexClass*, size_t> levels;
+  std::vector<Scope> result;
   std::function<void(DexClass*)> visit = [&](DexClass* cls) {
-    if (visited.count(cls) != 0 || scope_set.count(cls) == 0) {
+    if (levels.count(cls) != 0 || scope_set.count(cls) == 0) {
       return;
     }
     if (visiting.count(cls) != 0) {
@@ -254,6 +256,7 @@ Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
       return;
     }
     visiting.emplace(cls);
+    size_t level = 0;
     const auto& ctors = cls->get_ctors();
     if (ctors.size() == 1) {
       auto* ctor = ctors[0];
@@ -267,14 +270,24 @@ Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles) {
                   return cfg_adapter::LOOP_CONTINUE;
                 }
                 visit(dependee_cls);
+                // A dependee outside the scope has no level, and neither has
+                // one that is still being visited: it closes a cycle and comes
+                // later.
+                auto dependee_level = levels.find(dependee_cls);
+                if (dependee_level != levels.end()) {
+                  level = std::max(level, dependee_level->second + 1);
+                }
               }
               return cfg_adapter::LOOP_CONTINUE;
             });
       }
     }
     visiting.erase(cls);
-    result.emplace_back(cls);
-    visited.emplace(cls);
+    levels.emplace(cls, level);
+    if (result.size() <= level) {
+      result.resize(level + 1);
+    }
+    result[level].emplace_back(cls);
   };
   for (DexClass* cls : scope) {
     visit(cls);

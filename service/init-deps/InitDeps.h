@@ -46,6 +46,13 @@ struct ClinitOrder {
  * so stop when we are at a class that don't have exactly one constructor,
  * we are not dealing with them now so we won't have knowledge about their
  * instance field.
+ *
+ * The classes are grouped into levels: a class is in a later level than every
+ * class whose instance fields its <init> reads, so the classes of one level
+ * can be processed in any order once all earlier levels are done. A read that
+ * would close a cycle is ignored, and the class it reads from gets a later
+ * level.
  */
-Scope reverse_tsort_by_init_deps(const Scope& scope, size_t& possible_cycles);
+std::vector<Scope> group_by_init_deps(const Scope& scope,
+                                      size_t& possible_cycles);
 } // namespace init_deps

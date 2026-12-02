@@ -15,6 +15,7 @@
 #include "IFieldAnalysisUtil.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "InitDeps.h"
 #include "MethodOverrideGraph.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -3672,4 +3673,40 @@ TEST_F(FinalInlineTest, inheritedInstanceFieldReadThroughSubclassIsADep) {
   run({cls, sub, base}, nullptr);
 
   EXPECT_CODE_EQ(get_g->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, initDepsLevels) {
+  // B's <init> reads a field of A, C's reads fields of B and A, and E and F
+  // read each other's fields. D reads none. F's read of E closes the cycle, so
+  // F comes first.
+  auto make_class = [](const char* name,
+                       const std::vector<const char*>& reads) {
+    std::string type = std::string("L") + name + ";";
+    ClassCreator creator(DexType::make_type(type));
+    creator.set_super(type::java_lang_Object());
+    creator.add_field(DexField::make_field(type + ".x:I")
+                          ->make_concrete(ACC_PUBLIC | ACC_FINAL));
+    std::string body = "(load-param-object v0)\n";
+    for (const auto* read : reads) {
+      body += std::string("(iget v0 \"L") + read + ";.x:I\")\n";
+      body += "(move-result-pseudo v1)\n";
+    }
+    body += "(return-void)";
+    creator.add_method(
+        assembler::method_from_string("(method (public constructor) \"" + type +
+                                      ".<init>:()V\" (" + body + "))"));
+    return creator.create();
+  };
+  auto* a = make_class("A", {});
+  auto* b = make_class("B", {"A"});
+  auto* c = make_class("C", {"B", "A"});
+  auto* d = make_class("D", {});
+  auto* e = make_class("E", {"F"});
+  auto* f = make_class("F", {"E"});
+  Scope scope{c, e, f, d, b, a};
+
+  size_t possible_cycles = 0;
+  EXPECT_EQ(init_deps::group_by_init_deps(scope, possible_cycles),
+            (std::vector<Scope>{{a, f, d}, {b, e}, {c}}));
+  EXPECT_EQ(possible_cycles, 1);
 }

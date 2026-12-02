@@ -27,6 +27,7 @@
 #include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
+#include "WorkQueue.h"
 
 /*
  * dx-generated class initializers often use verbose bytecode sequences to
@@ -525,13 +526,20 @@ cp::WholeProgramState analyze_and_simplify_inits(
   UnorderedSet<const DexField*> eligible_fields;
   insert_unordered_iterable(eligible_fields, eligible_ifields);
   cp::WholeProgramState wps(blocklist_types);
-  for (DexClass* cls : reverse_tsort_by_init_deps(scope, possible_cycles)) {
+  // Analyzes the <init> of `cls` and returns the values of its instance fields
+  // after it, or nothing if the class is not analyzed. It finds in `wps` the
+  // same values as when the classes ran one at a time: those of the classes it
+  // reads fields of, which earlier levels have recorded, and no others. A
+  // class it reads through a cycle comes in a later level, and a field written
+  // outside its own class's <init> is never recorded.
+  auto analyze_and_simplify_init =
+      [&](DexClass* cls) -> std::optional<FieldEnvironment> {
     if (cls->is_external()) {
-      continue;
+      return std::nullopt;
     }
     auto ctors = cls->get_ctors();
     if (ctors.size() > 1) {
-      continue;
+      return std::nullopt;
     }
     if (ctors.size() == 1) {
       bool has_same_type_arg = false;
@@ -542,7 +550,7 @@ cp::WholeProgramState analyze_and_simplify_inits(
         }
       }
       if (has_same_type_arg) {
-        continue;
+        return std::nullopt;
       }
     }
     ConstantEnvironment env;
@@ -551,7 +559,7 @@ cp::WholeProgramState analyze_and_simplify_inits(
     if (ctors.size() == 1) {
       auto* ctor = ctors[0];
       if (!method::is_optimizable(ctor)) {
-        continue;
+        return std::nullopt;
       }
       auto* code = ctor->get_code();
       auto& cfg = code->cfg();
@@ -584,8 +592,20 @@ cp::WholeProgramState analyze_and_simplify_inits(
       LocalDce(&init_classes_with_side_effects, pure_methods)
           .dce(cfg, /* normalize_new_instances */ true, ctor->get_class());
     }
-    wps.collect_instance_finals(cls, eligible_ifields,
-                                env.get_field_environment());
+    return env.get_field_environment();
+  };
+  for (const auto& level : group_by_init_deps(scope, possible_cycles)) {
+    std::vector<std::optional<FieldEnvironment>> field_envs(level.size());
+    workqueue_run_for<size_t>(0, level.size(), [&](size_t i) {
+      field_envs[i] = analyze_and_simplify_init(level[i]);
+    });
+    // Recording after the whole level keeps `wps` unchanged while it is read.
+    for (size_t i = 0; i < level.size(); ++i) {
+      if (field_envs[i]) {
+        wps.collect_instance_finals(level[i], eligible_ifields,
+                                    std::move(*field_envs[i]));
+      }
+    }
   }
   return wps;
 }

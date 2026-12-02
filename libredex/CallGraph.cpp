@@ -136,17 +136,26 @@ MethodSet BuildStrategy::get_unresolved_call_targets() const {
   PossibleCallTargets possible_targets(m_scope);
   MethodSet targets;
   for (const auto* ref : UnorderedIterable(refs)) {
-    // PossibleCallTargets treats virtual, interface and super calls alike when
-    // their target is unknown; for a super call that is a superset.
-    possible_targets.for_each(ref, MethodSearch::Virtual,
-                              /* resolved */ nullptr, [&](DexMethod* method) {
-                                if (method->is_virtual() &&
-                                    method->get_code() != nullptr) {
-                                  targets.insert(method);
-                                }
-                              });
+    for_each_unresolved_call_target(
+        possible_targets, ref,
+        [&](DexMethod* method) { targets.insert(method); });
   }
   return targets;
+}
+
+void BuildStrategy::for_each_unresolved_call_target(
+    const PossibleCallTargets& possible_targets,
+    const DexMethodRef* ref,
+    const std::function<void(DexMethod*)>& f) {
+  // PossibleCallTargets treats virtual, interface and super calls alike when
+  // their target is unknown; for a super call that is a superset.
+  possible_targets.for_each(ref, MethodSearch::Virtual, /* resolved */ nullptr,
+                            [&](DexMethod* method) {
+                              if (method->is_virtual() &&
+                                  method->get_code() != nullptr) {
+                                f(method);
+                              }
+                            });
 }
 
 bool SingleCalleeStrategy::is_definitely_virtual(DexMethod* method) const {
@@ -685,6 +694,7 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
   // The methods complete_call_graph() makes nodes of: its roots and, from each
   // node, every callee of get_callsites(). A node records each callee once as
   // a caller, however many of its invokes reach that callee.
+  PossibleCallTargets possible_targets(scope);
   InsertOnlyConcurrentSet<const DexMethod*> reached;
   auto wq = workqueue_foreach<const DexMethod*>(
       [&](sparta::WorkerState<const DexMethod*>* worker_state,
@@ -698,6 +708,14 @@ CompleteCallers::CompleteCallers(const mog::Graph& method_override_graph,
         UnorderedSet<const DexMethod*> overridden;
         for (const auto& target : strat.get_invoke_targets(caller)) {
           (target.overriding ? overridden : callees).insert(target.callee);
+        }
+        // complete_call_graph() makes the methods that a call with an unknown
+        // target may run roots, without an edge from the call; list them with
+        // this caller.
+        for (const auto* ref : strat.get_unresolved_calls(caller)) {
+          BuildStrategy::for_each_unresolved_call_target(
+              possible_targets, ref,
+              [&](DexMethod* method) { callees.insert(method); });
         }
         for (const auto* callee : UnorderedIterable(callees)) {
           reach(callee);

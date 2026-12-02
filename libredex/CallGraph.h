@@ -13,6 +13,8 @@
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+
+class PossibleCallTargets;
 class IRInstruction;
 
 namespace method_override_graph {
@@ -93,6 +95,13 @@ class BuildStrategy {
   // those calls' arguments, so the Graph makes these methods roots. This
   // includes calls in methods the Graph never reaches, so it is a superset.
   MethodSet get_unresolved_call_targets() const;
+
+  // Calls `f` with each virtual method with code that a call of `ref` with an
+  // unknown target may run.
+  static void for_each_unresolved_call_target(
+      const PossibleCallTargets& possible_targets,
+      const DexMethodRef* ref,
+      const std::function<void(DexMethod*)>& f);
 
  protected:
   const Scope& m_scope;
@@ -365,24 +374,28 @@ class CompleteCallGraphStrategy : public MultipleCalleeBaseStrategy {
 };
 
 /*
- * The callers complete_call_graph() records for each method, without building
- * that graph. The graph gives an invoke-virtual or invoke-interface one edge
- * per overriding method with code and records each invoke's callees, so N call
+ * The callers complete_call_graph() records for each method, plus the methods
+ * with a call whose target is unknown and may run it, without building that
+ * graph. The graph gives an invoke-virtual or invoke-interface one edge per
+ * overriding method with code and records each invoke's callees, so N call
  * sites of an interface method with M implementations cost N * M edges and N
  * sets of M callees. This keeps, for each method reachable from the graph's
- * roots, only its resolved callees, and assembles one method's callers when
- * asked: its direct callers plus the callers of each virtually invoked method
- * it overrides.
+ * roots, only its resolved callees and the methods its calls with an unknown
+ * target may run, and assembles one method's callers when asked: its direct
+ * callers plus the callers of each virtually invoked method it overrides.
  */
 class CompleteCallers final {
  public:
   CompleteCallers(const method_override_graph::Graph&, const Scope&);
 
-  // The same set as complete_call_graph(...).get_callers(callee).
+  // The same set as complete_call_graph(...).get_callers(callee), plus every
+  // method reachable from the roots with a call whose target is unknown and
+  // may be `callee`; the graph makes such a callee a root instead.
   MethodSet get_callers(const DexMethod* callee) const;
 
  private:
-  // Resolved callee -> the reachable methods with an invoke resolved to it.
+  // Callee -> the reachable methods with an invoke resolved to it, or with a
+  // call whose target is unknown and may be it.
   ConcurrentMap<const DexMethod*, std::vector<const DexMethod*>>
       m_direct_callers;
   // Callee of a virtual or interface invoke -> the reachable methods with such

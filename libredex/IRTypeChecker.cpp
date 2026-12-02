@@ -191,9 +191,10 @@ bool check_is_assignable_from(const DexType* from,
   }
   if (!strict) {
     // If `to` is an interface, allow any assignment when non-strict.
-    // This behavior is copied from AOSP.
+    // This behavior is copied from AOSP. A class Redex does not see may be
+    // one.
     auto* to_cls = type_class(to);
-    if (to_cls != nullptr && is_interface(to_cls)) {
+    if (!type::is_array(to) && (to_cls == nullptr || is_interface(to_cls))) {
       return true;
     }
   }

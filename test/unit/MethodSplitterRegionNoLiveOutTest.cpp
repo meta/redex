@@ -1483,6 +1483,17 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        SuffixSplitThatFailsTheTypeCheckStopsTheRun) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // The type check accepts any reference for a class it does not see, which
+  // may be an interface, so it is shown both classes.
+  for (auto* type : {type::java_lang_Integer(), type::java_lang_String()}) {
+    if (type_class(type) == nullptr) {
+      ClassCreator creator(type);
+      creator.set_super(type::java_lang_Object());
+      creator.set_access(ACC_PUBLIC | ACC_FINAL);
+      creator.set_external();
+      creator.create();
+    }
+  }
   const std::string code = R"(
     (
       (load-param-object v1)

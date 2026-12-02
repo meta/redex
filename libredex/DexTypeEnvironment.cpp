@@ -165,7 +165,8 @@ const DexType* find_common_type(const DexType* l, const DexType* r) {
   // Nothing shared at all, so Object is genuinely the least upper bound.
   // Reporting it only in that case is load bearing: IRTypeChecker's
   // check_cast_helper treats Ljava/lang/Object; as an exact type and rejects
-  // it against every other target, so handing it back for a merge we simply
+  // it against every other target but an interface or a class Redex does not
+  // see in a non-strict check, so handing it back for a merge we simply
   // failed to resolve turns a legal program into a type error.
   return parent;
 }

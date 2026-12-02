@@ -4744,3 +4744,25 @@ TEST_F(IRTypeCheckerTest, config_runs_after_the_passes_it_names) {
   EXPECT_TRUE(config.runs_after_pass("NamedPass"));
   EXPECT_FALSE(config.runs_after_pass("OtherPass"));
 }
+
+/*
+ * static void sink(LibIface x) {}  // LibIface is not in the input
+ * static void call(Object x) { sink(x); }
+ *
+ * The verifier accepts any reference for an interface, and LibIface may be
+ * one.
+ */
+TEST_F(IRTypeCheckerTest, objectAssignedToATypeRedexDoesNotSee) {
+  auto* method = DexMethod::make_method("LCaller;.call:(Ljava/lang/Object;)V")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-static (v0) "LCaller;.sink:(LLibIface;)V")
+      (return-void)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+}

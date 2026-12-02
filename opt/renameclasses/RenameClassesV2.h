@@ -183,7 +183,7 @@ class RenameClassesPassV2 : public Pass {
       const UnorderedSet<DexClass*>& renamable_classes,
       PassManager& mgr);
 
-  rewriter::TypeStringMap get_name_mapping(
+  std::optional<rewriter::TypeStringMap> get_name_mapping(
       const DexStoresVector& stores,
       size_t digits,
       const UnorderedSet<DexClass*>& unrenamable_classes);
@@ -193,10 +193,10 @@ class RenameClassesPassV2 : public Pass {
                            rewriter::TypeStringMap* name_mapping,
                            uint32_t* nextGlobalClassIndex);
 
-  rewriter::TypeStringMap get_name_mapping_avoiding_collisions(
+  std::optional<rewriter::TypeStringMap> get_name_mapping_avoiding_collisions(
       const DexStoresVector& stores,
       const UnorderedSet<DexClass*>& unrenamable_classes,
-      size_t* digits,
+      size_t digits,
       size_t* avoided_collisions,
       size_t* skipped_indices_count);
   bool evolve_name_mapping_avoiding_collisions(

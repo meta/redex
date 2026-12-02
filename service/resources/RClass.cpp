@@ -272,9 +272,13 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
     DexClass* cls, const FieldArrayValues& known_field_values) const {
   FieldArrayValues values;
   auto* clinit = cls->get_clinit();
-  if (clinit == nullptr || clinit->get_code() == nullptr) {
+  if (clinit == nullptr) {
     return values;
   }
+  always_assert_log(
+      clinit->get_code() != nullptr,
+      "%s has no code: the classes must be loaded with their code",
+      SHOW(clinit));
   always_assert(clinit->get_code()->cfg_built());
   auto& cfg = clinit->get_code()->cfg();
   cfg.calculate_exit_block();

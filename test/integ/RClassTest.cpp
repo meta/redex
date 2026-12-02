@@ -8,6 +8,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "Creators.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexAnnotation.h"
@@ -638,4 +639,22 @@ TEST_F(RClassTest, nonConstantElementIsReported) {
       )
     )
   )"));
+}
+
+// An R class whose <clinit> was loaded without its code, as a verifier that
+// loads dex files without ballooning them does, has arrays the analysis cannot
+// read. Reading them is a misuse, not a complete result with no arrays.
+TEST_F(RClassTest, rClassClinitWithoutCodeIsRejected) {
+  ClassCreator creator(DexType::make_type("Lcom/redextest/unloaded/R$id;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(DexField::make_field("Lcom/redextest/unloaded/R$id;.ids:[I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL));
+  creator.add_method(
+      DexMethod::make_method("Lcom/redextest/unloaded/R$id;.<clinit>:()V")
+          ->make_concrete(ACC_STATIC | ACC_CONSTRUCTOR, false));
+  auto* r_id = creator.create();
+  resources::RClassReader r_class_reader(global_resources_config);
+
+  EXPECT_THROW((void)r_class_reader.analyze_r_class_arrays({r_id}),
+               RedexException);
 }

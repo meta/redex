@@ -21,6 +21,11 @@ TEST_F(PreVerify, BundleResourceValueMergingPassTest) {
   const auto& source_resource_pb = resources["base/resources.pb"];
   create_directories(base_res_dir);
   redex::copy_file(source_resource_pb, local_resources_pb.string());
+  // The layout is reachable from the code, so the analysis reads it.
+  auto layout_dir = base_res_dir / "res" / "layout";
+  create_directories(layout_dir);
+  redex::copy_file(resources.at("base/res/layout/activity_main.xml"),
+                   (layout_dir / "activity_main.xml").string());
 
   boost::filesystem::ofstream(tmp_path / "BundleConfig.pb").close();
 

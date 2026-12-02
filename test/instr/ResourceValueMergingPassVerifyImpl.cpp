@@ -6,8 +6,10 @@
  */
 
 #include "ResourceValueMergingPassVerifyImpl.h"
+#include "DexLoader.h"
 #include "ResourceValueMergingPass.h"
 #include "ResourcesTestDefs.h"
+#include "Walkers.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -21,6 +23,10 @@ StyleAnalysis create_style_analysis(const boost::filesystem::path& tmp_path,
   dex_stores.emplace_back(store);
   resources::ReachabilityOptions options;
   ResourceConfig global_resource_config;
+  // The verifier loads the classes without their code, which the analysis of
+  // the R classes reads.
+  balloon_for_test(classes);
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.build_cfg(); });
   auto r_class_arrays = resources::RClassReader(global_resource_config)
                             .analyze_r_class_arrays(classes);
   always_assert(r_class_arrays);

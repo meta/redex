@@ -25,6 +25,11 @@ TEST_F(PreVerify, ApkResourceValueMergingPassTest) {
 
   redex::copy_file(source_resource_arsc, local_resources_apk.string());
   redex::copy_file(source_andriod_xml, local_andriod_xml.string());
+  // The layout is reachable from the code, so the analysis reads it.
+  auto layout_dir = tmp_path / "res" / "layout";
+  create_directories(layout_dir);
+  redex::copy_file(resources.at("res/layout/activity_main.xml"),
+                   (layout_dir / "activity_main.xml").string());
 
   ResourcesArscFile res_table{local_resources_apk.string()};
 

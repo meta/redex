@@ -78,12 +78,14 @@ class RClassReader {
   // other field must already be in `known_field_values`. Any other shape
   // makes the result std::nullopt.
   // Requires the <clinit> CFG built, and recomputes its exit block. Empty
-  // for a class without <clinit> code.
+  // for a class without a <clinit>; the <clinit> must have code (the classes
+  // must be loaded with their code).
   [[nodiscard]] std::optional<FieldArrayValues> analyze_clinit(
       DexClass* cls, const FieldArrayValues& known_field_values) const;
 
   // Analyzes the clinit of every R class in `scope`. Returns std::nullopt when
-  // the array values of any of them are unknown.
+  // the array values of any of them are unknown. The classes must be loaded
+  // with their code.
   [[nodiscard]] std::optional<RClassArrayValues> analyze_r_class_arrays(
       const Scope& scope) const;
 

@@ -11,6 +11,7 @@
 #include "DexInstruction.h"
 #include "DexUtil.h"
 #include "IRCode.h"
+#include "JarLoader.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "Trace.h"
@@ -111,4 +112,46 @@ TEST_F(ResultPropagationTest, useSwitch) {
     }
   }
   EXPECT_EQ(num_test_classes, 6);
+}
+
+// A framework method has implementations that are not in the input, so the
+// result of a call to it need not be the argument that its in-input
+// implementations return.
+TEST_F(ResultPropagationTest, frameworkCallees) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+
+  ResultPropagationPass pass;
+  run_passes({&pass});
+
+  const auto find_method_return_param_index = [](const char* name) {
+    auto* method_ref = DexMethod::get_method(name);
+    always_assert_log(method_ref != nullptr && method_ref->is_def(),
+                      "missing %s", name);
+    auto* code = method_ref->as_def()->get_code();
+    code->build_cfg();
+    auto return_param_index = find_return_param_index(code->cfg());
+    code->clear_cfg();
+    return return_param_index;
+  };
+
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/IdentityProperty;.get:"
+                "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            1);
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/IdentityInvocationHandler;.invoke:"
+                "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/"
+                "Object;)Ljava/lang/Object;"),
+            1);
+  EXPECT_EQ(
+      find_method_return_param_index(
+          "Lcom/facebook/redextest/FrameworkCallers;.getProperty:"
+          "(Landroid/util/Property;Ljava/lang/Object;)Ljava/lang/Object;"),
+      std::nullopt);
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/FrameworkCallers;.invokeHandler:"
+                "(Ljava/lang/reflect/InvocationHandler;Ljava/lang/Object;)"
+                "Ljava/lang/Object;"),
+            std::nullopt);
 }

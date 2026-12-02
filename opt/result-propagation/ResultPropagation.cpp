@@ -258,7 +258,10 @@ std::optional<ParamIndex> ReturnParamResolver::get_return_param_index(
   }
 
   auto* callee = resolve_invoke_method_deprecated(insn, resolved_refs);
-  if (callee == nullptr) {
+  // Classes that Redex never sees, such as the framework's own `Property`
+  // behind `View.ALPHA`, can override an external method, so what a call to
+  // it returns is unknown.
+  if (callee == nullptr || callee->is_external()) {
     return std::nullopt;
   }
 

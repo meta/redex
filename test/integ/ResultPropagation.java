@@ -7,6 +7,10 @@
 
 package com.facebook.redextest;
 
+import android.util.Property;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+
 interface I {
   public int foo(boolean b, int i, int j);
 }
@@ -47,6 +51,38 @@ class C {
 class D {
   public D strongCast(Object value) {
     return (D) value;
+  }
+}
+
+// `Property` and `InvocationHandler` have implementations outside the input.
+// For example, the `get` of the `Property` behind `View.ALPHA` returns the
+// view's alpha, not the view.
+class IdentityProperty extends Property<Object, Object> {
+  IdentityProperty() {
+    super(Object.class, "identity");
+  }
+
+  @Override
+  public Object get(Object object) {
+    return object;
+  }
+}
+
+class IdentityInvocationHandler implements InvocationHandler {
+  @Override
+  public Object invoke(Object proxy, Method method, Object[] args) {
+    return proxy;
+  }
+}
+
+class FrameworkCallers {
+  static Object getProperty(Property<Object, Object> property, Object object) {
+    return property.get(object);
+  }
+
+  static Object invokeHandler(InvocationHandler handler, Object proxy)
+      throws Throwable {
+    return handler.invoke(proxy, null, null);
   }
 }
 

@@ -232,4 +232,83 @@ TEST_F(DelSuperTest, overrideNamedByEncodedMethodHandleIsKept) {
   EXPECT_TRUE(declares(h.b, h.b_m));
 }
 
+// class A { int m() { return 2; } }
+// class B extends A { @DoNotOptimize int m() { return super.m(); } }
+//
+// B.m is marked no_optimizations, so it stays as written, and calls of B.m
+// keep naming it.
+TEST_F(DelSuperTest, noOptimizationsForwarderIsKept) {
+  create_object_class();
+  auto* a_m = make_vmethod("LA;.m:()I", R"(
+    ((load-param-object v0) (const v1 2) (return v1))
+  )");
+  auto* b_m = make_vmethod("LB;.m:()I", R"(
+    (
+      (load-param-object v0)
+      (invoke-super (v0) "LA;.m:()I")
+      (move-result v1)
+      (return v1)
+    )
+  )");
+  b_m->rstate.set_no_optimizations();
+  auto* call = DexMethod::make_method("LCaller;.call:(LB;)I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  call->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LB;.m:()I")
+      (move-result v1)
+      (return v1)
+    )
+  )"));
+  auto* a = make_class("LA;", type::java_lang_Object(), {}, {a_m});
+  auto* b = make_class("LB;", a->get_type(), {}, {b_m});
+  auto* caller = make_class("LCaller;", type::java_lang_Object(), {}, {call});
+
+  run_pass({a, b, caller});
+
+  EXPECT_TRUE(declares(b, b_m));
+  EXPECT_EQ(callee(call), "LB;.m:()I");
+}
+
+// class A { int m() { return 2; } }
+// class B extends A { int m() { return super.m(); } }
+// class Caller { @DoNotOptimize static int call(B b) { return b.m(); } }
+//
+// Caller.call is marked no_optimizations, so its call of B.m stays as written,
+// and B.m must stay for it to name.
+TEST_F(DelSuperTest, forwarderCalledFromNoOptimizationsMethodIsKept) {
+  create_object_class();
+  auto* a_m = make_vmethod("LA;.m:()I", R"(
+    ((load-param-object v0) (const v1 2) (return v1))
+  )");
+  auto* b_m = make_vmethod("LB;.m:()I", R"(
+    (
+      (load-param-object v0)
+      (invoke-super (v0) "LA;.m:()I")
+      (move-result v1)
+      (return v1)
+    )
+  )");
+  auto* call = DexMethod::make_method("LCaller;.call:(LB;)I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  call->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LB;.m:()I")
+      (move-result v1)
+      (return v1)
+    )
+  )"));
+  call->rstate.set_no_optimizations();
+  auto* a = make_class("LA;", type::java_lang_Object(), {}, {a_m});
+  auto* b = make_class("LB;", a->get_type(), {}, {b_m});
+  auto* caller = make_class("LCaller;", type::java_lang_Object(), {}, {call});
+
+  run_pass({a, b, caller});
+
+  EXPECT_TRUE(declares(b, b_m));
+  EXPECT_EQ(callee(call), "LB;.m:()I");
+}
+
 } // namespace

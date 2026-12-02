@@ -270,6 +270,32 @@ class DelSuper {
     return meth_def;
   }
 
+  /**
+   * Returns the methods that no_optimizations methods name. A no_optimizations
+   * method keeps its code as written, so none of them may be deleted; the call
+   * rewriting in run() then leaves no_optimizations methods unchanged.
+   */
+  InsertOnlyConcurrentSet<const DexMethod*>
+  gather_methods_named_by_no_optimizations() const {
+    InsertOnlyConcurrentSet<const DexMethod*> named;
+    walk::parallel::methods(m_scope, [&](DexMethod* meth) {
+      if (!meth->rstate.no_optimizations()) {
+        return;
+      }
+      std::vector<DexMethodRef*> methods;
+      meth->gather_methods(methods);
+      for (auto* method : methods) {
+        // run() rewrites only calls of deleted definitions. A reference that
+        // is not a definition, such as C.m for a class C that inherits B.m,
+        // stays as written and still resolves after B.m is deleted.
+        if (auto* def = method->as_def()) {
+          named.insert(def);
+        }
+      }
+    });
+    return named;
+  }
+
  public:
   explicit DelSuper(const std::vector<DexClass*>& scope)
       : m_scope(scope),
@@ -296,9 +322,13 @@ class DelSuper {
     // on the class of the code that holds it.
     const auto named_by_method_handles =
         method::gather_methods_named_by_method_handles(m_scope);
+    const auto methods_named_by_no_optimizations =
+        gather_methods_named_by_no_optimizations();
     walk::parallel::methods(m_scope, [&](DexMethod* meth) {
       m_num_methods++;
-      if (root(meth) || named_by_method_handles.count(meth) != 0) {
+      if (root(meth) || named_by_method_handles.count(meth) != 0 ||
+          meth->rstate.no_optimizations() ||
+          methods_named_by_no_optimizations.count(meth) != 0) {
         return;
       }
       auto* invoked_meth = get_trivial_return_invoke_super(meth);

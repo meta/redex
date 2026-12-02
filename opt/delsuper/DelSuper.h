@@ -19,8 +19,9 @@ class DelSuperPass : public Pass {
            "result, so the inherited implementation is used directly. Calls "
            "that named a deleted method are redirected to the superclass "
            "method, which may be made public along with its class; methods "
-           "kept by keep rules and forwarders to interface default methods "
-           "are left alone.";
+           "kept by keep rules, forwarders to interface default methods, "
+           "methods marked no_optimizations and the forwarders those methods "
+           "name are left alone.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

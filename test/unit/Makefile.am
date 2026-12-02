@@ -117,6 +117,7 @@ check_PROGRAMS = \
     init_class_test \
     init_class_pruner_test \
     init_class_lowering_pass_test \
+    init_deps_test \
     inliner_boundary_types_test \
     insert_debug_info_pass_test \
     instruction_sequence_outliner_test \
@@ -517,6 +518,8 @@ init_class_test_SOURCES = InitClassTest.cpp
 init_class_pruner_test_SOURCES = InitClassPrunerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 init_class_lowering_pass_test_SOURCES = InitClassLoweringPassTest.cpp
+
+init_deps_test_SOURCES = InitDepsTest.cpp
 
 inliner_boundary_types_test_SOURCES = InlinerBoundaryTypesTest.cpp
 

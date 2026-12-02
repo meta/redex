@@ -136,7 +136,7 @@ auto compute_deps(const Scope& scope,
 
 namespace init_deps {
 
-Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
+ClinitOrder reverse_tsort_by_clinit_deps(const Scope& scope) {
   Timer timer{"reverse_tsort_by_clinit_deps"};
 
   UnorderedSet<const DexClass*> scope_set(scope.begin(), scope.end());
@@ -145,12 +145,23 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
   // NOTE: Doing this already also as reverse so we don't have to do that later.
   auto [deps, reverse_deps, roots, all_cnt] = compute_deps(scope, scope_set);
 
+  // The pseudo-root (nullptr) lists the classes without dependencies, then
+  // every other class, so a cycle that none of the former reaches is found
+  // too. Listing the classes without dependencies first keeps the order of
+  // the classes they reach.
+  std::vector<DexClass*> root_successors = roots;
+  for (auto* cls : scope) {
+    if (deps.count(cls) != 0) {
+      root_successors.push_back(cls);
+    }
+  }
+
   // NOTE: Using nullptr for root node.
   auto wto = sparta::WeakTopologicalOrdering<DexClass*>(
       nullptr,
-      [&_roots = roots, &_reverse_deps = reverse_deps](DexClass* const& cls) {
+      [&root_successors, &_reverse_deps = reverse_deps](DexClass* const& cls) {
         if (cls == nullptr) {
-          return _roots;
+          return root_successors;
         }
 
         auto it = _reverse_deps.find(cls);
@@ -169,13 +180,13 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
   redex_assert(it->head_node() == nullptr);
   ++it;
 
-  Scope result;
+  ClinitOrder result;
   UnorderedSet<DexClass*> taken;
 
   for (; it != it_end; ++it) {
     if (it->is_scc()) {
       // Cycle...
-      ++init_cycles;
+      ++result.init_cycles;
 
       TRACE(FINALINLINE, 1, "Init cycle detected in %s",
             [&]() {
@@ -197,10 +208,16 @@ Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles) {
       continue;
     }
 
-    result.emplace_back(cls);
+    result.ordered.emplace_back(cls);
     taken.insert(cls);
   }
 
+  // A class that the scope lists twice is left out once.
+  for (auto* cls : scope) {
+    if (taken.insert(cls).second) {
+      result.left_out.push_back(cls);
+    }
+  }
   return result;
 }
 

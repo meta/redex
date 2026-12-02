@@ -641,6 +641,116 @@ TEST_F(RClassTest, nonConstantElementIsReported) {
   )"));
 }
 
+namespace {
+
+// Whether `method` still reads `field` with an sget, rather than through an
+// R_CONST.
+bool reads_with_sget(DexMethod* method, const char* field) {
+  for (const auto& mie : cfg::InstructionIterable(method->get_code()->cfg())) {
+    if (opcode::is_an_sget(mie.insn->opcode()) &&
+        show(mie.insn->get_field()) == field) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// R.id.x has the encoded value 0x7f010005, R.attr.z 0x7f020001, and the
+// <clinit> of R.id stores into x what it computes from `reads`.
+Scope make_r_classes_with_cycle(const std::string& r_id_reads) {
+  auto* r_attr = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/cyc/R$attr;"
+      (field (public static final) "Lcom/redextest/cyc/R$attr;.z:I" #2130837505)
+    )
+  )");
+  auto* r_id = assembler::class_from_string(
+      R"((class (public final) "Lcom/redextest/cyc/R$id;"
+      (field (public static) "Lcom/redextest/cyc/R$id;.x:I" #2130771973)
+      (method (static constructor) "Lcom/redextest/cyc/R$id;.<clinit>:()V"
+        ()" +
+      r_id_reads + R"(
+          (sput v0 "Lcom/redextest/cyc/R$id;.x:I")
+          (return-void)
+        )
+      )
+    ))");
+  auto* r_color = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/cyc/R$color;"
+      (field (public static) "Lcom/redextest/cyc/R$color;.y:I")
+      (method (static constructor) "Lcom/redextest/cyc/R$color;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/cyc/R$id;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/cyc/R$color;.y:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/cyc/User;"
+      (method (public static) "Lcom/redextest/cyc/User;.read:()I"
+        (
+          (sget "Lcom/redextest/cyc/R$id;.x:I")
+          (move-result-pseudo v0)
+          (sget "Lcom/redextest/cyc/R$attr;.z:I")
+          (move-result-pseudo v1)
+          (add-int v0 v0 v1)
+          (return v0)
+        )
+      )
+    )
+  )");
+  Scope scope{r_attr, r_id, r_color, user};
+  prepare_methods_for_test(scope);
+  return scope;
+}
+
+} // namespace
+
+// Synthetic example (aapt never generates R classes that read each other):
+//   class R {
+//     static class id { static int x = R.color.y; }
+//     static class color { static int y = R.id.x; }
+//   }
+// No class without dependencies reaches the cycle. The <clinit> of R.id is not
+// analyzed and may store into x a value other than its encoded one, so reads
+// of x stay reads, while reads of R.attr.z become R_CONSTs.
+TEST_F(RClassTest, materializeKeepsReadsOfRClassInCycleWithoutRoot) {
+  auto scope = make_r_classes_with_cycle(R"(
+          (sget "Lcom/redextest/cyc/R$color;.y:I")
+          (move-result-pseudo v0)
+  )");
+  resources::RClassReader r_class_reader(global_resources_config);
+
+  MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true);
+
+  auto* read = DexMethod::get_method("Lcom/redextest/cyc/User;.read:()I");
+  EXPECT_TRUE(reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$id;.x:I"));
+  EXPECT_FALSE(
+      reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$attr;.z:I"));
+}
+
+// As above, with R.id also reading R.attr.z, so the cycle is reachable from
+// R.attr, which has no dependencies.
+TEST_F(RClassTest, materializeDoesNotAbortOnRClassInitCycle) {
+  auto scope = make_r_classes_with_cycle(R"(
+          (sget "Lcom/redextest/cyc/R$attr;.z:I")
+          (move-result-pseudo v0)
+          (sget "Lcom/redextest/cyc/R$color;.y:I")
+          (move-result-pseudo v1)
+          (add-int v0 v0 v1)
+  )");
+  resources::RClassReader r_class_reader(global_resources_config);
+
+  MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true);
+
+  auto* read = DexMethod::get_method("Lcom/redextest/cyc/User;.read:()I");
+  EXPECT_TRUE(reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$id;.x:I"));
+  EXPECT_FALSE(
+      reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$attr;.z:I"));
+}
+
 // An R class whose <clinit> was loaded without its code, as a verifier that
 // loads dex files without ballooning them does, has arrays the analysis cannot
 // read. Reading them is a misuse, not a complete result with no arrays.
@@ -657,4 +767,53 @@ TEST_F(RClassTest, rClassClinitWithoutCodeIsRejected) {
 
   EXPECT_THROW((void)r_class_reader.analyze_r_class_arrays({r_id}),
                RedexException);
+}
+
+namespace {
+
+bool r_class_arrays_known(const ResourceConfig& config, Scope scope) {
+  prepare_methods_for_test(scope);
+  return resources::RClassReader(config)
+      .analyze_r_class_arrays(scope)
+      .has_value();
+}
+
+} // namespace
+
+// Synthetic example of R classes that store into each other's fields, so each
+// starts the other's initializer, in a cycle that no class without
+// dependencies reaches, and neither reads the other:
+//   class R { static class id { static int z; static int[] ids = {0x7f010000};
+//                               static { R.color.y = 1; } }
+//             static class color { static int y; static { R.id.z = 2; } } }
+// The order of the R classes leaves both out.
+TEST_F(RClassTest, rClassesStoringIntoEachOtherAreUnknown) {
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/stores/R$id;"
+      (field (public static) "Lcom/redextest/stores/R$id;.z:I")
+      (field (public static final) "Lcom/redextest/stores/R$id;.ids:[I")
+      (method (static constructor) "Lcom/redextest/stores/R$id;.<clinit>:()V"
+        ((const v0 1)
+         (sput v0 "Lcom/redextest/stores/R$color;.y:I")
+         (const v1 1)
+         (new-array v1 "[I")
+         (move-result-pseudo-object v2)
+         (fill-array-data v2 #4 (7f010000))
+         (sput-object v2 "Lcom/redextest/stores/R$id;.ids:[I")
+         (return-void))
+      )
+    )
+  )");
+  auto* r_color = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/stores/R$color;"
+      (field (public static) "Lcom/redextest/stores/R$color;.y:I")
+      (method (static constructor) "Lcom/redextest/stores/R$color;.<clinit>:()V"
+        ((const v0 2)
+         (sput v0 "Lcom/redextest/stores/R$id;.z:I")
+         (return-void))
+      )
+    )
+  )");
+
+  EXPECT_FALSE(r_class_arrays_known(global_resources_config, {r_id, r_color}));
 }

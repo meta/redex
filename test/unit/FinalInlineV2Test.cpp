@@ -1756,15 +1756,14 @@ TEST_F(FinalInlineTest, putHandleOutsideSimplifiedClassesWritesField) {
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
   constant_propagation::NullCheckMethods null_check_methods;
-  size_t clinit_cycles = 0;
   size_t deleted_methods = 0;
 
   final_inline::analyze_and_simplify_clinits(
       Scope{cls}, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
       null_check_methods, *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope), &clinit_cycles,
-      &deleted_methods);
+      method::gather_method_handle_fields(scope),
+      init_deps::reverse_tsort_by_clinit_deps(Scope{cls}), &deleted_methods);
 
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
   EXPECT_EQ(deleted_methods, 0);
@@ -3275,15 +3274,14 @@ TEST_F(FinalInlineTest, fieldReadByClassInitializerOfOpaqueCalleeNotEncoded) {
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
   constant_propagation::NullCheckMethods null_check_methods;
-  size_t clinit_cycles = 0;
   size_t deleted_clinits = 0;
 
   final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, {"LBar;.touch:()V"}, null_check_methods,
       *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope), &clinit_cycles,
-      &deleted_clinits);
+      method::gather_method_handle_fields(scope),
+      init_deps::reverse_tsort_by_clinit_deps(scope), &deleted_clinits);
 
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
@@ -3492,15 +3490,47 @@ TEST_F(FinalInlineTest, fieldNotReadByInitializerOutsideTheScopeEncoded) {
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, /* create_init_class_insns */ false);
   constant_propagation::NullCheckMethods null_check_methods;
-  size_t clinit_cycles = 0;
   size_t deleted_clinits = 0;
 
   final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
       null_check_methods, *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope), &clinit_cycles,
-      &deleted_clinits);
+      method::gather_method_handle_fields(scope),
+      init_deps::reverse_tsort_by_clinit_deps(scope), &deleted_clinits);
 
   EXPECT_EQ(field_x->get_static_value()->value(), 5);
+}
+
+// Synthetic example:
+//   class A { static int x = B.x; }
+//   class B { static int x = A.x; }
+// Both classes have a dependency, so no class without one leads to the cycle,
+// which must still be counted.
+TEST_F(FinalInlineTest, clinitCycleWithoutRootIsCounted) {
+  auto make_class = [](const std::string& name, const std::string& read) {
+    return assembler::class_from_string(
+        "(class (public) \"" + name + ";\" (field (public static) \"" + name +
+        ";.x:I\") (method (static constructor) "
+        "\"" +
+        name + ";.<clinit>:()V\" ((sget \"" + read +
+        ";.x:I\") (move-result-pseudo v0) "
+        "(sput v0 \"" +
+        name + ";.x:I\") (return-void))))");
+  };
+  Scope scope{make_class("LA", "LB"), make_class("LB", "LA")};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  ConfigFiles conf(Json::nullValue);
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  constant_propagation::NullCheckMethods null_check_methods;
+  auto method_override_graph = method_override_graph::build_graph(scope);
+
+  auto stats = FinalInlinePassV2::run(
+      scope, conf, /* min_sdk */ 0, init_classes_with_side_effects,
+      /* xstores */ nullptr, null_check_methods, *method_override_graph,
+      method::gather_method_handle_fields(scope));
+
+  EXPECT_EQ(stats.possible_cycles, 1);
+  EXPECT_EQ(stats.left_out_classes, 2);
 }

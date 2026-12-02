@@ -10,6 +10,20 @@
 #include "DexClass.h"
 
 namespace init_deps {
+
+struct ClinitOrder {
+  // Classes of the scope, each after every class of the scope its
+  // initialization depends on.
+  Scope ordered;
+  // The classes of the scope that are not in `ordered`, in scope order: those
+  // in an initialization cycle, and those that depend, directly or
+  // transitively, on one.
+  Scope left_out;
+  // The initialization cycles found; a cycle nested in a larger one is not
+  // counted again.
+  size_t init_cycles{0};
+};
+
 /*
  * Foo.<clinit> may read some static fields from class Bar, in which case
  * Bar.<clinit> will be executed first by the VM to determine the values of
@@ -21,10 +35,10 @@ namespace init_deps {
  * sort of the classes here based on these dependencies.
  *
  * Note that the class initialization graph is *not* guaranteed to be acyclic.
- * (JLS SE7 12.4.1 indicates that cycles are indeed allowed.) In that case,
- * this pass cannot safely optimize the static final constants.
+ * (JLS SE7 12.4.1 indicates that cycles are indeed allowed.) The classes in a
+ * cycle, and those that depend on one, are returned in `left_out`.
  */
-Scope reverse_tsort_by_clinit_deps(const Scope& scope, size_t& init_cycles);
+[[nodiscard]] ClinitOrder reverse_tsort_by_clinit_deps(const Scope& scope);
 
 /**
  * Similar to reverse_tsort_by_clinit_deps(...), but since we are currently

@@ -8,6 +8,7 @@
 #include "RClass.h"
 
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "CFGMutation.h"
@@ -262,6 +263,18 @@ bool RClassReader::is_r_class(const DexFieldRef* field_ref) const {
   return is_r_class(field_cls);
 }
 
+namespace {
+// Every reason an R class array is unknown makes the resource passes change
+// nothing, so it is worth a warning that names it.
+std::nullopt_t report_unknown_array(const DexClass* cls,
+                                    const std::string& reason) {
+  TRACE(OPTRES, 0, "WARNING: the arrays of R class %s are unknown: %s",
+        SHOW(cls), reason.c_str());
+  return std::nullopt;
+}
+
+} // namespace
+
 namespace cp = constant_propagation;
 using ArrayAnalyzer = InstructionAnalyzerCombiner<cp::ClinitFieldAnalyzer,
                                                   cp::LocalArrayAnalyzer,
@@ -284,9 +297,8 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
   cfg.calculate_exit_block();
 
   auto unknown = [&](const IRInstruction* store, const char* reason) {
-    TRACE(OPTRES, 1, "Unknown R class array value in %s: %s, stored by %s",
-          SHOW(cls), reason, SHOW(store));
-    return std::nullopt;
+    return report_unknown_array(
+        cls, std::string(reason) + ", stored by " + show(store));
   };
 
   cp::intraprocedural::FixpointIterator intra_cp(
@@ -387,46 +399,35 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
 std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
     const Scope& scope) const {
   Timer t("analyze_r_class_arrays");
+  Scope r_classes;
+  for (auto* cls : scope) {
+    if (is_r_class(cls)) {
+      r_classes.emplace_back(cls);
+    }
+  }
+  // R classes that read, store into, call or allocate each other in a cycle,
+  // and those that depend on one, are left out of the order.
+  auto clinit_order = init_deps::reverse_tsort_by_clinit_deps(r_classes);
+  if (!clinit_order.left_out.empty()) {
+    return report_unknown_array(
+        clinit_order.left_out.front(),
+        "its <clinit> is in, or depends on, an initialization cycle among R "
+        "classes");
+  }
+
   RClassArrayValues class_states;
   // State of all R class fields before remapping
   FieldArrayValues all_field_values;
-  bool all_known = true;
-  ordered_r_class_iteration(scope, [&](DexClass* cls) {
-    if (!all_known) {
-      return;
-    }
+  for (auto* cls : clinit_order.ordered) {
     TRACE(OPTRES, 3, "analyze_r_class_arrays, considering class %s", SHOW(cls));
     auto values = analyze_clinit(cls, all_field_values);
     if (!values) {
-      all_known = false;
-      return;
+      return std::nullopt;
     }
     all_field_values.insert(values->begin(), values->end());
     class_states.emplace_back(cls, std::move(*values));
-  });
-  if (!all_known) {
-    return std::nullopt;
   }
   return class_states;
-}
-
-void RClassReader::ordered_r_class_iteration(
-    const Scope& scope, const std::function<void(DexClass*)>& callback) const {
-  Scope apply_scope;
-  for (auto* cls : scope) {
-    if (is_r_class(cls)) {
-      apply_scope.emplace_back(cls);
-    }
-  }
-  size_t clinit_cycles = 0;
-  Scope ordered_scope =
-      init_deps::reverse_tsort_by_clinit_deps(apply_scope, clinit_cycles);
-  always_assert_log(clinit_cycles == 0, "Found %zu clinit cycles",
-                    clinit_cycles);
-
-  for (auto* cls : ordered_scope) {
-    callback(cls);
-  }
 }
 
 void RClassReader::extract_resource_ids_from_static_arrays(

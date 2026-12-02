@@ -426,7 +426,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
     const method::MethodHandleFields& method_handle_fields,
-    size_t* init_cycles,
+    const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods) {
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   cp::WholeProgramState wps(blocklist_types);
@@ -437,7 +437,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
       call_graph::Graph(ClassInitStrategy(method_override_graph, scope));
   StaticFieldReadAnalysis analysis(graph, allowed_opaque_callee_names);
 
-  for (DexClass* cls : reverse_tsort_by_clinit_deps(scope, *init_cycles)) {
+  for (DexClass* cls : clinit_order.ordered) {
     auto* clinit = cls->get_clinit();
     if (clinit != nullptr && !method::is_optimizable(clinit)) {
       continue;
@@ -696,16 +696,17 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run(
     const method::MethodHandleFields& method_handle_fields,
     const Config& config,
     std::optional<DexStoresVector*> stores) {
-  size_t clinit_cycles = 0;
   size_t deleted_clinits = 0;
+  const auto clinit_order = reverse_tsort_by_clinit_deps(scope);
   auto wps = final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
       {}, null_check_methods, method_override_graph, method_handle_fields,
-      &clinit_cycles, &deleted_clinits);
+      clinit_order, &deleted_clinits);
   auto res = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
                                config.blocklist_types, cp::FieldType::STATIC);
-  return {res.inlined_count, res.init_classes, clinit_cycles, deleted_clinits};
+  return {res.inlined_count, res.init_classes, clinit_order.init_cycles,
+          deleted_clinits, clinit_order.left_out.size()};
 }
 
 FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
@@ -772,6 +773,8 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
   mgr.incr_metric("num_init_classes", sfield_stats.init_classes);
   mgr.incr_metric("num_possible_clinit_cycles", sfield_stats.possible_cycles);
   mgr.incr_metric("num_possible_init_cycles", ifield_stats.possible_cycles);
+  mgr.incr_metric("num_classes_left_out_of_clinit_order",
+                  sfield_stats.left_out_classes);
 }
 
 static FinalInlinePassV2 s_pass;

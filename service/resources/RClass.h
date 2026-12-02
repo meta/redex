@@ -36,8 +36,8 @@ void prepare_r_classes(DexStoresVector& stores,
 using FieldArrayValues =
     std::map<DexFieldRef*, std::vector<uint32_t>, dexfields_comparator>;
 
-// The array field values of R classes, per class, in the order
-// `RClassReader::ordered_r_class_iteration` visits the classes.
+// The array field values of R classes, per class, each after the R classes its
+// <clinit> depends on.
 using RClassArrayValues = std::vector<std::pair<DexClass*, FieldArrayValues>>;
 
 // Set to 1 by a resource pass that changed nothing because the value of an R
@@ -83,15 +83,12 @@ class RClassReader {
   [[nodiscard]] std::optional<FieldArrayValues> analyze_clinit(
       DexClass* cls, const FieldArrayValues& known_field_values) const;
 
-  // Analyzes the clinit of every R class in `scope`. Returns std::nullopt when
-  // the array values of any of them are unknown. The classes must be loaded
-  // with their code.
+  // Analyzes the clinit of every R class in `scope`, each after the R classes
+  // it depends on. Returns std::nullopt when the array values of any of them
+  // are unknown, including when an R class is in, or depends on, an
+  // initialization cycle. The classes must be loaded with their code.
   [[nodiscard]] std::optional<RClassArrayValues> analyze_r_class_arrays(
       const Scope& scope) const;
-
-  // Ensures proper ordering of running a callback on R classes
-  void ordered_r_class_iteration(
-      const Scope& scope, const std::function<void(DexClass*)>& callback) const;
 
   // For given array fields, collect all possible resource id constants that
   // are known statically to be contained inside.

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <set>
+#include <sstream>
 
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -928,4 +930,250 @@ TEST_F(ApkResourcesCodeRootsTest,
        UnknownRClassArrayDeclinesResourceValueMerging) {
   ResourceValueMergingPass pass;
   expect_unknown_r_class_array_declines(&pass);
+}
+
+namespace {
+
+struct OptimizeResourcesOutcome {
+  // The names of the resources left in the table.
+  std::set<std::string> names;
+  int64_t skipped_for_unknown_r_class_array{0};
+  // Whether resources.arsc is byte for byte what it was before the pass.
+  bool arsc_unchanged{false};
+};
+
+// Runs `pass` on a copy of the sample resources, with the given classes as the
+// app's code.
+OptimizeResourcesOutcome run_pass_on_sample_resources(Pass* pass,
+                                                      const Scope& classes) {
+  OptimizeResourcesOutcome outcome;
+  setup_resources_and_run([&](const std::string& temp_dir_path,
+                              ApkResources* /* unused */) {
+    DexStoresVector stores;
+    DexStore store("classes");
+    store.add_classes(classes);
+    stores.emplace_back(std::move(store));
+
+    auto arsc_path = temp_dir_path + "/resources.arsc";
+    auto arsc_before = read_file(arsc_path);
+    Json::Value json;
+    json["apk_dir"] = temp_dir_path;
+    json["redex"]["passes"].append(pass->name());
+    ConfigFiles config(json);
+    config.parse_global_config();
+    auto out_dir = redex::make_tmp_dir("ResourcePassOut%%%%%%%%");
+    create_directories(boost::filesystem::path(out_dir.path) / "meta");
+    config.set_outdir(out_dir.path);
+    PassManager manager({pass}, config);
+    manager.run_passes(stores, config);
+
+    const auto& metrics = manager.get_pass_info().at(0).metrics;
+    auto it = metrics.find(resources::METRIC_SKIPPED_FOR_UNKNOWN_R_CLASS_ARRAY);
+    if (it != metrics.end()) {
+      outcome.skipped_for_unknown_r_class_array = it->second;
+    }
+    outcome.arsc_unchanged = read_file(arsc_path) == arsc_before;
+    ApkResources after(temp_dir_path);
+    auto res_table = after.load_res_table();
+    for (const auto& [name, _] : res_table->name_to_ids) {
+      outcome.names.insert(name);
+    }
+  });
+  return outcome;
+}
+
+OptimizeResourcesOutcome run_optimize_resources(const Scope& classes) {
+  OptimizeResourcesPass pass;
+  return run_pass_on_sample_resources(&pass, classes);
+}
+
+// A class parsed from `def` after replacing each "@ID@" with `id` in hex.
+DexClass* class_with_id(std::string def, uint32_t id) {
+  std::ostringstream hex;
+  hex << std::hex << id;
+  for (auto pos = def.find("@ID@"); pos != std::string::npos;
+       pos = def.find("@ID@")) {
+    def.replace(pos, 4, hex.str());
+  }
+  return assembler::class_from_string(def);
+}
+
+// Reads the first element of R$id.ids, the only reference to its resource.
+DexClass* make_user_class() {
+  return assembler::class_from_string(R"(
+    (class (public) "Lcom/fb/bundles/User;"
+      (method (public static) "Lcom/fb/bundles/User;.first:()I"
+        (
+          (sget-object "Lcom/fb/bundles/R$id;.ids:[I")
+          (move-result-pseudo-object v0)
+          (const v1 0)
+          (aget v0 v1)
+          (move-result-pseudo v2)
+          (return v2)
+        )
+      )
+    )
+  )");
+}
+
+constexpr const char* R_COLOR_COPYING_ID_X = R"(
+  (class (public final) "Lcom/fb/bundles/R$color;"
+    (field (public static) "Lcom/fb/bundles/R$color;.y:I")
+    (method (static constructor) "Lcom/fb/bundles/R$color;.<clinit>:()V"
+      (
+        (sget "Lcom/fb/bundles/R$id;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "Lcom/fb/bundles/R$color;.y:I")
+        (return-void)
+      )
+    )
+  )
+)";
+
+constexpr const char* R_ATTR = R"(
+  (class (public final) "Lcom/fb/bundles/R$attr;"
+    (field (public static) "Lcom/fb/bundles/R$attr;.z:I")
+  )
+)";
+
+// R.id and R.color copy each other's int field, and R.id.ids is {id}.
+Scope make_r_class_cycle_without_root(uint32_t id) {
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.x:I")
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (sget "Lcom/fb/bundles/R$color;.y:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/fb/bundles/R$id;.x:I")
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+  return {r_id, assembler::class_from_string(R_COLOR_COPYING_ID_X)};
+}
+} // namespace
+
+class OptimizeResourcesRClassArraysTest : public RedexTest {
+ public:
+  // A resource that OptimizeResourcesPass deletes when no code references it.
+  std::pair<uint32_t, std::string> find_unreferenced_resource() {
+    std::map<uint32_t, std::string> id_to_name;
+    setup_resources_and_run(
+        [&](const std::string& /* unused */, ApkResources* resources) {
+          id_to_name = resources->load_res_table()->id_to_name;
+        });
+    auto kept = run_optimize_resources({}).names;
+    for (const auto& [id, name] : id_to_name) {
+      if (kept.count(name) == 0) {
+        return {id, name};
+      }
+    }
+    always_assert_log(false, "Every resource is kept without code");
+    return {};
+  }
+};
+
+// Synthetic example:
+//   class R { static class id { static int[] ids = {ID}; } }
+//   class User { static int first() { return R.id.ids[0]; } }
+// The array is the only reference to the resource, which keeps it.
+TEST_F(OptimizeResourcesRClassArraysTest, ResourceInRClassArrayIsKept) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+
+  auto outcome = run_optimize_resources({r_id, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 0);
+}
+
+// Synthetic example:
+//   class R {
+//     static class id { static int x = R.color.y; static int[] ids = {ID}; }
+//     static class color { static int y = R.id.x; }
+//   }
+// Both R classes depend on each other and on nothing else, so the arrays of
+// neither can be read in initialization order. The pass must not delete the
+// resource that only the array references.
+TEST_F(OptimizeResourcesRClassArraysTest,
+       RClassCycleWithoutRootLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto classes = make_r_class_cycle_without_root(id);
+  classes.push_back(make_user_class());
+
+  auto outcome = run_optimize_resources(classes);
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+  EXPECT_TRUE(outcome.arsc_unchanged);
+}
+
+// Synthetic example:
+//   class R {
+//     static class attr { static int z; }
+//     static class id {
+//       static int x = R.attr.z + R.color.y;
+//       static int[] ids = {ID};
+//     }
+//     static class color { static int y = R.id.x; }
+//   }
+// The cycle is reachable from R.attr.
+TEST_F(OptimizeResourcesRClassArraysTest, RClassInitCycleLeavesResourcesAlone) {
+  auto [id, name] = find_unreferenced_resource();
+  auto* r_id = class_with_id(R"(
+    (class (public final) "Lcom/fb/bundles/R$id;"
+      (field (public static) "Lcom/fb/bundles/R$id;.x:I")
+      (field (public static final) "Lcom/fb/bundles/R$id;.ids:[I")
+      (method (static constructor) "Lcom/fb/bundles/R$id;.<clinit>:()V"
+        (
+          (sget "Lcom/fb/bundles/R$attr;.z:I")
+          (move-result-pseudo v0)
+          (sget "Lcom/fb/bundles/R$color;.y:I")
+          (move-result-pseudo v3)
+          (add-int v0 v0 v3)
+          (sput v0 "Lcom/fb/bundles/R$id;.x:I")
+          (const v1 1)
+          (new-array v1 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (@ID@))
+          (sput-object v2 "Lcom/fb/bundles/R$id;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )",
+                             id);
+  auto* r_color = assembler::class_from_string(R_COLOR_COPYING_ID_X);
+  auto* r_attr = assembler::class_from_string(R_ATTR);
+
+  auto outcome =
+      run_optimize_resources({r_attr, r_id, r_color, make_user_class()});
+
+  EXPECT_EQ(outcome.names.count(name), 1) << name;
+  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
+  EXPECT_TRUE(outcome.arsc_unchanged);
 }

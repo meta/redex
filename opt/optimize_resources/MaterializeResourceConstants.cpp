@@ -12,6 +12,7 @@
 #include "Debug.h"
 #include "FinalInlineV2.h"
 #include "InitClassesWithSideEffects.h"
+#include "InitDeps.h"
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
@@ -86,7 +87,8 @@ MaterializeResourceConstantsPass::run_impl(
       r_classes.emplace(cls->get_type());
     }
   }
-  size_t clinit_cycles = 0;
+  const auto clinit_order =
+      init_deps::reverse_tsort_by_clinit_deps(apply_scope);
   auto null_check_methods = constant_propagation::NullCheckMethods();
   const auto method_handle_fields = method::gather_method_handle_fields(scope);
   final_inline::analyze_and_simplify_clinits(
@@ -94,9 +96,17 @@ MaterializeResourceConstantsPass::run_impl(
       /* xstores= */ nullptr,
       /* blocklist_types= */ {}, /* allowed_opaque_callee_names= */ {},
       null_check_methods, *method_override_graph::build_graph(apply_scope),
-      method_handle_fields, &clinit_cycles, &stats.deleted_clinits);
-  always_assert_log(clinit_cycles == 0,
-                    "Should not have clinit cycles in R classes!");
+      method_handle_fields, clinit_order, &stats.deleted_clinits);
+  stats.left_out_classes = clinit_order.left_out.size();
+  // The <clinit> of a class left out may store a value other than a field's
+  // encoded value, so reads of its fields keep reading them. This is safe only
+  // because the R class reader leaves out the same classes, so the resource
+  // passes then change nothing.
+  for (auto* cls : clinit_order.left_out) {
+    TRACE(OPTRES, 1, "R class %s is in or depends on a clinit cycle",
+          SHOW(cls));
+    r_classes.erase(cls->get_type());
+  }
 
   if (replace_const_instructions) {
     stats.instructions_created = walk::parallel::methods<size_t>(
@@ -119,6 +129,9 @@ void MaterializeResourceConstantsPass::run_pass(DexStoresVector& stores,
     mgr.incr_metric("instructions_created",
                     static_cast<int64_t>(stats.instructions_created));
   }
+
+  mgr.incr_metric("num_classes_left_out_of_clinit_order",
+                  static_cast<int64_t>(stats.left_out_classes));
 
   TRACE(OPTRES, 1, "final_inline deleted %zu methods", stats.deleted_clinits);
   mgr.incr_metric("deleted_clinits",

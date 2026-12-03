@@ -335,4 +335,7 @@ TEST_F(TypeUtilTest, can_name_only_a_type_redex_can_see) {
   EXPECT_FALSE(type::can_name_type(in_q, unknown_array, true));
   EXPECT_TRUE(type::can_name_type(in_q, type::_int(), false));
   EXPECT_TRUE(type::can_name_type(in_q, DexType::make_type("[I"), false));
+  // An array type whose element type was never created.
+  EXPECT_FALSE(
+      type::can_name_type(in_q, DexType::make_type("[Lp/Uncreated;"), true));
 }

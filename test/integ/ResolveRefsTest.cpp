@@ -294,6 +294,57 @@ IRInstruction* resolve_refs_and_find_invoke(
   return find_invoke(bar, name);
 }
 
+DexMethod* make_init(std::string_view cls, std::string_view super) {
+  return make_method(std::string(cls) + ".<init>:()V",
+                     ACC_PUBLIC | ACC_CONSTRUCTOR,
+                     "((load-param-object v0) (invoke-direct (v0) \"" +
+                         std::string(super) + ".<init>:()V\") (return-void))");
+}
+
+// The interfaces of the tests below:
+//   interface Shape { int sides(); }
+//   interface Square extends Shape { default int sides() { return 4; } }
+std::vector<DexClass*> make_shape_interfaces() {
+  return {
+      make_class("LShape;", "Ljava/lang/Object;", kInterface, {},
+                 {make_method("LShape;.sides:()I", ACC_PUBLIC | ACC_ABSTRACT)}),
+      make_class("LSquare;", "Ljava/lang/Object;", kInterface, {"LShape;"},
+                 {make_method("LSquare;.sides:()I", ACC_PUBLIC, R"(
+                       ((load-param-object v0) (const v1 4) (return v1))
+                     )")})};
+}
+
+// `s.sides()` on a `new <cls>()`, the caller of the tests below.
+std::string call_sides_on_new(std::string_view cls) {
+  return R"(
+    ((new-instance ")" +
+         std::string(cls) + R"(")
+     (move-result-pseudo-object v0)
+     (invoke-direct (v0) ")" +
+         std::string(cls) + R"(.<init>:()V")
+     (invoke-interface (v0) "LShape;.sides:()I")
+     (move-result v1)
+     (return-void))
+  )";
+}
+
+// Defines the external interface Ext, which the min SDK API lacks, with a
+// default method m().
+void define_external_interface_with_default_method() {
+  auto* ext_m = DexMethod::make_method_downcast(
+      DexType::make_type("LExt;"), DexString::make_string("m"),
+      DexProto::make_proto(type::_void(), DexTypeList::make_type_list({})));
+  ext_m->set_access(ACC_PUBLIC);
+  ext_m->set_virtual(true);
+  ext_m->set_external();
+  ClassCreator creator(DexType::make_type("LExt;"));
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(kInterface);
+  creator.set_external();
+  creator.add_method(ext_m);
+  creator.create();
+}
+
 } // namespace
 
 // An invoke-super of a final method becomes an invoke-virtual of it: no
@@ -630,4 +681,171 @@ TEST_F(ResolveRefsTest,
   ASSERT_NE(invoke, nullptr);
   EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_INTERFACE);
   EXPECT_EQ(invoke->get_method(), i2_m);
+}
+
+// `s.sides()` on a `new Tile()` runs the default method `Square.sides()` that
+// `Tile` inherits, so the refinement by inferred receiver type names it:
+//   class Tile implements Square {}
+TEST_F(ResolveRefsTest, test_invoke_interface_refined_to_inherited_default) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto classes = make_shape_interfaces();
+  classes.push_back(make_class("LTile;", "Ljava/lang/Object;", ACC_PUBLIC,
+                               {"LSquare;"},
+                               {make_init("LTile;", "Ljava/lang/Object;")}));
+
+  auto* insn = resolve_refs_and_find_invoke(
+      *this, stores, classes, call_sides_on_new("LTile;"), "sides");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(insn->get_method(), DexMethod::get_method("LSquare;.sides:()I"));
+}
+
+// The refinement names the method the receiver's class selects, the most
+// specific one, even when the class lists the less specific interface first:
+//   class Tile implements Shape, Square {}
+TEST_F(ResolveRefsTest,
+       test_invoke_interface_refined_to_the_most_specific_default) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto classes = make_shape_interfaces();
+  classes.push_back(make_class("LTile;", "Ljava/lang/Object;", ACC_PUBLIC,
+                               {"LShape;", "LSquare;"},
+                               {make_init("LTile;", "Ljava/lang/Object;")}));
+
+  auto* insn = resolve_refs_and_find_invoke(
+      *this, stores, classes, call_sides_on_new("LTile;"), "sides");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(insn->get_method(), DexMethod::get_method("LSquare;.sides:()I"));
+}
+
+// A class method beats an inherited default method, and an invoke-interface
+// refined to it becomes an invoke-virtual:
+//   class P { public int sides() { return 0; } }
+//   class Tile extends P implements Square {}
+TEST_F(ResolveRefsTest,
+       test_invoke_interface_refined_to_class_method_becomes_invoke_virtual) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto classes = make_shape_interfaces();
+  auto* p_sides = make_method("LP;.sides:()I", ACC_PUBLIC,
+                              "((load-param-object v0) (const v1 0) "
+                              "(return v1))");
+  classes.push_back(
+      make_class("LP;", "Ljava/lang/Object;", ACC_PUBLIC, {},
+                 {make_init("LP;", "Ljava/lang/Object;"), p_sides}));
+  classes.push_back(make_class("LTile;", "LP;", ACC_PUBLIC, {"LSquare;"},
+                               {make_init("LTile;", "LP;")}));
+
+  auto* insn = resolve_refs_and_find_invoke(
+      *this, stores, classes, call_sides_on_new("LTile;"), "sides");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_VIRTUAL);
+  EXPECT_EQ(insn->get_method(), p_sides);
+}
+
+// A class that inherits two default methods of the same signature, neither
+// more specific, selects none, so the reference stays:
+//   interface Tri extends Shape { default int sides() { return 3; } }
+//   class Bad implements Square, Tri {}
+TEST_F(ResolveRefsTest,
+       test_invoke_interface_with_conflicting_defaults_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto classes = make_shape_interfaces();
+  classes.push_back(make_class("LTri;", "Ljava/lang/Object;", kInterface,
+                               {"LShape;"},
+                               {make_method("LTri;.sides:()I", ACC_PUBLIC, R"(
+                                 ((load-param-object v0)
+                                  (const v1 3)
+                                  (return v1))
+                               )")}));
+  classes.push_back(make_class("LBad;", "Ljava/lang/Object;", ACC_PUBLIC,
+                               {"LSquare;", "LTri;"},
+                               {make_init("LBad;", "Ljava/lang/Object;")}));
+
+  auto* insn = resolve_refs_and_find_invoke(
+      *this, stores, classes, call_sides_on_new("LBad;"), "sides");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(insn->get_method(), DexMethod::get_method("LShape;.sides:()I"));
+}
+
+// `E`'s superclass has no definition and could declare `sides()`, so the
+// method the receiver runs is unknown and the reference stays:
+//   class E extends Missing implements Square {}
+TEST_F(ResolveRefsTest,
+       test_invoke_interface_through_missing_superclass_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto classes = make_shape_interfaces();
+  classes.push_back(make_class("LE;", "LMissing;", ACC_PUBLIC, {"LSquare;"},
+                               {make_init("LE;", "LMissing;")}));
+
+  auto* insn = resolve_refs_and_find_invoke(*this, stores, classes,
+                                            call_sides_on_new("LE;"), "sides");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(insn->get_method(), DexMethod::get_method("LShape;.sides:()I"));
+}
+
+// `App` inherits the default method of an external interface that is missing
+// from the min SDK API, so resolve_method_refs leaves the invoke-virtual alone,
+// and the refinement must not name the interface method:
+//   class App implements Ext {}
+TEST_F(ResolveRefsTest,
+       test_invoke_virtual_of_external_default_keeps_its_reference) {
+  define_external_interface_with_default_method();
+  auto* app_cls =
+      make_class("LApp;", "Ljava/lang/Object;", ACC_PUBLIC, {"LExt;"},
+                 {make_init("LApp;", "Ljava/lang/Object;")});
+
+  auto* insn = resolve_refs_and_find_invoke(*this, stores, {app_cls},
+                                            R"(
+    ((new-instance "LApp;")
+     (move-result-pseudo-object v0)
+     (invoke-direct (v0) "LApp;.<init>:()V")
+     (invoke-virtual (v0) "LApp;.m:()V")
+     (return-void))
+  )",
+                                            "m");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_VIRTUAL);
+  EXPECT_EQ(insn->get_method(), DexMethod::get_method("LApp;.m:()V"));
+}
+
+// Such an invoke-virtual is still refined to a class method of the receiver's
+// class: on a `new Sub()`, the call runs `Sub.m()`.
+//   class App implements Ext {}
+//   class Sub extends App { public void m() {} }
+TEST_F(ResolveRefsTest,
+       test_invoke_virtual_of_external_default_refined_to_class_method) {
+  define_external_interface_with_default_method();
+  auto* app_cls =
+      make_class("LApp;", "Ljava/lang/Object;", ACC_PUBLIC, {"LExt;"},
+                 {make_init("LApp;", "Ljava/lang/Object;")});
+  auto* sub_m = make_method("LSub;.m:()V", ACC_PUBLIC, kReturnVoid);
+  auto* sub_cls = make_class("LSub;", "LApp;", ACC_PUBLIC, {},
+                             {make_init("LSub;", "LApp;"), sub_m});
+
+  auto* insn =
+      resolve_refs_and_find_invoke(*this, stores, {app_cls, sub_cls}, R"(
+    ((new-instance "LSub;")
+     (move-result-pseudo-object v0)
+     (invoke-direct (v0) "LSub;.<init>:()V")
+     (invoke-virtual (v0) "LApp;.m:()V")
+     (return-void))
+  )",
+                                   "m");
+
+  ASSERT_NE(insn, nullptr);
+  EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_VIRTUAL);
+  EXPECT_EQ(insn->get_method(), sub_m);
 }

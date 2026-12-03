@@ -212,8 +212,8 @@ std::optional<DexMethod*> get_inferred_method_def(
     // class hierarchy
     method_search = MethodSearch::Virtual;
   }
-  auto* resolved = resolve_method_deprecated(
-      inferred_cls, callee->get_name(), callee->get_proto(), method_search);
+  auto* resolved = resolve_method(inferred_cls, callee->get_name(),
+                                  callee->get_proto(), method_search);
   // 1. If we cannot resolve the callee based on the inferred_cls, we bail.
   if ((resolved == nullptr) || !resolved->is_def()) {
     TRACE(RESO, 4, "Bailed resolved upon inferred_cls %s for %s",
@@ -222,7 +222,19 @@ std::optional<DexMethod*> get_inferred_method_def(
     return std::nullopt;
   }
   auto* resolved_cls = type_class(resolved->get_class());
-  bool is_external = (resolved_cls != nullptr) && resolved_cls->is_external();
+  // The search returns a method of a class it found through `type_class`.
+  always_assert(resolved_cls != nullptr);
+  if (is_interface(resolved_cls) && !opcode::is_invoke_interface(invoke_op)) {
+    // The refinement keeps an invoke-virtual's opcode, and an invoke-virtual
+    // cannot name an interface method. resolve_method_refs makes every such
+    // call it rebinds an invoke-interface; the calls it leaves, e.g. of an
+    // external method missing from the min SDK API, stay as they are.
+    TRACE(RESO, 4, "Bailed on interface method %s for invoke-virtual",
+          SHOW(resolved));
+    stats.num_failed_infer_callee_target_type++;
+    return std::nullopt;
+  }
+  bool is_external = resolved_cls->is_external();
   // 2. If the resolved target is an excluded external, we bail.
   if (is_external && is_excluded_external(excluded_externals, show(resolved))) {
     TRACE(RESO, 4, "Bailed on excluded external%s", SHOW(resolved));
@@ -242,8 +254,9 @@ std::optional<DexMethod*> get_inferred_method_def(
     set_public(resolved_cls);
   }
   if (is_interface(inferred_cls) && !opcode::is_invoke_interface(invoke_op)) {
-    // If we pass in an interface class with MethodSearch::Virtual into the
-    // Resolver, it can resolve to an interface method.
+    // An invoke-virtual whose inferred type is an interface. Its search finds
+    // an interface method, which the check above rejects, or a method of
+    // java.lang.Object, which this check leaves alone.
     TRACE(RESO, 4, "Bailed on incompatible invoke opcode: %s is an interface",
           SHOW(inferred_cls));
     stats.num_failed_infer_callee_target_type++;
@@ -444,8 +457,7 @@ RefStats ResolveRefsPass::refine_virtual_callsites(
     }
 
     auto* mref = insn->get_method();
-    auto* callee =
-        resolve_method_deprecated(mref, opcode_to_search(insn), method);
+    auto* callee = resolve_method(mref, opcode_to_search(insn), method);
     if (callee == nullptr) {
       if (mref != method::java_lang_Objects_clone()) {
         stats.num_unresolvable_mrefs++;

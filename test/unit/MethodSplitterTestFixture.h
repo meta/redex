@@ -127,6 +127,12 @@ method_splitting_impl::Config splitterTestConfig();
 // `splitterTestConfig()` with region splitting enabled.
 method_splitting_impl::Config regionTestConfig();
 
+// `c` with every suffix split refused by its size floors. For a test whose
+// input ART would reject: a suffix split copies the rejected code, and the type
+// check every split gets when it is built stops the run.
+method_splitting_impl::Config withoutSuffixSplits(
+    method_splitting_impl::Config c);
+
 // One-call splitter invocation result; tests filter by `SplitKind`
 // enum rather than by name substring (avoids the `$hot$` vs
 // `$hot_cold$` overlap trap).
@@ -147,6 +153,9 @@ std::vector<method_splitting_impl::CandidateEvaluation> evaluationsOf(
     const SplitResult& res,
     method_splitting_impl::SplitKind kind,
     std::optional<method_splitting_impl::CandidateFate> fate = std::nullopt);
+
+// The region heads discovery passed on to scoring as region closures.
+size_t admittedSeeds(const SplitResult& res);
 
 // The partition invariant, asserted after every run. Throws when any part of
 // it fails:
@@ -197,6 +206,12 @@ SplitResult runSplitterOnUncompiledHost(
     std::string_view code_sexpr,
     const method_splitting_impl::Config& cfg);
 
+// `runSplitter` on an instance constructor `<init>`. `code_sexpr` starts with
+// the receiver's `load-param-object`.
+SplitResult runSplitterOnConstructor(std::string_view sig,
+                                     std::string_view code_sexpr,
+                                     const method_splitting_impl::Config& cfg);
+
 // The field markers a split can reach, sorted. This is the part of
 // `splitSignature` that discriminates WHERE a split landed.
 std::vector<std::string> reachableFieldNames(DexMethod* m);
@@ -219,7 +234,8 @@ std::vector<std::string> reachableFieldNames(DexMethod* m);
 std::string splitSignature(const SplitResult& res);
 
 // Same two runs as runTwiceAndCompare, but returns both signatures so a failing
-// test can print WHICH split moved instead of just "false".
+// test can print WHICH split moved instead of just "false". Throws when the
+// first run splits nothing.
 std::pair<std::string, std::string> runTwiceAndSignatures(
     const std::function<SplitResult(std::string_view class_prefix)>&
         builder_fn);
@@ -238,5 +254,18 @@ std::pair<std::string, std::string> runTwiceAndSignatures(
 bool runTwiceAndCompare(
     const std::function<SplitResult(std::string_view class_prefix)>&
         builder_fn);
+
+// Runs `split_methods_in_stores` `n_instances` times on the SAME stores, each
+// with a distinct `name_infix`. This mirrors a pipeline that runs
+// MethodSplittingPass three times, where every pass instance re-scans the full
+// scope, including methods split by earlier instances. Returns the
+// per-instance count of region splits. Every split is asserted to pass
+// IRTypeChecker when it is built, so a malformed chained split
+// aborts the run. Use it to verify that chained splitting is bounded and safe.
+std::vector<size_t> runSplitterChained(
+    std::string_view sig,
+    std::string_view code_sexpr,
+    size_t n_instances,
+    const method_splitting_impl::Config& cfg = regionTestConfig());
 
 } // namespace method_splitting_test

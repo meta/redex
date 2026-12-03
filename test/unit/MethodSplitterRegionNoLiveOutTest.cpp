@@ -9,24 +9,40 @@
 
 #include <gtest/gtest.h>
 
+#include <compare>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ControlFlow.h"
 #include "Creators.h"
 #include "Debug.h"
 #include "DexClass.h"
+#include "DexPosition.h"
 #include "IRAssembler.h"
+#include "IRCode.h"
+#include "IRInstruction.h"
 #include "MethodClosures.h"
 #include "MethodSplitterTestFixture.h"
 #include "MethodSplittingStats.h"
 #include "RedexTest.h"
+#include "Show.h"
+#include "SourceBlocks.h"
+#include "SplittableClosures.h"
 
 namespace mt = method_splitting_test;
 namespace msi = method_splitting_impl;
+
+namespace {
+
+using mt::countFieldRefs;
+
+} // namespace
 
 class MethodSplitterRegionNoLiveOutTest : public RedexTest {};
 
@@ -131,6 +147,84 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   msi::Stats stats;
   EXPECT_EQ(discoverRegions("(I)V", mt::hotColdHotCfg(cold_body), stats).size(),
             1u);
+}
+
+namespace {
+
+// A constructor whose cold arm `cold_body` runs before the superclass
+// constructor. `v1` is the receiver and `v0` the int parameter.
+std::string constructorCfg(std::string_view cold_body) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param-object v1)\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LCtor;.<init>:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LCtor;.<init>:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << cold_body << "  (:rejoin)\n"
+      << "  (.src_block \"LCtor;.<init>:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (invoke-direct (v1) \"Ljava/lang/Object;.<init>:()V\")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  return oss.str();
+}
+
+} // namespace
+
+// A constructor that logs before it calls `super()`:
+//   Ctor(int x) { super(check(x)); }  // a cold check, then the superclass
+// The cold arm runs while the receiver is uninitialized, but it does not read
+// the receiver. Its split returns to the host, which then calls the superclass
+// constructor, so the region moves. A suffix holding the arm would return from
+// the constructor before that call, so no suffix does.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ConstructorArmBeforeTheSuperclassCallSplits) {
+  auto res = mt::runSplitterOnConstructor(
+      "(I)V", constructorCfg(mt::sputChain(20, "")), mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(res.suffix_splits.size(), 0u) << mt::describeSelection(res);
+}
+
+// The same arm reading the uninitialized receiver would pass it to the split as
+// an argument, which is refused.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ConstructorArmReadingTheReceiverStays) {
+  auto res = mt::runSplitterOnConstructor(
+      "(I)V", constructorCfg("  (move-object v2 v1)\n" + mt::sputChain(20, "")),
+      mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u) << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats
+          .region_fates[msi::CandidateFate::Evaluation_LiveInUninitialized],
+      1u)
+      << mt::describeSelection(res);
+}
+
+// An object initialized through a copy of its register before the region:
+//   Object o = new Object();  // `new-instance` into v1, `<init>` through v2
+// The region reads `v1`, which holds the initialized object, so it is passed
+// to the split.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ObjectInitializedThroughACopyIsPassed) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (new-instance \"Ljava/lang/Object;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (move-object v2 v1)\n"
+      << "  (invoke-direct (v2) \"Ljava/lang/Object;.<init>:()V\")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << "  (sput-object v1 \"LFoo;.o:Ljava/lang/Object;\")\n"
+      << mt::sputChain(20, "") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
 }
 
 namespace {
@@ -374,6 +468,362 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_Branch), 1u);
 }
 
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_FlagOffEmitsNothing) {
+  auto cfg = mt::regionTestConfig();
+  cfg.enable_region_splitting = false;
+  auto res =
+      mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")), cfg);
+  EXPECT_EQ(mt::admittedSeeds(res), 0u);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+// A method marked `no_outlining` is not split at all, and none of its
+// candidates is even evaluated; the same method unmarked gets a region split.
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_NoOutliningMethodSkipped) {
+  const auto code = mt::hotColdHotCfg(mt::sputChain(20, ""));
+  auto unmarked = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  EXPECT_EQ(unmarked.region_splits.size(), 1u)
+      << mt::describeSelection(unmarked);
+  auto marked =
+      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+                      [](DexMethod* m) { m->rstate.set_no_outlining(); });
+  EXPECT_EQ(marked.region_splits.size(), 0u) << mt::describeSelection(marked);
+  EXPECT_EQ(marked.suffix_splits.size(), 0u) << mt::describeSelection(marked);
+  EXPECT_TRUE(marked.evaluations.empty()) << mt::describeSelection(marked);
+}
+
+// A method marked `no_optimizations` is never split, so discovery looks for no
+// region in it and counts no region candidate. The same method unmarked gets a
+// region split. (After every run the fixture also checks that each counted
+// candidate has a recorded outcome.)
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_NoOptimizationsMethodCountsNoRegionCandidate) {
+  const auto code = mt::hotColdHotCfg(mt::sputChain(20, ""));
+  auto unmarked = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  EXPECT_EQ(unmarked.region_splits.size(), 1u)
+      << mt::describeSelection(unmarked);
+  auto marked =
+      mt::runSplitter("(I)V", code, mt::regionTestConfig(), "LFoo",
+                      [](DexMethod* m) { m->rstate.set_no_optimizations(); });
+  EXPECT_EQ(marked.stats.region_fates.candidates, 0u)
+      << mt::describeSelection(marked);
+  EXPECT_TRUE(mt::evaluationsOf(marked, msi::SplitKind::Region).empty())
+      << mt::describeSelection(marked);
+  EXPECT_EQ(marked.region_splits.size(), 0u) << mt::describeSelection(marked);
+}
+
+// A region pays only by moving compiled code. So on a host that no profile
+// compiles, it is refused at scoring, before any typing or evaluation, and its
+// record carries no net saving.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_UncompiledHostRefusedBeforeEvaluation) {
+  auto res = mt::runSplitterOnUncompiledHost(
+      "(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")), mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u);
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Scoring_HostUncompiled],
+            1u)
+      << mt::describeSelection(res);
+  auto refused = mt::evaluationsOf(res, msi::SplitKind::Region,
+                                   msi::CandidateFate::Scoring_HostUncompiled);
+  ASSERT_EQ(refused.size(), 1u);
+  EXPECT_FALSE(refused.front().terms.has_value());
+}
+
+// A region that needs more arguments than `max_live_in` is refused for that:
+// the cold body reads both parameters, and the limit is one.
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TooManyLiveInsRefused) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (load-param v1)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "a") << "  (sput v1 \"LFoo;.b_0:I\")\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n)\n";
+  auto cfg = mt::regionTestConfig();
+  cfg.max_live_in = 1;
+  auto res = mt::runSplitter("(II)V", oss.str(), cfg);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_TooManyLiveIns], 1u)
+      << mt::describeSelection(res);
+}
+// =================================================================
+// Emission
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_EmissionRegionSplitNameContainsRegion) {
+  auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                             mt::regionTestConfig());
+  ASSERT_FALSE(res.region_splits.empty());
+  std::string name(res.region_splits.front()->str());
+  EXPECT_NE(name.find("$region"), std::string::npos) << name;
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_EmissionHotSplitKindIsNeverHot) {
+  auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                             mt::regionTestConfig());
+  ASSERT_FALSE(res.region_splits.empty());
+  // No Hot kind, and a cold one. The search is for `$hot$` with both dollar
+  // signs, because `$hot_cold$` also contains `hot`.
+  std::string name(res.region_splits.front()->str());
+  EXPECT_EQ(name.find("$hot$"), std::string::npos) << name;
+  bool has_hot_cold = name.find("$hot_cold$") != std::string::npos;
+  bool has_cold = name.find("$cold$") != std::string::npos;
+  EXPECT_TRUE(has_hot_cold || has_cold) << name;
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_EmissionDontInlineSet) {
+  auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                             mt::regionTestConfig());
+  ASSERT_FALSE(res.region_splits.empty());
+  EXPECT_TRUE(res.region_splits.front()->rstate.dont_inline());
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_NetRejectsWhenSavingsBelowCost) {
+  // The host is compiled (SAVED credited), but the cold body of 2 sputs is
+  // tiny: net = W*(SAVED - ADDED_ccuc) - dex_added with W = `net_oat_weight`
+  // is negative, so the region is net-rejected.
+  auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(2, "")),
+                             mt::regionTestConfig());
+  EXPECT_GE(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_NetNotPositive],
+      1u);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_NetAdmitsWhenSavingsBeatCost) {
+  // The net counterpart of the rejection above: a larger cold body (20 sputs ~
+  // 40 cu SAVED on the compiled host) makes net = W*(SAVED - ADDED_ccuc) -
+  // dex_added positive, so the same shape is admitted.
+  auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                             mt::regionTestConfig());
+  EXPECT_GE(res.region_splits.size(), 1u);
+}
+
+// The emitted-region counters sum the predicted terms of the emitted regions
+// and of no other candidate. Of the two regions here, the large one is emitted
+// and the small one is refused by its net saving.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_PredictedCountersSumTheEmittedRegions) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :r1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "big") << "  (:r1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (if-eqz v0 :r2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(2, "small") << "  (:r2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.tail:I\")\n"
+      << "  (return-void)\n"
+      << ")\n";
+  // No suffix competes for either cold block.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  const auto emitted = mt::evaluationsOf(res, msi::SplitKind::Region,
+                                         msi::CandidateFate::Emitted);
+  ASSERT_EQ(emitted.size(), 1u) << mt::describeSelection(res);
+  ASSERT_EQ(mt::evaluationsOf(res, msi::SplitKind::Region,
+                              msi::CandidateFate::Evaluation_NetNotPositive)
+                .size(),
+            1u)
+      << mt::describeSelection(res);
+  ASSERT_TRUE(emitted.front().terms.has_value());
+  const auto& terms = *emitted.front().terms;
+  EXPECT_GT(terms.saved, 0);
+  EXPECT_EQ(res.stats.region_emitted_predicted_saved, terms.saved);
+  EXPECT_EQ(res.stats.region_emitted_predicted_added_ccuc, terms.added_ccuc);
+  EXPECT_EQ(res.stats.region_emitted_predicted_dex_added, terms.dex_added);
+}
+
+// The registers live at a region's entry also include every register the code
+// AFTER the continuation reads and the region does not redefine. The split
+// never reads those pass-throughs. Passing them would widen the invoke that
+// sits in the AOT-compiled host, inflate dex_added, and could refuse the
+// candidate over a register the split never touches.
+//
+// v1/v2/v3 are written by `sget` and read only at the continuation; the cold
+// body reads v0 alone. They are NOT written by `const`: an argument with a
+// single const definition takes the rematerialisation path and never becomes a
+// proto parameter, which would make this test vacuous.
+//
+// The region clears the net gate, so the test checks the split's arity, not
+// whether the region is admitted.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RegionArgsExcludePassThroughs) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (sget \"LFoo;.p1:I\")\n  (move-result-pseudo v1)\n"
+      << "  (sget \"LFoo;.p2:I\")\n  (move-result-pseudo v2)\n"
+      << "  (sget \"LFoo;.p3:I\")\n  (move-result-pseudo v3)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "c") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (sput v1 \"LFoo;.q1:I\")\n"
+      << "  (sput v2 \"LFoo;.q2:I\")\n"
+      << "  (sput v3 \"LFoo;.q3:I\")\n"
+      << mt::sputChain(17, "t") << "  (add-int v0 v0 v0)\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_args()->size(), 1u)
+      << "split takes pass-through registers it never reads";
+}
+
+// Selection must reserve every block a candidate takes, not only its entry
+// blocks. Otherwise a region nested inside the blocks a suffix reaches looks
+// disjoint from that suffix, whose first block sits above the region, and both
+// are selected. The suffix then copies everything it reaches, so the region's
+// body is emitted twice, and it redirects the predecessor of the region's call
+// block, so that split is never called: its method ref is spent, the code it
+// was chosen to move stays in the host, and it is still counted as emitted.
+//
+// Shape: the hot entry branches so :mid has two predecessors (otherwise
+// normalize_cfg_for_splitting folds it into the entry); :mid is a large hot
+// block ending in the cold branch; the cold region has one entry and one exit
+// and continues at a hot tail. Correct selection gives a region over the cold
+// block and a suffix over the tail: two disjoint splits. Wrong selection gives
+// the same count, with a suffix rooted at :mid that also holds the cold block,
+// so the test checks where the cold body lands, not how many splits there are.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RegionInsideSuffixCoverIsDeduped) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :mid)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(8, "pre") << "  (:mid)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(120, "mid") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "cold") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  size_t in_region = countFieldRefs(res.region_splits.front(), "cold");
+  size_t in_suffixes = 0;
+  for (auto* m : res.suffix_splits) {
+    in_suffixes += countFieldRefs(m, "cold");
+  }
+  EXPECT_EQ(in_region, 20u) << "the region split should carry the cold body";
+  std::ostringstream detail;
+  for (auto* m : res.suffix_splits) {
+    detail << "\n  suffix " << show(m) << " cold=" << countFieldRefs(m, "cold")
+           << " mid=" << countFieldRefs(m, "mid")
+           << " pre=" << countFieldRefs(m, "pre")
+           << " cu=" << m->get_code()->estimate_code_units();
+  }
+  EXPECT_EQ(in_suffixes, 0u)
+      << "cold body duplicated into a suffix split -- a region nested in a "
+         "suffix cover escaped dedup"
+      << detail.str();
+}
+
+// A region's call block must jump to the region's continuation as it is in the
+// current CFG, not to the block discovery recorded. Splits of one method are
+// emitted one at a time, so an earlier split may already have redirected this
+// region's exit into that earlier split's call block. The recorded continuation
+// is then unreachable but not yet deleted, and jumping to it would make it
+// reachable again: its code runs in the host again, undoing the move it was
+// split out for. Nothing asserts, because the revived code is byte-identical.
+//
+// Shape: two cold regions chained so the first's head is the second's
+// continuation: entry -> {b, h2}; b -> a; h2 -> a | `:rejoin`; a -> `:rejoin`.
+// Region A takes {a} (two predecessors: b and h2), region B takes {b}. When A
+// is emitted first, it redirects a's predecessors into A's call block, and B
+// must then continue at that call block rather than at a.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ChainedRegionsFollowLiveContinuation) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :h2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(25, "bodyb") << "  (goto :a)\n"
+      << "  (:h2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (:a)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(25, "bodya") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+
+  // Whatever was extracted must be GONE from the host, not merely detached and
+  // then re-reached through a stale goto.
+  size_t total_extracted = 0;
+  for (auto* m : res.region_splits) {
+    total_extracted += countFieldRefs(m, "bodya") + countFieldRefs(m, "bodyb");
+  }
+  ASSERT_GT(total_extracted, 0u) << "fixture extracted nothing";
+  EXPECT_EQ(countFieldRefs(res.main_method, "bodya") +
+                countFieldRefs(res.main_method, "bodyb"),
+            50u - total_extracted)
+      << "extracted body still reachable in the host -- a launchpad followed a "
+         "stale continuation pointer and resurrected an orphaned block";
+}
+// A region parameter must satisfy every use of the value inside the region, not
+// only describe the value arriving at its entry. Here the object argument `v1`
+// is the receiver of an `Integer` call and of a `String` call in one cold
+// block, so no type satisfies both. Declaring the flow type,
+// `java.lang.Object`, would give a split whose calls do not type-check, so the
+// region is refused instead.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RefusesALiveInWhoseUsesHaveNoMeet) {
+  const std::string code = R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 0 (1.0 1.0))
+      (const v0 0)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(10, "cold") +
+                           R"(
+      (invoke-virtual (v1) "Ljava/lang/Integer;.hashCode:()I")
+      (move-result v2)
+      (invoke-virtual (v1) "Ljava/lang/String;.hashCode:()I")
+      (move-result v2)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 2 (1.0 1.0))
+      (const v3 1)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(Ljava/lang/Object;)V", code,
+                             mt::withoutSuffixSplits(mt::regionTestConfig()));
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveInDemandUnmet],
+      1u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
 // This input reads one register as an `Integer` and as a `String`, which ART
 // rejects. With suffix splitting on, the tail from the cold block is split, and
 // the type check every split gets when it is built stops the run and names the
@@ -455,4 +905,378 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
     }
   }
   EXPECT_EQ(res.stats.split_code_size, kept);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DeterminismRunTwice) {
+  // Same fixture twice -> the same splits in the same places
+  // (`splitSignature`).
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    return mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                           mt::regionTestConfig(), prefix);
+  });
+  EXPECT_TRUE(ok);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TryCatchMethodRegion) {
+  // A cold region (no throw edges itself) in a method that HAS a try/catch
+  // elsewhere (the hot prefix). create_region_split deep-copies the WHOLE
+  // method (incl. the try) then trims the non-region blocks; if the trim leaves
+  // dangling try markers, build_cfg of the split trips Block::same_try. The try
+  // block and the `if` after it carry hot source blocks, so the cold block is
+  // the region's head. The suffix floors are out of reach, so no suffix takes
+  // it first.
+  std::string code = R"(
+    (
+      (load-param v1)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (.try_start a)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (invoke-static () "LBar;.foo:()V")
+      (.try_end a)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+)" + mt::sputChain(20, "cold", "v1") +
+                     R"(
+      (goto :rejoin)
+      (.catch (a))
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (move-exception v2)
+      (return-void)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v1 v1 v1)
+      (return-void)
+    ))";
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  cfg.min_suffix_sub_floor_split_size = 1000000;
+  auto res = mt::runSplitter("(I)V", code, cfg);
+
+  // Exactly one split: the region, holding all 20 cold `sput`s and nothing
+  // else of the host. It must not carry the host's try structure: the region
+  // has no throw edges of its own, so a THROW edge in the split means the trim
+  // left a dangling try marker, which `build_cfg` of the split rejects at
+  // `Block::same_try`. The host keeps its try and catch, and calls the split
+  // where the cold block was.
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_TRUE(res.suffix_splits.empty());
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(mt::countFieldRefs(split, "cold"), 20u);
+  EXPECT_EQ(mt::countFieldRefs(res.main_method, "cold"), 0u);
+  size_t split_throw_edges = 0;
+  size_t split_move_exceptions = 0;
+  for (auto* b : split->get_code()->cfg().blocks()) {
+    for (auto* e : b->succs()) {
+      split_throw_edges += e->type() == cfg::EDGE_THROW ? 1 : 0;
+    }
+    for (const auto& mie : InstructionIterable(b)) {
+      split_move_exceptions +=
+          mie.insn->opcode() == OPCODE_MOVE_EXCEPTION ? 1 : 0;
+    }
+  }
+  EXPECT_EQ(split_throw_edges, 0u)
+      << "split carries a throw edge the region never had: " << show(split);
+  EXPECT_EQ(split_move_exceptions, 0u) << show(split);
+  size_t host_throw_edges = 0;
+  size_t host_calls_to_split = 0;
+  for (auto* b : res.main_method->get_code()->cfg().blocks()) {
+    for (auto* e : b->succs()) {
+      host_throw_edges += e->type() == cfg::EDGE_THROW ? 1 : 0;
+    }
+    for (const auto& mie : InstructionIterable(b)) {
+      host_calls_to_split += opcode::is_an_invoke(mie.insn->opcode()) &&
+                                     mie.insn->get_method() == split
+                                 ? 1
+                                 : 0;
+    }
+  }
+  EXPECT_EQ(host_throw_edges, 1u) << show(res.main_method);
+  EXPECT_EQ(host_calls_to_split, 1u) << show(res.main_method);
+  EXPECT_EQ(mt::typeCheckFailure(split), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
+// =================================================================
+// Debug info fidelity
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_EmissionPreservesPositionsAndSourceBlocks) {
+  // The split body must retain DexPositions (stack-trace line numbers) and
+  // SourceBlocks (PGO coverage), which deep_copy + trim preserves. The cold
+  // (region) block here carries a `.pos` and a `.src_block`; both must survive
+  // into the split method.
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (.pos:dbg_0 "LFoo;.bar:(I)V" "Foo.java" 100)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      (.pos:dbg_1 "LFoo;.bar:(I)V" "Foo.java" 200)
+      )" + mt::sputChain(20, "") +
+                     R"(
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v0 v0 v0)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  // The split also gets a synthetic entry position and a synthetic SourceBlock
+  // on its return block, so the cold body's own entries are found in the block
+  // that holds its field writes.
+  cfg::Block* body = nullptr;
+  for (auto* b : split->get_code()->cfg().blocks()) {
+    for (const auto& mie : InstructionIterable(b)) {
+      if (mie.insn->opcode() == OPCODE_SPUT) {
+        body = b;
+      }
+    }
+  }
+  ASSERT_NE(body, nullptr) << show(split);
+  const SourceBlock* sb = source_blocks::get_first_source_block(body);
+  ASSERT_NE(sb, nullptr) << "split body lost its SourceBlock: " << show(split);
+  EXPECT_EQ(sb->src->str(), "LFoo;.bar:(I)V");
+  EXPECT_EQ(sb->id, 1u);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 0.0f);
+  EXPECT_EQ(sb->get_appear100(0), 0.0f);
+  const DexPosition* pos = nullptr;
+  for (const auto& mie : *body) {
+    if (mie.type == MFLOW_POSITION) {
+      pos = mie.pos.get();
+      break;
+    }
+  }
+  ASSERT_NE(pos, nullptr) << "split body lost its DexPosition: " << show(split);
+  EXPECT_EQ(pos->method->str(), "LFoo;.bar:(I)V");
+  EXPECT_EQ(pos->file->str(), "Foo.java");
+  EXPECT_EQ(pos->line, 200u);
+  EXPECT_EQ(pos->parent, nullptr);
+}
+
+// Once the split is linearized, the position in force at its `return` is the
+// cold body's line 200: not the hot prefix's 100, and not the split's
+// synthetic entry position.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_LinearizedReturnIsAttributedToTheExitLine) {
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (.pos:dbg_0 "LFoo;.bar:(I)V" "Foo.java" 100)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      (.pos:dbg_1 "LFoo;.bar:(I)V" "Foo.java" 200)
+      )" + mt::sputChain(20, "") +
+                     R"(
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v0 v0 v0)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split_code = res.region_splits.front()->get_code();
+  split_code->clear_cfg();
+  const DexPosition* in_force = nullptr;
+  size_t returns = 0;
+  for (const auto& mie : *split_code) {
+    if (mie.type == MFLOW_POSITION) {
+      in_force = mie.pos.get();
+    } else if (mie.type == MFLOW_OPCODE &&
+               mie.insn->opcode() == OPCODE_RETURN_VOID) {
+      returns++;
+      ASSERT_NE(in_force, nullptr);
+      EXPECT_EQ(in_force->line, 200u) << show(split_code);
+    }
+  }
+  EXPECT_EQ(returns, 1u) << show(split_code);
+  split_code->build_cfg();
+}
+
+// =================================================================
+// Chained splitting across the 3x MethodSplittingPass pipeline
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ChainedSplittingIsBoundedAndSafe) {
+  // The pass pipeline runs MethodSplittingPass 3x; each instance re-scans the
+  // FULL scope, so a split method emitted by instance N is visited by instance
+  // N+1. This must be BOUNDED (it converges) and SAFE (no malformed IR). A
+  // cold region extract is all-cold, so it has no hot->cold transition to
+  // re-region-split, and region emission asserts that every split it emits
+  // type-checks. So running 3 instances on the same stores must not abort and
+  // must converge: instance 0 splits the cold region, instances 1 and 2 find
+  // nothing new.
+  auto per_instance =
+      mt::runSplitterChained("(I)V", mt::hotColdHotCfg(mt::sputChain(20, "")),
+                             /* n_instances */ 3);
+  ASSERT_EQ(per_instance.size(), 3u);
+  EXPECT_EQ(per_instance[0], 1u); // instance 0 splits the cold region
+  EXPECT_EQ(per_instance[1], 0u); // extract is all-cold -> nothing to re-split
+  EXPECT_EQ(per_instance[2], 0u); // converged
+}
+
+// A value the region passes to a `(B)V` and to a `(C)V` call. On the hot side
+// it holds the constant 5 or 7, which ART accepts for both, but no parameter
+// type is accepted by both calls: `I` by neither, `Z` would not take the
+// constant. The candidate must be refused rather than typed `I`.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ByteAndCharDemandsRefuseTheParameter) {
+  std::string code = R"(
+    (
+      (load-param v1)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v0 5)
+      (if-eqz v1 :c)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (const v0 7)
+      (:c)
+      (.src_block "LFoo;.bar:(I)V" 6 (1.0 1.0))
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (invoke-static (v0) "LFoo;.takeByte:(B)V")
+      (invoke-static (v0) "LFoo;.takeChar:(C)V")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (sput v1 "LFoo;.r:I")
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveInDemandUnmet],
+      1u)
+      << mt::describeSelection(res);
+  EXPECT_TRUE(res.region_splits.empty());
+}
+
+// An argument whose only use in the region is `sput-boolean`. ART accepts any
+// integral value for a primitive put, so the host's `add-int` result is stored
+// as is; but a parameter declared `Z` would make the call block pass that int
+// where `Z` is required, which ART rejects. The parameter is `I`.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_NarrowPutTypesTheParameterInt) {
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (add-int v2 v0 v0)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(40, "", "v0") +
+                     R"(
+      (sput-boolean v2 "LFoo;.z:Z")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v0 v0 v0)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(show(res.region_splits.front()->get_proto()), "(II)V");
+}
+
+namespace {
+
+// The ratio caps and per-split scoring costs at their default values, so the
+// overhead-ratio sweep steps through 0.01 and 0.02 for a hot host.
+msi::Config defaultSweepConfig() {
+  auto cfg = mt::regionTestConfig();
+  const msi::Config defaults;
+  cfg.max_overhead_ratio = defaults.max_overhead_ratio;
+  cfg.max_hot_overhead_ratio = defaults.max_hot_overhead_ratio;
+  cfg.max_huge_overhead_ratio = defaults.max_huge_overhead_ratio;
+  cfg.cost_split_method = defaults.cost_split_method;
+  cfg.cost_split_switch = defaults.cost_split_switch;
+  cfg.cost_split_switch_case = defaults.cost_split_switch_case;
+  // No Hot or Cold suffix of these hosts reaches its floor.
+  cfg.min_hot_split_size = 1000;
+  cfg.min_cold_split_size = 1000;
+  return cfg;
+}
+
+// A hot host of about 2000 code units: a hot prefix, then `middle`, then a
+// hot switch on v1 whose default and two keys go to cold, returning tails of
+// 60 code units each.
+std::string sweepHost(std::string_view middle) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (load-param v1)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(1700, "hot") << middle
+      << "  (.src_block \"LFoo;.bar:(II)V\" 20 " << mt::kHotWeights << ")\n"
+      << "  (switch v1 (:t1 :t2))\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 21 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(60, "td") << "  (return-void)\n"
+      << "  (:t1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 22 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(60, "ta") << "  (return-void)\n"
+      << "  (:t2 2)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 23 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(60, "tb") << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// An arm of 100 code units rejoining the code after it: a cold region, or
+// hot code that is no candidate.
+std::string sweepRegion(bool cold) {
+  std::ostringstream oss;
+  oss << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 1 "
+      << (cold ? mt::kColdWeights : mt::kHotWeights) << ")\n"
+      << mt::sizedChain(100, "region") << "  (:rejoin)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// Regions are not part of the overhead-ratio sweep, which stops at the first
+// ratio that yields a candidate. A single region's scoring overhead is 16 code
+// units of a 2000-unit host (0.008), which passes at the first ratio, 0.01. The
+// suffix split of the switch's tails costs 26 (0.013), which passes only at the
+// second, 0.02. If the region were in the sweep, it would end the sweep at
+// 0.01, and that suffix split would never be scored.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RegionDoesNotEndTheSuffixSweep) {
+  auto cfg = defaultSweepConfig();
+  // Each tail alone is below the suffix floor; two together clear it. The sweep
+  // admits by size alone, so the suffix net-saving checks, which lower the
+  // floors and admit by net saving, are off.
+  cfg.min_hot_cold_split_size = 100;
+  cfg.suffix_net_gate = false;
+  cfg.suffix_net_gate_cold = false;
+  for (bool with_region : {false, true}) {
+    auto res =
+        mt::runSplitter("(II)V", sweepHost(sweepRegion(with_region)), cfg);
+    EXPECT_EQ(res.stats.split_count_switches, 1u)
+        << (with_region ? "with" : "without") << " the region"
+        << mt::splitSignature(res);
+    if (with_region) {
+      EXPECT_EQ(res.region_splits.size(), 1u) << mt::splitSignature(res);
+    }
+  }
+}
+
+// The order of two ranks: net-saving ranks go first, then the larger key.
+TEST_F(MethodSplitterRegionNoLiveOutTest, SelectionRankOrder) {
+  const auto rank = [](bool net_tier, double key) {
+    return msi::SelectionRank{
+        .net_tier = net_tier, .key = key, .suffix_nodes = 0};
+  };
+  const auto before = [](const msi::SelectionRank& a,
+                         const msi::SelectionRank& b) {
+    return std::is_lt(msi::compare_rank(a, b)) &&
+           std::is_gt(msi::compare_rank(b, a));
+  };
+  EXPECT_TRUE(before(rank(true, -100), rank(false, 1e9)));
+  EXPECT_TRUE(before(rank(true, 7), rank(true, 5)));
+  EXPECT_TRUE(before(rank(false, 7), rank(false, 5)));
+  EXPECT_TRUE(std::is_eq(msi::compare_rank(rank(true, 5), rank(true, 5))));
 }

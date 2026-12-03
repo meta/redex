@@ -76,7 +76,8 @@ void MethodSplittingPass::bind_config() {
        m_config.excluded_prefices);
   bind("enable_region_splitting", m_config.enable_region_splitting,
        m_config.enable_region_splitting,
-       "Master switch for cold-region outlining (off by default).");
+       "Master switch for cold-region outlining. A region is split only when "
+       "its predicted net saving is positive.");
   // Net cost-model aggregates (see MethodSplittingConfig). The knobs exist so
   // the defaults can be swept without a recompile.
   auto bind_cu = [&](const char* name, size_t& field) {
@@ -149,7 +150,14 @@ void Stats::export_metrics(PassManager& mgr) const {
   mgr.set_metric("excluded_methods", excluded_methods.load());
   mgr.set_metric("iterations", iterations);
   suffix_fates.export_metrics(mgr);
+  region_fates.export_metrics(mgr);
   mgr.set_metric("suffix_sub_floor_emitted", suffix_sub_floor_emitted.load());
+  mgr.set_metric("region_emitted_predicted_saved",
+                 region_emitted_predicted_saved.load());
+  mgr.set_metric("region_emitted_predicted_added_ccuc",
+                 region_emitted_predicted_added_ccuc.load());
+  mgr.set_metric("region_emitted_predicted_dex_added",
+                 region_emitted_predicted_dex_added.load());
 }
 
 } // namespace method_splitting_impl

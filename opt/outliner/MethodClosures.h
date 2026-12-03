@@ -42,10 +42,14 @@ enum class CandidateFate : uint8_t {
   // Region discovery, at the continuation where the host resumes.
   Discovery_NoRejoin, // leaves for no block the host may resume at
   Discovery_TooManyLiveOuts, // returns more values than a split can return
+  // Scoring.
+  // The host is not compiled, and a region saves only compiled code.
+  Scoring_HostUncompiled,
   // Per-candidate evaluation.
   Evaluation_EmptyHead,
   Evaluation_TooManyLiveIns,
   Evaluation_LiveInUntypable,
+  Evaluation_LiveInDemandUnmet,
   // A synthesized argument type is not loadable: external and above the
   // min-sdk floor, or cross-store illegal. A nonzero count on a run that also
   // reports `min_sdk_no_file` means the gate rejected external types for want
@@ -82,11 +86,14 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Discovery_NoRejoin, "discovery_no_rejoin"},
         {CandidateFate::Discovery_TooManyLiveOuts,
          "discovery_too_many_live_outs"},
+        {CandidateFate::Scoring_HostUncompiled, "scoring_host_uncompiled"},
         {CandidateFate::Evaluation_EmptyHead, "evaluation_empty_head"},
         {CandidateFate::Evaluation_TooManyLiveIns,
          "evaluation_too_many_live_ins"},
         {CandidateFate::Evaluation_LiveInUntypable,
          "evaluation_live_in_untypable"},
+        {CandidateFate::Evaluation_LiveInDemandUnmet,
+         "evaluation_live_in_demand_unmet"},
         {CandidateFate::Evaluation_ArgTypeIllegal,
          "evaluation_arg_type_illegal"},
         {CandidateFate::Evaluation_LiveInUninitialized,

@@ -14,6 +14,7 @@
 #include "MethodClosures.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include "Debug.h"
 #include "Lazy.h"

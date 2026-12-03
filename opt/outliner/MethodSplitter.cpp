@@ -75,6 +75,10 @@ class DexState {
 
 bool account_for_added_split_method(
     const std::vector<const DexType*>& arg_types, DexState* dex_state) {
+  // This charges one method-ref and the type-refs of the argument types
+  // `arg_types`, nothing more. That is exact for the protos splits use: a
+  // region split returns void, and a suffix split reuses the enclosing method's
+  // return type, so neither adds a type-ref beyond its args.
   if (!dex_state->can_insert_method_ref()) {
     return false;
   }
@@ -98,9 +102,13 @@ const DexString* get_split_method_name(
   std::string_view base_name = method::is_init(method)     ? "$init$"
                                : method::is_clinit(method) ? "$clinit$"
                                                            : method->str();
+  // Region splits carry a `$region` discriminator after the kind so they stay
+  // distinguishable from suffix splits in size reports and stack traces even
+  // when names are obfuscated.
+  std::string subkind = splittable_closure.is_region() ? "$region" : "";
   return DexString::make_string(base_name + "$split$" +
                                 describe(splittable_closure.hot_split_kind) +
-                                name_infix + std::to_string(index));
+                                subkind + name_infix + std::to_string(index));
 }
 
 // The proto of `splittable_closure`'s split: its arguments, and the host's
@@ -178,6 +186,15 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
          ++it) {
       const auto* splittable_closure = *it;
       auto* method = splittable_closure->method_closures->method;
+      // The block the region hands control back to, in the live CFG: an
+      // earlier split in the same method may have redirected the out-edge
+      // discovery saw.
+      std::optional<RegionEmission> region;
+      if (splittable_closure->is_region()) {
+        region = RegionEmission{.plan = &*splittable_closure->region_plan,
+                                .continuation = live_continuation(
+                                    *splittable_closure->closures.front())};
+      }
       std::string id =
           method->get_class()->str() + "." + method->get_name()->str();
       size_t index = uniquifiers->fetch_add(id, 1);
@@ -207,9 +224,9 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
         split_name = get_split_method_name(*splittable_closure, name_infix,
                                            uniquifiers->fetch_add(id, 1));
       }
-      auto split_method =
-          SplitMethod::create(*splittable_closure, method->get_class(),
-                              split_name, arg_types, type_checker_config);
+      auto split_method = SplitMethod::create(
+          *splittable_closure, method->get_class(), split_name, arg_types,
+          type_checker_config, region);
       auto* new_method = split_method.get_new_method();
 
       new_method->rstate.set_dont_inline(); // Don't undo our work.
@@ -274,11 +291,23 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       concurrent_split_methods->insert(method);
       affected_methods.insert(method);
       affected_methods.insert(new_method);
-      concurrent_added_methods->emplace(new_method, splittable_closure->kind);
+      const auto kind = splittable_closure->kind;
+      concurrent_added_methods->emplace(new_method, kind);
       record(*splittable_closure, CandidateFate::Emitted, new_method);
-      if (splittable_closure->below_legacy_floors) {
-        stats->suffix_sub_floor_emitted++;
+      if (kind == SplitKind::Suffix) {
+        if (splittable_closure->below_legacy_floors) {
+          stats->suffix_sub_floor_emitted++;
+        }
+        continue;
       }
+      // Add the region's predicted terms to the stats only once it is emitted.
+      // Summing them across iterations is valid: ordinary split methods are not
+      // baseline-profile compiled, so later splitting does not count the same
+      // saved code twice.
+      const auto& terms = splittable_closure->net_terms.value();
+      stats->region_emitted_predicted_saved += terms.saved;
+      stats->region_emitted_predicted_added_ccuc += terms.added_ccuc;
+      stats->region_emitted_predicted_dex_added += terms.dex_added;
     }
     insert_unordered_iterable(concurrent_affected_methods, affected_methods);
   };

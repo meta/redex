@@ -809,7 +809,7 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     return;
   }
   const auto* direct = &ret->value;
-  // A directly returned value is int-family or float, never wide, so it
+  // A directly returned value is int-family, float or object, never wide, so it
   // occupies ONE register. `type_region_live_out` refuses wide values, but
   // that check is in type analysis, far from here, so assert it in opt builds
   // too. If that check regressed, this function would emit a narrow

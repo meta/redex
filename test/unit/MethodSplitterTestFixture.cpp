@@ -210,6 +210,12 @@ method_splitting_impl::Config withoutSuffixSplits(
   return c;
 }
 
+DexClass* defineInStoreClass(std::string_view name, const DexType* super) {
+  ClassCreator cc{DexType::make_type(std::string(name))};
+  cc.set_super(const_cast<DexType*>(super));
+  return cc.create();
+}
+
 namespace {
 
 SplitResult run_splitter(std::string_view sig,
@@ -405,7 +411,8 @@ size_t typingRefusals(const SplitResult& res) {
   using F = method_splitting_impl::CandidateFate;
   size_t n = 0;
   for (auto fate :
-       {F::Evaluation_LiveOutUntypable, F::Evaluation_RegisterClass}) {
+       {F::Evaluation_LiveOutUntypable, F::Evaluation_LiveOutDemandUnmet,
+        F::Evaluation_RegisterClass}) {
     n += res.stats.region_fates[fate];
   }
   return n;

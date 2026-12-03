@@ -705,47 +705,6 @@ TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsWideDouble) {
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 
-TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsObject) {
-  // iget-object writes an object dest; object results are rejected.
-  const char* code = R"(
-    (
-      (load-param-object v0)
-      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 0 (1.0 1.0))
-      (if-eqz v0 :rejoin)
-      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 1 (0.0 0.0))
-      (sput v0 "LFoo;.a:I")
-      (sput v0 "LFoo;.b:I")
-      (sput v0 "LFoo;.c:I")
-      (sput v0 "LFoo;.d:I")
-      (sput v0 "LFoo;.e:I")
-      (sput v0 "LFoo;.f:I")
-      (sput v0 "LFoo;.g:I")
-      (sput v0 "LFoo;.h:I")
-      (sput v0 "LFoo;.i:I")
-      (sput v0 "LFoo;.j:I")
-      (sput v0 "LFoo;.k:I")
-      (sput v0 "LFoo;.l:I")
-      (sput v0 "LFoo;.m:I")
-      (sput v0 "LFoo;.n:I")
-      (sput v0 "LFoo;.o:I")
-      (sput v0 "LFoo;.p:I")
-      (sput v0 "LFoo;.q:I")
-      (sput v0 "LFoo;.r:I")
-      (sput v0 "LFoo;.s:I")
-      (sput v0 "LFoo;.t:I")
-      (iget-object v0 "LFoo;.f:Ljava/lang/Object;")
-      (move-result-pseudo-object v0)
-      (:rejoin)
-      (.src_block "LFoo;.bar:(Ljava/lang/Object;)V" 2 (1.0 1.0))
-      (invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
-      (move-result v0)
-      (return-void)
-    ))";
-  auto res = mt::runSplitter("(Ljava/lang/Object;)V", code,
-                             mt::withoutSuffixSplits(mt::regionTestConfig()));
-  EXPECT_EQ(res.region_splits.size(), 0u);
-}
-
 TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsTwoLiveOuts) {
   // Two distinct result registers (v0 AND v1) -- rejected.
   const char* code = R"(

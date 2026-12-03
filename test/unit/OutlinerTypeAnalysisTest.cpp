@@ -2731,3 +2731,21 @@ TEST_F(OutlinerTypeAnalysisTest, is_narrower_than_object) {
   EXPECT_FALSE(art::is_narrower_than_object(nullptr));
   EXPECT_FALSE(art::is_narrower_than_object(type::_int()));
 }
+
+// A value holds a type when the type of some reference that may reach it holds
+// it as ART's verifier assigns references: `Object` or an interface holds every
+// reference, a class or a class with no definition only its subtypes.
+TEST_F(OutlinerTypeAnalysisTest, some_reference_holds) {
+  ArtHierarchy h;
+  const auto of = [](const DexType* t) { return art::Value::of_type(t); };
+  auto face_or_missing = of(h.face);
+  face_or_missing.join_with(of(h.missing));
+  EXPECT_TRUE(face_or_missing.some_reference_holds(type::java_lang_Object()));
+  EXPECT_TRUE(face_or_missing.some_reference_holds(h.sibling));
+  EXPECT_TRUE(of(h.base).some_reference_holds(h.sub));
+  EXPECT_FALSE(of(h.base).some_reference_holds(h.sibling));
+  EXPECT_FALSE(of(h.missing).some_reference_holds(type::java_lang_Object()));
+  auto unknown = of(h.face);
+  unknown.join_with(art::Value::unknown());
+  EXPECT_FALSE(unknown.some_reference_holds(h.base));
+}

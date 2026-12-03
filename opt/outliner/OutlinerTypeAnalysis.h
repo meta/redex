@@ -136,6 +136,12 @@ class Value {
   // (`IntegralType::exact_type`); for any other, a type that holds every
   // contribution in every merge order (`accepts_argument`). Else nullptr.
   const DexType* exact() const;
+  // Whether the type of some reference that contributes holds `t` as ART's
+  // verifier assigns references: `Object` or an interface holds every
+  // reference, any other type only its subtypes. ART's merge of the
+  // contributions is at or above each of them, so it then holds `t` too. False
+  // when a contribution is unknown.
+  bool some_reference_holds(const DexType* t) const;
 
  private:
   friend bool accepts_argument(const DexType* parameter, const Value& passed);

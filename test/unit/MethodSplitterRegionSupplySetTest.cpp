@@ -8,16 +8,18 @@
 // A region split's return type must hold the value the split RETURNS, and that
 // value is not always one the region produced.
 //
-// A result register can still hold the value the split was HANDED. That happens
-// when no path wrote it, when a path copied a parameter into it, or when the
-// only writer is skipped on a throw edge. Inside the split that value's static
-// type is the DECLARED PARAMETER type. So a return type joined from the
-// in-region writers alone can be too narrow for what `return` presents.
+// A result register can still hold the argument the split was passed. That
+// happens when no path wrote it, when a path copied a parameter into it, or
+// when the only writer is skipped on a throw edge. Inside the split that
+// value's static type is the DECLARED PARAMETER type. So a return type joined
+// from the writers inside the region alone can be too narrow for what `return`
+// presents.
 //
 // `IRTypeChecker` never compares an integral return against the declared return
 // type: `OPCODE_RETURN` does `assume_scalar` and never reads the proto. So a
-// wrong integral return type is silent. The analysis is the only thing standing
-// behind it, which is exactly why it is tested rather than assumed.
+// wrong integral return type is silent, and these tests are the only check on
+// it. Each shape also has an object case. `IRTypeChecker` does compare
+// `OPCODE_RETURN_OBJECT` against the proto, so a wrong object return is loud.
 
 #include <gtest/gtest.h>
 
@@ -35,6 +37,13 @@ class MethodSplitterRegionSupplySetTest : public RedexTest {};
 
 namespace {
 
+// `LSupBase;` and `LSupSub;` (a subtype), placed in the store so that the type
+// checker and `RefChecker` can both resolve them (see `defineInStoreClass`).
+std::vector<DexClass*> hierarchy() {
+  auto* base = mt::defineInStoreClass("LSupBase;");
+  return {base, mt::defineInStoreClass("LSupSub;", base->get_type())};
+}
+
 // Every case must show that a region candidate reached the typing of its
 // result. A case whose region was refused before that, or which produced no
 // candidate at all, asserts nothing about the return type.
@@ -48,6 +57,33 @@ void expectSupplySetWasExercised(const mt::SplitResult& res) {
       << "no region candidate in this fixture reached live-out typing, so the "
          "row is not exercising supply completion"
       << mt::describeSelection(res);
+}
+
+// The object twin of `expectReturnCoversIntParams` below, which explains the
+// rule. Reading BOTH ends from the emitted proto is what lets these cases see a
+// missing parameter type at all. Asserting against a type the fixture gives
+// does not: in a `Sub` parameter / `Base` writer shape, the join of the writers
+// alone already holds it, so such a case passes even when the parameter's type
+// is dropped from the join. Like its twin, it checks every parameter of its
+// family.
+void expectReturnCoversObjectParams(DexMethod* split) {
+  const auto* rtype = split->get_proto()->get_rtype();
+  ASSERT_NE(rtype, nullptr);
+  ASSERT_TRUE(type::is_object(rtype))
+      << "split declares non-object return " << show(rtype);
+  bool saw_object_param = false;
+  for (const auto* arg : *split->get_proto()->get_args()) {
+    if (!type::is_object(arg)) {
+      continue;
+    }
+    saw_object_param = true;
+    EXPECT_TRUE(type::check_cast(arg, rtype))
+        << "split declares return " << show(rtype) << " but takes parameter "
+        << show(arg)
+        << " whose value can be what it returns; the supply set is incomplete";
+  }
+  EXPECT_TRUE(saw_object_param)
+      << "split has no object parameter for the asserted supply relation";
 }
 
 // The rule, read off the split's OWN proto rather than guessed per case: when a
@@ -94,11 +130,44 @@ void expectReturnCoversIntParams(DexMethod* split) {
 // register.
 // ---------------------------------------------------------------------------
 
+TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_Object) {
+  // `v0` enters as `LSupSub;`. The cold region writes it on one arm only, so
+  // the other arm returns the argument unchanged.
+  std::string code = R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 0 (1.0 1.0))
+      (const v1 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (if-eqz v1 :skip)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 3 (0.0 0.0))
+      (sget-object "LFoo;.base:LSupBase;")
+      (move-result-pseudo-object v0)
+      (:skip)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 2 (1.0 1.0))
+      (invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(LSupSub;)V", code, mt::regionTestConfig(),
+                             "LSupPassObj", hierarchy());
+  expectSupplySetWasExercised(res);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the positive fixture exercised supply completion but emitted no "
+         "region split";
+  expectReturnCoversObjectParams(res.region_splits.front());
+}
+
 TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_Int) {
-  // `v0` enters as `I`, and the only in-region writer supplies `Z`. The value
-  // can then be a `Z` or an `I`, and the integral family joins those to `I`,
-  // so the split must declare `I`. Declaring `Z` would hand back a value
-  // wider than the signature, which nothing checks for a primitive `return`.
+  // The integral twin, where nothing in Redex would report a wrong answer. `v0`
+  // enters as `I`, and the only writer in the region gives `Z`. The result can
+  // then be a `Z` or an `I`, and the integral family joins those to `I`, so the
+  // split must declare `I`. Declaring `Z` would return a value wider than the
+  // signature, which nothing checks for a primitive `return`.
   std::string code = R"(
     (
       (load-param v0)
@@ -140,6 +209,68 @@ TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_Int) {
 // and trips the reaching-defs replay rather than exercising anything.
 // ---------------------------------------------------------------------------
 
+TEST_F(MethodSplitterRegionSupplySetTest, CopyThroughMove_Object) {
+  std::string code = R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (move-object v3 v0)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(LSupSub;)V" 2 (1.0 1.0))
+      (invoke-virtual (v3) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(LSupSub;)V", code, mt::regionTestConfig(),
+                             "LSupCopyObj", hierarchy());
+  expectSupplySetWasExercised(res);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the positive fixture exercised supply completion but emitted no "
+         "region split";
+  for (auto* split : res.region_splits) {
+    expectReturnCoversObjectParams(split);
+  }
+}
+
+TEST_F(MethodSplitterRegionSupplySetTest,
+       CheckCastDefinesRefinedSupply_Object) {
+  // A `check-cast` keeps the object's identity but refines the value's static
+  // type. The cast result is therefore an ordinary definition inside the
+  // region; the broader parameter type must not flow through and widen the
+  // split's return type.
+  std::string code = R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:(LSupBase;)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(LSupBase;)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (check-cast v0 "LSupSub;")
+      (move-result-pseudo-object v3)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(LSupBase;)V" 2 (1.0 1.0))
+      (invoke-virtual (v3) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
+      (return-void)
+    ))";
+  auto classes = hierarchy();
+  auto res = mt::runSplitter("(LSupBase;)V", code, mt::regionTestConfig(),
+                             "LSupCastObj", classes);
+  ASSERT_EQ(res.region_splits.size(), 1u)
+      << "the check-cast result did not remain a valid region supply";
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            DexType::make_type("LSupSub;"));
+}
+
 TEST_F(MethodSplitterRegionSupplySetTest, CopyThroughMove_Int) {
   std::string code = R"(
     (
@@ -174,12 +305,57 @@ TEST_F(MethodSplitterRegionSupplySetTest, CopyThroughMove_Int) {
 // must tell them apart before it can type anything.
 // ---------------------------------------------------------------------------
 
-// A literal const has a dest, and its width and type come from its uses.
-// `value_of_assignments` must therefore type it by those uses and never hand it
-// to `get_result_type_helper`, which `not_reached()`s on it. The split hands
-// back either the constant 7, which it rematerializes, or the `boolean` it
-// reads. ART merges the two into `byte`, the type `v0` has at the continuation
-// in the original method.
+TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_ConstStringLiveIn) {
+  // `v0` is not a parameter: its single reaching def is a `const-string`. So
+  // the split recreates the value instead of taking it as an argument, and
+  // `ClosureArgument::def` holds the producer itself. A `const-string`
+  // publishes its value through `move-result-pseudo-object`, so it has NO dest.
+  // `value_of_assignments` peels through `get_defs`, which must therefore
+  // accept an instruction without a dest.
+  //
+  // The region writes `v0` on one arm with an unrelated reference type, so the
+  // join of the writers alone is `LSupBase;`. The other arm returns the string.
+  // `LSupBase;` and `String` share only `java.lang.Object`, which has no
+  // `DexClass` here, so their join is untypable and the region is refused. Had
+  // the const been dropped rather than joined, the split would have returned
+  // the writers' `LSupBase;`.
+  std::string code = R"(
+    (
+      (const-string "s")
+      (move-result-pseudo-object v0)
+      (.src_block "LFoo;.bar:()V" 0 (1.0 1.0))
+      (const v1 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:()V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (if-eqz v1 :skip)
+      (.src_block "LFoo;.bar:()V" 3 (0.0 0.0))
+      (sget-object "LFoo;.base:LSupBase;")
+      (move-result-pseudo-object v0)
+      (:skip)
+      (:rejoin)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+      (invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
+      (move-result v2)
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("()V", code, mt::regionTestConfig(),
+                             "LSupConstStr", hierarchy());
+  expectSupplySetWasExercised(res);
+  EXPECT_TRUE(res.region_splits.empty()) << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+      1u)
+      << mt::describeSelection(res);
+}
+
+// The negative control for the test above. A literal const has a dest, and its
+// width and type come from its uses. `value_of_assignments` must therefore type
+// it by those uses and never hand it to `get_result_type_helper`, which
+// `not_reached()`s on it. The split returns either the constant 7, which it
+// recreates, or the `boolean` it reads. ART merges the two into `byte`, the
+// type `v0` has at the continuation in the original method.
 TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_LiteralConstLiveIn) {
   std::string code = R"(
     (

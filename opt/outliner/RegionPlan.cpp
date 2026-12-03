@@ -52,8 +52,10 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
   for (const auto* c : members) {
     always_assert(c != nullptr && c->region.has_value());
   }
-  // A switch group returns no value.
-  always_assert(members.size() == 1 || std::holds_alternative<ReturnVoid>(ret));
+  // A switch group returns at most one value, through one return slot.
+  always_assert(members.size() == 1 ||
+                std::holds_alternative<ReturnVoid>(ret) ||
+                std::holds_alternative<ReturnDirect>(ret));
   always_assert((dispatch != nullptr) == (members.size() > 1));
   return RegionPlan(ret, host_switch_edit_for(dispatch));
 }

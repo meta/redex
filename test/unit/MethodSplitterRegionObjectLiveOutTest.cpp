@@ -1181,3 +1181,41 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
     }
   }
 }
+
+// The cases of a switch group are typed together, as the arms of one branched
+// region are: the split returns from each case. Here one case leaves a `String`
+// and the other an `Integer` in v1. Redex's type join gives up on two classes
+// that share several interfaces, so the switch group is refused as untypable,
+// as a region with those two arms would be. Each case splits on its own.
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveOut_FanCasesAreTypedTogether) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "hot") << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (const v1 0)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan0") << "  (const-string \"x\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan1")
+      << "  (sget-object \"LFoo;.o:Ljava/lang/Integer;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << "  (sput-object v1 \"LFoo;.p:Ljava/lang/Object;\")\n"
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+      1u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.size(), 2u) << mt::describeSelection(res);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}

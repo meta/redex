@@ -49,9 +49,10 @@ UnorderedSet<cfg::BlockId> collect_head_ids(
   return ids;
 }
 
-// What a candidate's net saving is read for: nothing, or deciding whether it is
-// split.
-enum class NetSavingUse : uint8_t { None, Gate };
+// What a candidate's net saving is read for: nothing, ranking only, or
+// deciding whether the candidate is split. With region splitting on, either
+// use also ranks the candidate (`SelectionRank`).
+enum class NetSavingUse : uint8_t { None, RankOnly, Gate };
 
 struct ScoredClosure {
   cfg::Block* switch_block{nullptr};
@@ -91,10 +92,12 @@ struct ScoredClosure {
   std::optional<RegionPlan> region_plan{std::nullopt};
   // The net saving of a net-evaluated candidate (`split_net_saving`). It is
   // computed in phase 1, once the signature is typed and before phase-2
-  // selection claims blocks. So a candidate the net refuses is dropped before
-  // selection and cannot displace the higher-net candidates it overlaps. Every
-  // region is evaluated, a hot-cold suffix when its net gate applies, and a
-  // sub-floor cold tail when the cold gate applies.
+  // selection takes any blocks. So a candidate the net refuses is dropped
+  // before selection and cannot displace the higher-net candidates it
+  // overlaps. Every region is evaluated. A hot-cold suffix on a compiled host
+  // is evaluated when its net gate applies, or when region splitting is on
+  // (for ranking, `SelectionRank`). A sub-floor cold tail is evaluated when
+  // its net gate applies.
   std::optional<ClosureNetTerms> net_terms{std::nullopt};
   // The compiled copies of the host its net saving counts (`split_net_saving`),
   // and those after the split where it changes them.
@@ -397,12 +400,16 @@ std::optional<ScoredClosure> score(const Config& config,
   // The net saving decides whether a region is split. It also decides for a
   // suffix on a compiled host where a net gate applies: every hot-cold suffix
   // under `suffix_net_gate`, and a cold tail that only the cold gate's lowered
-  // floors admit. On an uncompiled host no suffix split saves compiled code, so
-  // no suffix is evaluated there.
+  // floors admit. With region splitting on, every other hot-cold suffix is
+  // evaluated for ranking only (`SelectionRank`). On an uncompiled host no
+  // suffix split saves compiled code, so none is evaluated.
   if (is_region || sc.below_legacy_floors ||
       (host_compiled && kind == HotSplitKind::HotCold &&
        config.suffix_net_gate)) {
     sc.net_saving_use = NetSavingUse::Gate;
+  } else if (host_compiled && kind == HotSplitKind::HotCold &&
+             config.enable_region_splitting) {
+    sc.net_saving_use = NetSavingUse::RankOnly;
   }
   if (switch_block != nullptr) {
     sc.dispatch = partition_switch(switch_block, sc.grouped_heads);
@@ -987,6 +994,7 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   // floors admit is split only when it pays. The cold gate is additive: a Cold
   // split the legacy floors admit is not evaluated, because
   // `min_cold_split_size` guards constraints the net saving does not model.
+  // Any other evaluated suffix keeps its net saving for ranking only.
   // A region is always decided by its net saving.
   if (sc.net_saving_use == NetSavingUse::None) {
     return std::nullopt;
@@ -997,7 +1005,7 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   const auto& terms = sc.net_terms.emplace(
       split_net_saving(net_saving_input(sc, ctx.method, *ctx.liveness_fp_iter),
                        ctx.config, ctx.host_compiled));
-  if (terms.net <= 0) {
+  if (sc.net_saving_use == NetSavingUse::Gate && terms.net <= 0) {
     TRACE(MS, 3,
           "net refused %s %s at B%zu: saved %" PRId64 " added_ccuc %" PRId64
           " dex_added %" PRId64 " net %f",
@@ -1095,20 +1103,18 @@ std::vector<SplittableClosure> to_splittable_closures(
     return fate.has_value();
   });
 
-  // Phase 2: order the candidates by `CandidateOrder::Selection`, then keep, in
-  // that order, each candidate no kept candidate displaces. Regions rank ahead
-  // of the suffixes, and among themselves by descending net saving, so of two
-  // overlapping regions the one that pays more wins. Between two suffixes,
-  // selection follows its overlap rule rather than their size keys, so this is
-  // not the order their dex emits them in (`CandidateOrder::Emission`).
-  //
-  // A region also wins any overlap against a suffix, even a HotSplitKind::Hot
-  // one: this order does not rank suffixes by net saving, not even those with
-  // computed net terms. `--trace MS:3` names each displaced Hot suffix.
+  // Phase 2: order the candidates by `CandidateOrder::Selection` (ranks as
+  // `SelectionRank` describes), then keep, in that order, each candidate no
+  // kept candidate displaces. Between two size-ranked suffixes, selection
+  // follows its overlap rule rather than their size keys, so this is not the
+  // order their dex emits them in (`CandidateOrder::Emission`). `--trace MS:3`
+  // names each displaced Hot suffix.
   for (auto& sc : scored_closures) {
-    const bool net_tier = sc.is_region();
-    // Phase 1 evaluates every region it keeps.
-    redex_assert(!net_tier || sc.net_terms.has_value());
+    const bool net_tier = config.enable_region_splitting &&
+                          sc.net_terms.has_value() && sc.net_terms->net > 0;
+    // A region is discovered only with region splitting on, and phase 1 keeps
+    // a region only if its net saving is positive.
+    redex_assert(net_tier || !sc.is_region());
     sc.rank = SelectionRank{
         .net_tier = net_tier,
         .key = net_tier
@@ -1116,6 +1122,7 @@ std::vector<SplittableClosure> to_splittable_closures(
                    : static_cast<double>(sc.split_size) *
                          static_cast<double>(mcs->original_size) /
                          static_cast<double>(sc.split_size + sc.remaining_size),
+        .kind = sc.kind,
         .suffix_nodes = sc.is_region() ? 0 : sc.reduced_components.size(),
     };
   }
@@ -1326,8 +1333,7 @@ select_splittable_closures_based_on_costs(
     auto mcs = discover_closures(method, rcfg);
     // Region discovery runs alongside suffix discovery and adds its own
     // `Closure` candidates. `score_region_candidates` scores them, and phase 2
-    // selects them together with the suffixes, ranking every region by net
-    // ahead of the suffixes (see `compare_rank`).
+    // selects them together with the suffixes (see `SelectionRank`).
     // A method marked `no_optimizations` is never split, so no region is
     // looked for in it.
     if (config.enable_region_splitting && !method->rstate.no_optimizations()) {
@@ -1794,14 +1800,30 @@ RareSuffixSelection::RareSuffixSelection(
       methods);
 }
 
-std::weak_ordering compare_rank(const SelectionRank& a,
-                                const SelectionRank& b) {
+std::weak_ordering compare_selection_rank(const SelectionRank& a,
+                                          const SelectionRank& b) {
+  if (!a.net_tier && !b.net_tier) {
+    return b.suffix_nodes <=> a.suffix_nodes;
+  }
+  const auto order = compare_emission_rank(a, b);
+  if (std::is_neq(order) || a.kind != SplitKind::Suffix) {
+    return order;
+  }
+  return b.suffix_nodes <=> a.suffix_nodes;
+}
+
+std::weak_ordering compare_emission_rank(const SelectionRank& a,
+                                         const SelectionRank& b) {
   if (a.net_tier != b.net_tier) {
     return a.net_tier ? std::weak_ordering::less : std::weak_ordering::greater;
   }
   if (a.key != b.key) {
     return a.key > b.key ? std::weak_ordering::less
                          : std::weak_ordering::greater;
+  }
+  if (a.kind != b.kind) {
+    return a.kind == SplitKind::Suffix ? std::weak_ordering::less
+                                       : std::weak_ordering::greater;
   }
   return std::weak_ordering::equivalent;
 }

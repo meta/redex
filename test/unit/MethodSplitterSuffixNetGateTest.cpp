@@ -11,8 +11,9 @@
 // (80), and each hot-cold suffix split must have a positive net saving
 // (`split_net_saving`). So a cold tail of 80 to 99 code units that pays is
 // split, and a tail that does not pay is refused. The tests also check
-// `suffix_net_gate_cold` for the cold kind, and how suffix splits are costed
-// (switch-group dispatch, duplicated tails, recreated constants).
+// `suffix_net_gate_cold` for the cold kind, how suffix splits are costed
+// (switch-group dispatch, duplicated tails, recreated constants), and how they
+// rank against regions.
 
 #include <gtest/gtest.h>
 
@@ -277,6 +278,88 @@ TEST_F(MethodSplitterSuffixNetGateTest,
       mt::countFieldRefsIn(res, "zzA", mt::Where::SuffixSplits);
   EXPECT_EQ(a_refs, 0u)
       << "the over-credited tail was admitted: its body reached a suffix split";
+}
+
+// With region splitting on, a hot-cold suffix that the net-saving check
+// evaluates ranks by its net saving, ahead of every size-ranked suffix. A
+// size-ranked suffix that holds that suffix's entry is then displaced. Here the
+// net-ranked suffix starts at `:tail`, and `:hot_mid`'s suffix holds both edges
+// into `:tail`. Splitting `:hot_mid`'s suffix would take every edge into
+// `:tail` out of the host, so the net-ranked split would be emitted with no
+// caller. The control, run without region splitting, shows that `:hot_mid`'s
+// suffix splits when nothing outranks it.
+TEST_F(MethodSplitterSuffixNetGateTest,
+       SuffixHoldingANetRankedSuffixIsDisplaced) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(20, "") << "  (if-eqz v0 :hot_ret)\n"
+      << "  (:hot_mid)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(10, "zzH") << "  (if-nez v0 :hot_side)\n"
+      << "  (:tail)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(45, "zzT") << "  (return-void)\n"
+      << "  (:hot_side)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.side:I\")\n  (goto :tail)\n"
+      << "  (:hot_ret)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  (return-void)\n)\n";
+
+  auto control = mt::runSplitter("(I)V", oss.str(), gateConfig());
+  ASSERT_GT(mt::countFieldRefsIn(control, "zzH", mt::Where::SuffixSplits), 0u)
+      << mt::describeSelection(control);
+
+  auto cfg = gateConfig();
+  cfg.enable_region_splitting = true;
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_GT(mt::countFieldRefsIn(res, "zzT", mt::Where::SuffixSplits), 0u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(mt::countFieldRefsIn(res, "zzH", mt::Where::SuffixSplits), 0u)
+      << mt::describeSelection(res);
+}
+
+// With region splitting on, a hot-cold suffix whose net saving does not pay
+// keeps the size order. The suffix from `:tail` takes two cold stores and
+// copies `:shared`, which `:hot_side` still reaches, so its net saving is not
+// positive; the size rules alone admit it. The Hot suffix from `:hot_mid` holds
+// more nodes, `:tail`'s entry among them, so it goes first and the tail's
+// suffix is displaced.
+TEST_F(MethodSplitterSuffixNetGateTest,
+       ANonPayingSuffixKeepsTheSizeOrderWithRegionsOn) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(200, "") << "  (if-eqz v0 :hot_ret)\n"
+      << "  (:hot_mid)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(10, "zzH") << "  (if-nez v0 :hot_side)\n"
+      << "  (:tail)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(2, "zzT") << "  (goto :shared)\n"
+      << "  (:hot_side)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.side:I\")\n  (goto :shared)\n"
+      << "  (:shared)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(10, "zzS") << "  (return-void)\n"
+      << "  (:hot_ret)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kHotWeights << ")\n"
+      << "  (return-void)\n)\n";
+  auto cfg = baseConfig();
+  cfg.min_hot_cold_split_size = 4;
+  cfg.enable_region_splitting = true;
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_GT(mt::countFieldRefsIn(res, "zzH", mt::Where::SuffixSplits), 0u)
+      << mt::describeSelection(res);
+  const auto displaced = mt::evaluationsOf(
+      res, msi::SplitKind::Suffix, msi::CandidateFate::Selection_Displaced);
+  ASSERT_TRUE(std::any_of(
+      displaced.begin(), displaced.end(),
+      [](const auto& e) { return e.terms.has_value() && e.terms->net <= 0; }))
+      << "the tail's suffix was not evaluated, or it paid"
+      << mt::describeSelection(res);
 }
 
 // A 4-code-unit cold tail has a negative net saving once the 28 code units of
@@ -1097,4 +1180,154 @@ TEST_F(MethodSplitterSuffixNetGateTest, ARecreatedConstantCostsNoLoadParam) {
             static_cast<int64_t>(cfg.net_cu_method_metadata +
                                  suffixLaunchpadCodeUnits() +
                                  cfg.net_cu_load_param + 2));
+}
+
+namespace {
+
+// `coldSwitchGroupCfg` with each cold tail storing a parameter of its own, so
+// the group, which takes all three and the switch, needs four arguments where
+// each tail alone needs one.
+std::string argSwitchGroupCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (load-param v1)\n  (load-param v2)\n"
+      << "  (load-param v3)\n"
+      << "  (.src_block \"LFoo;.bar:(IIII)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (:a :b :c))\n"
+      << "  (.src_block \"LFoo;.bar:(IIII)V\" 1 (0.0 0.0))\n"
+      << "  (move v0 v3)\n"
+      << mt::sputChain(3, "d") << "  (return-void)\n"
+      << "  (:a 0)\n"
+      << "  (.src_block \"LFoo;.bar:(IIII)V\" 2 (1.0 1.0))\n"
+      << "  (return-void)\n"
+      << "  (:b 1)\n"
+      << "  (.src_block \"LFoo;.bar:(IIII)V\" 3 (0.0 0.0))\n"
+      << "  (move v0 v1)\n"
+      << mt::sputChain(3, "b") << "  (return-void)\n"
+      << "  (:c 2)\n"
+      << "  (.src_block \"LFoo;.bar:(IIII)V\" 4 (0.0 0.0))\n"
+      << "  (move v0 v2)\n"
+      << mt::sputChain(3, "c") << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A cold block `zzC` that the hot head can branch around. `zzC` falls into its
+// continuation, which then makes `rest_sputs` stores. The branch around `zzC`
+// keeps the rest of the method reachable in the host, so the hot-cold suffix
+// from `zzC` copies it. The region instead continues into it.
+std::string coldBlockBeforeRestCfg(size_t rest_sputs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(20, "") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(30, "zzC") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << mt::sputChain(rest_sputs, "rest") << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A cold block `zzC` that both arms of a hot branch jump to, followed by a cold
+// block `zzE` that only `zzC` reaches and that ends the method. The region
+// takes `zzC` and has `zzE` as its continuation. No region takes `zzE`, because
+// it ends in a `return`. The hot-cold suffix from `zzC` takes both.
+std::string coldBlockOwningTheRestCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(20, "") << "  (if-eqz v0 :hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.a:I\")\n  (goto :cold)\n"
+      << "  (:hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.b:I\")\n  (goto :cold)\n"
+      << "  (:cold)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(30, "zzC") << "  (goto :epi)\n"
+      << "  (:epi)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(30, "zzE") << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+// With region splitting on, a suffix the size rules alone admit keeps the
+// size order. On an uncompiled host every split's net is `-dex_added`. Each
+// cold tail's split needs one argument and the switch group needs four, so
+// ranking by net would put the three tail splits ahead of the group. The host
+// would then gain three methods where the group adds one.
+TEST_F(MethodSplitterSuffixNetGateTest,
+       SizeAdmittedSuffixesKeepTheLegacyOrderOnAnUncompiledHost) {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1; // don't let the remaining-size gate interfere
+  cfg.max_iteration = 1;
+  auto res =
+      mt::runSplitterOnUncompiledHost("(IIII)V", argSwitchGroupCfg(), cfg);
+  const auto splits = hotColdSplits(res.suffix_splits);
+  ASSERT_EQ(splits.size(), 1u) << mt::splitSignature(res);
+  EXPECT_NE(switchBlockOf(splits.front()->get_code()->cfg()), nullptr)
+      << "not the switch group: " << mt::splitSignature(res);
+}
+
+// On a compiled host a hot-cold suffix's net saving counts the compiled code it
+// saves. So even with the suffix net-saving checks off, it competes on net
+// saving with a region that takes the same cold code. When the suffix also
+// takes the cold code at the region's continuation, the suffix pays more and
+// wins. When the suffix copies the rest of the method, which is the region's
+// continuation, the region pays more and wins.
+TEST_F(MethodSplitterSuffixNetGateTest,
+       OnACompiledHostTheBetterNetWinsBetweenSuffixAndRegion) {
+  auto cfg = mt::regionTestConfig();
+  // Larger than any hot block a Hot split could take, but smaller than the
+  // hot head a hot-cold suffix leaves in the host.
+  cfg.min_hot_split_size = 10;
+  cfg.suffix_net_gate = false;
+
+  auto suffix_wins = mt::runSplitter("(I)V", coldBlockOwningTheRestCfg(), cfg);
+  EXPECT_EQ(suffix_wins.region_splits.size(), 0u)
+      << mt::splitSignature(suffix_wins);
+  const auto suffixes = hotColdSplits(suffix_wins.suffix_splits);
+  ASSERT_EQ(suffixes.size(), 1u) << mt::splitSignature(suffix_wins);
+  EXPECT_GT(mt::countFieldRefs(suffixes.front(), "zzC"), 0u)
+      << mt::splitSignature(suffix_wins);
+  EXPECT_GT(mt::countFieldRefs(suffixes.front(), "zzE"), 0u)
+      << mt::splitSignature(suffix_wins);
+
+  auto region_wins = mt::runSplitter("(I)V", coldBlockBeforeRestCfg(10), cfg);
+  EXPECT_EQ(region_wins.region_splits.size(), 1u)
+      << mt::splitSignature(region_wins);
+  EXPECT_TRUE(hotColdSplits(region_wins.suffix_splits).empty())
+      << mt::splitSignature(region_wins);
+}
+
+// A dex emits the candidates ranked by net saving before the size-ranked ones,
+// whatever their keys. Here the hot-cold tail has a small net saving, and the
+// Hot suffix beside it has a far larger size key. The hot-cold tail is still
+// emitted first, so its split gets the first number (`hot_cold0`) and the Hot
+// split the next (`hot1`).
+TEST_F(MethodSplitterSuffixNetGateTest, ADexEmitsTheNetTierFirst) {
+  const std::string code =
+      "(\n  (load-param v0)\n"
+      "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n" +
+      mt::sputChain(30, "entry") +
+      "  (goto :h1)\n  (:h1)\n"
+      "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n" +
+      mt::sputChain(30, "hot1") +
+      "  (if-eqz v0 :cold)\n"
+      "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n" +
+      mt::sputChain(300, "hot2") +
+      "  (return-void)\n  (:cold)\n"
+      "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n" +
+      mt::sputChain(10, "cold") + "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", code, mt::regionTestConfig());
+  std::vector<std::string> names;
+  names.reserve(res.suffix_splits.size());
+  for (auto* m : res.suffix_splits) {
+    names.push_back(m->get_name()->str_copy());
+  }
+  std::sort(names.begin(), names.end());
+  EXPECT_EQ(names,
+            (std::vector<std::string>{"bar$split$hot1", "bar$split$hot_cold0"}))
+      << mt::splitSignature(res);
 }

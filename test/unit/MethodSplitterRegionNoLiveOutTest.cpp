@@ -1449,19 +1449,30 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   }
 }
 
-// The order of two ranks: net-saving ranks go first, then the larger key.
+// The order of two ranks. Net-saving ranks go first, then the larger key. On an
+// equal net saving, a suffix goes before a region. In selection only, of two
+// suffixes with an equal key, the one holding more nodes goes first.
 TEST_F(MethodSplitterRegionNoLiveOutTest, SelectionRankOrder) {
-  const auto rank = [](bool net_tier, double key) {
-    return msi::SelectionRank{
-        .net_tier = net_tier, .key = key, .suffix_nodes = 0};
+  const auto rank = [](bool net_tier, double key, bool is_region,
+                       size_t suffix_nodes) {
+    return msi::SelectionRank{.net_tier = net_tier,
+                              .key = key,
+                              .kind = is_region ? msi::SplitKind::Region
+                                                : msi::SplitKind::Suffix,
+                              .suffix_nodes = suffix_nodes};
   };
   const auto before = [](const msi::SelectionRank& a,
                          const msi::SelectionRank& b) {
-    return std::is_lt(msi::compare_rank(a, b)) &&
-           std::is_gt(msi::compare_rank(b, a));
+    return std::is_lt(msi::compare_selection_rank(a, b)) &&
+           std::is_gt(msi::compare_selection_rank(b, a));
   };
-  EXPECT_TRUE(before(rank(true, -100), rank(false, 1e9)));
-  EXPECT_TRUE(before(rank(true, 7), rank(true, 5)));
-  EXPECT_TRUE(before(rank(false, 7), rank(false, 5)));
-  EXPECT_TRUE(std::is_eq(msi::compare_rank(rank(true, 5), rank(true, 5))));
+  EXPECT_TRUE(before(rank(true, -100, true, 0), rank(false, 1e9, false, 9)));
+  EXPECT_TRUE(before(rank(true, 7, true, 0), rank(true, 5, false, 9)));
+  EXPECT_TRUE(before(rank(true, 5, false, 1), rank(true, 5, true, 0)));
+  EXPECT_TRUE(before(rank(true, 5, false, 3), rank(true, 5, false, 2)));
+  EXPECT_TRUE(std::is_eq(msi::compare_selection_rank(rank(true, 5, true, 0),
+                                                     rank(true, 5, true, 0))));
+  // Emission does not prefer the suffix that holds more nodes.
+  EXPECT_TRUE(std::is_eq(msi::compare_emission_rank(rank(false, 5, false, 3),
+                                                    rank(false, 5, false, 2))));
 }

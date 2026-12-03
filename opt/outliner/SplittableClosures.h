@@ -59,21 +59,46 @@ class StoreRefCheckers {
 };
 
 // Where a candidate ranks in phase-2 selection and in its dex's emission
-// order. Every region is ranked by its net saving (`net_tier`), ahead of the
-// suffixes. Emission ranks suffixes by `key`, the size product `split_size *
-// original_size / (split_size + remaining_size)`.
+// order. With region splitting on, a candidate whose net saving was evaluated
+// and is positive is ranked by it (`net_tier`): every region, and every suffix
+// whose net saving was evaluated and pays. The candidate that pays most wins an
+// overlap, whatever its kind, and wins any overlap against a size-ranked
+// suffix, a Hot one included.
+// Every other suffix comes after. The emission order ranks those suffixes by
+// the size product `split_size * original_size / (split_size +
+// remaining_size)`; phase-2 selection orders them by `suffix_nodes` instead.
+// Only a compiled host's candidates are evaluated: on any other host every net
+// would be only `-dex_added`, which would rank the cheapest single-case splits
+// ahead of the switch group that takes them all.
 struct SelectionRank {
   bool net_tier;
   double key;
+  SplitKind kind;
   // How many nodes of the reduced CFG (which collapses each loop into one
   // node) a suffix spans; a suffix that holds another's entry contains it,
   // and so spans more. 0 for a region.
   size_t suffix_nodes;
 };
 
-// The order of two ranks, `less` when `a` goes first: candidates ranked by net
-// saving go ahead of the rest, then the larger key goes first.
-std::weak_ordering compare_rank(const SelectionRank& a, const SelectionRank& b);
+// The order of two ranks in phase-2 selection, `less` when `a` goes first:
+// - candidates ranked by net saving go ahead of the rest;
+// - of two suffixes that are not, the one spanning more nodes goes first,
+//   because it contains the other when they overlap; their keys are not read;
+// - otherwise the larger key goes first;
+// - on an equal key, a suffix goes first, because its call block just returns
+//   what the split returns: it needs no jump back into the host and stores no
+//   results into host registers;
+// - of two suffixes with an equal key, the one spanning more nodes goes first.
+// `precedes_by_identity` tells equivalent ranks apart.
+std::weak_ordering compare_selection_rank(const SelectionRank& a,
+                                          const SelectionRank& b);
+
+// The order of two ranks in a dex's emission order: as
+// `compare_selection_rank`, except that it never reads `suffix_nodes`. Two
+// suffixes that are not ranked by net saving go by key, and two suffixes with
+// an equal key are equivalent whatever nodes they span.
+std::weak_ordering compare_emission_rank(const SelectionRank& a,
+                                         const SelectionRank& b);
 
 // The order of two candidates of one method whose ranks are equivalent: a
 // single entry before a switch group, then by id.
@@ -87,14 +112,13 @@ bool precedes_by_identity(const Candidate& a, const Candidate& b) {
 
 // The orders candidates are visited in once their ranks are set.
 enum class CandidateOrder : uint8_t {
-  // Phase-2 selection over one method's candidates. When neither candidate is
-  // ranked by net saving, the size keys are not read: a suffix that holds
-  // another's entry contains it and holds more nodes, so candidates holding
-  // more go first. Otherwise candidates go by rank.
+  // Phase-2 selection over one method's candidates, by
+  // `compare_selection_rank`.
   Selection,
-  // Emission over one dex's selected candidates: by rank, then by method,
-  // then a single entry before a switch group, then by DESCENDING id, which
-  // keeps the names suffix splits get. Split names are numbered in this order.
+  // Emission over one dex's selected candidates: by emission rank, then by
+  // method, then a single entry before a switch group, then by DESCENDING id,
+  // which keeps the names suffix splits get. Split names are numbered in this
+  // order.
   Emission,
 };
 
@@ -102,15 +126,9 @@ enum class CandidateOrder : uint8_t {
 // decides the candidates the order's rule leaves tied.
 template <CandidateOrder Order, typename Candidate>
 bool precedes(const Candidate& a, const Candidate& b) {
-  if constexpr (Order == CandidateOrder::Selection) {
-    if (!a.rank.net_tier && !b.rank.net_tier) {
-      if (a.rank.suffix_nodes != b.rank.suffix_nodes) {
-        return a.rank.suffix_nodes > b.rank.suffix_nodes;
-      }
-      return precedes_by_identity(a, b);
-    }
-  }
-  const auto order = compare_rank(a.rank, b.rank);
+  const auto order = Order == CandidateOrder::Emission
+                         ? compare_emission_rank(a.rank, b.rank)
+                         : compare_selection_rank(a.rank, b.rank);
   if (std::is_neq(order)) {
     return std::is_lt(order);
   }

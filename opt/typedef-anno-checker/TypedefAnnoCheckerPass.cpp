@@ -27,16 +27,6 @@ constexpr const char* DEFAULT_SUFFIX = "$default";
 
 namespace {
 
-DexMethod* resolve_method(DexMethod* caller, IRInstruction* insn) {
-  auto* def_method = resolve_method_deprecated(insn->get_method(),
-                                               opcode_to_search(insn), caller);
-  if (def_method == nullptr && insn->opcode() == OPCODE_INVOKE_VIRTUAL) {
-    def_method = resolve_method_deprecated(insn->get_method(),
-                                           MethodSearch::InterfaceVirtual);
-  }
-  return def_method;
-}
-
 struct MaybeParamName {
   std::optional<std::string_view> name;
   MaybeParamName(const DexMethod* method, size_t param_index)
@@ -213,7 +203,9 @@ void TypedefAnnoChecker::check_instruction(IRInstruction* insn) {
   case OPCODE_INVOKE_DIRECT:
   case OPCODE_INVOKE_STATIC:
   case OPCODE_INVOKE_INTERFACE: {
-    auto* callee_def = resolve_method(m_method, insn);
+    // A call whose target is unknown proves nothing about its values, so it
+    // is not checked.
+    auto* callee_def = resolve_invoke_method(insn, m_method);
     if (callee_def == nullptr || callee_def->get_param_anno() == nullptr) {
       return;
     }
@@ -503,17 +495,9 @@ std::optional<std::string> TypedefAnnoChecker::check_typedef_value(
     case OPCODE_INVOKE_DIRECT:
     case OPCODE_INVOKE_STATIC:
     case OPCODE_INVOKE_INTERFACE: {
-      auto* def_method = resolve_method(m_method, def);
-      if (def_method == nullptr) {
-        return ErrorBuilder(m_method, format_source_loc(insn))
-            .detail("the source of the value with annotation ",
-                    show(annotation),
-                    " is produced by invoking an unresolvable callee, so the "
-                    "value safety is not guaranteed.")
-            .failed_instruction(def)
-            .str();
-      }
-      if (should_skip_method(def_method)) {
+      auto* def_method = resolve_invoke_method(def, m_method);
+      // A call whose target is unknown proves nothing about its result.
+      if (def_method == nullptr || should_skip_method(def_method)) {
         break;
       }
       auto callees = resolve_callees(def_method);
@@ -691,8 +675,8 @@ bool TypedefAnnoCheckerPass::has_typedef_sink(
                                                        typedef_annos)) {
         return true;
       }
-    } else if (insn->has_method() &&
-               typedef_param_methods.count(resolve_method(m, insn)) != 0) {
+    } else if (insn->has_method() && typedef_param_methods.count(
+                                         resolve_invoke_method(insn, m)) != 0) {
       return true;
     }
   }

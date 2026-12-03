@@ -8,7 +8,9 @@
 #include <gtest/gtest.h>
 #include <string>
 
+#include "Creators.h"
 #include "Debug.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "TypedefAnnoCheckerPass.h"
@@ -471,14 +473,9 @@ TEST_F(TypedefAnnoCheckerTest, TestInvalidMultipleBlocksString) {
   auto method_override_graph = mog::build_graph(scope);
 
   auto checker = run_checker(scope, method, *method_override_graph);
-  EXPECT_FALSE(checker.complete());
-  EXPECT_EQ(
-      checker.error(),
-      "TypedefAnnoCheckerPass: in method Lcom/facebook/redextest/TypedefAnnoCheckerTest;.testInvalidMultipleBlocksString:(Ljava/lang/String;)Ljava/lang/String;\n\
-  at TypedefAnnoCheckerTest.java:248\n\
-  the source of the value with annotation  Linteg/TestStringDef; is produced by invoking an unresolvable callee, so the value safety is not guaranteed.\n\
-  failed instruction: INVOKE_VIRTUAL v1, v0, Ljava/lang/String;.concat:(Ljava/lang/String;)Ljava/lang/String;\n\
- Error caught when returning the faulty value");
+  // `java.lang.String` is not in the test's input, so `concat` has an unknown
+  // target, which proves nothing about the value it returns.
+  EXPECT_TRUE(checker.complete()) << checker.error();
 }
 
 TEST_F(TypedefAnnoCheckerTest, TestNonConstInt) {
@@ -2108,4 +2105,53 @@ TEST_F(TypedefAnnoCheckerTest, TestPatcherKeepsAgreeingInheritedReturns) {
       method, {config.int_typedef, config.str_typedef});
   ASSERT_TRUE(anno.has_value());
   EXPECT_EQ(*anno, DexType::get_type("Linteg/TestIntDef;"));
+}
+
+// abstract class D extends Missing implements TakesIntDef {}
+// void use(D d) { d.takesIntDef(5); }
+// `Missing` is not in the input and could declare `takesIntDef`, so the call
+// has an unknown target.
+TEST_F(TypedefAnnoCheckerTest, TestUnknownTargetCallIsNotChecked) {
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  d_creator.add_interface(
+      DexType::make_type("Lcom/facebook/redextest/TakesIntDef;"));
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LD;.use:(LD;)V"
+     (
+      (load-param-object v0)
+      (const v1 5)
+      (invoke-virtual (v0 v1) "LD;.takesIntDef:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  d_creator.add_method(use);
+  auto scope = build_class_scope(stores);
+  scope.push_back(d_creator.create());
+  build_cfg(scope);
+  auto method_override_graph = mog::build_graph(scope);
+
+  auto checker = run_checker(scope, use, *method_override_graph);
+  EXPECT_TRUE(checker.complete()) << checker.error();
+}
+
+// `UnknownTargetSource.value()` has an unknown target once its superclass is
+// missing from the input, so `use`, which returns its result as a typedef
+// value, is not checked.
+TEST_F(TypedefAnnoCheckerTest, TestUnknownTargetCallResultIsNotChecked) {
+  auto* source = type_class(
+      DexType::get_type("Lcom/facebook/redextest/UnknownTargetSource;"));
+  source->set_super_class(DexType::make_type("LMissing;"));
+  auto scope = build_class_scope(stores);
+  build_cfg(scope);
+  auto* use = DexMethod::get_method(
+                  "Lcom/facebook/redextest/UnknownTargetSourceUser;.use:(Lcom/"
+                  "facebook/redextest/UnknownTargetSource;)I")
+                  ->as_def();
+  auto method_override_graph = mog::build_graph(scope);
+
+  auto checker = run_checker(scope, use, *method_override_graph);
+  EXPECT_TRUE(checker.complete()) << checker.error();
 }

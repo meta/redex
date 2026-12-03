@@ -421,3 +421,19 @@ class AgreeingSource implements IntDefSource, OtherIntDefSource {
     return TestIntDef.ONE;
   }
 }
+
+interface TakesIntDef {
+  void takesIntDef(@TestIntDef int val);
+}
+
+abstract class UnknownTargetSourceBase {}
+
+abstract class UnknownTargetSource extends UnknownTargetSourceBase
+    implements IntDefSource {}
+
+class UnknownTargetSourceUser {
+  @TestIntDef
+  static int use(UnknownTargetSource source) {
+    return source.value();
+  }
+}

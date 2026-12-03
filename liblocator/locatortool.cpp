@@ -6,7 +6,9 @@
  */
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include <locator.h>
@@ -67,7 +69,7 @@ int main(int argc, char* argv[]) {
           break;
         }
         if (use_hex) {
-          for (size_t i = 0; i < strlen(buf) + 1; i++) {
+          for (size_t i = 0; i < std::strlen(buf) + 1; i++) {
             cout << hex << (int)buf[i] << " ";
           }
           cout << endl;

@@ -242,6 +242,25 @@ SplitResult run_splitter(std::string_view sig,
   method_splitting_impl::Stats stats;
   method_splitting_impl::EvaluationLog evaluations;
   stats.evaluations = &evaluations;
+  // Snapshot which field markers live in which block BEFORE splitting, so a
+  // test can name the candidate it cares about by marker rather than by block
+  // id. After the run the host CFG has been rewritten and the mapping is gone.
+  UnorderedMap<cfg::BlockId, std::vector<std::string>> block_markers;
+  {
+    auto& src_cfg = m->get_code()->cfg();
+    for (auto* b : src_cfg.blocks()) {
+      std::vector<std::string> marks;
+      for (const auto& mie : InstructionIterable(b)) {
+        auto* insn = mie.insn;
+        if (insn->has_field()) {
+          marks.push_back(insn->get_field()->str_copy());
+        }
+      }
+      if (!marks.empty()) {
+        block_markers.emplace(b->id(), std::move(marks));
+      }
+    }
+  }
   // Mark the host as compiled from the baseline profile (production reads
   // this from the profile), so that the net saving counts the cold code a
   // split takes out of it. Splitting shrinks the OAT only by taking cold code
@@ -276,6 +295,7 @@ SplitResult run_splitter(std::string_view sig,
                                                  &hot_methods);
   SplitResult res;
   res.main_method = m;
+  res.block_markers = std::move(block_markers);
   for (const auto& [out, kind] : stats.added_methods) {
     if (kind == method_splitting_impl::SplitKind::Region) {
       res.region_splits.push_back(out);
@@ -358,6 +378,84 @@ size_t countOpcode(DexMethod* m, IROpcode op) {
   return n;
 }
 
+std::vector<SeedDisposition> seedDispositions(const SplitResult& res) {
+  std::vector<SeedDisposition> out;
+  for (const auto& e : res.evaluations) {
+    if (e.kind != method_splitting_impl::SplitKind::Region ||
+        e.iteration != 0 || e.heads.size() != 1) {
+      continue;
+    }
+    const bool discovery = method_splitting_impl::is_discovery_fate(e.fate);
+    out.push_back(SeedDisposition{.seed = e.heads.front(),
+                                  .refused = discovery ? std::optional(e.fate)
+                                                       : std::nullopt,
+                                  .reason = e.reason});
+  }
+  std::sort(out.begin(), out.end(),
+            [](const auto& a, const auto& b) { return a.seed < b.seed; });
+  return out;
+}
+
+std::optional<SeedDisposition> dispositionOfSeedWith(const SplitResult& res,
+                                                     std::string_view marker) {
+  for (const auto& rec : seedDispositions(res)) {
+    auto it = res.block_markers.find(rec.seed);
+    if (it == res.block_markers.end()) {
+      continue;
+    }
+    for (const auto& name : it->second) {
+      // Match a whole prefix, as `countFieldRefs` does. The name must continue
+      // with the `_` between a chain's prefix and its index, so a marker never
+      // selects a longer sibling prefix: `bad` must not find the head that
+      // writes `badloop` fields.
+      if (name.size() > marker.size() && name.starts_with(marker) &&
+          name[marker.size()] == '_') {
+        return rec;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::string describeSeeds(const SplitResult& res) {
+  std::ostringstream oss;
+  const auto dispositions = seedDispositions(res);
+  oss << "\nseed dispositions (" << dispositions.size() << "):";
+  for (const auto& rec : dispositions) {
+    oss << "\n  block " << rec.seed << " -> "
+        << (rec.refused ? method_splitting_impl::describe(*rec.refused)
+                        : "admitted");
+    if (rec.reason) {
+      oss << " (" << method_splitting_impl::describe(*rec.reason) << ")";
+    }
+    auto it = res.block_markers.find(rec.seed);
+    if (it != res.block_markers.end() && !it->second.empty()) {
+      oss << "  [" << it->second.front() << " ...]";
+    }
+  }
+  return oss.str();
+}
+
+std::string describePlacement(const SplitResult& res,
+                              const std::vector<std::string>& markers) {
+  std::ostringstream oss;
+  auto line = [&](DexMethod* m, std::string_view kind) {
+    oss << "\n  " << kind << " " << m->get_name()->str() << ":";
+    for (const auto& marker : markers) {
+      oss << " " << marker << "=" << countFieldRefs(m, marker);
+    }
+  };
+  oss << "\nplacement (reachable instruction counts by marker):";
+  line(res.main_method, "host  ");
+  for (auto* m : res.region_splits) {
+    line(m, "region");
+  }
+  for (auto* m : res.suffix_splits) {
+    line(m, "suffix");
+  }
+  return oss.str();
+}
+
 std::string describeSelection(const SplitResult& res) {
   std::ostringstream oss;
   auto fates = [&](std::string_view kind,
@@ -419,15 +517,9 @@ size_t typingRefusals(const SplitResult& res) {
 }
 
 size_t admittedSeeds(const SplitResult& res) {
-  const auto& fates = res.stats.region_fates;
-  size_t refused = 0;
-  for (size_t i = 0; i < method_splitting_impl::kCandidateFateCount; ++i) {
-    if (method_splitting_impl::kCandidateFateNames[i].name.starts_with(
-            "discovery_")) {
-      refused += fates.n[i];
-    }
-  }
-  return fates.candidates - refused;
+  const auto dispositions = seedDispositions(res);
+  return std::count_if(dispositions.begin(), dispositions.end(),
+                       [](const auto& rec) { return rec.admitted(); });
 }
 
 void expectEveryCandidateHasOneFate(

@@ -155,10 +155,29 @@ struct SplitResult {
   // The host method (`bar`) after splitting, modified in place, so tests can
   // check the launchpad emitted into it.
   DexMethod* main_method{nullptr};
+  // Field markers per block, snapshotted BEFORE splitting rewrote the host.
+  UnorderedMap<cfg::BlockId, std::vector<std::string>> block_markers;
   // One record per candidate, over every iteration, in the order the fates
   // were decided: its kind, heads, net saving, fate and iteration.
   std::vector<method_splitting_impl::CandidateEvaluation> evaluations;
 };
+
+// What became of one head in the first iteration. Either discovery refused it,
+// with a discovery outcome and, when one block decided it, that block's reason;
+// or discovery passed it on as a region closure. It is read off the evaluation
+// records: a head's record is the one region record of the first iteration
+// whose only head it is.
+struct SeedDisposition {
+  cfg::BlockId seed;
+  // nullopt when discovery passed the head on.
+  std::optional<method_splitting_impl::CandidateFate> refused;
+  std::optional<method_splitting_impl::BlockRefusal> reason;
+
+  bool admitted() const { return !refused.has_value(); }
+};
+
+// Every head's `SeedDisposition` in `res`, in block-id order.
+std::vector<SeedDisposition> seedDispositions(const SplitResult& res);
 
 // The evaluation records of `res` of kind `kind`, at `fate` if given.
 std::vector<method_splitting_impl::CandidateEvaluation> evaluationsOf(
@@ -183,7 +202,8 @@ int64_t dexAddedCost(const std::string& code,
 // the plan built from that typing.
 size_t typingRefusals(const SplitResult& res);
 
-// The region heads discovery passed on to scoring as region closures.
+// The heads discovery passed on to scoring as region closures, in the first
+// iteration.
 size_t admittedSeeds(const SplitResult& res);
 
 // The partition invariant, asserted after every run. Throws when any part of
@@ -248,7 +268,34 @@ SplitResult runSplitter(
     const std::vector<DexClass*>& extra_classes = {},
     const std::function<void(DexMethod*)>& before_split = {});
 
-// The fates of a run's candidates, for failure messages.
+// What became of the head whose block writes a field named `<marker>_<i>`.
+// Returns nullopt when no such head was considered. That is a finding in
+// itself, and different from "it was rejected".
+//
+// Use this rather than scanning all records for a reason: a method routinely
+// offers several heads, so an aggregate match can report the reason you wanted
+// while the candidate you care about failed for another.
+//
+// `marker` must match a whole prefix: the field name must continue with `_`
+// right after it. `countFieldRefs` matches the same way, for the same reason: a
+// substring or bare-prefix match can select a chain the caller did not name.
+std::optional<SeedDisposition> dispositionOfSeedWith(const SplitResult& res,
+                                                     std::string_view marker);
+
+// Human-readable dump of what became of every head, for failure messages.
+std::string describeSeeds(const SplitResult& res);
+
+// Which marker prefixes ended up in which method (host and each split), with
+// counts. `describeSeeds` says what discovery decided; this says where the
+// code actually went. A test that expects code to be duplicated, evicted or
+// moved cannot be diagnosed from the decision alone.
+std::string describePlacement(const SplitResult& res,
+                              const std::vector<std::string>& markers);
+
+// The outcomes of a run's candidates, for failure messages. `describeSeeds`
+// stops at `admitted`; this reports what decides a candidate after discovery:
+// the net-saving model, stale continuations, and argument or result types that
+// no use accepts.
 std::string describeSelection(const SplitResult& res);
 
 // `runSplitter` on a host the baseline profile does not compile, where the net

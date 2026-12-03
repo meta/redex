@@ -120,13 +120,16 @@ struct FateCounters {
 };
 
 // What became of one candidate, for tests: its kind, its heads, the net saving
-// a net gate computed for it, if any, its fate, the iteration that decided it,
-// and the split emitted for it.
+// computed for it, if any, its outcome, the iteration that decided it, and the
+// split emitted for it. For a head refused at discovery, `heads` is that head
+// and `reason` the block refusal behind its outcome, when the outcome names
+// one.
 struct CandidateEvaluation {
   SplitKind kind;
   std::vector<cfg::BlockId> heads;
   std::optional<ClosureNetTerms> terms;
   CandidateFate fate;
+  std::optional<BlockRefusal> reason;
   size_t iteration;
   const DexMethod* split{nullptr};
 };
@@ -225,13 +228,15 @@ struct Stats {
               std::optional<ClosureNetTerms> terms,
               CandidateFate fate,
               size_t code_units,
-              const DexMethod* split = nullptr) {
+              const DexMethod* split = nullptr,
+              std::optional<BlockRefusal> reason = std::nullopt) {
     fates(kind).record(fate, code_units);
     if (evaluations != nullptr) {
       evaluations->add(CandidateEvaluation{.kind = kind,
                                            .heads = head_ids(),
                                            .terms = terms,
                                            .fate = fate,
+                                           .reason = reason,
                                            .iteration = iterations,
                                            .split = split});
     }

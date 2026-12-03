@@ -47,8 +47,8 @@ void optimize(const uv::FixpointIterator& fp_iter, cfg::ControlFlowGraph& cfg) {
 }
 
 // We need to construct the classes in our tests because the used vars analysis
-// will call resolve_method_deprecated() during its analysis.
-// resolve_method_deprecated() needs the method to reside in a class hierarchy
+// will call resolve_invoke_method() during its analysis.
+// resolve_invoke_method() needs the method to reside in a class hierarchy
 // in order to work correctly.
 DexClass* create_simple_class(const std::string& name) {
   ClassCreator cc(DexType::make_type(name));
@@ -81,6 +81,41 @@ TEST_F(UsedVarsTest, UnusedInvokePolymorphicRemains) {
   code->clear_cfg();
   const auto output = assembler::to_string(code.get());
   EXPECT_NE(output.find("invoke-polymorphic"), std::string::npos) << output;
+}
+
+// abstract class D extends Missing implements I {}, where `I.m()` is marked
+// -assumenosideeffects. `Missing` is not in the input and may declare `m()`,
+// so `d.m()` may run a method with side effects, and it stays.
+TEST_F(UsedVarsTest, unknownTargetCallOfAssumeNoSideEffectsMethodStays) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_m = DexMethod::make_method("LI;.m:()I")
+                  ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                  /* is_virtual */ true);
+  i_m->rstate.set_assumenosideeffects();
+  i_creator.add_method(i_m);
+  i_creator.create();
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  d_creator.add_interface(DexType::make_type("LI;"));
+  d_creator.create();
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LD;.m:()I")
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto fp_iter = analyze(cfg, {}, {});
+  optimize(*fp_iter, cfg);
+  code->clear_cfg();
+  const auto output = assembler::to_string(code.get());
+  EXPECT_NE(output.find("invoke-virtual"), std::string::npos) << output;
 }
 
 TEST_F(UsedVarsTest, simple) {

@@ -296,7 +296,7 @@ TEST_F(LocalDceEnhanceTest, NoImplementorIntfTest) {
 
   auto code = assembler::ircode_from_string(R"(
     (
-      (invoke-virtual (v0) "LA;.m:()V")
+      (invoke-interface (v0) "LA;.m:()V")
       (return-void)
     )
   )");
@@ -476,14 +476,14 @@ TEST_F(LocalDceEnhanceTest, HaveImplementorIntfWithSideEffectsTest) {
 
   auto code = assembler::ircode_from_string(R"(
     (
-      (invoke-virtual (v0) "LA;.m:()V")
+      (invoke-interface (v0) "LA;.m:()V")
       (return-void)
     )
   )");
 
   auto expected_code = assembler::ircode_from_string(R"(
     (
-      (invoke-virtual (v0) "LA;.m:()V")
+      (invoke-interface (v0) "LA;.m:()V")
       (return-void)
     )
   )");
@@ -511,7 +511,7 @@ TEST_F(LocalDceEnhanceTest, HaveImplementorIntfWithoutSideEffectsTest) {
 
   auto code = assembler::ircode_from_string(R"(
     (
-      (invoke-virtual (v0) "LA;.m:()V")
+      (invoke-interface (v0) "LA;.m:()V")
       (return-void)
     )
   )");

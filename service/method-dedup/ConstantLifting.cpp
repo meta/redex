@@ -208,8 +208,7 @@ std::vector<DexMethod*> ConstantLifting::lift_constants_from(
   for (const auto& callsite : call_sites) {
     auto* meth = callsite.caller;
     auto* insn = callsite.insn;
-    auto* const callee =
-        resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+    auto* const callee = callsite.callee;
     always_assert(callee != nullptr);
     auto const_vals = lifted_constants.at(callee);
     auto& meth_cfg = meth->get_code()->cfg();

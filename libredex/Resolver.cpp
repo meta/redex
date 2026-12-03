@@ -711,12 +711,17 @@ DexMethod* resolve_call(MethodSearch search,
                         const DexMethodHandle* method_handle,
                         const DexMethod* caller) {
   if (method_handle == nullptr) {
-    return resolve_method_deprecated(method_ref, search, caller);
+    return resolve_method(method_ref, search, caller);
   }
   if (method_handle_opcode(method_handle) == OPCODE_INVOKE_SUPER) {
-    // ART finds the named method before it takes the caller's implementation.
-    return resolve_method_deprecated(method_handle->methodref(),
-                                     MethodSearch::Virtual);
+    // ART finds the named method, in the named interface or class as its kind
+    // requires, before it takes the caller's implementation.
+    auto* named_ref = method_handle->methodref();
+    const auto* named_cls = type_class(named_ref->get_class());
+    return resolve_method(named_ref,
+                          named_cls != nullptr && is_interface(named_cls)
+                              ? MethodSearch::Interface
+                              : MethodSearch::Virtual);
   }
   return resolve_method_handle(method_handle, caller);
 }

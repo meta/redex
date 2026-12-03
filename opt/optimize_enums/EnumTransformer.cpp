@@ -1247,7 +1247,7 @@ class CodeTransformer final {
       }
     }
     if (method == nullptr) {
-      method = resolve_method_deprecated(method_ref, opcode_to_search(insn));
+      method = resolve_method(method_ref, opcode_to_search(insn));
     }
     always_assert(method);
     always_assert_log(

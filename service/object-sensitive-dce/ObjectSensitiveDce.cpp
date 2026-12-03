@@ -46,7 +46,8 @@ class CallGraphStrategy final : public ptrs::EscapeCallGraphStrategy {
   // side effects, so it gets the empty summaries.
   bool is_object_free_call(const IRInstruction* insn,
                            const DexMethod* callee) const override {
-    return is_pure(insn) && !type::is_object(callee->get_proto()->get_rtype());
+    return is_pure(insn, callee) &&
+           !type::is_object(callee->get_proto()->get_rtype());
   }
 
   bool has_external_summary(const DexMethod* callee) const override {
@@ -55,17 +56,12 @@ class CallGraphStrategy final : public ptrs::EscapeCallGraphStrategy {
             (m_effect_summaries.count(callee) != 0u));
   }
 
-  bool is_pure(const IRInstruction* insn) const {
+  bool is_pure(const IRInstruction* insn, const DexMethod* callee) const {
     // This is what LocalDce does.
-    auto* ref = insn->get_method();
-    auto* const meth = resolve_method_deprecated(ref, opcode_to_search(insn));
-    if (meth == nullptr) {
-      return false;
-    }
-    if (::assumenosideeffects(meth)) {
+    if (::assumenosideeffects(callee)) {
       return true;
     }
-    return m_pure_methods.count(ref) != 0u;
+    return m_pure_methods.count(insn->get_method()) != 0u;
   }
 
   const UnorderedSet<DexMethodRef*>& m_pure_methods;

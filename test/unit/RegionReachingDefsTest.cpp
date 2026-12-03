@@ -70,6 +70,9 @@ struct RegionReachingDefsTest : public RedexTest {
       return kept.emplace_back(rrd.defs_at(exit, reg));
     }
     std::deque<RegionReachingDefs::ExitDefs> kept;
+    bool entry_may_reach(reg_t from, reg_t to) const {
+      return rrd.defs_at(exit, to).handed_in.contains(from);
+    }
   };
 
   static AtRejoin analyze(cfg::ControlFlowGraph& cfg,
@@ -79,9 +82,52 @@ struct RegionReachingDefsTest : public RedexTest {
     always_assert(rrd.has_value());
     return {std::move(*rrd), rejoin(cfg), {}};
   }
+
+  static bool flows(cfg::ControlFlowGraph& cfg, reg_t from, reg_t to) {
+    return analyze(cfg, {from, to}).entry_may_reach(from, to);
+  }
 };
 
 } // namespace
+
+// A path that never writes the result register leaves the parameter's value in
+// it.
+TEST_F(RegionReachingDefsTest, PassThroughWhenNotWrittenOnEveryPath) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (if-eqz v0 :rejoin)
+      (new-instance "LFoo;")
+      (move-result-pseudo-object v0)
+      (goto :rejoin)
+  )");
+  auto rrd = analyze(cfg, {0});
+  EXPECT_TRUE(rrd.entry_may_reach(0, 0));
+  ASSERT_EQ(rrd.defs_at(0).writers.size(), 1u);
+  EXPECT_EQ((*unordered_any(rrd.defs_at(0).writers))->opcode(),
+            IOPCODE_MOVE_RESULT_PSEUDO_OBJECT);
+  // The value the move-result reads is the `new-instance`'s.
+  ASSERT_EQ(rrd.defs_at(0).producers.size(), 1u);
+  EXPECT_EQ((*unordered_any(rrd.defs_at(0).producers))->opcode(),
+            OPCODE_NEW_INSTANCE);
+}
+
+// Every path writes it, so the caller's value cannot come back out.
+TEST_F(RegionReachingDefsTest, NoFlowWhenWrittenOnEveryPath) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (new-instance "LFoo;")
+      (move-result-pseudo-object v0)
+      (goto :rejoin)
+  )");
+  auto rrd = analyze(cfg, {0});
+  EXPECT_FALSE(rrd.entry_may_reach(0, 0));
+}
 
 // A definition that a later one on the same path overwrites does not reach the
 // continuation.
@@ -100,11 +146,14 @@ TEST_F(RegionReachingDefsTest, OverwrittenWriterDoesNotReach) {
   )");
   auto rrd = analyze(cfg, {1});
   const auto& defs = rrd.defs_at(1);
+  EXPECT_FALSE(rrd.entry_may_reach(1, 1));
   ASSERT_EQ(defs.writers.size(), 1u);
   EXPECT_EQ((*unordered_any(defs.writers))->get_literal(), 3);
+  EXPECT_EQ(defs.producers, defs.writers);
 }
 
-// A copy is a write: the move is the instruction that wrote v1.
+// A copy passes the value on: v1 holds v0's value at the exit, and the move is
+// the instruction that wrote it.
 TEST_F(RegionReachingDefsTest, CopyThroughMove) {
   auto& cfg = build(R"(
       (load-param-object v0)
@@ -115,6 +164,7 @@ TEST_F(RegionReachingDefsTest, CopyThroughMove) {
       (goto :rejoin)
   )");
   auto rrd = analyze(cfg, {0, 1});
+  EXPECT_TRUE(rrd.entry_may_reach(0, 1));
   ASSERT_EQ(rrd.defs_at(1).writers.size(), 1u);
   EXPECT_EQ((*unordered_any(rrd.defs_at(1).writers))->opcode(),
             OPCODE_MOVE_OBJECT);
@@ -136,6 +186,216 @@ TEST_F(RegionReachingDefsTest, WideWriteOverwritesItsHighHalf) {
   const auto& high = rrd.defs_at(2);
   ASSERT_EQ(high.writers.size(), 1u);
   EXPECT_EQ((*unordered_any(high.writers))->opcode(), OPCODE_CONST_WIDE);
+}
+
+// A check-cast keeps the object's identity but gives the value a refined static
+// type. Only copies that keep the static type carry the argument, so the
+// parameter type must stop at the cast.
+TEST_F(RegionReachingDefsTest, CheckCastDefinesRefinedValue) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (check-cast v0 "LFoo;")
+      (move-result-pseudo-object v1)
+      (goto :rejoin)
+  )");
+  EXPECT_FALSE(flows(cfg, 0, 1));
+}
+
+// A `move-result-pseudo` after a value-CREATING producer such as `iget` starts
+// a new value, so the entry value does not flow through it.
+TEST_F(RegionReachingDefsTest, NoFlowThroughIgetPseudo) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (iget-object v0 "LFoo;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (goto :rejoin)
+  )");
+  EXPECT_FALSE(flows(cfg, 0, 1));
+}
+
+// A register read before it is written is live at the entry, yet every path
+// overwrites it, so the argument does not reach the exit.
+TEST_F(RegionReachingDefsTest, ReadBeforeWriteIsNotPassThrough) {
+  auto& cfg = build(R"(
+      (load-param v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (add-int v1 v0 v0)
+      (int-to-byte v0 v1)
+      (goto :rejoin)
+  )");
+  EXPECT_FALSE(flows(cfg, 0, 0));
+}
+
+// An accumulator writes its own register on every path, so the argument must
+// not be reported at the exit. Reporting it would refuse every
+// read-modify-write.
+TEST_F(RegionReachingDefsTest, AccumulatorIsNotPassThrough) {
+  auto& cfg = build(R"(
+      (load-param v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (const v1 1)
+      (add-int v0 v0 v1)
+      (goto :rejoin)
+  )");
+  EXPECT_FALSE(flows(cfg, 0, 0));
+}
+
+// Through the back edge, both the entry value and the loop's write reach the
+// loop header. On the path that leaves before the first write, v0 still holds
+// the entry value.
+TEST_F(RegionReachingDefsTest, BackEdgeKeepsEntryValueLive) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v1)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (:loop)
+      (if-eqz v1 :rejoin)
+      (new-instance "LFoo;")
+      (move-result-pseudo-object v0)
+      (goto :loop)
+  )");
+  auto rrd = analyze(cfg, {0});
+  EXPECT_TRUE(rrd.entry_may_reach(0, 0));
+  EXPECT_EQ(rrd.defs_at(0).writers.size(), 1u);
+}
+
+// A value-producing may-throw opcode has no dest in Redex IR. Its result is
+// written by a move-result-pseudo on the normal successor, so the catch edge
+// keeps the argument while the normal edge overwrites it. This tests the IR
+// form that a walk over instructions that ignores edges could mishandle.
+TEST_F(RegionReachingDefsTest, ThrowEdgeKeepsEntryValueLive) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (.try_start t)
+      (iget-object v0 "LFoo;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (.try_end t)
+      (goto :rejoin)
+      (.catch (t))
+      (move-exception v1)
+      (goto :rejoin)
+  )");
+  auto* throwing_block = region_entry(cfg);
+  auto throwing_it = throwing_block->get_last_insn();
+  ASSERT_NE(throwing_it, throwing_block->end());
+  EXPECT_TRUE(opcode::may_throw(throwing_it->insn->opcode()));
+  EXPECT_TRUE(throwing_it->insn->has_move_result_pseudo());
+  EXPECT_FALSE(throwing_it->insn->has_dest());
+  EXPECT_TRUE(flows(cfg, 0, 0));
+}
+
+// A wide value occupies a pair; tracking only the low half both misses values
+// that flow through and misses overwrites.
+TEST_F(RegionReachingDefsTest, WidePairIsTrackedAsAPair) {
+  auto& cfg = build(R"(
+      (load-param-wide v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (move-wide v2 v0)
+      (goto :rejoin)
+  )");
+  auto rrd = analyze(cfg, {0, 2, 3});
+  EXPECT_TRUE(rrd.entry_may_reach(0, 2));
+  EXPECT_TRUE(rrd.entry_may_reach(0, 3));
+}
+
+// A path that leaves the region and comes back is not a path through the SPLIT,
+// so values must not flow along it. The region is the entry block alone, which
+// copies v2 into v1 and leaves. The block outside it copies v0 into v2 and
+// jumps back to the entry, so following that path would carry v0's value into
+// v1 on the second pass; inside the region v1 only ever receives v2's argument
+// value.
+TEST_F(RegionReachingDefsTest, FlowDoesNotTravelOutsideTheRegion) {
+  auto& cfg = build(R"(
+      (load-param v0)
+      (load-param v2)
+      (load-param v3)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (move v1 v2)
+      (if-eqz v3 :rejoin)
+      (move v2 v0)
+      (goto :region)
+  )");
+  auto* entry = region_entry(cfg);
+  std::vector<cfg::Block*> region{entry};
+  // Every edge from outside into the region targets the entry: one from the
+  // parameter block and the back edge from the outside block.
+  ASSERT_EQ(entry->preds().size(), 2u)
+      << "fixture no longer re-enters the region from outside it";
+  auto rrd = RegionReachingDefs::make(region, entry, {0, 1, 2});
+  ASSERT_TRUE(rrd.has_value());
+  EXPECT_FALSE(rrd->defs_at(rejoin(cfg), 1).handed_in.contains(0));
+  EXPECT_TRUE(rrd->defs_at(rejoin(cfg), 1).handed_in.contains(2));
+}
+
+// Whether `producers` holds a `move-exception`.
+static bool holds_caught_exception(
+    const UnorderedSet<const IRInstruction*>& producers) {
+  return unordered_any_of(producers, [](const IRInstruction* insn) {
+    return insn->opcode() == OPCODE_MOVE_EXCEPTION;
+  });
+}
+
+// A caught exception at the exit is a value the region produced: the
+// `move-exception` that caught it is among the producers of the register it
+// was caught into and of every copy of it.
+TEST_F(RegionReachingDefsTest, CaughtExceptionIsAProducer) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (.try_start t)
+      (invoke-static () "LFoo;.bar:()V")
+      (.try_end t)
+      (goto :rejoin)
+      (.catch (t))
+      (move-exception v1)
+      (move-object v2 v1)
+      (goto :rejoin)
+  )");
+  auto rrd = analyze(cfg, {0, 1, 2});
+  EXPECT_TRUE(holds_caught_exception(rrd.defs_at(1).producers));
+  EXPECT_TRUE(holds_caught_exception(rrd.defs_at(2).producers));
+  EXPECT_FALSE(holds_caught_exception(rrd.defs_at(0).producers));
+}
+
+// A caught exception that a later write replaces before the continuation is not
+// in the register when the split returns.
+TEST_F(RegionReachingDefsTest, OverwrittenExceptionIsNoProducer) {
+  auto& cfg = build(R"(
+      (load-param-object v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (.try_start t)
+      (invoke-static () "LFoo;.bar:()V")
+      (.try_end t)
+      (goto :rejoin)
+      (.catch (t))
+      (move-exception v1)
+      (const v1 0)
+      (goto :rejoin)
+  )");
+  EXPECT_FALSE(holds_caught_exception(analyze(cfg, {1}).defs_at(1).producers));
 }
 
 // A region that control can enter at a block other than its entry cannot be
@@ -197,9 +457,33 @@ TEST_F(RegionReachingDefsTest, RegionHoldingALoadParamIsRefused) {
       RegionReachingDefs::make(region, cfg.entry_block(), {0}).has_value());
 }
 
+// The producers the register's value comes from: a copy is replaced by what its
+// source held, and an argument is not one of them.
+TEST_F(RegionReachingDefsTest, ProducersPeelCopies) {
+  auto& cfg = build(R"(
+      (load-param v0)
+      (load-param v15)
+      (if-eqz v15 :rejoin)
+      (:region)
+      (if-eqz v0 :copy_param)
+      (const v1 7)
+      (move v2 v1)
+      (goto :rejoin)
+      (:copy_param)
+      (move v2 v0)
+      (goto :rejoin)
+  )");
+  auto rrd = analyze(cfg, {0, 2});
+  const auto& defs = rrd.defs_at(2);
+  EXPECT_EQ(defs.writers.size(), 2u);
+  ASSERT_EQ(defs.producers.size(), 1u);
+  EXPECT_EQ((*unordered_any(defs.producers))->opcode(), OPCODE_CONST);
+  EXPECT_TRUE(rrd.entry_may_reach(0, 2));
+}
+
 // One analysis answers every exit, each by the paths that leave for it: a
-// register written only on the way to one exit has that writer there and none
-// at the other.
+// register written only on the way to one exit holds the region's value there
+// and the argument at the other.
 TEST_F(RegionReachingDefsTest, EachExitSeesThePathsThatLeaveForIt) {
   auto& cfg = build(R"(
       (load-param v0)
@@ -228,5 +512,7 @@ TEST_F(RegionReachingDefsTest, EachExitSeesThePathsThatLeaveForIt) {
   auto rrd = RegionReachingDefs::make(region, entry, {0, 1});
   ASSERT_TRUE(rrd.has_value());
   EXPECT_EQ(rrd->defs_at(rejoin(cfg), 0).writers.size(), 1u);
+  EXPECT_FALSE(rrd->defs_at(rejoin(cfg), 0).handed_in.contains(0));
   EXPECT_TRUE(rrd->defs_at(other, 0).writers.empty());
+  EXPECT_TRUE(rrd->defs_at(other, 0).handed_in.contains(0));
 }

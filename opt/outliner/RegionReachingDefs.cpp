@@ -67,13 +67,20 @@ void assign(Env* env, reg_t reg, bool wide, const Defs& defs) {
   }
 }
 
-// What a register holds: the instruction that last wrote it.
+// What a register holds, in one of two views. `Writers`: the instruction that
+// last wrote it. `Values`: the value it carries, which is a register's entry
+// value or the result of one of the region's producers. `Values` follows a
+// value through copies, and from a producer to the `move-result` that reads
+// it.
+enum class Track : uint8_t { Writers, Values };
+
 class DefsAnalyzer
     : public sparta::MonotonicFixpointIterator<SubgraphInterface, Env> {
  public:
-  DefsAnalyzer(const Subgraph& graph, size_t num_blocks)
+  DefsAnalyzer(const Subgraph& graph, size_t num_blocks, Track track)
       : sparta::MonotonicFixpointIterator<SubgraphInterface, Env>(graph,
-                                                                  num_blocks) {}
+                                                                  num_blocks),
+        m_track(track) {}
 
   void analyze_node(cfg::Block* const& block, Env* env) const override {
     for (auto& mie : ir_list::InstructionIterable(block)) {
@@ -86,11 +93,33 @@ class DefsAnalyzer
   }
 
  private:
-  static void analyze_instruction(const IRInstruction* insn, Env* env) {
-    if (insn->has_dest()) {
-      assign(env, insn->dest(), insn->dest_is_wide(), Defs(insn));
+  void analyze_instruction(const IRInstruction* insn, Env* env) const {
+    if (!insn->has_dest()) {
+      if (m_track == Track::Values && insn->has_move_result_any()) {
+        env->set(RESULT_REGISTER, Defs(insn));
+      }
+      return;
     }
+    Defs defs = Defs(insn);
+    if (m_track == Track::Values) {
+      // In dex only the `move` family copies both a value and its static
+      // type. A `check-cast` keeps runtime identity but refines the static
+      // type, so for the type of what a split returns its result is a new
+      // definition.
+      if (opcode::is_a_move(insn->opcode())) {
+        defs = Defs::bottom();
+        for (auto src : insn->srcs()) {
+          defs.join_with(env->get(src));
+        }
+      } else if (opcode::is_move_result_any(insn->opcode())) {
+        defs = env->get(RESULT_REGISTER);
+      }
+    }
+    // Bottom erases the binding: the register holds nothing tracked.
+    assign(env, insn->dest(), insn->dest_is_wide(), defs);
   }
+
+  Track m_track;
 };
 
 } // namespace
@@ -100,7 +129,12 @@ struct RegionReachingDefs::Analysis {
   // The region's blocks in the caller's order, which `at` walks them in;
   // `graph.blocks` only answers membership.
   std::vector<cfg::Block*> blocks;
+  // `Entry(r)` for every tracked `r`; owned here so the analysis can hold
+  // them in its sets like any other definition.
+  UnorderedMap<reg_t, std::unique_ptr<IRInstruction>> entry_defs;
+  UnorderedMap<const IRInstruction*, reg_t> entry_reg;
   std::unique_ptr<DefsAnalyzer> writers;
+  std::unique_ptr<DefsAnalyzer> values;
 };
 
 std::optional<RegionReachingDefs> RegionReachingDefs::make(
@@ -158,10 +192,22 @@ RegionReachingDefs::RegionReachingDefs(
     }
   }
 
-  m_analysis->writers =
-      std::make_unique<DefsAnalyzer>(graph, region_blocks.size());
-  // On entry, the region has written no register.
-  m_analysis->writers->run(Env());
+  Env initial;
+  for (auto reg : UnorderedIterable(regs)) {
+    auto def = std::make_unique<IRInstruction>(IOPCODE_LOAD_PARAM);
+    def->set_dest(reg);
+    Defs entry;
+    entry.add(def.get());
+    initial.set(reg, entry);
+    m_analysis->entry_reg.emplace(def.get(), reg);
+    m_analysis->entry_defs.emplace(reg, std::move(def));
+  }
+  m_analysis->writers = std::make_unique<DefsAnalyzer>(
+      graph, region_blocks.size(), Track::Writers);
+  m_analysis->writers->run(initial);
+  m_analysis->values = std::make_unique<DefsAnalyzer>(
+      graph, region_blocks.size(), Track::Values);
+  m_analysis->values->run(initial);
 }
 
 RegionReachingDefs::~RegionReachingDefs() = default;
@@ -193,6 +239,7 @@ const RegionReachingDefs::AtExit& RegionReachingDefs::at(
     return state;
   };
   const auto writers = leaving(*m_analysis->writers);
+  const auto values = leaving(*m_analysis->values);
   AtExit res;
   for (auto reg : UnorderedIterable(m_regs)) {
     auto& exit_defs = res.defs[reg];
@@ -200,7 +247,22 @@ const RegionReachingDefs::AtExit& RegionReachingDefs::at(
     always_assert(!written.is_top());
     if (!written.is_bottom()) {
       for (const auto* def : written.elements()) {
-        exit_defs.writers.insert(def);
+        if (m_analysis->entry_reg.count(def) == 0u) {
+          exit_defs.writers.insert(def);
+        }
+      }
+    }
+    const auto& held = values.get(reg);
+    always_assert(!held.is_top());
+    if (held.is_bottom()) {
+      continue;
+    }
+    for (const auto* def : held.elements()) {
+      auto e = m_analysis->entry_reg.find(def);
+      if (e != m_analysis->entry_reg.end()) {
+        exit_defs.handed_in.insert(e->second);
+      } else {
+        exit_defs.producers.insert(def);
       }
     }
   }

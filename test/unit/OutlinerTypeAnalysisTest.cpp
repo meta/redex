@@ -2620,3 +2620,114 @@ TEST_F(OutlinerTypeAnalysisTest, supply_at_keeps_each_reference) {
       type::make_array_type(type::java_lang_Object()), supply));
   EXPECT_EQ(ota.value_at(take, 1).upper(), type::make_array_type(i_type));
 }
+
+namespace {
+
+// Classes for the reference-assignability rules: `LArtBase;` with subclass
+// `LArtSub;`, its sibling `LArtSibling;`, and `LArtImpl;` implementing the
+// interface `LArtFace;`, all defined in the app. `LArtExt;` is external and
+// `LArtExtSub;` extends it. `LArtOrphan;` extends `LArtGone;`, which has no
+// definition, and `LArtMissing;` names no class at all. `LArtStray;`
+// implements `LArtGoneFace;`, which has no definition either.
+struct ArtHierarchy {
+  DexType* base;
+  DexType* sub;
+  DexType* sibling;
+  DexType* face;
+  DexType* impl;
+  DexType* ext;
+  DexType* ext_sub;
+  DexType* orphan;
+  DexType* stray;
+  DexType* missing;
+
+  ArtHierarchy() {
+    ClassCreator object_creator(type::java_lang_Object());
+    object_creator.create();
+    base = make("LArtBase;", type::java_lang_Object());
+    sub = make("LArtSub;", base);
+    sibling = make("LArtSibling;", type::java_lang_Object());
+    ClassCreator face_creator(DexType::make_type("LArtFace;"));
+    face_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    face_creator.set_super(type::java_lang_Object());
+    face = face_creator.create()->get_type();
+    ClassCreator impl_creator(DexType::make_type("LArtImpl;"));
+    impl_creator.set_super(type::java_lang_Object());
+    impl_creator.add_interface(face);
+    impl = impl_creator.create()->get_type();
+    ClassCreator ext_creator(DexType::make_type("LArtExt;"));
+    ext_creator.set_super(type::java_lang_Object());
+    ext_creator.set_external();
+    ext = ext_creator.create()->get_type();
+    ext_sub = make("LArtExtSub;", ext);
+    orphan = make("LArtOrphan;", DexType::make_type("LArtGone;"));
+    ClassCreator stray_creator(DexType::make_type("LArtStray;"));
+    stray_creator.set_super(type::java_lang_Object());
+    stray_creator.add_interface(DexType::make_type("LArtGoneFace;"));
+    stray = stray_creator.create()->get_type();
+    missing = DexType::make_type("LArtMissing;");
+  }
+
+  static DexType* make(const char* name, DexType* super) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    return creator.create()->get_type();
+  }
+};
+
+} // namespace
+
+// A class defined in the app is a conclusive requirement: a value that is not
+// one of its subclasses is rejected, whether or not every ancestor of the value
+// is known, since no class outside the app extends an app class.
+TEST_F(OutlinerTypeAnalysisTest, provably_unassignable_to_an_app_class) {
+  ArtHierarchy h;
+  EXPECT_FALSE(art::provably_unassignable(h.base, h.base));
+  EXPECT_FALSE(art::provably_unassignable(h.sub, h.base));
+  EXPECT_TRUE(art::provably_unassignable(h.base, h.sub));
+  EXPECT_TRUE(art::provably_unassignable(h.sibling, h.base));
+  EXPECT_TRUE(art::provably_unassignable(h.impl, h.base));
+  EXPECT_TRUE(art::provably_unassignable(h.orphan, h.base));
+  EXPECT_TRUE(art::provably_unassignable(type::java_lang_Object(), h.base));
+  EXPECT_TRUE(
+      art::provably_unassignable(type::make_array_type(h.base), h.base));
+}
+
+// An external class is a conclusive requirement only for a value whose every
+// ancestor is defined: a class with no definition may be one of its subclasses.
+TEST_F(OutlinerTypeAnalysisTest, provably_unassignable_to_an_external_class) {
+  ArtHierarchy h;
+  EXPECT_FALSE(art::provably_unassignable(h.ext_sub, h.ext));
+  EXPECT_TRUE(art::provably_unassignable(h.base, h.ext));
+  EXPECT_TRUE(art::provably_unassignable(h.impl, h.ext));
+  EXPECT_FALSE(art::provably_unassignable(h.orphan, h.ext));
+  EXPECT_FALSE(art::provably_unassignable(h.stray, h.ext));
+  EXPECT_FALSE(art::provably_unassignable(h.missing, h.ext));
+}
+
+// The verifier accepts any reference where an interface or `Object` is
+// required, and a required type with no definition, or an array type, proves
+// nothing here.
+TEST_F(OutlinerTypeAnalysisTest, provably_unassignable_needs_a_known_class) {
+  ArtHierarchy h;
+  EXPECT_FALSE(art::provably_unassignable(h.impl, h.face));
+  EXPECT_FALSE(art::provably_unassignable(h.sibling, h.face));
+  EXPECT_FALSE(art::provably_unassignable(h.sibling, type::java_lang_Object()));
+  EXPECT_FALSE(art::provably_unassignable(h.sibling, h.missing));
+  EXPECT_FALSE(art::provably_unassignable(h.sibling, nullptr));
+  EXPECT_FALSE(art::provably_unassignable(h.sibling, type::_int()));
+  EXPECT_FALSE(
+      art::provably_unassignable(h.sibling, type::make_array_type(h.base)));
+}
+
+TEST_F(OutlinerTypeAnalysisTest, is_narrower_than_object) {
+  ArtHierarchy h;
+  EXPECT_FALSE(art::is_narrower_than_object(type::java_lang_Object()));
+  EXPECT_FALSE(art::is_narrower_than_object(h.face));
+  EXPECT_TRUE(art::is_narrower_than_object(h.base));
+  EXPECT_TRUE(art::is_narrower_than_object(h.ext));
+  EXPECT_TRUE(art::is_narrower_than_object(h.missing));
+  EXPECT_TRUE(art::is_narrower_than_object(type::make_array_type(h.face)));
+  EXPECT_FALSE(art::is_narrower_than_object(nullptr));
+  EXPECT_FALSE(art::is_narrower_than_object(type::_int()));
+}

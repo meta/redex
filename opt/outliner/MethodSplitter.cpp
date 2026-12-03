@@ -120,6 +120,7 @@ DexProto* get_split_proto(const SplittableClosure& splittable_closure,
 
 ConcurrentSet<DexMethod*> split_splittable_closures(
     bool fix_new_hot_split_registration,
+    const IRTypeCheckerConfig& type_checker_config,
     const std::vector<DexClasses*>& dexen,
     int32_t min_sdk,
     const init_classes::InitClassesWithSideEffects&
@@ -206,8 +207,9 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
         split_name = get_split_method_name(*splittable_closure, name_infix,
                                            uniquifiers->fetch_add(id, 1));
       }
-      auto split_method = SplitMethod::create(
-          *splittable_closure, method->get_class(), split_name, arg_types);
+      auto split_method =
+          SplitMethod::create(*splittable_closure, method->get_class(),
+                              split_name, arg_types, type_checker_config);
       auto* new_method = split_method.get_new_method();
 
       new_method->rstate.set_dont_inline(); // Don't undo our work.
@@ -293,10 +295,12 @@ class SplitRun {
            int32_t min_sdk,
            bool create_init_class_insns,
            size_t reserved_mrefs,
-           size_t reserved_trefs)
+           size_t reserved_trefs,
+           const IRTypeCheckerConfig& type_checker_config)
       : m_scope(build_class_scope(stores)),
         m_init_classes_with_side_effects(m_scope, create_init_class_insns),
         m_min_sdk(min_sdk),
+        m_type_checker_config(type_checker_config),
         m_reserved_mrefs(reserved_mrefs),
         m_reserved_trefs(reserved_trefs) {
     for (auto& store : stores) {
@@ -331,11 +335,11 @@ class SplitRun {
     Result result;
     InsertOnlyConcurrentMap<DexMethod*, SplitKind> concurrent_added_methods;
     result.revisit = split_splittable_closures(
-        fix_new_hot_split_registration, m_dexen, m_min_sdk,
-        m_init_classes_with_side_effects, m_reserved_trefs, m_reserved_mrefs,
-        splittable_closures, name_infix, &m_uniquifiers, stats, &m_dex_states,
-        &concurrent_added_methods, &result.split, concurrent_hot_methods,
-        concurrent_new_hot_split_methods);
+        fix_new_hot_split_registration, m_type_checker_config, m_dexen,
+        m_min_sdk, m_init_classes_with_side_effects, m_reserved_trefs,
+        m_reserved_mrefs, splittable_closures, name_infix, &m_uniquifiers,
+        stats, &m_dex_states, &concurrent_added_methods, &result.split,
+        concurrent_hot_methods, concurrent_new_hot_split_methods);
     // Transfer per-iteration newly-emitted splits into Stats. Sort by
     // method identity so the append order is deterministic across
     // runs (ConcurrentMap iteration is not).
@@ -354,6 +358,7 @@ class SplitRun {
   Scope m_scope;
   init_classes::InitClassesWithSideEffects m_init_classes_with_side_effects;
   int32_t m_min_sdk;
+  const IRTypeCheckerConfig& m_type_checker_config;
   size_t m_reserved_mrefs;
   size_t m_reserved_trefs;
   std::vector<DexClasses*> m_dexen;
@@ -706,6 +711,7 @@ SplitMethod SplitMethod::create_region_split(
     DexType* target_type,
     const DexString* split_name,
     const std::vector<const DexType*>& arg_types,
+    const IRTypeCheckerConfig& type_checker_config,
     RegionEmission region) {
   const auto& closures = splittable_closure.closures;
   auto* method = splittable_closure.method_closures->method;
@@ -801,11 +807,14 @@ SplitMethod SplitMethod::create_region_split(
   // Checking every split this emits is real work. It is accepted because the
   // failure it catches is otherwise near-impossible to diagnose.
   //
-  // The constructor rule is PassManager's, which checks every method: from API
-  // 21 on, ART lets a superclass's `<init>` initialize a `new-instance`, as
-  // constructor inlining leaves it in a host and so in the host's splits.
-  IRTypeChecker checker(split_method);
-  checker.relaxed_init_check();
+  // It is the per-method check PassManager runs between passes, with the
+  // build's own settings, so it rejects nothing that check accepts. That
+  // includes PassManager's constructor rule: from API 21 on, ART lets a
+  // superclass's `<init>` initialize a `new-instance`, as constructor inlining
+  // leaves it in a host and so in the host's splits.
+  auto checker = make_ir_type_checker(split_method, type_checker_config,
+                                      /* validate_access */ false,
+                                      /* check_no_overwrite_this */ false);
   checker.run();
   always_assert_log(
       checker.good(),
@@ -820,13 +829,14 @@ SplitMethod SplitMethod::create(const SplittableClosure& splittable_closure,
                                 DexType* target_type,
                                 const DexString* split_name,
                                 const std::vector<const DexType*>& arg_types,
+                                const IRTypeCheckerConfig& type_checker_config,
                                 std::optional<RegionEmission> region) {
   always_assert(region.has_value() == splittable_closure.is_region());
   // Region splits use their own builder, which deep-copies the method and
   // trims to the region's blocks -- see `create_region_split`.
   if (region) {
     return create_region_split(splittable_closure, target_type, split_name,
-                               arg_types, *region);
+                               arg_types, type_checker_config, *region);
   }
 
   auto* method = splittable_closure.method_closures->method;
@@ -941,7 +951,7 @@ void split_methods_in_stores(
     InsertOnlyConcurrentMap<DexMethod*, size_t>*
         concurrent_splittable_no_optimizations_methods) {
   SplitRun run(stores, env.min_sdk, env.create_init_class_insns,
-               env.reserved_mrefs, env.reserved_trefs);
+               env.reserved_mrefs, env.reserved_trefs, env.type_checker_config);
   const auto& scope = run.scope();
 
   ConcurrentSet<DexMethod*> methods;
@@ -1006,6 +1016,8 @@ SplitEnvironment make_split_environment(const DexStoresVector& stores,
       conf.create_init_class_insns(),
       reserved.mrefs,
       reserved.trefs,
+      *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
+          "ir_type_checker"),
   };
 }
 
@@ -1018,7 +1030,7 @@ SelectedSplits split_selected_closures(
     method_profiles::MethodProfiles& method_profiles,
     Stats* stats) {
   SplitRun run(stores, env.min_sdk, env.create_init_class_insns,
-               env.reserved_mrefs, env.reserved_trefs);
+               env.reserved_mrefs, env.reserved_trefs, env.type_checker_config);
   InsertOnlyConcurrentMap<DexMethod*, DexMethod*>
       concurrent_new_hot_split_methods;
   // The flag only matters with a hot-method set.

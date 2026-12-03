@@ -107,6 +107,75 @@ void add_unknown_interface_target_classes(DexStoresVector& stores) {
             )")});
 }
 
+// LibBase has no definition, so `super.m()` has an unknown target; the default
+// method in KD may run.
+//   interface KD { default void m() {} }
+//   class B extends LibBase implements KD {}
+//   class C extends B { public void m() { super.m(); } }
+//   class Test { public static void test() { new C().m(); } }
+void add_unknown_super_target_classes(DexStoresVector& stores) {
+  add_class(stores, "LKDU3;", "Ljava/lang/Object;", {},
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            {make_method("LKDU3;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (return-void))")});
+  add_class(stores, "LBU3;", "LLibBaseU3;", {"LKDU3;"}, ACC_PUBLIC,
+            {make_init("LBU3;", "LLibBaseU3;")});
+  add_class(
+      stores, "LCU3;", "LBU3;", {}, ACC_PUBLIC,
+      {make_init("LCU3;", "LBU3;"), make_method("LCU3;.m:()V", ACC_PUBLIC, R"(
+               ((load-param-object v0)
+                (invoke-super (v0) "LBU3;.m:()V")
+                (return-void))
+             )")});
+  add_class(stores, "LTestU3;", "Ljava/lang/Object;", {}, ACC_PUBLIC,
+            {make_method("LTestU3;.test:()V", ACC_PUBLIC | ACC_STATIC, R"(
+              ((new-instance "LCU3;")
+               (move-result-pseudo-object v0)
+               (invoke-direct (v0) "LCU3;.<init>:()V")
+               (invoke-virtual (v0) "LCU3;.m:()V")
+               (return-void))
+            )")});
+}
+
+// LibBase has no definition, so `super.m()` has an unknown target: a method
+// LibBase may declare runs, or else K2's default method. K1's default method,
+// which K2 overrides, is a possible target too.
+//   interface K1 { default void m() {} }
+//   interface K2 extends K1 { default void m() {} }
+//   class A extends LibBase implements K1 {}
+//   class B extends A implements K2 {}
+//   class C extends B { public void m() { super.m(); } }
+//   class Test { public static void test() { new C().m(); } }
+void add_unknown_super_targets_classes(DexStoresVector& stores) {
+  add_class(stores, "LK1U5;", "Ljava/lang/Object;", {},
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            {make_method("LK1U5;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (return-void))")});
+  add_class(stores, "LK2U5;", "Ljava/lang/Object;", {"LK1U5;"},
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            {make_method("LK2U5;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (return-void))")});
+  add_class(stores, "LAU5;", "LLibBaseU5;", {"LK1U5;"}, ACC_PUBLIC,
+            {make_init("LAU5;", "LLibBaseU5;")});
+  add_class(stores, "LBU5;", "LAU5;", {"LK2U5;"}, ACC_PUBLIC,
+            {make_init("LBU5;", "LAU5;")});
+  add_class(
+      stores, "LCU5;", "LBU5;", {}, ACC_PUBLIC,
+      {make_init("LCU5;", "LBU5;"), make_method("LCU5;.m:()V", ACC_PUBLIC, R"(
+               ((load-param-object v0)
+                (invoke-super (v0) "LBU5;.m:()V")
+                (return-void))
+             )")});
+  add_class(stores, "LTestU5;", "Ljava/lang/Object;", {}, ACC_PUBLIC,
+            {make_method("LTestU5;.test:()V", ACC_PUBLIC | ACC_STATIC, R"(
+              ((new-instance "LCU5;")
+               (move-result-pseudo-object v0)
+               (invoke-direct (v0) "LCU5;.<init>:()V")
+               (invoke-virtual (v0) "LCU5;.m:()V")
+               (return-void))
+            )")});
+}
+
 // LibBase has no definition, so `d.m()` has an unknown target, but its
 // possible receivers are D and its subclasses only: F is never instantiated,
 // and O is no subclass of D.
@@ -144,6 +213,43 @@ void add_unknown_virtual_target_receivers_classes(DexStoresVector& stores) {
                (invoke-virtual (v0) "LDU6;.m:()V")
                (return-void))
             )")});
+}
+
+// LibBase has no definition and may declare m(), which may return, so the code
+// after `super.m()` stays although KD.m(), the only target in the program,
+// never returns.
+//   interface KD { default void m() { throw null; } }
+//   class B extends LibBase implements KD {}
+//   class C extends B { public void m() { super.m(); Test.after(); } }
+//   class Test {
+//     public static void test() { new C().m(); }
+//     public static void after() {}
+//   }
+void add_unknown_super_target_may_return_classes(DexStoresVector& stores) {
+  add_class(stores, "LKDU7;", "Ljava/lang/Object;", {},
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            {make_method("LKDU7;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (const v1 0) (throw v1))")});
+  add_class(stores, "LBU7;", "LLibBaseU7;", {"LKDU7;"}, ACC_PUBLIC,
+            {make_init("LBU7;", "LLibBaseU7;")});
+  add_class(
+      stores, "LCU7;", "LBU7;", {}, ACC_PUBLIC,
+      {make_init("LCU7;", "LBU7;"), make_method("LCU7;.m:()V", ACC_PUBLIC, R"(
+               ((load-param-object v0)
+                (invoke-super (v0) "LBU7;.m:()V")
+                (invoke-static () "LTestU7;.after:()V")
+                (return-void))
+             )")});
+  add_class(stores, "LTestU7;", "Ljava/lang/Object;", {}, ACC_PUBLIC,
+            {make_method("LTestU7;.test:()V", ACC_PUBLIC | ACC_STATIC, R"(
+              ((new-instance "LCU7;")
+               (move-result-pseudo-object v0)
+               (invoke-direct (v0) "LCU7;.<init>:()V")
+               (invoke-virtual (v0) "LCU7;.m:()V")
+               (return-void))
+            )"),
+             make_method("LTestU7;.after:()V", ACC_PUBLIC | ACC_STATIC,
+                         "((return-void))")});
 }
 
 // LibBase has no definition and may declare an m() that returns, so the code
@@ -227,6 +333,34 @@ void add_unknown_external_target_classes(DexStoresVector& stores) {
                (move-result-pseudo-object v1)
                (invoke-direct (v1) "LChooserU11;.<init>:()V")
                (invoke-virtual (v0) "LLibU11;.m:()V")
+               (return-void))
+            )")});
+}
+
+// LibBase has no definition, so `invoke-super LibBase.m()` has an unknown
+// target; ART runs B.m(), which C inherits from its superclass. Compilers name
+// the caller's superclass instead; this reference names a class above it.
+//   class B extends LibBase { public void m() {} }
+//   class C extends B { public void m() { invoke-super LibBase.m() } }
+//   class Test { public static void test() { new C().m(); } }
+void add_unknown_super_target_class_method_classes(DexStoresVector& stores) {
+  add_class(stores, "LBU9;", "LLibBaseU9;", {}, ACC_PUBLIC,
+            {make_init("LBU9;", "LLibBaseU9;"),
+             make_method("LBU9;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (return-void))")});
+  add_class(
+      stores, "LCU9;", "LBU9;", {}, ACC_PUBLIC,
+      {make_init("LCU9;", "LBU9;"), make_method("LCU9;.m:()V", ACC_PUBLIC, R"(
+               ((load-param-object v0)
+                (invoke-super (v0) "LLibBaseU9;.m:()V")
+                (return-void))
+             )")});
+  add_class(stores, "LTestU9;", "Ljava/lang/Object;", {}, ACC_PUBLIC,
+            {make_method("LTestU9;.test:()V", ACC_PUBLIC | ACC_STATIC, R"(
+              ((new-instance "LCU9;")
+               (move-result-pseudo-object v0)
+               (invoke-direct (v0) "LCU9;.<init>:()V")
+               (invoke-virtual (v0) "LCU9;.m:()V")
                (return-void))
             )")});
 }
@@ -805,6 +939,42 @@ TEST_F(RemoveUnreachableTest, UnknownInterfaceTargetKeepsImplementation) {
       has_original_body(find_vmethod(*classes, "LImplU2;", "V", "m", {})));
 }
 
+TEST_F(RemoveUnreachableTest, UnknownSuperTargetKeepsDefaultMethod) {
+  add_unknown_super_target_classes(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclasseswithmembers public class TestU3 {
+      public static void test();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config),
+             prune_uncallable_config({"RemoveUnreachablePass"}));
+
+  ASSERT_TRUE(find_class(*classes, "LKDU3;"));
+  EXPECT_TRUE(has_original_body(find_vmethod(*classes, "LCU3;", "V", "m", {})));
+  EXPECT_TRUE(
+      has_original_body(find_vmethod(*classes, "LKDU3;", "V", "m", {})));
+}
+
+TEST_F(RemoveUnreachableTest, UnknownSuperTargetKeepsEveryPossibleTarget) {
+  add_unknown_super_targets_classes(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclasseswithmembers public class TestU5 {
+      public static void test();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config),
+             prune_uncallable_config({"RemoveUnreachablePass"}));
+
+  EXPECT_TRUE(
+      has_original_body(find_vmethod(*classes, "LK1U5;", "V", "m", {})));
+  EXPECT_TRUE(
+      has_original_body(find_vmethod(*classes, "LK2U5;", "V", "m", {})));
+}
+
 TEST_F(RemoveUnreachableTest, UnknownVirtualTargetSkipsImpossibleReceivers) {
   add_unknown_virtual_target_receivers_classes(stores);
   auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
@@ -823,6 +993,38 @@ TEST_F(RemoveUnreachableTest, UnknownVirtualTargetSkipsImpossibleReceivers) {
   ASSERT_TRUE(find_class(*classes, "LOU6;"));
   EXPECT_FALSE(
       has_original_body(find_vmethod(*classes, "LOU6;", "V", "m", {})));
+}
+
+TEST_F(RemoveUnreachableTest, UnknownSuperTargetCallMayReturn) {
+  add_unknown_super_target_may_return_classes(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclasseswithmembers public class TestU7 {
+      public static void test();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  auto config = prune_uncallable_config({"RemoveUnreachablePass"});
+  config["RemoveUnreachablePass"]["throw_propagation"] = true;
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config), config);
+
+  EXPECT_TRUE(has_original_body(find_vmethod(*classes, "LCU7;", "V", "m", {})));
+  EXPECT_TRUE(find_dmethod(*classes, "LTestU7;", "V", "after", {}));
+}
+
+TEST_F(RemoveUnreachableTest, UnknownSuperTargetKeepsInheritedClassMethod) {
+  add_unknown_super_target_class_method_classes(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclasseswithmembers public class TestU9 {
+      public static void test();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config),
+             prune_uncallable_config({"RemoveUnreachablePass"}));
+
+  EXPECT_TRUE(has_original_body(find_vmethod(*classes, "LBU9;", "V", "m", {})));
 }
 
 TEST_F(RemoveUnreachableTest, UnknownVirtualTargetCallMayReturn) {

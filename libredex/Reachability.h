@@ -284,8 +284,9 @@ class MethodReferencesGatherer {
   // Gathers what a call `op` of `method_ref`, made by `method_handle` if it is
   // not null, may run besides `method_ref` itself: its overrides for
   // invoke-virtual and invoke-interface, or, when the target is unknown, every
-  // method `PossibleCallTargets` lists and their overrides, and the resolved
-  // super method for invoke-super.
+  // method `PossibleCallTargets` lists and their overrides, and for
+  // invoke-super the resolved super method, or every method it may run when
+  // that is unknown.
   void gather_invoke_targets(IROpcode op,
                              DexMethodRef* method_ref,
                              const DexMethodHandle* method_handle,
@@ -405,6 +406,10 @@ struct References {
   // methods such a call may run (type-aware RemoveUnreachable fills them only
   // for calls that method handles make).
   bool unknown_invoke_virtual_targets{false};
+  // Whether an invoke-super's target is unknown, so that it may run a method
+  // outside the program; the program methods it may run are in
+  // invoke_super_targets.
+  bool unknown_invoke_super_target{false};
   UnorderedSet<const DexClass*> classes_dynamically_referenced;
   std::vector<const DexClass*>
       method_references_gatherer_dependencies_if_class_instantiable;

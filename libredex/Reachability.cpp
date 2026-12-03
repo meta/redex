@@ -800,14 +800,19 @@ MethodReferencesGatherer::get_returning_dependency(
             (ReturningDependency){{resolved_callee}});
       }
     }
-  } else if (opcode::is_invoke_super(op) &&
-             !refs->invoke_super_targets.empty()) {
-    const auto* super_method = only(refs->invoke_super_targets);
-    always_assert(super_method->is_virtual());
-    always_assert(!super_method->is_external());
-    if (!is_abstract(super_method) && !is_method_returning(super_method)) {
-      return std::optional<MethodReferencesGatherer::ReturningDependency>(
-          (ReturningDependency){{super_method}});
+  } else if (opcode::is_invoke_super(op)) {
+    if (refs->unknown_invoke_super_target) {
+      // The call may run a method outside the program, which may return.
+      return std::nullopt;
+    }
+    if (!refs->invoke_super_targets.empty()) {
+      const auto* super_method = only(refs->invoke_super_targets);
+      always_assert(super_method->is_virtual());
+      always_assert(!super_method->is_external());
+      if (!is_abstract(super_method) && !is_method_returning(super_method)) {
+        return std::optional<MethodReferencesGatherer::ReturningDependency>(
+            (ReturningDependency){{super_method}});
+      }
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
     if (refs->unknown_invoke_virtual_targets) {
@@ -939,8 +944,17 @@ void MethodReferencesGatherer::gather_invoke_targets(
     std::vector<DexMethod*> callees;
     if (method_handle == nullptr) {
       auto* callee = resolve_method(method_ref, MethodSearch::Super, m_method);
-      if (callee != nullptr) {
-        callees.push_back(callee);
+      // When the target is unknown, its possible targets include overrides
+      // below the named class, which a super call never runs; keeping them
+      // only costs precision.
+      m_shared_state->possible_targets.for_each(
+          method_ref, MethodSearch::Super, callee,
+          [&](DexMethod* target) { callees.push_back(target); });
+      if (callee == nullptr) {
+        refs->unknown_invoke_super_target = true;
+        // Marking the method ref keeps at most one of these.
+        refs->methods.insert(refs->methods.end(), callees.begin(),
+                             callees.end());
       }
     } else {
       // Unlike the method that an invoke-super names, the handle's method ref
@@ -1106,6 +1120,8 @@ void MethodReferencesGatherer::advance(const Advance& advance,
           auto unknown_invoke_virtual_targets =
               refs->unknown_invoke_virtual_targets;
           refs->unknown_invoke_virtual_targets = false;
+          auto unknown_invoke_super_target = refs->unknown_invoke_super_target;
+          refs->unknown_invoke_super_target = false;
           m_gather_mie(this, *it, refs);
           auto returning_dep = get_returning_dependency(it->insn, refs);
           std::swap(methods, refs->methods);
@@ -1130,6 +1146,9 @@ void MethodReferencesGatherer::advance(const Advance& advance,
           }
           if (unknown_invoke_virtual_targets) {
             refs->unknown_invoke_virtual_targets = true;
+          }
+          if (unknown_invoke_super_target) {
+            refs->unknown_invoke_super_target = true;
           }
           if (returning_dep) {
             return std::make_optional<Dependency>(std::move(*returning_dep));

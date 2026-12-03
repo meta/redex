@@ -394,6 +394,63 @@ TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_LiteralConstLiveIn) {
 }
 
 // ---------------------------------------------------------------------------
+// Shape 5: several results. Array returns go through their own branch, which
+// types each result register on its own, parameter included. Every other case
+// here has exactly one result, so without this case that branch would go
+// untested.
+// ---------------------------------------------------------------------------
+
+TEST_F(MethodSplitterRegionSupplySetTest, PassThrough_TwoLiveOuts_Int) {
+  // Two results, returned together as an `int[]`. `v0` enters as `I`, and only
+  // ONE arm writes it, with a `Z`. The types that reach its return are
+  // therefore {I, Z}, which join to `I` only when the argument's `I` is
+  // counted. `v3` is written with an exact `I` on every path through the
+  // region. Without the argument's `I`, the results would be a `Z` and an `I`,
+  // and an `int[]` rightly refuses that mix. Counting it, both are exact `I`,
+  // so this case tests the several-result branch without weakening that
+  // refusal.
+  auto cfg = mt::regionTestConfig();
+  std::string code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" + mt::sputChain(20, "", "v1") +
+                     R"(
+      (sget "LFoo;.value:I")
+      (move-result-pseudo v3)
+      (if-eqz v1 :skip)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sget-boolean "LFoo;.flag:Z")
+      (move-result-pseudo v0)
+      (:skip)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v4 v0 v0)
+      (add-int v5 v3 v3)
+      )" + mt::hotContinuation(3 * mt::kRealisticCodeUnits) +
+                     R"(
+      (return-void)
+    ))";
+  auto res = mt::runSplitter("(I)V", code, cfg, "LSupTwoInt");
+  expectSupplySetWasExercised(res);
+  ASSERT_FALSE(res.region_splits.empty())
+      << "the positive fixture exercised supply completion but emitted no "
+         "region split";
+  for (auto* split : res.region_splits) {
+    const auto* rtype = split->get_proto()->get_rtype();
+    ASSERT_NE(rtype, nullptr);
+    EXPECT_EQ(rtype, type::make_array_type(type::_int()))
+        << "split declares return " << show(rtype)
+        << ", so a live-out whose handed-in value is `I` is being returned "
+           "through a narrower element type";
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Narrow integral parameters. Suppose the host holds a `C` or `Z` but the
 // split declares the parameter `I`. Joined with everything else the paths
 // give, the return then widens to `I`. The host's narrow use after the region
@@ -556,6 +613,71 @@ TEST_F(MethodSplitterRegionSupplySetTest, NarrowParam_ByteAndShortJoinToShort) {
       "(BS)V", narrowParamsJoinedAtRejoin("(BS)V", "LFoo;.takeShort:(S)V"),
       mt::regionTestConfig(), "LSupNarrowBS");
   expectSplitReturns(res, type::_short());
+}
+
+// ---------------------------------------------------------------------------
+// The integral merge with several results. Each result is typed by the join of
+// the values that can reach its register, and the array is chosen from the
+// joined types: two `I` results share an `int[]`. The row joins one result from
+// two narrow parameters on different paths, and checks the host and split
+// against ART's integral rules.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// `v3` takes parameter `v0` on one path through the region and parameter `v4`
+// on the other. `v5` is an `int` the region writes. Both are used in the
+// continuation: `v3` by `use_v3`, `v5` by an `add-int`.
+std::string twoLiveOutsJoinedFromParams(const std::string& sig,
+                                        const std::string& use_v3) {
+  return R"(
+    (
+      (load-param v0)
+      (load-param v4)
+      (.src_block "LFoo;.bar:)" +
+         sig + R"(" 0 (1.0 1.0))
+      (const v1 0)
+      (const v5 0)
+      (move v3 v4)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:)" +
+         sig + R"(" 1 (0.0 0.0))
+      )" +
+         mt::sputChain(200, "", "v1") +
+         R"(
+      (sget "LFoo;.value:I")
+      (move-result-pseudo v5)
+      (if-eqz v1 :b)
+      (.src_block "LFoo;.bar:)" +
+         sig + R"(" 3 (0.0 0.0))
+      (move v3 v0)
+      (goto :rejoin)
+      (:b)
+      (.src_block "LFoo;.bar:)" +
+         sig + R"(" 4 (0.0 0.0))
+      (move v3 v4)
+      (:rejoin)
+      (.src_block "LFoo;.bar:)" +
+         sig + R"(" 2 (1.0 1.0))
+      (invoke-static (v3) ")" +
+         use_v3 + R"(")
+      (add-int v6 v5 v5)
+      )" +
+         mt::hotContinuation(3 * mt::kRealisticCodeUnits) + R"(
+      (return-void)
+    ))";
+}
+
+} // namespace
+
+// `byte` with `char` merges to `int`, so both results are `I` and share an
+// `int[]`.
+TEST_F(MethodSplitterRegionSupplySetTest,
+       NarrowParams_ByteAndCharJoinToIntArray) {
+  auto res = mt::runSplitter(
+      "(BC)V", twoLiveOutsJoinedFromParams("(BC)V", "LFoo;.takeInt:(I)V"),
+      mt::regionTestConfig(), "LSupJoinBC");
+  expectSplitReturns(res, type::make_array_type(type::_int()));
 }
 
 // ---------------------------------------------------------------------------

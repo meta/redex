@@ -5,12 +5,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// The region plan on its own: what `RegionPlan::make` derives from a
-// candidate's members, the shapes it refuses, and the live exits
-// `resolve_live_exits` finds for them.
+// The region plan on its own: which typed results a primitive array carries,
+// what `RegionPlan::make` derives from a candidate's members, the shapes it
+// refuses, and the live exits `resolve_live_exits` finds for them.
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -29,6 +30,84 @@ using method_splitting_test::region_closure;
 using method_splitting_test::SwitchFixture;
 
 class RegionPlanTest : public RedexTest {};
+
+namespace {
+
+// Each result may be returned only as its own type.
+bool only_its_own_type(const msi::TypedLiveOut& lo, const DexType* t) {
+  return lo.type == t;
+}
+
+// Each result may be returned as its own type, and an integral one also as
+// `int`.
+bool also_as_int(const msi::TypedLiveOut& lo, const DexType* t) {
+  return lo.type == t || (type::is_integral(lo.type) && t == type::_int());
+}
+
+const DexType* element(
+    std::initializer_list<const DexType*> types,
+    const msi::MayWriteBack& may_write_back = only_its_own_type) {
+  std::vector<msi::TypedLiveOut> live_outs;
+  reg_t reg = 0;
+  for (const auto* t : types) {
+    live_outs.push_back({.reg = reg, .type = t});
+    reg += 2;
+  }
+  return msi::primitive_array_element(live_outs, may_write_back);
+}
+
+} // namespace
+
+TEST_F(RegionPlanTest, PrimitiveArrayElement_IntOrFloat) {
+  // `int` or `float`: what a plain `aget` gives back.
+  EXPECT_EQ(element({type::_int(), type::_int()}), type::_int());
+  EXPECT_EQ(element({type::_float(), type::_float(), type::_float()}),
+            type::_float());
+}
+
+TEST_F(RegionPlanTest, PrimitiveArrayElement_RefusesWhatAPlainArrayLoses) {
+  // A narrow value comes back from `aget` as an `int`, which these results may
+  // not be returned as.
+  EXPECT_EQ(element({type::_short(), type::_short()}), nullptr);
+  EXPECT_EQ(element({type::_boolean(), type::_boolean()}), nullptr);
+  EXPECT_EQ(element({type::_byte(), type::_char()}), nullptr);
+  // One array holds one element type.
+  EXPECT_EQ(element({type::_int(), type::_float()}), nullptr);
+  // A wide value fits neither an `int[]` nor a `float[]`.
+  EXPECT_EQ(element({type::_long(), type::_long()}), nullptr);
+}
+
+TEST_F(RegionPlanTest, PrimitiveArrayElement_NarrowValuesAnIntMayReplace) {
+  // Where an `int` may take the place of each narrow value, an `int[]`
+  // carries them.
+  EXPECT_EQ(element({type::_byte(), type::_int()}, also_as_int), type::_int());
+  EXPECT_EQ(element({type::_boolean(), type::_char()}, also_as_int),
+            type::_int());
+  // A `float` never becomes an `int`.
+  EXPECT_EQ(element({type::_byte(), type::_float()}, also_as_int), nullptr);
+}
+
+TEST_F(RegionPlanTest, PlanRegionReturnWritesBackTheArrayElementType) {
+  msi::Config config;
+  config.region_multi_primitive_array = true;
+  const std::vector<msi::TypedLiveOut> live_outs{
+      {.reg = 1, .type = type::_byte()}, {.reg = 2, .type = type::_int()}};
+  const auto ret = msi::plan_region_return(config, live_outs, also_as_int);
+  ASSERT_TRUE(ret.has_value());
+  const auto* array = std::get_if<msi::ReturnArray>(&*ret);
+  ASSERT_NE(array, nullptr);
+  EXPECT_EQ(array->element, type::_int());
+  ASSERT_EQ(array->elements.size(), 2u);
+  for (const auto& e : array->elements) {
+    EXPECT_EQ(e.type, type::_int());
+  }
+}
+
+TEST_F(RegionPlanTest, PrimitiveArrayElement_RequiresTwoLiveOuts) {
+  // An array return carries at least two values.
+  EXPECT_THROW(element({}), RedexException);
+  EXPECT_THROW(element({type::_int()}), RedexException);
+}
 
 TEST_F(RegionPlanTest, MakeSoloRegionSharesItsRejoin) {
   SwitchFixture f;

@@ -495,7 +495,8 @@ std::vector<msi::Closure> discoverRegions(std::string_view sig,
   method->get_code()->build_cfg();
   msi::normalize_cfg_for_splitting(method);
   auto rcfg = msi::reduce_cfg(method);
-  return msi::RegionStrategy(stats).discover(method, *rcfg);
+  const auto config = mt::regionTestConfig();
+  return msi::RegionStrategy(config, stats).discover(method, *rcfg);
 }
 
 size_t fateCount(const msi::Stats& stats, msi::CandidateFate fate) {
@@ -879,7 +880,8 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
     method->get_code()->build_cfg();
     msi::normalize_cfg_for_splitting(method);
     auto rcfg = msi::reduce_cfg(method);
-    return msi::RegionStrategy(stats).discover(method, *rcfg);
+    const auto config = mt::regionTestConfig();
+    return msi::RegionStrategy(config, stats).discover(method, *rcfg);
   };
   msi::Stats control_stats;
   EXPECT_EQ(discover_init("g", control_stats).size(), 1u);
@@ -2075,8 +2077,9 @@ namespace {
 // hot -> cold1(defines v1, branches) -> {cold2|cold3} -> cold4(defines v2) ->
 // hot_rejoin(uses v1,v2). The arms of cold1 meet again at cold4, the first
 // block every path from cold1 reaches, and only v1 is live there. Ending at
-// the farther hot_rejoin would leave both v1 and v2 live. A region returns at
-// most one value, so it ends at cold4 and takes {cold1,cold2,cold3}.
+// the farther hot_rejoin would leave both v1 and v2 live. With the array
+// returns off, a region returns at most one value, so it ends at cold4 and
+// takes {cold1,cold2,cold3}.
 std::string boundaryDiamondCfg(size_t body = 30) {
   std::ostringstream oss;
   oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v2 0)\n"
@@ -2111,10 +2114,12 @@ std::string boundaryDiamondCfg(size_t body = 30) {
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        NoLiveOut_FarthestFittingRetreatsAndAdmits) {
-  // A region returns at most one value. Only v1 is live at cold4, so the
-  // region ends there and is split.
-  auto res =
-      mt::runSplitter("(I)V", boundaryDiamondCfg(), mt::regionTestConfig());
+  // A region returns at most one value when every array return is off. Only
+  // v1 is live at cold4, so the region ends there and is split. With one array
+  // return on, a region may return up to `max_region_outputs` values and the
+  // farther boundary fits.
+  auto single_value = mt::without(mt::kMultiOutputTiers);
+  auto res = mt::runSplitter("(I)V", boundaryDiamondCfg(), single_value);
   ASSERT_EQ(res.region_splits.size(), 1u);
   // Check where the region ended, not only that it was split. Ending at cold4
   // means the split holds cold1 but not cold4. A region that took cold4 too
@@ -2126,6 +2131,50 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
       << "split extended past the retreat boundary to the far cold block";
   EXPECT_GT(countFieldRefs(split, "bd2"), 0u);
   EXPECT_GT(countFieldRefs(split, "bd3"), 0u);
+}
+
+namespace {
+// `boundaryDiamondCfg` with a float v1 and an int v2. At cold4 only v1 is
+// live, which the split returns directly. At hot_rejoin both are live, and no
+// array holds a float and an int together.
+std::string boundaryDiamondMixedCfg(size_t body = 30) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v2 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n" // cold1
+      << mt::sputChain(body, "bd1") << "  (int-to-float v1 v0)\n"
+      << "  (if-eqz v0 :cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n" // cold2
+      << mt::sputChain(body, "bd2") << "  (goto :cold4)\n"
+      << "  (:cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n" // cold3
+      << mt::sputChain(body, "bd3") << "  (goto :cold4)\n"
+      << "  (:cold4)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n" // cold4
+      << mt::sputChain(body, "bd4") << "  (add-int v2 v0 v0)\n"
+      << "  (:hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-float v1 v1 v1)\n"
+      << "  (add-int v0 v2 v2)\n"
+      << mt::hotContinuation(15 * mt::kRealisticCodeUnits)
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+} // namespace
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       FarthestUnpackableBoundaryKeepsNearerRegion) {
+  // The farther end returns a float and an int, which no array return packs.
+  // The nearer end returns the float alone, so that region still splits.
+  auto res = mt::runSplitter("(I)V", boundaryDiamondMixedCfg(),
+                             mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_GT(countFieldRefs(split, "bd1"), 0u);
+  EXPECT_GT(countFieldRefs(split, "bd2"), 0u);
+  EXPECT_GT(countFieldRefs(split, "bd3"), 0u);
+  EXPECT_EQ(countFieldRefs(split, "bd4"), 0u);
 }
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,

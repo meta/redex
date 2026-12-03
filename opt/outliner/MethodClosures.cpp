@@ -20,6 +20,7 @@
 #include "Dominators.h"
 #include "Lazy.h"
 #include "Liveness.h"
+#include "MethodSplittingConfig.h"
 #include "MethodSplittingStats.h"
 #include "MethodUtil.h"
 #include "MonitorCount.h"
@@ -466,6 +467,8 @@ std::vector<Closure> RegionStrategy::discover(
   const BlockRefusalCheck refusal = [&](cfg::Block* b) {
     return region_block_refusal(rcfg.get_reduced_block(b), b);
   };
+  // How many values a region may return, read by the boundary selection.
+  const size_t max_live_outs = max_marshalable_live_outs(m_config);
 
   // Records the outcome of a head that discovery refuses. A head that
   // discovery accepts is recorded later, at its final outcome, as the region
@@ -518,18 +521,18 @@ std::vector<Closure> RegionStrategy::discover(
       refuse(entry_block, *fate, reason, code_units);
       continue;
     }
-    // A region returns at most one value.
     GrowthRefusal why{};
     auto cuts = grow_to_rejoin(entry_block, *postdoms, refusal, liveness,
-                               /* max_live_outs */ 1, &why);
+                               max_live_outs, &why);
     if (cuts.empty()) {
       refuse(entry_block, why.fate, why.reason, code_units);
       continue;
     }
-    // Whether a region can return its value is known only once evaluation types
-    // it, and a nearer region can save more than a farther one. So every end
-    // that qualifies gives a region, and they compete: when evaluation refuses
-    // a farther region, a nearer one still splits, and selection keeps the one
+    // Whether a region can return its values is known only once evaluation
+    // types them, and a nearer region can save more than a farther one, for one
+    // because an array costs more than a direct return. So every end that
+    // qualifies gives a region, and they compete: when evaluation refuses a
+    // farther region, a nearer one still splits, and selection keeps the one
     // that saves more. The head counted as one candidate above; each further
     // region is a candidate of its own.
     m_stats.region_fates.candidates += cuts.size() - 1;

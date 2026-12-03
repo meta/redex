@@ -791,7 +791,9 @@ TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsTwoLiveOuts) {
       (add-int v0 v0 v1)
       (return v0)
     ))";
-  auto res = mt::runSplitter("(II)I", code, mt::regionTestConfig());
+  // Two results are refused only while no array return can carry them.
+  auto c = mt::without(mt::kMultiOutputTiers);
+  auto res = mt::runSplitter("(II)I", code, c);
   EXPECT_EQ(
       res.stats.region_fates[msi::CandidateFate::Discovery_TooManyLiveOuts], 1u)
       << mt::describeSelection(res);

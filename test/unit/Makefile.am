@@ -149,6 +149,7 @@ check_PROGRAMS = \
     method_splitter_region_wide_live_out_test \
     method_splitter_region_return_type_ref_budget_test \
     method_splitter_region_supply_set_test \
+    method_splitter_region_multi_live_out_array_test \
     method_splitter_suffix_net_gate_test \
     method_util_test \
     metrics_sink_test \
@@ -527,6 +528,10 @@ method_splitter_region_wide_live_out_test_SOURCES = \
 method_splitter_region_return_type_ref_budget_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionReturnTypeRefBudgetTest.cpp
+
+method_splitter_region_multi_live_out_array_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionMultiLiveOutArrayTest.cpp
 
 method_splitter_region_supply_set_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

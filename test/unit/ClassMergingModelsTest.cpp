@@ -105,6 +105,57 @@ class ClassMergingModelsTest : public ClassMergingTest {
 
 } // namespace
 
+// interface Known { void m(X x); }
+// abstract class D extends LibBase implements Known {} // LibBase is missing
+// class Caller { static void call(D d, X x) { d.m(x); } }
+//
+// LibBase could declare m(X), so the target of D.m(X) is unknown, and merging
+// X could not tell whether the reference has to follow X into the merged
+// class.
+TEST_F(ClassMergingModelsTest, PureRefWithUnknownTargetKeepsItsProtoTypes) {
+  auto* root = make_hierarchy("Lcom/f/Root;", type::java_lang_Object(),
+                              {"Lcom/f/X;", "Lcom/f/Y;"});
+  auto* known = create_internal_class(
+      DexType::make_type("Lcom/f/Known;"), type::java_lang_Object(), {},
+      ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  create_abstract_method(
+      known, "m",
+      DexProto::make_proto(
+          type::_void(),
+          DexTypeList::make_type_list({DexType::get_type("Lcom/f/X;")})));
+  m_scope.push_back(known);
+  m_scope.push_back(create_internal_class(
+      DexType::make_type("Lcom/f/D;"), DexType::make_type("Lcom/f/LibBase;"),
+      {known->get_type()}, ACC_PUBLIC | ACC_ABSTRACT));
+  auto* caller = make_class("Lcom/f/Caller;", type::java_lang_Object());
+  add_method(caller, R"(
+    (method (public static) "Lcom/f/Caller;.call:(Lcom/f/D;Lcom/f/X;)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (invoke-virtual (v0 v1) "Lcom/f/D;.m:(Lcom/f/X;)V")
+      (return-void)
+     )
+    )
+  )");
+
+  run_merging({model(root, "F")});
+
+  UnorderedSet<const DexType*> defined;
+  for (const auto* cls : m_scope) {
+    defined.insert(cls->get_type());
+  }
+  ASSERT_EQ(caller->get_dmethods().size(), 1);
+  auto* call = caller->get_dmethods()[0];
+  for (const auto& mie : InstructionIterable(call->get_code())) {
+    if (mie.insn->has_method()) {
+      for (const auto* arg : *mie.insn->get_method()->get_proto()->get_args()) {
+        EXPECT_NE(defined.find(arg), defined.end()) << SHOW(arg);
+      }
+    }
+  }
+}
+
 TEST_F(ClassMergingModelsTest, ModelsMergingTheSameClassesAreRejected) {
   auto* base = make_hierarchy("Lcom/y/Base;", type::java_lang_Object(),
                               {"Lcom/y/Other1;", "Lcom/y/Other2;"});

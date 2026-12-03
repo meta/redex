@@ -188,6 +188,28 @@ TypeSet MergeabilityChecker::exclude_unsupported_bytecode_refs_for(
               SHOW(meth_ref), SHOW(method));
         non_mergeables.insert(type);
       }
+      // Merging updates the proto of a pure ref only for an invoke-virtual
+      // that resolves to an interface method, whose proto changes with it.
+      std::vector<const DexType*> proto_types;
+      if (!meth_ref->is_external()) {
+        meth_ref->get_proto()->gather_types(proto_types);
+      }
+      std::vector<const DexType*> proto_targets;
+      for (const auto* proto_type : proto_types) {
+        const auto* elem_type = type::get_element_type_if_array(proto_type);
+        if (m_spec.merging_targets.count(elem_type) > 0) {
+          proto_targets.push_back(elem_type);
+        }
+      }
+      if (!proto_targets.empty()) {
+        bool resolved_virtual_to_interface;
+        resolve_invoke_method(insn, method, &resolved_virtual_to_interface);
+        if (!resolved_virtual_to_interface) {
+          TRACE(CLMG, 5, "[non mergeable] in the proto of pure ref %s in %s",
+                SHOW(meth_ref), SHOW(method));
+          non_mergeables.insert(proto_targets.begin(), proto_targets.end());
+        }
+      }
       continue;
     }
 

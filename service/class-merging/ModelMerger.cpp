@@ -155,14 +155,12 @@ void update_code_type_refs(
         }
         bool resolved_virtual_to_interface;
         /*const auto meth_def =*/
-        resolve_invoke_method_deprecated(insn, meth,
-                                         &resolved_virtual_to_interface);
-        // This is a very tricky case where ResolveRefs cannot resolve a
-        // MethodRef to MethodDef. It is a invoke-virtual with a MethodRef
-        // referencing an interface method implementation defined in a subclass
-        // of the referenced type. To resolve the actual def we need to go
-        // through another interface method search. Maybe we should fix it in
-        // ResolveRefs.
+        resolve_invoke_method(insn, meth, &resolved_virtual_to_interface);
+        // A pure ref with a mergeable in its proto is left only for an
+        // invoke-virtual that resolves to an interface method, whose proto
+        // changes with it: MergeabilityCheck keeps the merging targets in the
+        // proto of every other pure ref out of merging, one whose target is
+        // unknown included.
         always_assert_log(resolved_virtual_to_interface,
                           "Found mergeable referencing MethodRef %s\n",
                           SHOW(meth_ref));

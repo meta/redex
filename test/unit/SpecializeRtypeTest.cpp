@@ -485,3 +485,100 @@ TEST_F(SpecializeRtypeTest, keeps_interface_method_named_by_method_handle) {
   EXPECT_EQ(intf_get->get_proto()->get_rtype(), type::java_lang_Object());
   EXPECT_EQ(get->get_proto()->get_rtype(), type::java_lang_Object());
 }
+
+namespace {
+
+// interface I { Object get(); } // abstract, or a default method
+// abstract class D extends Missing implements I {} // Missing is not in the
+//                                                  // input
+// class E extends D { Object get() { return "E"; } }
+// Object use(D d) { return d.get(); }
+// `Missing` could declare `get()`, so `d.get()` has an unknown target, yet it
+// runs `E.get()` for an `E`. The call names `D.get()` returning `Object`,
+// which specialization does not rewrite, so `I.get()` and `E.get()` keep
+// their return type.
+DexMethod* specialize_through_unknown_target_call(bool default_method) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_get = DexMethod::make_method("LI;.get:()Ljava/lang/Object;")
+                    ->make_concrete(default_method ? ACC_PUBLIC
+                                                   : ACC_PUBLIC | ACC_ABSTRACT,
+                                    /* is_virtual */ true);
+  if (default_method) {
+    i_get->set_code(assembler::ircode_from_string(R"((
+      (load-param-object v1)
+      (const-string "I")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+    ))"));
+  }
+  i_creator.add_method(i_get);
+  auto* i = i_creator.create();
+
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  d_creator.add_interface(i->get_type());
+  auto* d = d_creator.create();
+
+  ClassCreator e_creator(DexType::make_type("LE;"));
+  e_creator.set_super(d->get_type());
+  auto* e_get = DexMethod::make_method("LE;.get:()Ljava/lang/Object;")
+                    ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  e_get->set_code(assembler::ircode_from_string(R"((
+    (load-param-object v1)
+    (const-string "E")
+    (move-result-pseudo-object v0)
+    (return-object v0)
+  ))"));
+  e_creator.add_method(e_get);
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LE;.use:(LD;)Ljava/lang/Object;"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LD;.get:()Ljava/lang/Object;")
+      (move-result-object v1)
+      (return-object v1)
+     )
+    )
+  )");
+  e_creator.add_method(use);
+  auto* e = e_creator.create();
+  for (auto* m : {e_get, use}) {
+    m->get_code()->build_cfg();
+  }
+  if (default_method) {
+    i_get->get_code()->build_cfg();
+  }
+
+  DexStore store("classes");
+  store.add_classes({i, d, e});
+  DexStoresVector stores{store};
+  Scope scope{i, d, e};
+  resolve_refs::MethodToInferredReturnType candidates{
+      {e_get, type::java_lang_String()}};
+  if (default_method) {
+    candidates.emplace(i_get, type::java_lang_String());
+  }
+  resolve_refs::RtypeSpecialization specialization(
+      candidates, XStoreRefs(stores, /* normal_primary_dex */ false));
+  specialization.specialize_rtypes(scope, build_subtype_maps(scope));
+  return e_get;
+}
+
+} // namespace
+
+TEST_F(SpecializeRtypeTest, keeps_abstract_possible_target_of_unknown_call) {
+  create_object_class();
+  auto* e_get = specialize_through_unknown_target_call(
+      /* default_method */ false);
+  EXPECT_EQ(e_get->get_proto()->get_rtype(), type::java_lang_Object());
+}
+
+TEST_F(SpecializeRtypeTest, keeps_default_possible_target_of_unknown_call) {
+  create_object_class();
+  auto* e_get = specialize_through_unknown_target_call(
+      /* default_method */ true);
+  EXPECT_EQ(e_get->get_proto()->get_rtype(), type::java_lang_Object());
+}

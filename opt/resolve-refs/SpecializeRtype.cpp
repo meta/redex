@@ -373,10 +373,18 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
   Timer t("specialize_rtype");
   const auto& override_graph = method_override_graph::build_graph(scope);
   InsertOnlyConcurrentMap<DexMethod*, const DexType*> virtual_roots;
+  // A method handle, or a call with an unknown target, names a method by a
+  // reference that specialization does not rewrite, so the methods it may run
+  // keep their return type. A resolved invoke-super that ResolveRefs leaves
+  // naming another method needs the same and does not get it yet: dex 037
+  // only (T300238161).
   const auto methods_named_by_method_handles =
       method::gather_methods_named_by_method_handles(scope);
-  auto is_named_by_method_handle = [&](const DexMethod* meth) {
-    return methods_named_by_method_handles.count(meth) != 0;
+  const auto possible_targets_of_unknown_calls =
+      method::gather_possible_targets_of_unknown_calls(scope);
+  auto has_fixed_proto = [&](const DexMethod* meth) {
+    return methods_named_by_method_handles.count(meth) != 0 ||
+           possible_targets_of_unknown_calls.count(meth) != 0;
   };
 
   // Preprocess the candidates to cut down the size of candidates.
@@ -408,7 +416,7 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
   // Update direct targets.
   for (const auto& pair : m_candidates) {
     auto* meth = pair.first;
-    if (meth->is_virtual() || is_named_by_method_handle(meth)) {
+    if (meth->is_virtual() || has_fixed_proto(meth)) {
       continue;
     }
     const auto* better_rtype = pair.second;
@@ -430,8 +438,7 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
     const auto* better_rtype = virtual_roots.at(root);
     const auto& overrides = method_override_graph::get_overriding_methods(
         *override_graph, root, true);
-    if (is_named_by_method_handle(root) ||
-        unordered_any_of(overrides, is_named_by_method_handle)) {
+    if (has_fixed_proto(root) || unordered_any_of(overrides, has_fixed_proto)) {
       continue;
     }
     auto* new_proto =

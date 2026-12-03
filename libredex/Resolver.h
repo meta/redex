@@ -26,9 +26,8 @@ struct SubtypeMaps;
 
 /*
  * What the resolver returns (`resolve_method`, `resolve_virtual`,
- * `resolve_super`, `resolve_direct`, `resolve_static`, `resolve_invoke_method`;
- * the `*_deprecated` variants keep their older behavior until their callers
- * move):
+ * `resolve_super`, `resolve_direct`, `resolve_static`,
+ * `resolve_invoke_method`):
  *
  * - The method definition, internal or external, that the method reference
  *   resolves to. For a Virtual or Super search that reaches interface methods,
@@ -95,6 +94,19 @@ struct SubtypeMaps;
  *
  * `find_top_impl` and `find_top_intf_impl` answer structural questions about
  * the known hierarchy instead; their nullptr means "not in the known chain".
+ *
+ * Which function answers which question:
+ * - the method an invoke calls: `resolve_invoke_method(insn, caller)`; pass the
+ *   caller, which an invoke-super needs;
+ * - a lookup through another class, such as an inferred receiver type:
+ *   `resolve_method(cls, name, proto, search)`;
+ * - every method a call may run: `PossibleCallTargets`;
+ * - the methods a pass must not re-sign:
+ *   `method::gather_possible_targets_of_unknown_calls`;
+ * - the method ART checks access to: `resolve_call`; the method an invoke-super
+ *   names: `resolve_super_reference`;
+ * - which class of the chain defines a vmethod: `find_class_chain_vmethod`;
+ * - whether a call leaves the program: `is_external_call`.
  */
 
 /**
@@ -110,24 +122,14 @@ struct SubtypeMaps;
 enum class MethodSearch {
   Direct, // invoke-direct: the named class only, no dispatch (see above)
   Static, // invoke-static: dmethods in class and up the hierarchy
-  Virtual, // invoke-virtual: vmethods in class and up the hierarchy
-  Super, // invoke-super: vmethods up the hierarchy
+  Virtual, // invoke-virtual: vmethods in class and up the hierarchy, then
+           // the most specific superinterface method (see above)
+  Super, // invoke-super: like Virtual, from the caller's superclass or from
+         // the referenced interface
   Any, // any method (vmethods or dmethods) in class and up the hierarchy
        // but not interfaces
   Interface, // invoke-interface: first match in the interface graph (see
              // above)
-  InterfaceVirtual // invoke-virtual but the final resolved method is interface
-                   // method. Fallback to interface search when virtual search
-                   // failed.
-                   // This is added because we don't have Miranda methods in
-                   // Redex but this case exists:
-                   // Interface a { something(); }
-                   // class b implements a {}
-                   // class c extends b { something(){} }
-                   // ... invoke-virtual b.something() ...
-                   // MethodSearch::Virtual will return nullptr. So we added
-                   // MethodSearch::InterfaceVirtual that can resolve to
-                   // a.something()
 };
 
 struct MethodRefCacheKey {
@@ -404,18 +406,6 @@ void for_each_named_type(const IRInstruction* insn, Fn&& f) {
 }
 
 /**
- * Given a scope defined by DexClass, a name and a proto look for a method
- * definition in scope.
- * The lookup is performed according to the search rules specified via
- * MethodSearch.
- */
-DexMethod* resolve_method_deprecated(const DexClass*,
-                                     const DexString*,
-                                     const DexProto*,
-                                     MethodSearch search = MethodSearch::Any,
-                                     const DexMethod* caller = nullptr);
-
-/**
  * The method a `search` from class `cls` finds, as for a reference to `cls`
  * (see the top of this file), but without the shortcut for a reference that is
  * already a definition. For a lookup through another class, such as an
@@ -429,15 +419,9 @@ DexMethod* resolve_method(const DexClass* cls,
                           const DexMethod* caller = nullptr);
 
 /**
- * Given a scope defined by DexClass, a name and a proto look for a vmethod
- * definition in scope.
+ * A Virtual search from `cls` (see the top of this file): the result can be an
+ * interface method, and nullptr means the target is unknown.
  */
-inline DexMethod* resolve_virtual_deprecated(const DexClass* cls,
-                                             const DexString* name,
-                                             const DexProto* proto) {
-  return resolve_method_deprecated(cls, name, proto, MethodSearch::Virtual);
-}
-
 inline DexMethod* resolve_virtual(const DexClass* cls,
                                   const DexString* name,
                                   const DexProto* proto) {
@@ -445,17 +429,10 @@ inline DexMethod* resolve_virtual(const DexClass* cls,
 }
 
 /**
- * Given a scope defined by DexClass, a name and a proto look for a vmethod
- * definition in scope.
+ * A Super search through `cls` from `caller` (see the top of this file): an
+ * interface method of `cls` when it is an interface, else a Virtual search
+ * from the caller's superclass.
  */
-inline DexMethod* resolve_super_deprecated(const DexClass* cls,
-                                           const DexString* name,
-                                           const DexProto* proto,
-                                           const DexMethod* caller) {
-  return resolve_method_deprecated(cls, name, proto, MethodSearch::Super,
-                                   caller);
-}
-
 inline DexMethod* resolve_super(const DexClass* cls,
                                 const DexString* name,
                                 const DexProto* proto,
@@ -467,12 +444,6 @@ inline DexMethod* resolve_super(const DexClass* cls,
  * Given a scope defined by DexClass, a name and a proto look for a dmethod
  * definition in class only.
  */
-inline DexMethod* resolve_direct_deprecated(const DexClass* cls,
-                                            const DexString* name,
-                                            const DexProto* proto) {
-  return resolve_method_deprecated(cls, name, proto, MethodSearch::Direct);
-}
-
 inline DexMethod* resolve_direct(const DexClass* cls,
                                  const DexString* name,
                                  const DexProto* proto) {
@@ -483,12 +454,6 @@ inline DexMethod* resolve_direct(const DexClass* cls,
  * Given a scope defined by DexClass, a name and a proto look for a dmethod
  * definition in scope.
  */
-inline DexMethod* resolve_static_deprecated(const DexClass* cls,
-                                            const DexString* name,
-                                            const DexProto* proto) {
-  return resolve_method_deprecated(cls, name, proto, MethodSearch::Static);
-}
-
 inline DexMethod* resolve_static(const DexClass* cls,
                                  const DexString* name,
                                  const DexProto* proto) {
@@ -496,15 +461,8 @@ inline DexMethod* resolve_static(const DexClass* cls,
 }
 
 /**
- * Given a scope defined by DexClass, a name and a proto look for a vmethod
- * definition in the scope defined by the interface.
+ * An Interface search from `cls` (see the top of this file).
  */
-inline DexMethod* resolve_interface_method_deprecated(const DexClass* cls,
-                                                      const DexString* name,
-                                                      const DexProto* proto) {
-  return resolve_method_deprecated(cls, name, proto, MethodSearch::Interface);
-}
-
 inline DexMethod* resolve_interface_method(const DexClass* cls,
                                            const DexString* name,
                                            const DexProto* proto) {
@@ -524,9 +482,6 @@ inline DexMethod* resolve_interface_method(const DexClass* cls,
  *
  * - If the type the method belongs to is unknown return nullptr.
  */
-DexMethod* resolve_method_deprecated(DexMethodRef* method,
-                                     MethodSearch search,
-                                     const DexMethod* caller = nullptr);
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           const DexMethod* caller = nullptr);
@@ -542,10 +497,6 @@ DexMethod* resolve_method(DexMethodRef* method,
  *
  * Note that the cache is not thread-safe.
  */
-DexMethod* resolve_method_deprecated(DexMethodRef* method,
-                                     MethodSearch search,
-                                     MethodRefCache& ref_cache,
-                                     const DexMethod* caller = nullptr);
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           MethodRefCache& ref_cache,
@@ -554,35 +505,16 @@ DexMethod* resolve_method(DexMethodRef* method,
  * Resolve a method and cache the mapping. This method has the same behavior as
  * the other resolve_method with a cache, but this method is thread-safe.
  */
-DexMethod* resolve_method_deprecated(
-    DexMethodRef* method,
-    MethodSearch search,
-    ConcurrentMethodRefCache& concurrent_ref_cache,
-    const DexMethod* caller = nullptr);
-
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           ConcurrentMethodRefCache& concurrent_ref_cache,
                           const DexMethod* caller = nullptr);
 
 /**
- * Resolve the method of an invoke instruction. Note that there are some
- * invoke-virtual call on methods whose def are actually in interface. Thus, for
- * an invoke-virtual, it first tries MethodSearch::Virtual, and then
- * MethodSearch::InterfaceVirtual.
+ * Resolve the method of an invoke instruction with the search its opcode
+ * implies. An invoke-virtual can resolve to a method of an interface, which
+ * `resolved_virtual_to_interface` reports.
  */
-DexMethod* resolve_invoke_method_deprecated(
-    const IRInstruction* insn,
-    const DexMethod* caller = nullptr,
-    bool* resolved_virtual_to_interface = nullptr);
-
-// Resolves `callee_ref` as an invoke instruction with `opcode` would.
-DexMethod* resolve_invoke_method_deprecated(
-    IROpcode opcode,
-    DexMethodRef* callee_ref,
-    const DexMethod* caller = nullptr,
-    bool* resolved_virtual_to_interface = nullptr);
-
 DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                  const DexMethod* caller = nullptr,
                                  bool* resolved_virtual_to_interface = nullptr);
@@ -669,12 +601,6 @@ inline DexMethod* resolve_call(IROpcode opcode,
   return resolve_call(opcode_to_search(opcode), method_ref, method_handle,
                       caller);
 }
-
-DexMethod* resolve_invoke_method_deprecated(
-    const IRInstruction* insn,
-    MethodRefCache& ref_cache,
-    const DexMethod* caller = nullptr,
-    bool* resolved_virtual_to_interface = nullptr);
 
 DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                  MethodRefCache& ref_cache,
@@ -857,16 +783,6 @@ inline DexField* resolve_field(const DexFieldRef* field,
  * calls a method.
  */
 DexField* resolve_field_handle(const DexMethodHandle* method_handle);
-
-struct ConcurrentMethodResolverDeprecated {
-  ConcurrentMethodRefCache concurrent_resolve_cache;
-  DexMethod* operator()(DexMethodRef* method,
-                        MethodSearch search,
-                        const DexMethod* caller) {
-    return resolve_method_deprecated(method, search, concurrent_resolve_cache,
-                                     caller);
-  }
-};
 
 struct ConcurrentMethodResolver {
   ConcurrentMethodRefCache concurrent_resolve_cache;

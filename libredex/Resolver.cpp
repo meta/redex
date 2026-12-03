@@ -204,14 +204,7 @@ DexMethod* resolve_method_impl(const DexClass* cls,
                                const DexString* name,
                                const DexProto* proto,
                                MethodSearch search,
-                               const DexMethod* caller,
-                               bool default_interface_switch) {
-  if (default_interface_switch && search == MethodSearch::InterfaceVirtual) {
-    // MethodSearch::InterfaceVirtual is special handling for miranda
-    // methods in dex35 context, with default interface methods, we
-    // will unify miranda method handling with default interface method
-    search = MethodSearch::Virtual;
-  }
+                               const DexMethod* caller) {
   if (search == MethodSearch::Interface) {
     if (cls != nullptr) {
       if (!is_interface(cls)) {
@@ -225,16 +218,13 @@ DexMethod* resolve_method_impl(const DexClass* cls,
   }
   if (search == MethodSearch::Super) {
     always_assert(cls != nullptr);
-    if (default_interface_switch) {
-      // Check if the method reference is to an interface
-      // For super calls to interface default methods, resolve from the
-      // interface
-      if (is_interface(cls)) {
-        // The result can be abstract, as for a class: the call then throws an
-        // AbstractMethodError.
-        return find_most_specific_interface_method(
-            cls, name, proto, false /* walk_through_super */);
-      }
+    // For super calls to interface default methods, resolve from the
+    // interface
+    if (is_interface(cls)) {
+      // The result can be abstract, as for a class: the call then throws an
+      // AbstractMethodError.
+      return find_most_specific_interface_method(
+          cls, name, proto, false /* walk_through_super */);
     }
     // With a caller, the search starts at the caller's superclass, whatever
     // class the reference names; without one, it is a Virtual search from
@@ -259,12 +249,6 @@ DexMethod* resolve_method_impl(const DexClass* cls,
   const DexClass* original_cls = cls;
 
   while (cls != nullptr) {
-    if (search == MethodSearch::InterfaceVirtual) {
-      auto* try_intf = resolve_intf_method_ref(cls, name, proto);
-      if (try_intf != nullptr) {
-        return try_intf;
-      }
-    }
     if (search == MethodSearch::Virtual || search == MethodSearch::Any) {
       for (const auto& vmeth : cls->get_vmethods()) {
         if (match(name, proto, vmeth)) {
@@ -286,11 +270,10 @@ DexMethod* resolve_method_impl(const DexClass* cls,
   }
 
   // For Virtual search (including Super converted to Virtual), if not found in
-  // class hierarchy, check interfaces for default methods when
-  // default_interface_switch is enabled. This also runs when the class chain
-  // ends at an undefined superclass; the search then returns nullptr.
-  if (default_interface_switch && search == MethodSearch::Virtual &&
-      original_cls != nullptr) {
+  // class hierarchy, check interfaces for default methods. This also runs when
+  // the class chain ends at an undefined superclass; the search then returns
+  // nullptr.
+  if (search == MethodSearch::Virtual && original_cls != nullptr) {
     // Search through all interfaces in the class hierarchy for default methods
     // We need to walk up the class hierarchy and collect all interface methods
     return find_most_specific_interface_method(original_cls, name, proto,
@@ -302,19 +285,15 @@ DexMethod* resolve_method_impl(const DexClass* cls,
 
 DexMethod* resolve_method_impl(DexMethodRef* method,
                                MethodSearch search,
-                               const DexMethod* caller,
-                               bool default_interface_switch) {
+                               const DexMethod* caller) {
   if (search == MethodSearch::Super) {
     if (caller != nullptr) {
       auto* cls = type_class(method->get_class());
       if (cls == nullptr) {
         return nullptr;
       }
-      return default_interface_switch
-                 ? resolve_super(cls, method->get_name(), method->get_proto(),
-                                 caller)
-                 : resolve_super_deprecated(cls, method->get_name(),
-                                            method->get_proto(), caller);
+      return resolve_super(cls, method->get_name(), method->get_proto(),
+                           caller);
     }
     // According to the JLS and Dalvik bytecode spec, a ::Super search requires
     // knowing the "current class" (of the caller). However, when we get here,
@@ -334,19 +313,16 @@ DexMethod* resolve_method_impl(DexMethodRef* method,
     return nullptr;
   }
   return resolve_method_impl(cls, method->get_name(), method->get_proto(),
-                             search, nullptr /*caller=*/,
-                             default_interface_switch);
+                             search, nullptr /*caller=*/);
 }
 
 DexMethod* resolve_method_impl(DexMethodRef* method,
                                MethodSearch search,
                                MethodRefCache& ref_cache,
-                               const DexMethod* caller,
-                               bool default_interface_switch) {
+                               const DexMethod* caller) {
   if (search == MethodSearch::Super) {
     // We don't have cache for that since caller might be different.
-    return resolve_method_impl(method, search, caller,
-                               default_interface_switch);
+    return resolve_method_impl(method, search, caller);
   }
   auto* m = method->as_def();
   if (m != nullptr) {
@@ -356,8 +332,7 @@ DexMethod* resolve_method_impl(DexMethodRef* method,
   if (def != ref_cache.end()) {
     return def->second;
   }
-  auto* mdef =
-      resolve_method_impl(method, search, caller, default_interface_switch);
+  auto* mdef = resolve_method_impl(method, search, caller);
   if (mdef != nullptr) {
     ref_cache.emplace(MethodRefCacheKey{method, search}, mdef);
   }
@@ -367,12 +342,10 @@ DexMethod* resolve_method_impl(DexMethodRef* method,
 DexMethod* resolve_method_impl(DexMethodRef* method,
                                MethodSearch search,
                                ConcurrentMethodRefCache& concurrent_ref_cache,
-                               const DexMethod* caller,
-                               bool default_interface_switch) {
+                               const DexMethod* caller) {
   if (search == MethodSearch::Super) {
     // We don't have cache for that since caller might be different.
-    return resolve_method_impl(method, search, caller,
-                               default_interface_switch);
+    return resolve_method_impl(method, search, caller);
   }
   auto* m = method->as_def();
   if (m != nullptr) {
@@ -382,8 +355,7 @@ DexMethod* resolve_method_impl(DexMethodRef* method,
   if (res != nullptr) {
     return *res;
   }
-  auto* mdef =
-      resolve_method_impl(method, search, caller, default_interface_switch);
+  auto* mdef = resolve_method_impl(method, search, caller);
   if (mdef != nullptr) {
     concurrent_ref_cache.emplace(MethodRefCacheKey{method, search}, mdef);
   }
@@ -393,17 +365,9 @@ DexMethod* resolve_method_impl(DexMethodRef* method,
 DexMethod* resolve_invoke_method_impl(IROpcode opcode,
                                       DexMethodRef* callee_ref,
                                       const DexMethod* caller,
-                                      bool* resolved_virtual_to_interface,
-                                      bool default_interface_switch) {
+                                      bool* resolved_virtual_to_interface) {
   auto search = opcode_to_search(opcode);
-  auto* callee =
-      resolve_method_impl(callee_ref, search, caller, default_interface_switch);
-  if (!default_interface_switch && (callee == nullptr) &&
-      search == MethodSearch::Virtual) {
-    // For new API we will handle miranda methods in virtual search
-    callee = resolve_method_impl(callee_ref, MethodSearch::InterfaceVirtual,
-                                 caller, default_interface_switch);
-  }
+  auto* callee = resolve_method_impl(callee_ref, search, caller);
   if (resolved_virtual_to_interface != nullptr) {
     *resolved_virtual_to_interface = false;
     if (search == MethodSearch::Virtual && callee != nullptr) {
@@ -419,18 +383,10 @@ DexMethod* resolve_invoke_method_impl(IROpcode opcode,
 DexMethod* resolve_invoke_method_impl(const IRInstruction* insn,
                                       MethodRefCache& ref_cache,
                                       const DexMethod* caller,
-                                      bool* resolved_virtual_to_interface,
-                                      bool default_interface_switch) {
+                                      bool* resolved_virtual_to_interface) {
   auto* callee_ref = insn->get_method();
   auto search = opcode_to_search(insn);
-  auto* callee = resolve_method_impl(callee_ref, search, ref_cache, caller,
-                                     default_interface_switch);
-  if (!default_interface_switch && (callee == nullptr) &&
-      search == MethodSearch::Virtual) {
-    // For new API we will handle miranda methods in virtual search
-    callee = resolve_method_impl(callee_ref, MethodSearch::InterfaceVirtual,
-                                 ref_cache, caller, default_interface_switch);
-  }
+  auto* callee = resolve_method_impl(callee_ref, search, ref_cache, caller);
   if (resolved_virtual_to_interface != nullptr) {
     *resolved_virtual_to_interface = false;
     if (search == MethodSearch::Virtual && callee != nullptr) {
@@ -445,71 +401,32 @@ DexMethod* resolve_invoke_method_impl(const IRInstruction* insn,
 
 } // namespace
 
-DexMethod* resolve_invoke_method_deprecated(
-    const IRInstruction* insn,
-    MethodRefCache& ref_cache,
-    const DexMethod* caller,
-    bool* resolved_virtual_to_interface) {
-  return resolve_invoke_method_impl(insn, ref_cache, caller,
-                                    resolved_virtual_to_interface, false);
-}
-
 DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                  MethodRefCache& ref_cache,
                                  const DexMethod* caller,
                                  bool* resolved_virtual_to_interface) {
   return resolve_invoke_method_impl(insn, ref_cache, caller,
-                                    resolved_virtual_to_interface, true);
-}
-
-DexMethod* resolve_method_deprecated(
-    DexMethodRef* method,
-    MethodSearch search,
-    ConcurrentMethodRefCache& concurrent_ref_cache,
-    const DexMethod* caller) {
-  return resolve_method_impl(method, search, concurrent_ref_cache, caller,
-                             false);
+                                    resolved_virtual_to_interface);
 }
 
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           ConcurrentMethodRefCache& concurrent_ref_cache,
                           const DexMethod* caller) {
-  return resolve_method_impl(method, search, concurrent_ref_cache, caller,
-                             true);
-}
-
-DexMethod* resolve_method_deprecated(DexMethodRef* method,
-                                     MethodSearch search,
-                                     MethodRefCache& ref_cache,
-                                     const DexMethod* caller) {
-  return resolve_method_impl(method, search, ref_cache, caller, false);
+  return resolve_method_impl(method, search, concurrent_ref_cache, caller);
 }
 
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           MethodRefCache& ref_cache,
                           const DexMethod* caller) {
-  return resolve_method_impl(method, search, ref_cache, caller, true);
+  return resolve_method_impl(method, search, ref_cache, caller);
 }
 
-DexMethod* resolve_method_deprecated(DexMethodRef* method,
-                                     MethodSearch search,
-                                     const DexMethod* caller) {
-  return resolve_method_impl(method, search, caller, false);
-}
 DexMethod* resolve_method(DexMethodRef* method,
                           MethodSearch search,
                           const DexMethod* caller) {
-  return resolve_method_impl(method, search, caller, true);
-}
-
-DexMethod* resolve_method_deprecated(const DexClass* cls,
-                                     const DexString* name,
-                                     const DexProto* proto,
-                                     MethodSearch search,
-                                     const DexMethod* caller) {
-  return resolve_method_impl(cls, name, proto, search, caller, false);
+  return resolve_method_impl(method, search, caller);
 }
 
 DexMethod* resolve_method(const DexClass* cls,
@@ -517,31 +434,14 @@ DexMethod* resolve_method(const DexClass* cls,
                           const DexProto* proto,
                           MethodSearch search,
                           const DexMethod* caller) {
-  return resolve_method_impl(cls, name, proto, search, caller, true);
-}
-
-DexMethod* resolve_invoke_method_deprecated(
-    const IRInstruction* insn,
-    const DexMethod* caller,
-    bool* resolved_virtual_to_interface) {
-  return resolve_invoke_method_impl(insn->opcode(), insn->get_method(), caller,
-                                    resolved_virtual_to_interface, false);
-}
-
-DexMethod* resolve_invoke_method_deprecated(
-    IROpcode opcode,
-    DexMethodRef* callee_ref,
-    const DexMethod* caller,
-    bool* resolved_virtual_to_interface) {
-  return resolve_invoke_method_impl(opcode, callee_ref, caller,
-                                    resolved_virtual_to_interface, false);
+  return resolve_method_impl(cls, name, proto, search, caller);
 }
 
 DexMethod* resolve_invoke_method(const IRInstruction* insn,
                                  const DexMethod* caller,
                                  bool* resolved_virtual_to_interface) {
   return resolve_invoke_method_impl(insn->opcode(), insn->get_method(), caller,
-                                    resolved_virtual_to_interface, true);
+                                    resolved_virtual_to_interface);
 }
 
 DexMethod* resolve_invoke_method(IROpcode opcode,
@@ -549,7 +449,7 @@ DexMethod* resolve_invoke_method(IROpcode opcode,
                                  const DexMethod* caller,
                                  bool* resolved_virtual_to_interface) {
   return resolve_invoke_method_impl(opcode, callee_ref, caller,
-                                    resolved_virtual_to_interface, true);
+                                    resolved_virtual_to_interface);
 }
 
 namespace {

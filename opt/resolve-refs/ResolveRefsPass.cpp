@@ -322,7 +322,7 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
   insn->set_method(mdef);
   stats.num_mref_simple_resolved++;
   if (resolved_virtual_to_interface && (cls != nullptr) && is_interface(cls)) {
-    TRACE(RESO, 4, "InterfaceVirtual resolve to %s in %s", SHOW(mdef),
+    TRACE(RESO, 4, "Resolved to interface method %s in %s", SHOW(mdef),
           SHOW(insn));
     insn->set_opcode(OPCODE_INVOKE_INTERFACE);
     stats.num_resolve_to_interface++;

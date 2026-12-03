@@ -34,6 +34,7 @@ TEST_F(RegionPlanTest, MakeSoloRegionSharesItsRejoin) {
   SwitchFixture f;
   auto member = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
   auto plan = msi::RegionPlan::make({&member}, msi::ReturnVoid{}, nullptr);
+  EXPECT_TRUE(std::holds_alternative<msi::ExitShared>(plan.exit()));
   EXPECT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::None);
   EXPECT_EQ(plan.split_rtype(), type::_void());
   EXPECT_TRUE(plan.written_registers().empty());
@@ -61,6 +62,7 @@ TEST_F(RegionPlanTest, MakeFanRetargetsWhenTheDefaultStays) {
   auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case0));
   const auto dispatch = f.partition({c0.target, c1.target});
   auto plan = msi::RegionPlan::make({&c0, &c1}, msi::ReturnVoid{}, &dispatch);
+  EXPECT_TRUE(std::holds_alternative<msi::ExitShared>(plan.exit()));
   EXPECT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::Retarget);
 }
 
@@ -70,7 +72,27 @@ TEST_F(RegionPlanTest, MakeFanDeletesGroupedKeysWhenItTakesTheDefault) {
   auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
   const auto dispatch = f.partition({c0.target, d.target});
   auto plan = msi::RegionPlan::make({&c0, &d}, msi::ReturnVoid{}, &dispatch);
+  EXPECT_TRUE(std::holds_alternative<msi::ExitShared>(plan.exit()));
   EXPECT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::DeleteGrouped);
+}
+
+TEST_F(RegionPlanTest, MakeFanWhoseMembersRejoinApartHasPerCaseExits) {
+  SwitchFixture f;
+  ASSERT_NE(SwitchFixture::rejoin_of(f.case0),
+            SwitchFixture::rejoin_of(f.case1));
+  auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
+  auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case1));
+  auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
+  // One call block per continuation needs every grouped edge, even with the
+  // default taken.
+  const auto dispatch = f.partition({c0.target, c1.target, d.target});
+  auto plan =
+      msi::RegionPlan::make({&c0, &c1, &d}, msi::ReturnVoid{}, &dispatch);
+  const auto* per_case = std::get_if<msi::ExitPerCase>(&plan.exit());
+  ASSERT_NE(per_case, nullptr);
+  // Case 0 and the default continue at one block, case 1 at another.
+  EXPECT_EQ(per_case->continuations, 2u);
+  EXPECT_EQ(plan.host_switch_edit(), msi::HostSwitchEdit::Retarget);
 }
 
 TEST_F(RegionPlanTest, MakeRefusesAFanWithoutDispatcher) {
@@ -109,14 +131,38 @@ TEST_F(RegionPlanTest, LiveExitsOfAFanNeedEveryMemberAtTheRejoin) {
     auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
     auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
     const std::vector<const msi::Closure*> members{&c0, &d};
+    const auto dispatch = f.partition({c0.target, d.target});
+    auto plan = msi::RegionPlan::make(members, msi::ReturnVoid{}, &dispatch);
     if (redirected < members.size()) {
       redirect_exit(*members[redirected]);
-      EXPECT_FALSE(msi::resolve_live_exits(members).has_value())
+      EXPECT_FALSE(msi::resolve_live_exits(plan, members).has_value())
           << "member " << redirected;
     } else {
-      auto live = msi::resolve_live_exits(members);
+      auto live = msi::resolve_live_exits(plan, members);
       ASSERT_TRUE(live.has_value());
-      EXPECT_EQ(live->target, SwitchFixture::rejoin_of(f.case0));
+      EXPECT_EQ(std::get<msi::SharedExit>(*live).target,
+                SwitchFixture::rejoin_of(f.case0));
     }
   }
+}
+
+// A switch group whose cases have different continuations is charged one call
+// block per continuation. Once an earlier split redirects the exit of a case
+// that shared its continuation, the switch group would need more call blocks
+// than it was charged for, so it is stale.
+TEST_F(RegionPlanTest,
+       LiveExitsOfAPerCaseFanNeedNoMoreContinuationsThanCharged) {
+  SwitchFixture f;
+  auto c0 = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
+  auto c1 = region_closure(f.case1, SwitchFixture::rejoin_of(f.case1));
+  auto d = region_closure(f.dflt, SwitchFixture::rejoin_of(f.dflt));
+  const std::vector<const msi::Closure*> members{&c0, &c1, &d};
+  const auto dispatch = f.partition({c0.target, c1.target, d.target});
+  auto plan = msi::RegionPlan::make(members, msi::ReturnVoid{}, &dispatch);
+  ASSERT_EQ(std::get<msi::ExitPerCase>(plan.exit()).continuations, 2u);
+  auto live = msi::resolve_live_exits(plan, members);
+  ASSERT_TRUE(live.has_value());
+  EXPECT_TRUE(std::holds_alternative<msi::PerCaseExits>(*live));
+  redirect_exit(d);
+  EXPECT_FALSE(msi::resolve_live_exits(plan, members).has_value());
 }

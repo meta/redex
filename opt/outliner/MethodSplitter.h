@@ -32,12 +32,13 @@ using DexStoresVector = std::vector<DexStore>;
 
 namespace method_splitting_impl {
 
-// A region split's plan, and the continuation its preflight read from the live
-// CFG. The continuation discovery found is provisional: an earlier split in the
-// same method may have redirected an out-edge of a region block.
+// A region split's plan and its continuations, read from the CFG as it is
+// just before emission. The continuations discovery recorded may be out of
+// date: an earlier split in the same method may have redirected a region
+// block's out-edge.
 struct RegionEmission {
   const RegionPlan* plan;
-  SharedExit exits;
+  LiveExits exits;
 };
 
 class SplitMethod {
@@ -74,7 +75,7 @@ class SplitMethod {
         m_new_method(new_method),
         m_launchpad_template(launchpad_template),
         m_launchpad_sb(std::move(launchpad_sb)),
-        m_region(region) {}
+        m_region(std::move(region)) {}
 
   static SplitMethod create_region_split(
       const SplittableClosure& splittable_closure,

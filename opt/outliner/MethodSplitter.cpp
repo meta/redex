@@ -200,20 +200,21 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
          ++it) {
       const auto* splittable_closure = *it;
       auto* method = splittable_closure->method_closures->method;
-      // The block the region hands control back to, in the live CFG: an
-      // earlier split in the same method may have redirected the out-edge
-      // discovery saw. A region with no unique live block shared by every
-      // member is not emitted, rather than wired to a stale block.
+      // The blocks the region hands control back to, in the live CFG: an
+      // earlier split in the same method may have redirected the out-edges
+      // discovery saw. A region whose live exits no longer have the shape its
+      // plan was costed for is not emitted, rather than wired to a stale block.
       std::optional<RegionEmission> region;
       if (splittable_closure->is_region()) {
-        auto live_exits = resolve_live_exits(splittable_closure->closures);
+        auto live_exits = resolve_live_exits(*splittable_closure->region_plan,
+                                             splittable_closure->closures);
         if (!live_exits) {
           record(*splittable_closure,
                  CandidateFate::Emission_StaleContinuation);
           continue;
         }
         region = RegionEmission{.plan = &*splittable_closure->region_plan,
-                                .exits = *live_exits};
+                                .exits = std::move(*live_exits)};
       }
       std::string id =
           method->get_class()->str() + "." + method->get_name()->str();
@@ -254,7 +255,7 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       }
       auto split_method = SplitMethod::create(
           *splittable_closure, method->get_class(), split_name, arg_types,
-          type_checker_config, region);
+          type_checker_config, std::move(region));
       auto* new_method = split_method.get_new_method();
 
       new_method->rstate.set_dont_inline(); // Don't undo our work.
@@ -712,7 +713,8 @@ SplitDispatcher make_split_dispatcher(cfg::ControlFlowGraph& split_cfg,
 // Applies `edit` to the host switch `sw`; the split takes the switch's edges
 // into `taken_heads`. Each edge gets the edit that `host_switch_edge_edit`
 // gives it. An edge redirected to a call block goes to the block
-// `launchpad_for` returns, and `launchpad_for` is called once per such edge.
+// `launchpad_for` returns, and `launchpad_for` is called once per such edge,
+// in case-key order with the default first.
 void edit_host_switch(
     cfg::ControlFlowGraph& cfg,
     cfg::Block* sw,
@@ -727,14 +729,23 @@ void edit_host_switch(
   case HostSwitchEdit::None:
     not_reached();
   case HostSwitchEdit::Retarget: {
-    // Retargeting an edge moves it within `sw`'s successor list, so walk a
-    // copy.
-    const std::vector<cfg::Edge*> edges(sw->succs().begin(), sw->succs().end());
-    for (auto* e : edges) {
+    // The edges that move, in case-key order with the default first, so the
+    // call blocks `launchpad_for` makes do not depend on the order earlier
+    // edits left `sw`'s successor list in. Retargeting an edge moves it within
+    // that list, so the walk is over this copy.
+    std::vector<cfg::Edge*> moving;
+    for (auto* e : sw->succs()) {
       always_assert(edge_edit(e) != SwitchEdgeEdit::Delete);
       if (edge_edit(e) == SwitchEdgeEdit::ToLaunchpad) {
-        cfg.set_edge_target(e, launchpad_for(e));
+        moving.push_back(e);
       }
+    }
+    std::sort(moving.begin(), moving.end(),
+              [](const cfg::Edge* a, const cfg::Edge* b) {
+                return a->case_key() < b->case_key();
+              });
+    for (auto* e : moving) {
+      cfg.set_edge_target(e, launchpad_for(e));
     }
     return;
   }
@@ -1060,7 +1071,7 @@ SplitMethod SplitMethod::create_region_split(
   assert_type_consistent(split_method, type_checker_config);
 
   return SplitMethod{splittable_closure, split_method, launchpad_template,
-                     std::move(launchpad_sb), region};
+                     std::move(launchpad_sb), std::move(region)};
 }
 
 SplitMethod SplitMethod::create(
@@ -1075,7 +1086,8 @@ SplitMethod SplitMethod::create(
   // trims to the region's blocks -- see `create_region_split`.
   if (region) {
     return create_region_split(splittable_closure, target_type, split_name,
-                               arg_types, type_checker_config, *region);
+                               arg_types, type_checker_config,
+                               std::move(*region));
   }
 
   auto* method = splittable_closure.method_closures->method;
@@ -1141,9 +1153,49 @@ void SplitMethod::apply_code_changes() {
   auto* proto = method->get_proto();
   auto* code = method->get_code();
   auto& cfg = code->cfg();
-  auto* launchpad =
-      make_launchpad(cfg, method, m_new_method, m_splittable_closure.args,
-                     std::move(m_launchpad_sb));
+  const auto& args = m_splittable_closure.args;
+
+  // A switch group whose cases return no value and continue at different
+  // blocks gets one call block for each continuation: `invoke <split>; goto`
+  // that continuation. Every switch edge into a case that continues there
+  // goes to that call block, as `split_net_saving` charges. The invoke passes
+  // the switch selector, which is already among `args`. Each continuation
+  // comes from the current CFG (`m_region->exits`), never from the blocks
+  // discovery recorded: an earlier split in the same method may have
+  // redirected a case's exit, and a call block wired to the stale block would
+  // bring back code meant to stay evicted.
+  const auto* per_case =
+      m_region ? std::get_if<PerCaseExits>(&m_region->exits) : nullptr;
+  if (per_case != nullptr) {
+    // No `emit_unpack`: `RegionPlan::make` builds per-case exits only for a
+    // split that returns void.
+    always_assert(std::holds_alternative<ReturnVoid>(m_region->plan->ret()));
+    // The call block of each continuation, made at the first edge that needs
+    // it, with that edge's case head as its SourceBlock donor.
+    UnorderedMap<cfg::Block*, cfg::Block*> launchpad_of_rejoin;
+    edit_host_switch(
+        cfg, m_splittable_closure.switch_block,
+        m_region->plan->host_switch_edit(), m_splittable_closure.grouped_heads,
+        [&](const cfg::Edge* e) -> cfg::Block* {
+          auto it = per_case->by_head.find(e->target()->id());
+          always_assert(it != per_case->by_head.end());
+          auto*& lp = launchpad_of_rejoin[it->second];
+          if (lp == nullptr) {
+            lp = make_launchpad(
+                cfg, method, m_new_method, args,
+                make_synthetic_sb(e->target(), method,
+                                  m_splittable_closure.hot_split_kind));
+            cfg.add_edge(lp, it->second, cfg::EDGE_GOTO);
+          }
+          return lp;
+        });
+    normalize_shared_source_blocks(m_splittable_closure, cfg,
+                                   m_new_method->get_code()->cfg());
+    return;
+  }
+
+  auto* launchpad = make_launchpad(cfg, method, m_new_method, args,
+                                   std::move(m_launchpad_sb));
   // A split taking several cases of a switch gets the switch's edges into its
   // case heads; one taking a single block gets every predecessor of that
   // block.
@@ -1166,7 +1218,8 @@ void SplitMethod::apply_code_changes() {
     // the continuation so the original method continues its hot tail. The
     // continuation comes from the live CFG.
     emit_unpack(cfg, launchpad, *m_region->plan, m_new_method);
-    cfg.add_edge(launchpad, m_region->exits.target, cfg::EDGE_GOTO);
+    cfg.add_edge(launchpad, std::get<SharedExit>(m_region->exits).target,
+                 cfg::EDGE_GOTO);
   } else if (proto->is_void()) {
     launchpad->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   } else {

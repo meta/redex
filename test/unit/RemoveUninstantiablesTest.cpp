@@ -144,8 +144,8 @@ class OverriddenVirtualScopesAnalysis {
         }
         if (insn->opcode() == OPCODE_INVOKE_SUPER) {
           auto* callee_ref = insn->get_method();
-          auto* callee = resolve_method_deprecated(callee_ref,
-                                                   MethodSearch::Super, method);
+          auto* callee =
+              resolve_method(callee_ref, MethodSearch::Super, method);
           if (callee == nullptr) {
             m_unresolved_super_invoked_virtual_scopes.insert(
                 VirtualScopeId::make(callee_ref));
@@ -1340,7 +1340,7 @@ TEST_F(RemoveUninstantiablesTest, DeleteUncallableOverrideThatAHandleNames) {
   auto* sub_m = DexMethod::get_method("LSub;.m:()V");
   ASSERT_NE(nullptr, sub_m);
   EXPECT_EQ(method_handle_methods(user), std::vector<DexMethodRef*>{sub_m});
-  EXPECT_EQ(resolve_method_deprecated(sub_m, MethodSearch::Virtual),
+  EXPECT_EQ(resolve_method(sub_m, MethodSearch::Virtual),
             DexMethod::get_method("LBase;.m:()V"));
 }
 

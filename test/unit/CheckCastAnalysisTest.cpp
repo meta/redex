@@ -572,3 +572,88 @@ INSTANTIATE_TEST_SUITE_P(SDKCombinations,
                          [](const auto& info) {
                            return std::get<0>(info.param);
                          });
+
+// package p: public class Child extends Base {}
+//            class Base implements I, J {}  // not public
+// A cast in q.Caller may not name p.Base, even where it meets every demand.
+TEST_F(CheckCastAnalysisTest, do_not_weaken_to_inaccessible_class) {
+  std::vector<DexType*> interfaces;
+  for (const auto* name : {"Lp/I;", "Lp/J;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    creator.set_super(type::java_lang_Object());
+    interfaces.push_back(creator.create()->get_type());
+  }
+  ClassCreator base_creator(DexType::make_type("Lp/Base;"));
+  base_creator.set_access(DexAccessFlags(0));
+  base_creator.set_super(type::java_lang_Object());
+  for (auto* t : interfaces) {
+    base_creator.add_interface(t);
+  }
+  auto* base = base_creator.create()->get_type();
+  ClassCreator child_creator(DexType::make_type("Lp/Child;"));
+  child_creator.set_access(ACC_PUBLIC);
+  child_creator.set_super(base);
+  child_creator.create();
+  for (const auto& uses : {std::string(R"(
+        (invoke-static (v1) "Lp/Sink;.i:(Lp/I;)V")
+        (invoke-static (v1) "Lp/Sink;.j:(Lp/J;)V")
+      )"),
+                           std::string(R"(
+        (invoke-static (v1) "Lp/Sink;.base:(Lp/Base;)V")
+      )")}) {
+    auto* method = assembler::method_from_string(R"(
+      (method (public static) "Lq/Caller;.call:(Ljava/lang/Object;)V"
+        (
+          (load-param-object v0)
+          (check-cast v0 "Lp/Child;")
+          (move-result-pseudo-object v1)
+          )" + uses + R"(
+          (return-void)
+        )
+      )
+    )");
+    method->get_code()->build_cfg();
+    check_casts::CheckCastConfig config;
+    auto api = create_empty_sdk();
+    auto analysis =
+        check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+    auto replacements = analysis.collect_redundant_checks_replacement();
+    // The cast stays as it is.
+    EXPECT_TRUE(replacements.empty()) << uses;
+    method->get_code()->clear_cfg();
+  }
+}
+
+// package p: public interface J extends H {}
+//            interface H {}  // not public, and not in the input
+// The cast to J's result is passed as an H. A cast in q.Caller to H would
+// throw IllegalAccessError, and nothing shows that it may name H.
+TEST_F(CheckCastAnalysisTest, do_not_weaken_to_class_redex_does_not_see) {
+  auto* h = DexType::make_type("Lp/HMissing;");
+  ClassCreator j_creator(DexType::make_type("Lp/JPublic;"));
+  j_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  j_creator.set_super(type::java_lang_Object());
+  j_creator.add_interface(h);
+  j_creator.create();
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "Lq/Caller;.call:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+        (check-cast v0 "Lp/JPublic;")
+        (move-result-pseudo-object v1)
+        (invoke-static (v1) "Lp/Api;.take:(Lp/HMissing;)V")
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = create_empty_sdk();
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+  // The cast stays as it is.
+  EXPECT_TRUE(replacements.empty());
+  method->get_code()->clear_cfg();
+}

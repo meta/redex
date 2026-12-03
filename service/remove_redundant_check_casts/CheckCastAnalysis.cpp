@@ -304,8 +304,11 @@ const DexType* CheckCastAnalysis::weaken_to_demand(
       // limitation in the EnumTransformer, so we just don't do it for now
       return type;
     }
-    // Note that this singleton-demand may be an interface
-    if (!weaken_to_not_interfacy || is_not_interfacy(weakened_type)) {
+    // Note that this singleton-demand may be an interface. A signature may
+    // name a class that the method may not name in a check-cast.
+    if (type::can_name_type_from(m_declaring_type, weakened_type,
+                                 /* app_classes_made_public_later */ false) &&
+        (!weaken_to_not_interfacy || is_not_interfacy(weakened_type))) {
       return weakened_type;
     }
   }
@@ -326,7 +329,9 @@ const DexType* CheckCastAnalysis::weaken_to_demand(
     const auto* u = type::is_array(t) ? type::make_array_element_type(t) : t;
     auto* cls = type_class(u);
     return (cls != nullptr) &&
-           (!cls->is_external() || (demands.count(t) != 0u));
+           (!cls->is_external() || (demands.count(t) != 0u)) &&
+           type::can_name_type_from(m_declaring_type, t,
+                                    /* app_classes_made_public_later */ false);
   };
   while (true) {
     const auto* weakened_type = weaken_type(type);

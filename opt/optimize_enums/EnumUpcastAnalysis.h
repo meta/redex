@@ -15,6 +15,7 @@
 #include "BaseIRAnalyzer.h"
 #include "ControlFlow.h"
 #include "EnumConfig.h"
+#include "LiveRange.h"
 #include "OptimizeEnumsUnsafeType.h"
 #include "TypeUtil.h"
 
@@ -43,6 +44,15 @@ bool is_enum_entries(const DexFieldRef* field);
  * before Redex may have renamed it.
  */
 bool is_enum_values_field(const DexFieldRef* field_ref);
+
+/**
+ * Whether `iput`, in the constructor `ctor`, writes a field of the
+ * constructor's own class on the instance under construction, as
+ * `use_def_chains` of the constructor tell.
+ */
+bool writes_own_field(const DexMethod* ctor,
+                      const live_range::UseDefChains& use_def_chains,
+                      const IRInstruction* iput);
 
 constexpr const char* KT_ENUM_ENTRIES_TYPE = "Lkotlin/enums/EnumEntries;";
 constexpr const char* ENUM_VALUES_FIELD = "$VALUES";

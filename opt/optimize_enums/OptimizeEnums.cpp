@@ -781,7 +781,12 @@ class OptimizeEnums {
     if (it != ii.end()) {
       return false;
     }
-    return only_writes_own_fields(method, iputs);
+    if (iputs.empty()) {
+      return true;
+    }
+    const auto& cfg = method->get_code()->cfg();
+    live_range::MoveAwareChains chains(cfg);
+    return only_writes_own_fields(method, chains.get_use_def_chains(), iputs);
   }
 
   /**
@@ -789,21 +794,12 @@ class OptimizeEnums {
    * on `this`. Removing the constructor call from <clinit> would also remove
    * a write to any other object, which the program may observe.
    */
-  static bool only_writes_own_fields(const DexMethod* method,
-                                     const std::vector<IRInstruction*>& iputs) {
-    if (iputs.empty()) {
-      return true;
-    }
-    const auto& cfg = method->get_code()->cfg();
-    const auto* this_param =
-        InstructionIterable(cfg.get_param_instructions()).begin()->insn;
-    live_range::MoveAwareChains chains(cfg);
-    const auto use_def_chains = chains.get_use_def_chains();
+  static bool only_writes_own_fields(
+      const DexMethod* method,
+      const live_range::UseDefChains& use_def_chains,
+      const std::vector<IRInstruction*>& iputs) {
     return std::all_of(iputs.begin(), iputs.end(), [&](IRInstruction* iput) {
-      if (iput->get_field()->get_class() != method->get_class()) {
-        return false;
-      }
-      return live_range::get_single_def(use_def_chains, iput, 1) == this_param;
+      return optimize_enums::writes_own_field(method, use_def_chains, iput);
     });
   }
 

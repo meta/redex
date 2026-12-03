@@ -755,10 +755,13 @@ class EnumUpcastDetector {
 
   /**
    * Analyze invoke instruction's arguments, if the type of arguments are not
-   * consistent with the method signature, reject these types.
+   * consistent with the method signature, reject these types. The sources in
+   * `unchecked_srcs` are not checked here.
    */
-  void process_general_invocation(const IRInstruction* insn,
-                                  const EnumTypeEnvironment* env) const {
+  void process_general_invocation(
+      const IRInstruction* insn,
+      const EnumTypeEnvironment* env,
+      const UnorderedSet<src_index_t>& unchecked_srcs = {}) const {
     always_assert(insn->has_method());
     auto* method = insn->get_method();
     auto* proto = method->get_proto();
@@ -770,13 +773,18 @@ class EnumUpcastDetector {
     size_t arg_id = 0;
     if (insn->srcs_size() == args->size() + 1) {
       // this pointer
-      reject_if_inconsistent(insn, env->get(insn->src(arg_id)), container,
-                             UnsafeType::kUsageCastThisPointer);
+      if (!unchecked_srcs.contains(arg_id)) {
+        reject_if_inconsistent(insn, env->get(insn->src(arg_id)), container,
+                               UnsafeType::kUsageCastThisPointer);
+      }
       arg_id++;
     }
     // Arguments
     auto it = args->begin();
     for (; arg_id < insn->srcs_size(); ++arg_id, ++it) {
+      if (unchecked_srcs.contains(arg_id)) {
+        continue;
+      }
       reject_if_inconsistent(insn, env->get(insn->src(arg_id)), *it,
                              UnsafeType::kUsageCastParameter);
     }
@@ -1224,6 +1232,26 @@ void reject_unsafe_enums(
         }
       });
 
+  auto analyze_code = [&](DexMethod* method) {
+    auto& cfg = method->get_code()->cfg();
+    EnumTypeEnvironment env = EnumFixpointIterator::gen_env(method);
+    EnumFixpointIterator engine(cfg, *config);
+    engine.run(env);
+
+    auto local_reject_fn = [&](const DexType* type, UnsafeType u) {
+      rejected_enums.insert(type);
+      reject_fn(type, u);
+    };
+
+    EnumUpcastDetector detector(method, config, local_reject_fn);
+    detector.run(engine, cfg);
+    for (const auto& pair : detector.compared_candidates()) {
+      compared_candidates.update(pair.first, [&](auto*, auto& others, bool) {
+        others.insert(pair.second);
+      });
+    }
+  };
+
   walk::parallel::methods(classes, [&](DexMethod* method) {
     // Boxing an enum rewrites every method that refers to it, but Redex must
     // leave a method marked `no_optimizations` exactly as it is.
@@ -1286,23 +1314,7 @@ void reject_unsafe_enums(
       return;
     }
 
-    auto& cfg = method->get_code()->cfg();
-    EnumTypeEnvironment env = EnumFixpointIterator::gen_env(method);
-    EnumFixpointIterator engine(cfg, *config);
-    engine.run(env);
-
-    auto local_reject_fn = [&](const DexType* type, UnsafeType u) {
-      rejected_enums.insert(type);
-      reject_fn(type, u);
-    };
-
-    EnumUpcastDetector detector(method, config, local_reject_fn);
-    detector.run(engine, cfg);
-    for (const auto& pair : detector.compared_candidates()) {
-      compared_candidates.update(pair.first, [&](auto*, auto& others, bool) {
-        others.insert(pair.second);
-      });
-    }
+    analyze_code(method);
   });
 
   for (const auto* type : UnorderedIterable(rejected_enums)) {
@@ -1365,6 +1377,14 @@ bool is_enum_values_field(const DexFieldRef* field_ref) {
   return check_required_access_flags(synth_access(), field->get_access()) &&
          type::get_array_component_type(field->get_type()) ==
              field->get_class();
+}
+
+bool writes_own_field(const DexMethod* ctor,
+                      const live_range::UseDefChains& use_def_chains,
+                      const IRInstruction* iput) {
+  return iput->get_field()->get_class() == ctor->get_class() &&
+         live_range::get_single_def(use_def_chains, iput, 1) ==
+             ctor->get_code()->cfg().get_first_param_instruction();
 }
 
 namespace {

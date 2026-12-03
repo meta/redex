@@ -17,11 +17,13 @@
 #include <iterator>
 
 #include "Debug.h"
+#include "Dominators.h"
 #include "Lazy.h"
 #include "Liveness.h"
 #include "MethodSplittingStats.h"
 #include "MethodUtil.h"
 #include "MonitorCount.h"
+#include "RegionGrowth.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -292,9 +294,18 @@ std::vector<Closure> RegionStrategy::discover(
     DexMethod* method, const ReducedControlFlowGraph& rcfg) const {
   std::vector<Closure> closures;
   auto& cfg = method->get_code()->cfg();
-  // Liveness costs O(N) or more over the whole CFG. Most methods have no
-  // eligible region, so it is built only once a candidate survives the cheap
-  // filters below.
+  // SimpleFastPostDominators needs an exit block. The ReducedControlFlowGraph
+  // constructor already created one: it calls calculate_exit_block on this same
+  // CFG before building its mappings, so `rcfg` also holds the synthetic exit
+  // block of a method with several returns. Do NOT recompute it here:
+  // calculate_exit_block starts with reset_exit_block, which removes that
+  // synthetic block and would leave rcfg's pointers to it dangling.
+  redex_assert(cfg.exit_block() != nullptr);
+  // Post-dominators and liveness each cost O(N) or more over the whole CFG.
+  // Most methods have no eligible region, so build them only once a candidate
+  // survives the cheap filters below.
+  Lazy<PostDominators> postdoms(
+      [&cfg] { return std::make_unique<PostDominators>(cfg); });
   Lazy<LivenessFixpointIterator> liveness([&cfg] {
     auto l = std::make_unique<LivenessFixpointIterator>(cfg);
     l->run({});
@@ -331,11 +342,20 @@ std::vector<Closure> RegionStrategy::discover(
     return exclude;
   };
 
-  // Why the cold block `b` of node `rb` may not be part of a region, or
-  // nullopt when it may.
+  // Why block `b` of node `rb` may not be part of a region, or nullopt when it
+  // may. The same checks apply to the head and to every block that growing the
+  // region reaches.
   auto region_block_refusal =
       [&](const ReducedBlock* rb,
           cfg::Block* b) -> std::optional<BlockRefusal> {
+    // The synthetic exit block holds no code; growth reaches it from a block
+    // that returns or throws, and it is never a head.
+    if (is_ghost_exit_block(cfg, b)) {
+      return BlockRefusal::GhostExit;
+    }
+    if (rb->is_hot) {
+      return BlockRefusal::Hot;
+    }
     if (rb->blocks.size() != 1) {
       // A node of several blocks is a loop, which a region may not hold.
       return BlockRefusal::Cycle;
@@ -375,6 +395,9 @@ std::vector<Closure> RegionStrategy::discover(
     }
     return std::nullopt;
   };
+  const BlockRefusalCheck refusal = [&](cfg::Block* b) {
+    return region_block_refusal(rcfg.get_reduced_block(b), b);
+  };
 
   // Region heads: every cold node with a hot predecessor. Only these are
   // candidates: the call block that replaces the head and calls the split is
@@ -406,41 +429,27 @@ std::vector<Closure> RegionStrategy::discover(
           std::nullopt, fate, reduced_block->code_size);
     };
     if (auto reason = region_block_refusal(reduced_block, entry_block)) {
-      refuse(seed_refusal_fate(*reason));
+      const auto fate = seed_refusal_fate(*reason);
+      always_assert_log(fate.has_value(), "seed %zu in %s is no candidate",
+                        (size_t)entry_block->id(), SHOW(method));
+      refuse(*fate);
       continue;
     }
-    // The continuation, where the host resumes, is where the block's goto
-    // leads. The checks above leave the block no other way out: it ends in no
-    // return, `if` or `switch`, and has no throw edge. A block that ends in an
-    // uncaught `throw` has no goto, and one that jumps to itself has no
-    // continuation either.
-    cfg::Block* rejoin = entry_block->goes_to();
-    if (rejoin == nullptr || rejoin == entry_block ||
-        !can_be_region_boundary(rejoin)) {
-      refuse(CandidateFate::Discovery_NoRejoin);
+    CandidateFate why{};
+    auto cut = grow_to_rejoin(entry_block, *postdoms, refusal, &why);
+    if (!cut) {
+      refuse(why);
       continue;
     }
-    redex_assert(entry_block->succs().size() == 1);
-    // The region returns no value: no register the block defines may be live at
+    // The region returns no value: no register a member writes may be live at
     // the continuation.
-    auto live_at_rejoin = liveness->get_live_in_vars_at(rejoin);
-    const auto& live_set = live_at_rejoin.elements();
-    bool has_live_out = false;
-    for (auto& mie : InstructionIterable(entry_block)) {
-      auto* insn = mie.insn;
-      // Liveness names a wide value by its LOW register only, so testing
-      // `dest()` catches wide and narrow definitions alike.
-      if (insn->has_dest() && live_set.contains(insn->dest())) {
-        has_live_out = true;
-        break;
-      }
-    }
-    if (has_live_out) {
+    if (!live_outs_at(cut->members, cut->rejoin, *liveness).empty()) {
       refuse(CandidateFate::Discovery_TooManyLiveOuts);
       continue;
     }
     // Build the Closure with RegionInfo. `RegionMembers` keeps the blocks in
     // id order, so consumers iterate deterministically without re-sorting.
+    RegionMembers members(unordered_to_ordered(cut->members, block_id_less));
     UnorderedSet<cfg::Block*> srcs;
     for (const auto* pe : UnorderedIterable(reduced_block->preds)) {
       for (const auto* e : UnorderedIterable(pe->edges)) {
@@ -449,8 +458,13 @@ std::vector<Closure> RegionStrategy::discover(
         }
       }
     }
+    // `reduced_components`: the reduced block of every member. A region holds
+    // only blocks that are reduced-CFG nodes on their own, so each member maps
+    // to exactly one reduced block.
     UnorderedSet<const ReducedBlock*> components;
-    components.insert(reduced_block);
+    for (auto* b : members.blocks()) {
+      components.insert(rcfg.get_reduced_block(b));
+    }
     closures.push_back(Closure{
         .reduced_block = reduced_block,
         .reduced_components = std::move(components),
@@ -458,8 +472,8 @@ std::vector<Closure> RegionStrategy::discover(
         .target = entry_block,
         .region =
             RegionInfo{
-                .exits = SingleExit{.rejoin = rejoin},
-                .members = RegionMembers({entry_block}),
+                .exits = SingleExit{.rejoin = cut->rejoin},
+                .members = std::move(members),
             },
     });
   }

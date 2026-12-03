@@ -1476,3 +1476,28 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, SelectionRankOrder) {
   EXPECT_TRUE(std::is_eq(msi::compare_emission_rank(rank(false, 5, false, 3),
                                                     rank(false, 5, false, 2))));
 }
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_DiscoveryRejectsHeadThatIsTheOnlyExit) {
+  // The method never returns: every path ends in the cold `throw`, as after a
+  // call that exits the process. That block is the method's only exit, so it
+  // is the root of the post-dominator tree, its own immediate post-dominator,
+  // and the host has no later block to continue at.
+  const char* code = R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:(ILjava/lang/RuntimeException;)V" 0 (1.0 1.0))
+      (if-eqz v0 :cold)
+      (.src_block "LFoo;.bar:(ILjava/lang/RuntimeException;)V" 1 (1.0 1.0))
+      (invoke-static (v0) "LFoo;.exit:(I)V")
+      (:cold)
+      (.src_block "LFoo;.bar:(ILjava/lang/RuntimeException;)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.a:I")
+      (throw v1)
+    ))";
+  msi::Stats stats;
+  EXPECT_TRUE(
+      discoverRegions("(ILjava/lang/RuntimeException;)V", code, stats).empty());
+  EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_NoRejoin), 1u);
+}

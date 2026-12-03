@@ -40,7 +40,10 @@ enum class CandidateFate : uint8_t {
   Discovery_Monitor, // entered with a monitor held, or holds a monitor op
   Discovery_FinalFieldPut,
   // Region discovery, at the continuation where the host resumes.
-  Discovery_NoRejoin, // leaves for no block the host may resume at
+  Discovery_NoRejoin, // no legal post-dominator for the host to resume at
+  // Before the continuation, the region reaches a block it may not take.
+  Discovery_LeavesBeforeRejoin,
+  Discovery_SecondEntry, // a member is entered from outside the region
   Discovery_TooManyLiveOuts, // returns more values than a split can return
   // Scoring.
   // The host is not compiled, and a region saves only compiled code.
@@ -86,6 +89,9 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Discovery_Monitor, "discovery_monitor"},
         {CandidateFate::Discovery_FinalFieldPut, "discovery_final_field_put"},
         {CandidateFate::Discovery_NoRejoin, "discovery_no_rejoin"},
+        {CandidateFate::Discovery_LeavesBeforeRejoin,
+         "discovery_leaves_before_rejoin"},
+        {CandidateFate::Discovery_SecondEntry, "discovery_second_entry"},
         {CandidateFate::Discovery_TooManyLiveOuts,
          "discovery_too_many_live_outs"},
         {CandidateFate::Scoring_HostUncompiled, "scoring_host_uncompiled"},
@@ -127,10 +133,12 @@ inline std::string_view describe(CandidateFate fate) {
   return kCandidateFateNames[static_cast<size_t>(fate)].name;
 }
 
-// Why a cold block may not be part of a region. Region discovery's per-block
-// check returns it, or nullopt for a block that may be.
+// Why a block may not be part of a region. Region discovery's per-block check
+// returns it, or nullopt for a block that may be.
 enum class BlockRefusal : uint8_t {
   Cycle, // its node holds other blocks too: it is part of a loop
+  Hot, // a hot block, which stays in the host
+  GhostExit, // the synthetic exit, which holds no code
   Return, // ends in a return
   Branch, // ends in an `if` or a `switch`
   ResultReadingHead, // starts with `move-result*` or `move-exception`
@@ -140,11 +148,16 @@ enum class BlockRefusal : uint8_t {
 };
 
 // The outcome recorded for a region head whose own block is refused for
-// `refusal`.
-constexpr CandidateFate seed_refusal_fate(BlockRefusal refusal) {
+// `refusal`. A hot block and the ghost exit are never region heads, so neither
+// has such an outcome. A region whose control leaves at one of them before the
+// continuation is refused as `Discovery_LeavesBeforeRejoin`.
+constexpr std::optional<CandidateFate> seed_refusal_fate(BlockRefusal refusal) {
   switch (refusal) {
   case BlockRefusal::Cycle:
     return CandidateFate::Discovery_Cycle;
+  case BlockRefusal::Hot:
+  case BlockRefusal::GhostExit:
+    return std::nullopt;
   case BlockRefusal::Return:
     return CandidateFate::Discovery_Return;
   case BlockRefusal::Branch:
@@ -308,8 +321,8 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 // Discovers cold regions of a single block that return no value. Returns one
 // `Closure` per eligible cold block. Eligibility includes these checks:
 // - it is a node of the reduced CFG on its own;
-// - it leaves only by a goto to another block (the continuation, where the host
-//   resumes) that control may land on;
+// - its immediate post-dominator (the continuation, where the host resumes) is
+//   a distinct block that control may land on;
 // - it defines nothing live at the continuation;
 // - no throw edge crosses its boundary;
 // - it is entered with no monitor held;

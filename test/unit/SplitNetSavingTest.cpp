@@ -22,6 +22,7 @@
 #include "RegionPlan.h"
 #include "SplitNetSaving.h"
 #include "SwitchFixture.h"
+#include "TypeUtil.h"
 
 namespace msi = method_splitting_impl;
 using method_splitting_test::region_closure;
@@ -279,10 +280,20 @@ TEST_F(SplitNetSavingTest, RegionRejoinLaunchpadVoid) {
   SwitchFixture f;
   msi::Config config;
   auto m = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));
-  auto plan = msi::RegionPlan::make({&m});
+  auto plan = msi::RegionPlan::make({&m}, msi::ReturnVoid{});
   // The call block is `invoke; goto`. The invoke (3) is compiled into the host
   // and counts against the saving; the goto (1) costs dex only. The dex also
   // pays the metadata, the load-params and the body's one return.
   expect_terms(split_net_saving(region_input(plan, 1), config, true), 100, 3,
                3 + 1 + metadata() + load_params(2) + 1);
+}
+
+TEST_F(SplitNetSavingTest, RegionDirectReturnAddsAMoveResult) {
+  SwitchFixture f;
+  msi::Config config;
+  auto m = region_closure(f.case0, f.dflt);
+  auto plan = msi::RegionPlan::make(
+      {&m}, msi::ReturnDirect{.value = {.reg = 1, .type = type::_int()}});
+  expect_terms(split_net_saving(region_input(plan, 1), config, true), 100,
+               3 + 1, 3 + 1 + 1 + metadata() + load_params(2) + 1);
 }

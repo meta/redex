@@ -25,6 +25,8 @@
 #include "Liveness.h"
 #include "MethodUtil.h"
 #include "OutlinerTypeAnalysis.h"
+#include "RegionReachingDefs.h"
+#include "RegisterType.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "SplitNetSaving.h"
@@ -110,6 +112,19 @@ struct ScoredClosure {
   SelectionRank rank{};
 
   bool is_region() const { return kind == SplitKind::Region; }
+
+  const Closure& representative_region_closure() const {
+    always_assert(is_region());
+    always_assert(!closures.empty());
+    const auto* representative = closures.front();
+    always_assert(representative != nullptr);
+    always_assert(representative->region.has_value());
+    return *representative;
+  }
+
+  const RegionInfo& representative_region() const {
+    return *representative_region_closure().region;
+  }
 
   int is_switch() const { return switch_block != nullptr ? 1 : 0; }
 
@@ -808,6 +823,678 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
   };
 }
 
+// The registers that hold the value the call block stores into `reg`, at the
+// entry of each block outside the region that the value reaches. This traces
+// the host as it is after the split, where the region's member blocks become
+// the call block, so it does not depend on what produced the value: a value the
+// region copied from a parameter is traced like one it computed. The call block
+// writes `reg` and leaves every other register as it found it. A move copies
+// the value into another register, and any other write of a register ends it
+// there, as in `reaching_defs::MoveAwareFixpointIterator`. An exception edge
+// carries every register that holds the value anywhere in its block.
+UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
+    const RegionInfo& region, reg_t reg) {
+  UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> at_entry;
+  // The registers that hold the value where control enters the call block.
+  UnorderedSet<reg_t> into_call;
+  bool call_changed = true;
+  std::vector<cfg::Block*> todo;
+  auto flow = [&](cfg::Block* target, const UnorderedSet<reg_t>& regs) {
+    if (region.members.contains(target->id())) {
+      for (auto r : UnorderedIterable(regs)) {
+        call_changed |= into_call.insert(r).second;
+      }
+      return;
+    }
+    auto [it, added] = at_entry.try_emplace(target);
+    bool changed = added;
+    for (auto r : UnorderedIterable(regs)) {
+      changed |= it->second.insert(r).second;
+    }
+    if (changed) {
+      todo.push_back(target);
+    }
+  };
+  while (call_changed || !todo.empty()) {
+    if (call_changed) {
+      call_changed = false;
+      auto out = into_call;
+      out.insert(reg);
+      for (auto* b : region.members.blocks()) {
+        for (auto* e : b->succs()) {
+          if (!region.members.contains(e->target()->id())) {
+            flow(e->target(), out);
+          }
+        }
+      }
+      continue;
+    }
+    auto* b = todo.back();
+    todo.pop_back();
+    auto regs = at_entry.at(b);
+    auto anywhere = regs;
+    for (const auto& mie : InstructionIterable(b)) {
+      const auto* insn = mie.insn;
+      if (!insn->has_dest()) {
+        continue;
+      }
+      if (opcode::is_a_move(insn->opcode()) && regs.contains(insn->src(0))) {
+        regs.insert(insn->dest());
+        anywhere.insert(insn->dest());
+      } else {
+        regs.erase(insn->dest());
+      }
+    }
+    for (auto* e : b->succs()) {
+      flow(e->target(), e->type() == cfg::EDGE_THROW ? anywhere : regs);
+    }
+  }
+  return at_entry;
+}
+
+// The type an integral result is stored back as, or nullptr to refuse it.
+//
+// Storing it back must not make any register wider, in ART's types, than it is
+// in the original method. Every region of a method is typed against the
+// original method (`OutlinerTypeAnalysis::supply_at`), so a region further down
+// may declare a parameter with the type the register has at its entry. A wider
+// value in that register would not fit that parameter.
+//
+// Storing back replaces the region's own definitions of the register with one
+// value of the stored type. Wherever that value reaches outside the region,
+// whether the region computed it or copied it from a parameter, the register
+// must stay within its original type. Where only constants reach, ART types
+// the register by their range instead, so there the bound is what the
+// continuation's uses accept.
+//
+// The default is `supply`, the join of the types the value can have. When that
+// would widen some register, a constant the region writes may still be stored
+// back as another type that holds it. For example, where the constant 65 merges
+// downstream with a `char`, storing it back as `char` leaves that register a
+// `char`. The narrowest such type wins. When there is none, the result is
+// refused: for example, a constant in [128, 32767] that merges with a `short`
+// on one path and with a `char` on another.
+const DexType* integral_write_back_type(
+    OutlinerTypeAnalysis& ota,
+    const RegionInfo& region,
+    // The register the call block stores the result into.
+    reg_t reg,
+    // The region's producers whose values the result register may hold.
+    const UnorderedSet<const IRInstruction*>& in_region,
+    const DexType* supply,
+    const DexType* supply_extra,
+    const std::optional<IntegralType>& supply_extra_value,
+    // The register's value at the continuation in the original method, where
+    // the call block stores it; nullopt when it is not integral.
+    const std::optional<IntegralType>& at_rejoin,
+    const art::Demand& demand) {
+  // What the split returns: the region's own values, and the parameter's.
+  std::optional<IntegralType> value;
+  if (!in_region.empty()) {
+    value = ota.value_of_producers(in_region).integral();
+    if (!value) {
+      return nullptr;
+    }
+  }
+  if (supply_extra != nullptr) {
+    // A passed-in value the split returns: a parameter's declared type, or a
+    // rematerialized constant itself.
+    if (!supply_extra_value) {
+      return nullptr;
+    }
+    value = IntegralType::join(value, *supply_extra_value);
+  }
+  if (!value) {
+    return nullptr;
+  }
+  // For each block outside the region, and each register that the stored value
+  // reaches at that block's entry: the register's original type there, and the
+  // type of its other definitions.
+  struct Reached {
+    IntegralType original;
+    std::optional<IntegralType> others;
+  };
+  std::vector<Reached> reached;
+  // The register itself at the continuation, which the call block stores into,
+  // as `supply_at` types it there.
+  if (!at_rejoin) {
+    return nullptr;
+  }
+  reached.push_back(Reached{*at_rejoin, std::nullopt});
+  const auto holding = registers_holding_write_back(region, reg);
+  for (auto* b : region.members.blocks().front()->cfg().blocks()) {
+    if (region.members.contains(b->id())) {
+      continue;
+    }
+    auto it = b->get_first_insn();
+    if (it == b->end()) {
+      continue;
+    }
+    const auto& env = ota.reaching_defs_at(it->insn);
+    if (env.is_bottom() || env.is_top()) {
+      continue;
+    }
+    const auto holding_it = holding.find(b);
+    for (const auto& [r, defs] : env.bindings()) {
+      if (defs.is_bottom() || defs.is_top() || holding_it == holding.end() ||
+          !holding_it->second.contains(r)) {
+        continue;
+      }
+      // The other definitions may include a value passed into the region that
+      // the stored value replaces. That value fits the split's parameter, which
+      // the stored type holds, so it adds nothing to the join below.
+      UnorderedSet<const IRInstruction*> all;
+      UnorderedSet<const IRInstruction*> others;
+      for (const auto* def : defs.elements()) {
+        all.insert(def);
+        if (!in_region.contains(def)) {
+          others.insert(def);
+        }
+      }
+      auto original = ota.value_of_producers(all).integral();
+      if (!original) {
+        // Not an integral register here: nothing reads it as one.
+        continue;
+      }
+      Reached here{*original, std::nullopt};
+      if (!others.empty()) {
+        here.others = ota.value_of_producers(others).integral();
+        if (!here.others) {
+          return nullptr;
+        }
+      }
+      reached.push_back(here);
+    }
+  }
+  auto preserves = [&](const DexType* t) {
+    const auto written = IntegralType::of(t);
+    if (!value->leq(written)) {
+      return false;
+    }
+    // A use whose needed type is unknown accepts nothing: it may not accept the
+    // type `written`.
+    if (!demand.accepts(written)) {
+      return false;
+    }
+    return std::all_of(reached.begin(), reached.end(), [&](const Reached& r) {
+      auto after = IntegralType::join(r.others, written);
+      // Where only constants reached, ART typed the register by their values,
+      // so the continuation's uses are the only bound. A use whose needed type
+      // is unknown accepts nothing, so such a register then refuses every type.
+      return r.original.is_constant() ? demand.accepts(after)
+                                      : after.leq(r.original);
+    });
+  };
+  if (preserves(supply)) {
+    return supply;
+  }
+  for (const auto* t : {type::_boolean(), type::_byte(), type::_short(),
+                        type::_char(), type::_int()}) {
+    if (t != supply && preserves(t)) {
+      return t;
+    }
+  }
+  return nullptr;
+}
+
+// Whether the call block can write a value of type `t` into `reg`: whether the
+// live range of that write in the host keeps one register class.
+//
+// Register allocation gives one class to each live range: a definition, the
+// uses it reaches, the other definitions that reach those uses, and so on. The
+// write's live range is found in the host as it is after the split. The
+// region's member blocks become the call block, which reads the split's
+// arguments and then writes each register the split returns. So a path into a
+// member block ends at the call block, which reads `reg` if the split takes it,
+// and a path out of one starts at the call block's write. A host definition
+// whose value dies, or is overwritten, before reaching a use the write reaches
+// belongs to another live range: an object written to a register that the
+// region then fills with an int, say, does not constrain the write.
+//
+// The write is refused when its live range holds:
+// - a definition or use of another class, such as an object written on a path
+//   that bypasses the region and meets the write at a use, or an `iput-object`
+//   that reads the int the region writes. ZERO (`const 0`) suits an int or an
+//   object but not a wide pair, and UNKNOWN (`if-eqz` accepts an int or a
+//   reference) suits any class;
+// - a use by an `invoke-custom` or `invoke-polymorphic`, whose argument class
+//   comes from its call site's signature, not from the method proto that
+//   `src_reg_type` reads;
+// - `reg` as the high half of a wide pair at `reg - 1`.
+bool reg_class_sound(cfg::ControlFlowGraph& cfg,
+                     const UnorderedSet<cfg::Block*>& members,
+                     const std::vector<ClosureArgument>& args,
+                     const DexType* t,
+                     reg_t reg) {
+  using regalloc::RegisterType;
+  auto class_of = [](const DexType* type) {
+    return type::is_object(type)      ? RegisterType::OBJECT
+           : type::is_wide_type(type) ? RegisterType::WIDE
+                                      : RegisterType::NORMAL;
+  };
+  const auto region_rt = class_of(t);
+  // Whether a definition or use of class `rt` can share the live range with
+  // the write: the two classes meet above CONFLICT in the allocator's lattice.
+  auto compatible = [region_rt](RegisterType rt) {
+    auto meet = regalloc::RegisterTypeDomain(rt);
+    meet.meet_with(regalloc::RegisterTypeDomain(region_rt));
+    return !meet.is_bottom();
+  };
+  // The class the call block reads `reg` with, when the split takes it.
+  std::optional<RegisterType> launchpad_read;
+  for (const auto& a : args) {
+    if (a.reg == reg && a.type != nullptr) {
+      launchpad_read = class_of(a.type);
+    }
+  }
+  // The host's instructions, block by block.
+  UnorderedMap<cfg::Block*, std::vector<IRInstruction*>> insns_of;
+  UnorderedMap<const IRInstruction*, std::pair<cfg::Block*, size_t>> position;
+  for (cfg::Block* b : cfg.blocks()) {
+    if (members.contains(b)) {
+      continue;
+    }
+    auto& insns = insns_of[b];
+    for (const auto& mie : InstructionIterable(b)) {
+      position.emplace(mie.insn, std::make_pair(b, insns.size()));
+      insns.push_back(mie.insn);
+    }
+  }
+  auto defines = [reg](const IRInstruction* insn) {
+    return insn->has_dest() && insn->dest() == reg;
+  };
+  auto defines_as_high_half = [reg](const IRInstruction* insn) {
+    return insn->has_dest() && insn->dest_is_wide() && insn->dest() + 1 == reg;
+  };
+
+  // Exception edges need no special case. No throw edge joins a member to a
+  // block outside the region, so the call block has none either: an exception
+  // from the split leaves the method without reaching a handler of the host.
+  // No instruction both throws and writes a register: in a `try`, an
+  // instruction that may throw ends its block, and its result is written by
+  // the `move-result*` that starts the next block. So a throw edge carries the
+  // registers as they are at the end of its block, and the walks below follow
+  // it like any other edge: the handler of a throwing definition sees the
+  // value from before it.
+  auto crosses_boundary = [&members](const cfg::Edge* e) {
+    return e->type() == cfg::EDGE_THROW &&
+           members.contains(e->src()) != members.contains(e->target());
+  };
+  always_assert_log(unordered_none_of(members,
+                                      [&](cfg::Block* b) {
+                                        return std::any_of(b->succs().begin(),
+                                                           b->succs().end(),
+                                                           crosses_boundary) ||
+                                               std::any_of(b->preds().begin(),
+                                                           b->preds().end(),
+                                                           crosses_boundary);
+                                      }),
+                    "a throw edge crosses the boundary of a region");
+
+  // The live range's definitions still to walk forward from, and its uses
+  // still to walk back from. nullptr stands for the call block.
+  std::vector<const IRInstruction*> defs_todo{nullptr};
+  UnorderedSet<const IRInstruction*> defs_seen{nullptr};
+  std::vector<const IRInstruction*> uses_todo;
+  UnorderedSet<const IRInstruction*> uses_seen;
+  bool launchpad_use_seen = false;
+  // Records the use `insn`; false when the use conflicts with the write.
+  auto add_use = [&](const IRInstruction* insn) {
+    if (insn == nullptr) {
+      if (!launchpad_use_seen) {
+        launchpad_use_seen = true;
+        uses_todo.push_back(nullptr);
+      }
+      return compatible(*launchpad_read);
+    }
+    if (!uses_seen.insert(insn).second) {
+      return true;
+    }
+    uses_todo.push_back(insn);
+    for (size_t i = 0; i < insn->srcs_size(); i++) {
+      if (insn->src(i) == reg &&
+          (insn->opcode() == OPCODE_INVOKE_CUSTOM ||
+           insn->opcode() == OPCODE_INVOKE_POLYMORPHIC ||
+           !compatible(regalloc::src_reg_type(insn, i)))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // Records the definition `insn`; false when it conflicts with the write.
+  auto add_def = [&](const IRInstruction* insn) {
+    if (defs_seen.insert(insn).second) {
+      defs_todo.push_back(insn);
+    }
+    return compatible(regalloc::dest_reg_type(insn));
+  };
+
+  // Walks forward from the definition `def` to the uses its value reaches.
+  auto walk_forward = [&](const IRInstruction* def) {
+    std::vector<std::pair<cfg::Block*, size_t>> todo;
+    if (def == nullptr) {
+      for (auto* b : UnorderedIterable(members)) {
+        for (const auto* e : b->succs()) {
+          if (!members.contains(e->target())) {
+            todo.emplace_back(e->target(), 0);
+          }
+        }
+      }
+    } else {
+      const auto& [b, i] = position.at(def);
+      todo.emplace_back(b, i + 1);
+    }
+    UnorderedSet<cfg::Block*> entered;
+    while (!todo.empty()) {
+      auto [b, i] = todo.back();
+      todo.pop_back();
+      const auto& insns = insns_of.at(b);
+      bool killed = false;
+      for (; i < insns.size() && !killed; i++) {
+        auto* insn = insns[i];
+        for (size_t k = 0; k < insn->srcs_size(); k++) {
+          const auto src = insn->src(k);
+          if (src == reg) {
+            if (!add_use(insn)) {
+              return false;
+            }
+          } else if (insn->src_is_wide(k) && src + 1 == reg) {
+            return false; // reads `reg` as the high half of a pair
+          }
+        }
+        killed = defines(insn) || defines_as_high_half(insn);
+      }
+      if (killed) {
+        continue;
+      }
+      for (const auto* e : b->succs()) {
+        auto* next = e->target();
+        if (members.contains(next)) {
+          if (launchpad_read && !add_use(nullptr)) {
+            return false;
+          }
+        } else if (entered.insert(next).second) {
+          todo.emplace_back(next, 0);
+        }
+      }
+    }
+    return true;
+  };
+
+  // Walks back from the use `use` to the definitions that reach it.
+  auto walk_back = [&](const IRInstruction* use) {
+    std::vector<std::pair<cfg::Block*, size_t>> todo;
+    if (use == nullptr) {
+      for (auto* b : UnorderedIterable(members)) {
+        for (const auto* e : b->preds()) {
+          if (!members.contains(e->src())) {
+            todo.emplace_back(e->src(), insns_of.at(e->src()).size());
+          }
+        }
+      }
+    } else {
+      const auto& [b, i] = position.at(use);
+      todo.emplace_back(b, i);
+    }
+    UnorderedSet<cfg::Block*> entered;
+    while (!todo.empty()) {
+      auto [b, i] = todo.back();
+      todo.pop_back();
+      const auto& insns = insns_of.at(b);
+      bool reached = false;
+      while (i > 0 && !reached) {
+        auto* insn = insns[--i];
+        if (defines(insn)) {
+          if (!add_def(insn)) {
+            return false;
+          }
+          reached = true;
+        } else if (defines_as_high_half(insn)) {
+          return false; // the use reads the high half of another pair
+        }
+      }
+      if (reached) {
+        continue;
+      }
+      for (const auto* e : b->preds()) {
+        auto* prev = e->src();
+        // A path from a member block starts at the call block's write, which
+        // is in the live range already.
+        if (!members.contains(prev) && entered.insert(prev).second) {
+          todo.emplace_back(prev, insns_of.at(prev).size());
+        }
+      }
+    }
+    return true;
+  };
+
+  while (!defs_todo.empty() || !uses_todo.empty()) {
+    if (!defs_todo.empty()) {
+      const auto* def = defs_todo.back();
+      defs_todo.pop_back();
+      if (!walk_forward(def)) {
+        return false;
+      }
+    } else {
+      const auto* use = uses_todo.back();
+      uses_todo.pop_back();
+      if (!walk_back(use)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// What a region's result register may hold when control reaches the
+// continuation: every value that can reach the host in it.
+//
+// The split returns the value its region leaves in the register. Either one of
+// the region's own instructions wrote that value, or the split was PASSED it
+// in: a path to the continuation did not write the register, or copied a
+// parameter into it. Inside the split, a passed-in value has the declared
+// PARAMETER type. A constant argument, which the split rematerializes, has the
+// constant's own type instead. A return type taken from the writers alone can
+// therefore be too narrow for the value `return` presents.
+struct LiveOutSupply {
+  // The region's instructions that last wrote the register on some path to
+  // the continuation.
+  UnorderedSet<const IRInstruction*> writers;
+  // The region's instructions that produce what the register may hold there,
+  // looking through moves and move-results: the region's own values that the
+  // split may return.
+  UnorderedSet<const IRInstruction*> producers;
+  // The join of the types of the passed-in values (the "extra" values beside
+  // the writers'), or nullptr when none can be in the register.
+  const DexType* extra{nullptr};
+  // Their ART type, when every one of them is integral.
+  std::optional<IntegralType> extra_value;
+};
+
+// What each result register in `lo_regs` of the region closure `c` may hold,
+// from one reaching-definitions pass over the region. When that cannot be
+// established for some result, returns nullopt and sets `*why`; the caller must
+// then DROP the candidate.
+std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
+    OutlinerTypeAnalysis& ota,
+    const Closure& c,
+    const std::vector<ClosureArgument>& args,
+    const std::vector<reg_t>& lo_regs,
+    CandidateFate* why) {
+  const auto& blocks = c.region->members.blocks();
+  UnorderedSet<reg_t> regs(lo_regs.begin(), lo_regs.end());
+  for (const auto& a : args) {
+    regs.insert(a.reg);
+  }
+  auto rrd = RegionReachingDefs::make(blocks, c.target, regs);
+  if (!rrd) {
+    *why = CandidateFate::Evaluation_LiveOutUntypable;
+    return std::nullopt;
+  }
+  auto* rejoin = c.region->rejoin_block();
+
+  UnorderedMap<reg_t, LiveOutSupply> supplies;
+  for (auto lo_reg : lo_regs) {
+    LiveOutSupply supply;
+    auto defs = rrd->defs_at(rejoin, lo_reg);
+    supply.writers = std::move(defs.writers);
+    supply.producers = std::move(defs.producers);
+    UnorderedSet<const DexType*> types;
+    std::optional<IntegralType> value;
+    bool all_integral = true;
+    for (const auto& a : args) {
+      if (!defs.handed_in.contains(a.reg)) {
+        continue;
+      }
+      const DexType* t = a.type;
+      std::optional<IntegralType> v;
+      if (t == nullptr) {
+        // A constant argument is rematerialized inside the split rather than
+        // passed, so what can reach the register is the constant itself.
+        always_assert(a.def != nullptr);
+        // A literal const is width- and type-polymorphic (`const v, 0` is
+        // int, float or null depending on its uses), so it is typed by its
+        // uses; a reference const (`const-string`, `const-class`) by its
+        // opcode.
+        t = art::declare_result(
+            ota.value_of_assignments({a.def}, /* incoming */ std::nullopt));
+        if (t == nullptr) {
+          *why = CandidateFate::Evaluation_LiveOutUntypable;
+          return std::nullopt;
+        }
+        if (a.def->opcode() == OPCODE_CONST && type::is_integral(t)) {
+          v = IntegralType::constant(a.def->get_literal());
+        }
+      } else if (type::is_integral(t)) {
+        v = IntegralType::of(t);
+      }
+      types.insert(t);
+      if (v) {
+        value = IntegralType::join(value, *v);
+      } else {
+        all_integral = false;
+      }
+    }
+    if (!types.empty()) {
+      // Each type is what one path may return in the register: the declared
+      // type of a parameter whose value is still there, or the type of a
+      // rematerialized constant. They join the way ART's verifier merges
+      // registers where paths meet.
+      art::Value handed_in;
+      for (const auto* type : UnorderedIterable(types)) {
+        handed_in.join_with(art::Value::of_type(type));
+      }
+      supply.extra = handed_in.upper();
+      if (supply.extra == nullptr) {
+        // Several values flow there and no single type holds them all.
+        *why = CandidateFate::Evaluation_LiveOutUntypable;
+        return std::nullopt;
+      }
+      if (all_integral) {
+        supply.extra_value = value;
+      }
+    }
+    supplies.emplace(lo_reg, std::move(supply));
+  }
+  return supplies;
+}
+
+// The type of a single-result region's result, computed with the same
+// `OutlinerTypeAnalysis` functions that type the split's arguments and the
+// instruction outliner's arguments. Returns nullptr, and the region is dropped,
+// when the result is untypable, wide, or an object: wide and object results are
+// not supported here. The register-class scan is `reg_class_sound`, which
+// callers run separately.
+//
+// No `RefChecker` check for primitives: every primitive type loads.
+const DexType* type_region_live_out(
+    OutlinerTypeAnalysis& ota,
+    Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>>& insns,
+    const UnorderedSet<const ReducedBlock*>& reduced_components,
+    const RegionInfo& region,
+    // What the region may leave in the result register at the continuation.
+    const LiveOutSupply& supply) {
+  // Precondition: callers only reach here for a region that has a result.
+  always_assert(!region.live_outs.empty());
+  reg_t lo_reg = region.live_outs[0];
+  auto it = region.rejoin_block()->get_first_insn();
+  if (it == region.rejoin_block()->end()) {
+    return nullptr; // empty continuation: no anchor to type against
+  }
+  auto in_region = [&insns, &reduced_components](IRInstruction* insn) {
+    auto insn_it = insns->find(insn);
+    return insn_it != insns->end() &&
+           reduced_components.contains(insn_it->second);
+  };
+  // The split method returns the values the region's own producers leave in
+  // lo_reg at the continuation, and the values passed into it
+  // (`supply.extra`).
+  // Values written to lo_reg outside the region are not among them, so they
+  // do not join into the return type. They still matter for register-class
+  // soundness, which `reg_class_sound` checks over the write's live range.
+  const auto& defs = supply.writers;
+  if (defs.empty() && supply.extra == nullptr) {
+    return nullptr; // no value reaches the continuation in this register
+  }
+  // A region that mixes type families across arms (e.g. object on one arm,
+  // int on another) has no single return type: the region is dropped.
+  std::optional<art::Value> handed_in;
+  if (supply.extra != nullptr) {
+    handed_in = art::Value::of_type(supply.extra);
+  }
+  const auto returned =
+      ota.value_of_assignments(supply.producers, handed_in, in_region);
+  // An integral value starts from the least type above every order in which
+  // ART may merge what the split returns, as a parameter does, and
+  // `integral_write_back_type` below checks the type against every order.
+  // Any other value needs a type that every merge order ends at.
+  const DexType* t =
+      returned.integral() ? returned.upper() : art::declare_result(returned);
+  if (t == nullptr || type::is_wide_type(t)) {
+    return nullptr;
+  }
+  // What the continuation's uses need of the value the split returns. Only the
+  // region's writers start the walk: a writer of the same register on a path
+  // that bypasses the region does not constrain what the split returns.
+  std::optional<art::Demand> continuation;
+  auto continuation_demand = [&]() -> const art::Demand& {
+    if (!continuation) {
+      // Every definition the walk starts from must write lo_reg. A writer of
+      // another register would add the demands of its own, unrelated uses,
+      // which gives a wrong type rather than a crash.
+      always_assert_log(unordered_all_of(defs,
+                                         [lo_reg](const IRInstruction* def) {
+                                           return def->has_dest() &&
+                                                  def->dest() == lo_reg;
+                                         }),
+                        "a live-out writer writes another register");
+      sparta::PatriciaTreeSet<IRInstruction*> seeds;
+      for (const auto* def : UnorderedIterable(defs)) {
+        seeds.insert(const_cast<IRInstruction*>(def));
+      }
+      continuation = ota.demand_of_uses(
+          seeds, [&](IRInstruction* insn) { return !in_region(insn); });
+    }
+    return *continuation;
+  };
+  if (type::is_object(t)) {
+    return nullptr; // object results are not supported here
+  }
+  if (type::is_integral(t)) {
+    // The call block's `move-result` makes ART type the register as exactly the
+    // return type. So choose a return type that widens no register outside the
+    // region.
+    t = integral_write_back_type(ota, region, lo_reg, supply.producers, t,
+                                 supply.extra, supply.extra_value,
+                                 ota.supply_at(it->insn, lo_reg).integral(),
+                                 continuation_demand());
+    if (t == nullptr) {
+      return nullptr;
+    }
+  }
+  return t;
+}
+
 // What a split's call block passes for one of the split's arguments, `reg`.
 // The call takes the place of the code from `entry`, the candidate's first
 // instruction, so it passes the definitions that reach `entry` from outside
@@ -897,11 +1584,17 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   std::vector<reg_t> ordered_live_in(live_in.begin(), live_in.end());
   // At a region's entry, the registers live there also include every register
   // that the code after the continuation reads and the region does not
-  // redefine. The split never reads those, so keep only the srcs of the copied
-  // region blocks (`members` is exactly the set `create_region_split` copies).
-  // Liveness names a wide value by its low register only, so wide values need
-  // no special case. A suffix keeps every register live at its entry: liveness
-  // there is exact for a tail.
+  // redefine. The split never reads those, so keep only the registers it can
+  // reference:
+  // - the srcs of the copied region blocks (`members` is exactly the set
+  //   `create_region_split` copies);
+  // - the results it returns.
+  // A result that some path through the region does not define must come in as
+  // an argument, so that this path returns its old value. Keeping every
+  // `live_outs[i]` does that: a result defined on every path is not live at the
+  // entry, so the intersection drops it. Liveness names a wide value by its low
+  // register only, so wide values need no special case. A suffix keeps every
+  // register live at its entry: liveness there is exact for a tail.
   if (sc.is_region()) {
     UnorderedSet<reg_t> needed;
     for (const auto* c : sc.closures) {
@@ -911,6 +1604,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
             needed.insert(mie.insn->src(i));
           }
         }
+      }
+      for (auto lo : c->region->live_outs) {
+        needed.insert(lo);
       }
     }
     std::erase_if(ordered_live_in,
@@ -986,9 +1682,46 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     }
   }
 
-  // The region's plan. Built before the net gate, which costs the plan.
+  // Type the region's results, then build its plan. Both run before the net
+  // gate, because the gate costs the plan.
   if (sc.is_region()) {
-    sc.region_plan = RegionPlan::make(sc.closures);
+    always_assert(sc.closures.size() == 1);
+    const auto& representative = sc.representative_region();
+    std::vector<TypedLiveOut> typed;
+    if (!representative.live_outs.empty()) {
+      // One result: type it with OutlinerTypeAnalysis, as arguments are typed,
+      // and drop the region if it is untypable.
+      const auto& closure = sc.representative_region_closure();
+      auto why = CandidateFate::Evaluation_LiveOutUntypable;
+      auto supply = region_live_out_supply(*ctx.ota, closure, sc.args,
+                                           {representative.live_outs[0]}, &why);
+      if (!supply) {
+        return why;
+      }
+      const auto* lo_type = type_region_live_out(
+          *ctx.ota, ctx.insns, sc.reduced_components, representative,
+          supply->at(representative.live_outs[0]));
+      if (lo_type == nullptr) {
+        return CandidateFate::Evaluation_LiveOutUntypable;
+      }
+      typed.push_back(
+          TypedLiveOut{.reg = representative.live_outs[0], .type = lo_type});
+    }
+    sc.region_plan = RegionPlan::make(sc.closures, plan_region_return(typed));
+    // The call block stays in the host and writes each returned register, so
+    // the live range of each write in the host must keep one register class.
+    UnorderedSet<cfg::Block*> members;
+    for (const auto* rb : UnorderedIterable(sc.reduced_components)) {
+      for (const auto* b : UnorderedIterable(rb->blocks)) {
+        members.insert(const_cast<cfg::Block*>(b));
+      }
+    }
+    for (const auto& written : sc.region_plan->written_registers()) {
+      if (!reg_class_sound(ctx.method->get_code()->cfg(), members, sc.args,
+                           written.type, written.reg)) {
+        return CandidateFate::Evaluation_RegisterClass;
+      }
+    }
   }
 
   // Once the signature is typed, evaluate the candidate here, in phase 1, and
@@ -1103,11 +1836,12 @@ std::vector<SplittableClosure> to_splittable_closures(
                            config, host_compiled,    method};
   // Selection runs in two phases. Phase 1 evaluates each candidate on its own
   // and drops the ones that fail, without looking at overlaps. It checks the
-  // arguments, the dex references and the net-saving gates. Phase 2 then keeps,
-  // best `SelectionRank` first, each candidate whose entries are among no kept
-  // candidate's blocks and whose blocks hold no entry of a kept candidate
-  // ranked by net saving. Overlaps can only be resolved after phase 1, because
-  // phase 1 computes a candidate's net saving, which its rank may depend on.
+  // arguments and results, the dex references and the net-saving gates. Phase
+  // 2 then keeps, best `SelectionRank` first, each candidate whose entries lie
+  // outside every kept candidate's blocks and whose own blocks hold no kept
+  // net-ranked candidate's entry. Overlaps can only be resolved after phase 1,
+  // because phase 1 computes a candidate's net saving, which its rank may
+  // depend on.
   std::erase_if(scored_closures, [&ctx, &record](auto& sc) {
     auto fate = evaluate_candidate(sc, ctx);
     if (fate) {

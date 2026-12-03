@@ -22,6 +22,7 @@
 #include "DedupBlocks.h"
 #include "DeterministicContainers.h"
 #include "DexAccess.h"
+#include "DexLimits.h"
 #include "DexStore.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
@@ -30,6 +31,7 @@
 #include "MethodSplitter.h"
 #include "MethodSplittingTestUtil.h"
 #include "ReduceGotos.h"
+#include "RegisterAllocation.h"
 #include "Show.h"
 #include "SplitNetSaving.h"
 
@@ -90,6 +92,10 @@ std::string sizedChain(size_t code_units,
                        std::string_view reg) {
   size_t n = (code_units + kSputCodeUnits - 1) / kSputCodeUnits;
   return sputChain(n, field_prefix, reg);
+}
+
+std::string hotContinuation(size_t code_units, std::string_view reg) {
+  return sizedChain(code_units, "cont", reg);
 }
 
 std::string hotColdHotCfg(std::string_view cold_body, std::string_view sig) {
@@ -213,7 +219,8 @@ SplitResult run_splitter(std::string_view sig,
                          const std::vector<DexClass*>& extra_classes,
                          const std::function<void(DexMethod*)>& before_split,
                          bool host_compiled,
-                         std::string_view method_name = "bar") {
+                         std::string_view method_name = "bar",
+                         std::optional<size_t> type_ref_slack = std::nullopt) {
   cfg.validate();
   auto [cls, m] = make_test_class(sig, code_sexpr, class_prefix, method_name);
   if (before_split) {
@@ -240,10 +247,23 @@ SplitResult run_splitter(std::string_view sig,
   if (host_compiled) {
     hot_methods.insert(m);
   }
+  // `DexState` caps the dex's type-refs below `get_max_type_refs(min_sdk) -
+  // reserved_trefs`. Reserving all but `type_ref_slack` refs above what the
+  // dex already holds puts that cap where the test wants it.
+  size_t reserved_trefs = 0;
+  if (type_ref_slack) {
+    UnorderedSet<const DexType*> type_refs;
+    for (auto* c : stores.front().get_dexen().front()) {
+      c->gather_types(type_refs);
+    }
+    reserved_trefs = get_max_type_refs(/* min_sdk */ 0) -
+                     (type_refs.size() + *type_ref_slack);
+  }
   // A null `min_sdk_api` leaves every EXTERNAL type failing the loadability
   // check, which is the conservative default the harness wants.
   auto env = method_splitting_test::split_environment(
-      stores, /* normal_primary_dex */ false);
+      stores, /* normal_primary_dex */ false, /* min_sdk */ 0,
+      /* reserved_mrefs */ 0, reserved_trefs);
   const ArtTypeCheckOfOutput art_check({m});
   method_splitting_impl::split_methods_in_stores(stores, env, cfg, &stats,
                                                  /* name_infix */ "",
@@ -301,6 +321,37 @@ SplitResult runSplitterOnConstructor(std::string_view sig,
                       /*host_compiled=*/true, "<init>");
 }
 
+SplitResult runSplitterWithTypeRefSlack(
+    std::string_view sig,
+    std::string_view code_sexpr,
+    const method_splitting_impl::Config& cfg,
+    std::string_view class_prefix,
+    size_t type_ref_slack) {
+  return run_splitter(sig, code_sexpr, cfg, class_prefix, {}, {},
+                      /*host_compiled=*/true, "bar", type_ref_slack);
+}
+
+size_t countOpcode(DexMethod* m, IROpcode op) {
+  auto* code = m->get_code();
+  if (code == nullptr) {
+    return 0;
+  }
+  size_t n = 0;
+  auto count = [&](const IRInstruction* insn) {
+    n += insn->opcode() == op ? 1 : 0;
+  };
+  if (code->cfg_built()) {
+    for (const auto& mie : cfg::InstructionIterable(code->cfg())) {
+      count(mie.insn);
+    }
+  } else {
+    for (const auto& mie : ir_list::InstructionIterable(*code)) {
+      count(mie.insn);
+    }
+  }
+  return n;
+}
+
 std::string describeSelection(const SplitResult& res) {
   std::ostringstream oss;
   auto fates = [&](std::string_view kind,
@@ -348,6 +399,16 @@ int64_t dexAddedCost(const std::string& code,
   const auto terms = firstNetSaving(runSplitter("(I)V", code, cfg));
   always_assert_log(terms.has_value(), "the region was never evaluated");
   return terms->dex_added;
+}
+
+size_t typingRefusals(const SplitResult& res) {
+  using F = method_splitting_impl::CandidateFate;
+  size_t n = 0;
+  for (auto fate :
+       {F::Evaluation_LiveOutUntypable, F::Evaluation_RegisterClass}) {
+    n += res.stats.region_fates[fate];
+  }
+  return n;
 }
 
 size_t admittedSeeds(const SplitResult& res) {
@@ -411,6 +472,13 @@ std::string typeCheckFailure(DexMethod* m) {
   checker.relaxed_init_check();
   checker.run();
   return checker.good() ? std::string() : checker.what();
+}
+
+std::string allocatedTypeCheckFailure(DexMethod* m) {
+  m->get_code()->cfg().simplify();
+  regalloc::graph_coloring::Allocator::Config config;
+  regalloc::graph_coloring::allocate(config, m);
+  return typeCheckFailure(m);
 }
 
 std::vector<std::string> reachableFieldNames(DexMethod* m) {

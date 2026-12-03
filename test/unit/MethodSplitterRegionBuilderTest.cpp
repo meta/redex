@@ -105,7 +105,7 @@ msi::SplittableClosure candidate(
       .kind = msi::SplitKind::Region,
       .hot_split_kind = msi::HotSplitKind::HotCold,
   };
-  sc.region_plan = msi::RegionPlan::make(sc.closures);
+  sc.region_plan = msi::RegionPlan::make(sc.closures, msi::ReturnVoid{});
   return sc;
 }
 

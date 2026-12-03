@@ -23,6 +23,24 @@ namespace {
 // form, one move per register.
 constexpr size_t kMaxNonRangeInvokeRegisters = 5;
 
+// The code units a region's return shape adds: in the call block, the code
+// after its invoke that writes the split's result into the host's registers;
+// in the split, what its return blocks build for that result.
+struct ShapeCost {
+  size_t launchpad{0};
+  size_t split{0};
+};
+
+ShapeCost region_shape_cost(const RegionPlan& plan) {
+  ShapeCost cost;
+  const auto& ret = plan.ret();
+  const size_t move_result = opcode_code_units(OPCODE_MOVE_RESULT);
+  if (std::holds_alternative<ReturnDirect>(ret)) {
+    cost.launchpad = move_result;
+  }
+  return cost;
+}
+
 } // namespace
 
 size_t opcode_code_units(IROpcode op) { return IRInstruction(op).size(); }
@@ -141,6 +159,9 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
                 : 0);
   } else {
     dex_only += opcode_code_units(OPCODE_GOTO);
+    const auto shape = region_shape_cost(region->plan);
+    hot += shape.launchpad;
+    dex_only += shape.split;
   }
   // A split taking several cases of a switch starts with a copy of it over
   // the cases it takes. The host's switch sheds what the edit removes. It can

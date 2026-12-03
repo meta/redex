@@ -711,6 +711,11 @@ art::Value OutlinerTypeAnalysis::supply_at(const IRInstruction* anchor,
   }
 }
 
+const reaching_defs::Environment& OutlinerTypeAnalysis::reaching_defs_at(
+    const IRInstruction* anchor) {
+  return m_reaching_defs_environments->at(anchor);
+}
+
 art::Value OutlinerTypeAnalysis::value_of_producers(
     const UnorderedSet<const IRInstruction*>& defs) {
   art::Value value;
@@ -1512,7 +1517,6 @@ OutlinerTypeAnalysis::get_defs(
     const UnorderedSet<const IRInstruction*>& insns) {
   UnorderedSet<const IRInstruction*> res;
   for (const auto* insn : UnorderedIterable(insns)) {
-    always_assert(insn->has_dest());
     if (opcode::is_a_move(insn->opcode()) ||
         opcode::is_move_result_any(insn->opcode())) {
       auto reg = insn->srcs_size() != 0u ? insn->src(0) : RESULT_REGISTER;

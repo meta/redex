@@ -497,9 +497,10 @@ std::vector<Closure> RegionStrategy::discover(
       refuse(why);
       continue;
     }
-    // The region returns no value: no register a member writes may be live at
-    // the continuation.
-    if (!live_outs_at(cut->members, cut->rejoin, *liveness).empty()) {
+    // The region returns at most one value: at most one register a member
+    // writes may be live at the continuation.
+    auto live_outs = live_outs_at(cut->members, cut->rejoin, *liveness);
+    if (live_outs.size() > 1) {
       refuse(CandidateFate::Discovery_TooManyLiveOuts);
       continue;
     }
@@ -530,6 +531,7 @@ std::vector<Closure> RegionStrategy::discover(
             RegionInfo{
                 .exits = SingleExit{.rejoin = cut->rejoin},
                 .members = std::move(members),
+                .live_outs = std::move(live_outs),
             },
     });
   }

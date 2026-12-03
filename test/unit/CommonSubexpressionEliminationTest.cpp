@@ -2835,3 +2835,213 @@ TEST_F(CommonSubexpressionEliminationTest,
        code_str,
        0);
 }
+
+// Classes C and D implement the interface I and share only Object as a
+// superclass.
+static Scope make_interface_and_two_implementors() {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  DexClass* i_class = i_creator.create();
+  Scope scope{type_class(type::java_lang_Object()), i_class};
+  for (const auto* name : {"LC;", "LD;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_interface(i_class->get_type());
+    scope.push_back(creator.create());
+  }
+  return scope;
+}
+
+// Store-to-load forwarding gives a load of a field the verifier type of the
+// stored value, which can be narrower than the field's type. ART's verifier
+// merges C[] and D[] to Object[], which it does not accept as an I[], so the
+// loads, which give both values the type I[], must stay. This is how javac
+// compiles `sink(b ? h.items : h.other)` after storing a C[] in `h.items` and
+// a D[] in `h.other`.
+TEST_F(CommonSubexpressionEliminationTest,
+       iput_iget_of_interface_array_not_forwarded) {
+  auto scope = make_interface_and_two_implementors();
+  DexField::make_field("LHolder;.items:[LI;")->make_concrete(ACC_PUBLIC);
+  DexField::make_field("LHolder;.other:[LI;")->make_concrete(ACC_PUBLIC);
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (iput-object v2 v1 "LHolder;.items:[LI;")
+      (iput-object v3 v1 "LHolder;.other:[LI;")
+      (if-eqz v0 :L1)
+      (iget-object v1 "LHolder;.items:[LI;")
+      (move-result-pseudo-object v0)
+      (:L2)
+      (invoke-static (v0) "LRepro;.sink:([LI;)V")
+      (return-void)
+      (:L1)
+      (iget-object v1 "LHolder;.other:[LI;")
+      (move-result-pseudo-object v0)
+      (goto :L2)
+    )
+  )";
+  test(scope, code_str, code_str, 0);
+}
+
+// Same as above, with static fields.
+TEST_F(CommonSubexpressionEliminationTest,
+       sput_sget_of_interface_array_not_forwarded) {
+  auto scope = make_interface_and_two_implementors();
+  DexField::make_field("LRepro;.f:[LI;")
+      ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  DexField::make_field("LRepro;.g:[LI;")
+      ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (sput-object v1 "LRepro;.f:[LI;")
+      (sput-object v2 "LRepro;.g:[LI;")
+      (if-eqz v0 :L1)
+      (sget-object "LRepro;.f:[LI;")
+      (move-result-pseudo-object v0)
+      (:L2)
+      (invoke-static (v0) "LRepro;.sink:([LI;)V")
+      (return-void)
+      (:L1)
+      (sget-object "LRepro;.g:[LI;")
+      (move-result-pseudo-object v0)
+      (goto :L2)
+    )
+  )";
+  test(scope, code_str, code_str, 0);
+}
+
+// A C[] stored on one path and a D[] on the other: forwarding them would merge
+// them in the register that carries the stored value to the load. This is how
+// javac compiles `if (b) h.items = cs; else h.items = ds; sink(h.items);`.
+TEST_F(CommonSubexpressionEliminationTest,
+       iput_iget_of_interface_array_stored_on_two_paths_not_forwarded) {
+  auto scope = make_interface_and_two_implementors();
+  DexField::make_field("LHolder;.items:[LI;")->make_concrete(ACC_PUBLIC);
+  const auto* code_str = R"(
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (if-eqz v1 :L1)
+      (iput-object v2 v0 "LHolder;.items:[LI;")
+      (:L2)
+      (iget-object v0 "LHolder;.items:[LI;")
+      (move-result-pseudo-object v0)
+      (invoke-static (v0) "LRepro;.sink:([LI;)V")
+      (return-void)
+      (:L1)
+      (iput-object v3 v0 "LHolder;.items:[LI;")
+      (goto :L2)
+    )
+  )";
+  test(scope, code_str, code_str, 0);
+}
+
+/*
+ * interface X {}
+ * interface Y {}
+ * interface I extends X, Y {}
+ * class A implements X {}
+ * class B extends A implements Y {}
+ * class Holder { A[] f; I[] g; }
+ *
+ * static void merge(boolean c, Holder h, B[] bs, I[] is) {
+ *   h.f = bs;
+ *   h.g = is;
+ *   sinkX(c ? h.f : h.g);
+ * }
+ *
+ * The loads give the merge A[] and I[], an array of X. Forwarding `bs` would
+ * give it B[] and I[] instead, and B implements Y too: a verifier that merges
+ * a class and an interface to an interface of the class may pick Y[], which
+ * `sinkX` does not accept. So a field of an array of a class with an
+ * interface among its supertypes is not forwarded either.
+ */
+TEST_F(CommonSubexpressionEliminationTest,
+       iput_iget_of_array_of_class_with_interface_not_forwarded) {
+  auto make_type = [](const char* name, DexType* super,
+                      const std::vector<DexType*>& interfaces,
+                      bool is_interface) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(super);
+    if (is_interface) {
+      creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    }
+    for (auto* interface : interfaces) {
+      creator.add_interface(interface);
+    }
+    return creator.create();
+  };
+  auto* object = type::java_lang_Object();
+  auto* x = make_type("LX;", object, {}, true);
+  auto* y = make_type("LY;", object, {}, true);
+  auto* i = make_type("LI;", object, {x->get_type(), y->get_type()}, true);
+  auto* a = make_type("LA;", object, {x->get_type()}, false);
+  auto* b = make_type("LB;", a->get_type(), {y->get_type()}, false);
+  Scope scope{type_class(object), x, y, i, a, b};
+  DexField::make_field("LHolder;.f:[LA;")->make_concrete(ACC_PUBLIC);
+  DexField::make_field("LHolder;.g:[LI;")->make_concrete(ACC_PUBLIC);
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (load-param-object v2)
+      (load-param-object v3)
+      (iput-object v2 v1 "LHolder;.f:[LA;")
+      (iput-object v3 v1 "LHolder;.g:[LI;")
+      (if-eqz v0 :L1)
+      (iget-object v1 "LHolder;.f:[LA;")
+      (move-result-pseudo-object v0)
+      (:L2)
+      (invoke-static (v0) "LRepro;.sinkX:([LX;)V")
+      (return-void)
+      (:L1)
+      (iget-object v1 "LHolder;.g:[LI;")
+      (move-result-pseudo-object v0)
+      (goto :L2)
+    )
+  )";
+  test(scope, code_str, code_str, 0);
+}
+
+// P has no interface among its supertypes: arrays of subclasses of P merge to
+// an array of a class that is still a P, so a value stored in a field of type
+// P[] is still forwarded.
+TEST_F(CommonSubexpressionEliminationTest,
+       iput_iget_of_array_of_class_without_interface_forwarded) {
+  ClassCreator p_creator(DexType::make_type("LP;"));
+  p_creator.set_super(type::java_lang_Object());
+  Scope scope{type_class(type::java_lang_Object()), p_creator.create()};
+  DexField::make_field("LHolder;.ps:[LP;")->make_concrete(ACC_PUBLIC);
+  const auto* code_str = R"(
+    (
+      (load-param-object v0)
+      (load-param-object v1)
+      (iput-object v1 v0 "LHolder;.ps:[LP;")
+      (iget-object v0 "LHolder;.ps:[LP;")
+      (move-result-pseudo-object v2)
+      (return-object v2)
+    )
+  )";
+  const auto* expected_str = R"(
+    (
+      (load-param-object v0)
+      (load-param-object v1)
+      (iput-object v1 v0 "LHolder;.ps:[LP;")
+      (move-object v3 v1)
+      (iget-object v0 "LHolder;.ps:[LP;")
+      (move-result-pseudo-object v2)
+      (move-object v2 v3)
+      (return-object v2)
+    )
+  )";
+  test(scope, code_str, expected_str, 1);
+}

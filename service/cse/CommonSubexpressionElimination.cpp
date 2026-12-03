@@ -37,6 +37,10 @@
  *   field accesses, monitor instructions), and to be conservative, all other
  *   writes to the heap (fields, array elements) are also treated as a memory
  *   barrier. This certainly ensures that thread-local behaviors is unaffected.
+ * - A value stored to a field or array element is forwarded to later reads of
+ *   it (store-to-load forwarding), except for aput-object, and for fields of
+ *   an array type whose merges ART's verifier may give a type the field's
+ *   users reject (see get_equivalent_put_value).
  * - There is no proper notion of phi-nodes at this time. Instead, conflicting
  *   information in the register-to-values and values'-first-definitions envs
  *   simply merge to top. Similarly, (memory) barriers are realized by setting
@@ -72,6 +76,7 @@
 #include "Show.h"
 #include "Trace.h"
 #include "TypeInference.h"
+#include "TypeUtil.h"
 
 using namespace sparta;
 using namespace cse_impl;
@@ -842,6 +847,18 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
   std::optional<IRValue> get_equivalent_put_value(
       const IRInstruction* insn, CseEnvironment* current_state) const {
     const auto& ref_env = current_state->get_ref_env();
+    if ((opcode::is_an_sput(insn->opcode()) ||
+         opcode::is_an_iput(insn->opcode())) &&
+        type::merge_can_lose_array_bound(insn->get_field()->get_type())) {
+      // A forwarded load takes the stored value's verifier type, which can be
+      // narrower than the field's type. Where ART's verifier merges it with
+      // another value, the merge can then lose the field's type (`C[]` and
+      // `D[]` merge to `Object[]`, not `I[]`), and ART rejects a use that
+      // accepted the field's type. CSE knows neither the stored value's type
+      // nor where the value is merged, so it does not forward stores to such
+      // fields.
+      return std::nullopt;
+    }
     if (opcode::is_an_sput(insn->opcode())) {
       always_assert(insn->srcs_size() == 1);
       IRValue value;

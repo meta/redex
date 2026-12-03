@@ -38,6 +38,7 @@ check_PROGRAMS = \
     iodi_test \
     ip_reflection_analysis_test \
     method_override_graph_test \
+    method_splitting_region_determinism_test \
     monotonic_fixpoint_test \
     partial_application_test \
     peephole_test \
@@ -91,6 +92,7 @@ TESTS = \
     iodi_test \
     ip_reflection_analysis_test \
     method_override_graph_test \
+    method_splitting_region_determinism_test \
     peephole_test \
     points_to_semantics_test \
     propagation_test \
@@ -164,6 +166,9 @@ EXTRA_ip_reflection_analysis_test_DEPENDENCIES = ip_reflection_analysis_test-cla
 
 method_override_graph_test_SOURCES = MethodOverrideGraphTest.cpp
 EXTRA_method_override_graph_test_DEPENDENCIES = method_override_graph_test-class.dex
+
+method_splitting_region_determinism_test_SOURCES = MethodSplittingRegionDeterminismTest.cpp
+EXTRA_method_splitting_region_determinism_test_DEPENDENCIES = method_splitting_region_determinism_test-class.dex
 
 monotonic_fixpoint_test_SOURCES = MonotonicFixpointTest.cpp
 EXTRA_monotonic_fixpoint_test_DEPENDENCIES = monotonic_fixpoint_test-class.dex
@@ -289,6 +294,9 @@ ip_reflection_analysis_test-class.jar: IPReflectionAnalysisTest.java
 	$(create_jar)
 
 method_override_graph_test-class.jar: MethodOverrideGraphTest.java
+	$(create_jar)
+
+method_splitting_region_determinism_test-class.jar: RegionDeterminism.java
 	$(create_jar)
 
 monotonic_fixpoint_test-class.jar: MonotonicFixpoint.java

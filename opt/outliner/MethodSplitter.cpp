@@ -92,6 +92,9 @@ bool account_for_added_split_method(
   //
   // A suffix split reuses the enclosing method's return type, which this dex
   // already references.
+  //
+  // An `Object[]` return also charges every class the call block casts an
+  // element to. All are deduped with the arguments below.
   if (!dex_state->can_insert_method_ref()) {
     return false;
   }
@@ -859,11 +862,13 @@ cfg::Block* emit_return_block(
     // Allocate the array, store each result at its index, and return it.
     // `new-array` and one `aput` per element build every array type, and
     // `region_shape_cost` charges exactly that. `filled-new-array` would be
-    // shorter for an `int[]` of up to five values, but it builds no `float[]`,
-    // and more values need consecutive registers (`/range`), so one shape
-    // serves every array.
+    // shorter for an `int[]` or `Object[]` of up to five values, but it builds
+    // no `float[]`, and more values need consecutive registers (`/range`), so
+    // one shape serves every array. A reference goes into an `Object[]` as is.
     const auto& array = std::get<ReturnArray>(ret);
     auto* array_type = type::make_array_type(array.element);
+    const IROpcode aput_op =
+        type::is_object(array.element) ? OPCODE_APUT_OBJECT : OPCODE_APUT;
     reg_t sz = split_cfg.allocate_temp();
     reg_t arr = split_cfg.allocate_temp();
     rb->push_back(
@@ -883,8 +888,8 @@ cfg::Block* emit_return_block(
       rb->push_back((new IRInstruction(OPCODE_CONST))
                         ->set_dest(idx)
                         ->set_literal(static_cast<int32_t>(i)));
-      rb->push_back((new IRInstruction(OPCODE_APUT))
-                        ->set_src(0, array.elements[i].reg)
+      rb->push_back((new IRInstruction(aput_op))
+                        ->set_src(0, array.elements[i].value.reg)
                         ->set_src(1, arr)
                         ->set_src(2, idx));
     }
@@ -895,7 +900,8 @@ cfg::Block* emit_return_block(
 
 // Stores the split's result back into the host after the call block's invoke:
 // nothing for void, the single value into its register, or each array element
-// into its result's register.
+// into its result's register, cast back to its precise type where the plan says
+// so.
 void emit_unpack(cfg::ControlFlowGraph& cfg,
                  cfg::Block* launchpad,
                  const RegionPlan& plan,
@@ -917,20 +923,34 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     return;
   }
   const auto& array = std::get<ReturnArray>(ret);
+  const bool obj = type::is_object(array.element);
   reg_t arr = cfg.allocate_temp();
   launchpad->push_back(
       (new IRInstruction(OPCODE_MOVE_RESULT_OBJECT))->set_dest(arr));
   // One reusable index temp, as on the split side.
   reg_t idx = cfg.allocate_temp();
   for (size_t j = 0; j < array.elements.size(); j++) {
-    reg_t dst = array.elements[j].reg;
+    reg_t dst = array.elements[j].value.reg;
     launchpad->push_back((new IRInstruction(OPCODE_CONST))
                              ->set_dest(idx)
                              ->set_literal(static_cast<int32_t>(j)));
     launchpad->push_back(
-        (new IRInstruction(OPCODE_AGET))->set_src(0, arr)->set_src(1, idx));
+        (new IRInstruction(obj ? OPCODE_AGET_OBJECT : OPCODE_AGET))
+            ->set_src(0, arr)
+            ->set_src(1, idx));
     launchpad->push_back(
-        (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO))->set_dest(dst));
+        (new IRInstruction(obj ? IOPCODE_MOVE_RESULT_PSEUDO_OBJECT
+                               : IOPCODE_MOVE_RESULT_PSEUDO))
+            ->set_dest(dst));
+    if (array.elements[j].unpack == Unpack::Cast) {
+      launchpad->push_back(
+          (new IRInstruction(OPCODE_CHECK_CAST))
+              ->set_type(const_cast<DexType*>(array.elements[j].value.type))
+              ->set_src(0, dst));
+      launchpad->push_back(
+          (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))
+              ->set_dest(dst));
+    }
   }
 }
 

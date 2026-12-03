@@ -30,6 +30,7 @@
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "IRTypeChecker.h"
 #include "MethodClosures.h"
 #include "MethodSplitter.h"
 #include "MethodSplittingConfig.h"
@@ -750,7 +751,8 @@ msi::SplittableClosure int_array_candidate(
   auto sc = candidate(mcs, closure);
   msi::ReturnArray array{.element = type::_int(), .elements = {}};
   for (reg_t r : {1, 2}) {
-    array.elements.push_back({.reg = r, .type = type::_int()});
+    array.elements.push_back({.value = {.reg = r, .type = type::_int()},
+                              .unpack = msi::Unpack::Plain});
   }
   sc.region_plan = msi::RegionPlan::make(sc.closures, std::move(array),
                                          /* dispatch */ nullptr);
@@ -1271,4 +1273,79 @@ TEST_F(MethodSplitterRegionBuilderTest,
       << show(split->get_code()->cfg());
   EXPECT_EQ(count_of_sb7(host), std::optional<float>{5.0f})
       << show(host->get_code()->cfg());
+}
+
+// A split that returns two objects in an `Object[]`: it stores each with
+// `aput-object`, and the call block loads each back with `aget-object`. The
+// `Object` element needs nothing more. The `String` element is cast back,
+// without which the host's `sput-object` of it into a `String` field would not
+// verify.
+TEST_F(MethodSplitterRegionBuilderTest,
+       ObjectArrayCastsBackOnlyPreciseElements) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (sget-object "LFoo;.hot_0:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (sget-object "LFoo;.hot_1:Ljava/lang/String;")
+      (move-result-pseudo-object v2)
+      (if-eqz v0 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      (sget-object "LFoo;.cold_0:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (sget-object "LFoo;.cold_1:Ljava/lang/String;")
+      (move-result-pseudo-object v2)
+      (sput v0 "LFoo;.cold_2:I")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (sput-object v1 "LFoo;.rejoin_0:Ljava/lang/Object;")
+      (sput-object v2 "LFoo;.rejoin_1:Ljava/lang/String;")
+      (return-void)
+    )
+  )");
+  auto mcs = discover(host);
+  ASSERT_EQ(mcs->closures.size(), 1u);
+  const auto& closure = mcs->closures.front();
+  ASSERT_EQ(closure.region->live_outs, (std::vector<reg_t>{1, 2}));
+  auto sc = candidate(mcs, closure);
+  msi::ReturnArray array{.element = type::java_lang_Object(), .elements = {}};
+  array.elements.push_back(
+      {.value = {.reg = 1, .type = type::java_lang_Object()},
+       .unpack = msi::Unpack::Plain});
+  array.elements.push_back(
+      {.value = {.reg = 2, .type = type::java_lang_String()},
+       .unpack = msi::Unpack::Cast});
+  sc.region_plan = msi::RegionPlan::make(sc.closures, std::move(array),
+                                         /* dispatch */ nullptr);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  EXPECT_EQ(show(split->get_proto()), "(I)[Ljava/lang/Object;");
+  size_t aputs = 0;
+  for (const auto& mie : cfg::InstructionIterable(split->get_code()->cfg())) {
+    aputs += mie.insn->opcode() == OPCODE_APUT_OBJECT ? 1 : 0;
+  }
+  EXPECT_EQ(aputs, 2u) << show(split->get_code()->cfg());
+
+  auto* launchpad = launchpad_of(host, split);
+  ASSERT_NE(launchpad, nullptr) << show(host->get_code()->cfg());
+  size_t agets = 0;
+  std::vector<const IRInstruction*> casts;
+  for (const auto& mie : InstructionIterable(launchpad)) {
+    agets += mie.insn->opcode() == OPCODE_AGET_OBJECT ? 1 : 0;
+    if (mie.insn->opcode() == OPCODE_CHECK_CAST) {
+      casts.push_back(mie.insn);
+    }
+  }
+  EXPECT_EQ(agets, 2u) << show(launchpad);
+  ASSERT_EQ(casts.size(), 1u) << show(launchpad);
+  EXPECT_EQ(casts[0]->get_type(), type::java_lang_String());
+  EXPECT_EQ(casts[0]->src(0), 2u);
+
+  for (auto* m : {host, split}) {
+    m->get_code()->cfg().simplify();
+    IRTypeChecker checker(m);
+    checker.run();
+    EXPECT_TRUE(checker.good()) << checker.what() << show(m->get_code()->cfg());
+  }
 }

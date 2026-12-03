@@ -1176,6 +1176,19 @@ struct PassProfiling {
 
 } // namespace
 
+namespace {
+
+// Runs the LSan leak check under a Timer so each check's wall time is
+// visible in the log ("... completed in N seconds"). Empty in non-ASan
+// builds: `kIsAsan` keeps the timer (and the check) out entirely.
+void timed_lsan_leak_check([[maybe_unused]] const std::string& context) {
+  if constexpr (sanitizers::kIsAsan) {
+    Timer::scope(context, [] { sanitizers::lsan_do_recoverable_leak_check(); });
+  }
+}
+
+} // namespace
+
 std::unique_ptr<keep_rules::ProguardConfiguration> empty_pg_config() {
   return std::make_unique<keep_rules::ProguardConfiguration>();
 }
@@ -1319,7 +1332,7 @@ class PassManager::RunPassesContext {
     // Load configurations regarding the scope.
     conf.load(scope, mgr.m_redex_options.arch);
 
-    sanitizers::lsan_do_recoverable_leak_check();
+    timed_lsan_leak_check("LSan leak check (setup)");
 
     eval_passes();
 
@@ -1341,7 +1354,7 @@ class PassManager::RunPassesContext {
 
     graph_visualizer.emplace(conf);
 
-    sanitizers::lsan_do_recoverable_leak_check();
+    timed_lsan_leak_check("LSan leak check (initial)");
 
     // Abort if the analysis pass dependencies are not satisfied.
     AnalysisUsage::check_dependencies(mgr.m_activated_passes);
@@ -1393,7 +1406,7 @@ class PassManager::RunPassesContext {
     maybe_print_seeds_outgoing(conf, it);
     maybe_write_hashes_outgoing(conf, scope);
 
-    sanitizers::lsan_do_recoverable_leak_check();
+    timed_lsan_leak_check("LSan leak check (final)");
 
     for (auto& [name, seconds] : AccumulatingTimer::get_times()) {
       Timer::add_timer(std::move(name), seconds);
@@ -1465,7 +1478,8 @@ class PassManager::RunPassesContext {
 
     mgr.set_metric("~redex_context.leaked_methods", g_redex->leaked_methods());
 
-    sanitizers::lsan_do_recoverable_leak_check();
+    timed_lsan_leak_check("LSan leak check (" + pass->name() + " " +
+                          std::to_string(pass_run) + ")");
 
     graph_visualizer->add_pass(pass, i);
 

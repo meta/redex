@@ -281,17 +281,6 @@ PackagePrivatePreprocessorPass::Stats analyze_class(
       return;
     }
     auto* resolved = resolve_call(ms, method, method_handle, caller);
-    if ((resolved == nullptr) && ms == MethodSearch::Virtual) {
-      resolved = resolve_method_deprecated(
-          method, MethodSearch::InterfaceVirtual, caller);
-      if (resolved != nullptr) {
-        // We resolved to an interface method. Interface methods are always
-        // public, and we don't have a visibility problem. Just log.
-        TRACE(PPP, 6, "[%s] virtual method resolved to interface: %s",
-              SHOW(cls), SHOW(resolved));
-        return;
-      }
-    }
     if (resolved == nullptr) {
       TRACE(PPP, 5, "[%s] unresolved method: %s", SHOW(cls), SHOW(resolved));
       stats.unresolved_methods++;
@@ -647,7 +636,11 @@ PackagePrivatePreprocessorPass::Stats transform(
       return;
     }
     auto* method = insn->get_method();
-    auto* resolved = resolve_method_deprecated(method, opcode_to_search(insn));
+    // A reference keeps the name of the method that it resolves to. For an
+    // invoke-super, that need not be the method that the call runs.
+    auto* resolved = opcode::is_invoke_super(insn->opcode())
+                         ? resolve_super_reference(method)
+                         : resolve_method(method, opcode_to_search(insn));
     auto it = new_names.find(resolved);
     if (it == new_names.end()) {
       return;

@@ -378,7 +378,7 @@ void update_instance_of(
     }
     for (auto* invoke : instance_of_invokes) {
       // Inline the invoke to INSTANCE_OF method.
-      auto* callee = resolve_invoke_method_deprecated(invoke, caller);
+      auto* callee = resolve_invoke_method(invoke, caller);
       bool is_inlined = inliner::inline_with_cfg(
           caller, callee, invoke, nullptr, nullptr, cfg.get_registers_size());
       TRACE(CLMG, 9, " inlined (%d) INSTANCE_OF in \n%s", is_inlined,

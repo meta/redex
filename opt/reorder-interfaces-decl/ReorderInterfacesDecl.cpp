@@ -43,7 +43,7 @@ class ReorderInterfacesDeclImpl {
   // Pointer to the Scope object used for the pass
   Scope& m_scope;
 
-  void compute_call_frequencies(IRInstruction* insn);
+  void compute_call_frequencies(const DexMethod* caller, IRInstruction* insn);
   void reorder_interfaces();
   void reorder_interfaces_for_class(DexClass* cls);
   DexTypeList* sort_interfaces(const DexTypeList* unsorted_list);
@@ -58,8 +58,8 @@ void ReorderInterfacesDeclImpl::run() {
   walk::opcodes(
       m_scope,
       [](DexMethod*) { return true; },
-      [this](DexMethod* /* unused */, IRInstruction* insn) {
-        compute_call_frequencies(insn);
+      [this](DexMethod* caller, IRInstruction* insn) {
+        compute_call_frequencies(caller, insn);
       });
 
   // Now that we have the invoke frequencies for each Interface,
@@ -74,12 +74,12 @@ void ReorderInterfacesDeclImpl::run() {
  * This method is used when we walk the opcodes in
  * ReorderInterfacesDeclImpl::run.
  */
-void ReorderInterfacesDeclImpl::compute_call_frequencies(IRInstruction* insn) {
+void ReorderInterfacesDeclImpl::compute_call_frequencies(
+    const DexMethod* caller, IRInstruction* insn) {
   // Process only call instructions
   if (opcode::is_a_method_invoke(insn->opcode())) {
     auto* callee = insn->get_method();
-    auto* def_callee =
-        resolve_method_deprecated(callee, opcode_to_search(insn));
+    auto* def_callee = resolve_method(callee, opcode_to_search(insn), caller);
     if (def_callee != nullptr) {
       callee = def_callee;
     }

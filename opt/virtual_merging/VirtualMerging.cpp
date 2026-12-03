@@ -152,7 +152,7 @@ void VirtualMerging::find_unsupported_virtual_scopes() {
   walk::parallel::opcodes(
       m_scope,
       [](const DexMethod*) { return true; },
-      [&](const DexMethod*, IRInstruction* insn) {
+      [&](const DexMethod* caller, IRInstruction* insn) {
         // A method handle that calls like invoke-super counts like one.
         for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* method_ref,
                                   const DexMethodHandle* method_handle) {
@@ -162,11 +162,19 @@ void VirtualMerging::find_unsupported_virtual_scopes() {
           if (opcode != OPCODE_INVOKE_SUPER) {
             return;
           }
-          auto* method =
-              resolve_method_deprecated(method_ref, MethodSearch::Virtual);
-          if (method == nullptr) {
+          std::vector<DexMethod*> methods;
+          if (method_handle != nullptr) {
+            // Which method such a handle runs can differ by ART version, and
+            // need not be what an invoke-super of its method would run.
+            methods = resolve_method_handle_callees(method_handle, caller);
+          } else if (auto* method = resolve_method(
+                         method_ref, MethodSearch::Super, caller)) {
+            methods.push_back(method);
+          }
+          if (methods.empty()) {
             invoke_super_unresolved_method_refs.insert(method_ref);
-          } else {
+          }
+          for (auto* method : methods) {
             invoke_super_methods.insert(method);
           }
         });
@@ -1534,8 +1542,7 @@ void VirtualMerging::remap_invoke_virtuals() {
       [&](const DexMethod*, IRInstruction* insn) {
         if (insn->opcode() == OPCODE_INVOKE_VIRTUAL) {
           auto* method_ref = insn->get_method();
-          auto* method =
-              resolve_method_deprecated(method_ref, MethodSearch::Virtual);
+          auto* method = resolve_method(method_ref, MethodSearch::Virtual);
           auto it = m_virtual_methods_to_remap.find(method);
           if (it != m_virtual_methods_to_remap.end()) {
             insn->set_method(it->second);

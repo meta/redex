@@ -651,6 +651,14 @@ DexMethod* resolve_call(MethodSearch search,
                         const DexMethod* caller);
 
 /**
+ * The method that an invoke-super of `method_ref`, or a method handle that
+ * calls like one, names: found in the named interface or class, as its kind
+ * requires. ART checks access to it, and a reference keeps its name, but the
+ * call can run another method (see `resolve_method_handle_callees`).
+ */
+DexMethod* resolve_super_reference(DexMethodRef* method_ref);
+
+/**
  * `resolve_call` for an invoke with `opcode` or a call that a method handle
  * makes, which `for_each_invoke` reports.
  */

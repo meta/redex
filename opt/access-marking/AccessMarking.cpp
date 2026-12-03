@@ -135,10 +135,10 @@ ConcurrentSet<DexMethod*> find_private_methods(
         // the code that holds it, like an invoke there.
         for_each_invoke(inst, [&](IROpcode opcode, DexMethodRef* method_ref,
                                   const DexMethodHandle* method_handle) {
-          auto* callee = method_handle == nullptr
-                             ? resolve_method_deprecated(
-                                   method_ref, opcode_to_search(opcode), caller)
-                             : resolve_method_handle(method_handle, caller);
+          auto* callee =
+              method_handle == nullptr
+                  ? resolve_method(method_ref, opcode_to_search(opcode), caller)
+                  : resolve_method_handle(method_handle, caller);
           // A same-class handle may still name a private method: from ART 8.0
           // on, a private method behind an invoke-instance or invoke-interface
           // handle is called directly, whatever the receiver's class.
@@ -162,8 +162,8 @@ void fix_call_sites_private(const std::vector<DexClass*>& scope,
       if (!insn->has_method()) {
         continue;
       }
-      auto* callee = resolve_method_deprecated(insn->get_method(),
-                                               opcode_to_search(insn), caller);
+      auto* callee =
+          resolve_method(insn->get_method(), opcode_to_search(insn), caller);
       // should be safe to read `privates` here because there are no writers
       if (callee != nullptr && (privates.count_unsafe(callee) != 0u)) {
         insn->set_method(callee);

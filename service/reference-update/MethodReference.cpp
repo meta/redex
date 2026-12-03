@@ -150,8 +150,8 @@ void update_call_refs_simple(
       }});
   auto patch = [&](DexMethod* meth, IRInstruction* insn) {
     if (insn->has_method()) {
-      auto* new_callee = get_new_callee(resolve_method_deprecated(
-          insn->get_method(), opcode_to_search(insn), meth));
+      auto* new_callee = get_new_callee(
+          resolve_method(insn->get_method(), opcode_to_search(insn), meth));
       if (new_callee != nullptr) {
         TRACE(REFU, 9, " Updated call %s to %s", SHOW(insn), SHOW(new_callee));
         insn->set_method(new_callee);
@@ -202,8 +202,8 @@ CallSites collect_call_refs(const Scope& scope, const T& callees) {
           continue;
         }
 
-        auto* const callee = resolve_method_deprecated(
-            insn->get_method(), opcode_to_search(insn), caller);
+        auto* const callee =
+            resolve_method(insn->get_method(), opcode_to_search(insn), caller);
         if (callee == nullptr || callees.count(callee) == 0) {
           continue;
         }
@@ -218,8 +218,8 @@ CallSites collect_call_refs(const Scope& scope, const T& callees) {
           continue;
         }
 
-        auto* const callee = resolve_method_deprecated(
-            insn->get_method(), opcode_to_search(insn), caller);
+        auto* const callee =
+            resolve_method(insn->get_method(), opcode_to_search(insn), caller);
         if (callee == nullptr || callees.count(callee) == 0) {
           continue;
         }

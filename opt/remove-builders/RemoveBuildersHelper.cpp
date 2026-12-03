@@ -254,8 +254,9 @@ bool is_trivial_builder_constructor(DexMethod* method) {
   return it == ii.end();
 }
 
-UnorderedSet<DexMethod*> get_non_trivial_init_methods(IRCode* code,
+UnorderedSet<DexMethod*> get_non_trivial_init_methods(DexMethod* method,
                                                       const DexType* type) {
+  auto* code = method->get_code();
   always_assert(code != nullptr);
   always_assert(type != nullptr);
   auto& cfg = code->cfg();
@@ -265,7 +266,7 @@ UnorderedSet<DexMethod*> get_non_trivial_init_methods(IRCode* code,
     auto* insn = mie.insn;
     if (opcode::is_a_method_invoke(insn->opcode())) {
       auto* invoked =
-          resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+          resolve_method(insn->get_method(), opcode_to_search(insn), method);
       if (invoked != nullptr && invoked->get_class() == type) {
         if (method::is_constructor(invoked) &&
             !is_trivial_builder_constructor(invoked)) {
@@ -294,7 +295,7 @@ UnorderedSet<IRInstruction*> get_super_class_initializations(
     auto* insn = mie.insn;
     if (opcode::is_a_method_invoke(insn->opcode())) {
       auto* invoked =
-          resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+          resolve_method(insn->get_method(), opcode_to_search(insn), method);
       if (invoked != nullptr && invoked->get_class() == parent_type &&
           method::is_init(invoked)) {
         insns.emplace(insn);
@@ -1008,8 +1009,8 @@ bool tainted_reg_escapes(
     if (opcode::is_an_invoke(op)) {
       // invoke-polymorphic and invoke-custom have no callee to resolve.
       auto* invoked = opcode::is_a_method_invoke(op)
-                          ? resolve_method_deprecated(insn->get_method(),
-                                                      opcode_to_search(insn))
+                          ? resolve_method(insn->get_method(),
+                                           opcode_to_search(insn), method)
                           : nullptr;
       size_t args_reg_start{0};
       if (invoked == nullptr) {
@@ -1150,16 +1151,16 @@ DexType* get_buildee(const DexType* builder) {
   return DexType::get_type(buildee_name);
 }
 
-UnorderedSet<DexMethod*> get_all_methods(cfg::ControlFlowGraph& cfg,
+UnorderedSet<DexMethod*> get_all_methods(DexMethod* method,
                                          const DexType* type) {
   always_assert(type != nullptr);
 
   UnorderedSet<DexMethod*> methods;
-  for (auto const& mie : InstructionIterable(cfg)) {
+  for (auto const& mie : InstructionIterable(method->get_code()->cfg())) {
     auto* insn = mie.insn;
     if (opcode::is_a_method_invoke(insn->opcode())) {
       auto* invoked =
-          resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+          resolve_method(insn->get_method(), opcode_to_search(insn), method);
       if (invoked != nullptr && invoked->get_class() == type) {
         methods.insert(invoked);
       }
@@ -1169,10 +1170,10 @@ UnorderedSet<DexMethod*> get_all_methods(cfg::ControlFlowGraph& cfg,
   return methods;
 }
 
-UnorderedSet<DexMethod*> get_non_init_methods(IRCode* code,
+UnorderedSet<DexMethod*> get_non_init_methods(DexMethod* method,
                                               const DexType* type) {
-  always_assert(code);
-  UnorderedSet<DexMethod*> methods = get_all_methods(code->cfg(), type);
+  always_assert(method->get_code());
+  UnorderedSet<DexMethod*> methods = get_all_methods(method, type);
   unordered_erase_if(methods, method::is_init);
   return methods;
 }
@@ -1180,7 +1181,7 @@ UnorderedSet<DexMethod*> get_non_init_methods(IRCode* code,
 bool BuilderTransform::inline_methods(
     DexMethod* method,
     const DexType* type,
-    const std::function<UnorderedSet<DexMethod*>(IRCode*, const DexType*)>&
+    const std::function<UnorderedSet<DexMethod*>(DexMethod*, const DexType*)>&
         get_methods_to_inline) {
   always_assert(method != nullptr);
   always_assert(type != nullptr);
@@ -1191,7 +1192,7 @@ bool BuilderTransform::inline_methods(
   }
 
   UnorderedSet<DexMethod*> previous_to_inline;
-  UnorderedSet<DexMethod*> to_inline = get_methods_to_inline(code, type);
+  UnorderedSet<DexMethod*> to_inline = get_methods_to_inline(method, type);
 
   while (!to_inline.empty()) {
 
@@ -1211,7 +1212,7 @@ bool BuilderTransform::inline_methods(
 
     // Check all possible methods were inlined.
     previous_to_inline = to_inline;
-    to_inline = get_methods_to_inline(code, type);
+    to_inline = get_methods_to_inline(method, type);
 
     // Return false if  nothing changed / nothing got inlined though
     // there were methods to inline.
@@ -1241,8 +1242,7 @@ bool remove_builder_from(DexMethod* method,
   }
 
   bool tried_constructor_inlining = false;
-  while (!get_non_trivial_init_methods(method->get_code(), builder->get_type())
-              .empty()) {
+  while (!get_non_trivial_init_methods(method, builder->get_type()).empty()) {
     tried_constructor_inlining = true;
 
     // Filter out builders for which the method contains super class invokes.

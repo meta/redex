@@ -714,16 +714,19 @@ DexMethod* resolve_call(MethodSearch search,
     return resolve_method(method_ref, search, caller);
   }
   if (method_handle_opcode(method_handle) == OPCODE_INVOKE_SUPER) {
-    // ART finds the named method, in the named interface or class as its kind
-    // requires, before it takes the caller's implementation.
-    auto* named_ref = method_handle->methodref();
-    const auto* named_cls = type_class(named_ref->get_class());
-    return resolve_method(named_ref,
-                          named_cls != nullptr && is_interface(named_cls)
-                              ? MethodSearch::Interface
-                              : MethodSearch::Virtual);
+    return resolve_super_reference(method_handle->methodref());
   }
   return resolve_method_handle(method_handle, caller);
+}
+
+DexMethod* resolve_super_reference(DexMethodRef* method_ref) {
+  // ART finds the named method, in the named interface or class as its kind
+  // requires, before it takes the caller's implementation.
+  const auto* named_cls = type_class(method_ref->get_class());
+  return resolve_method(method_ref,
+                        named_cls != nullptr && is_interface(named_cls)
+                            ? MethodSearch::Interface
+                            : MethodSearch::Virtual);
 }
 
 DexField* resolve_field_handle(const DexMethodHandle* method_handle) {

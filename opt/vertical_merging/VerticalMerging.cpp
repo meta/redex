@@ -1006,10 +1006,9 @@ void resolve_virtual_calls_to_merger(const Scope& scope,
               resolved_virtual_calls.emplace(insn, merger_method_ref);
             }
           } else { // Merger is the superclass.
-            if (resolve_virtual_deprecated(find_merger->second,
-                                           mergeable_method_ref->get_name(),
-                                           mergeable_method_ref->get_proto()) !=
-                nullptr) {
+            if (resolve_virtual(find_merger->second,
+                                mergeable_method_ref->get_name(),
+                                mergeable_method_ref->get_proto()) != nullptr) {
               merger_method_ref =
                   DexMethod::make_method(find_merger->second->get_type(),
                                          mergeable_method_ref->get_name(),

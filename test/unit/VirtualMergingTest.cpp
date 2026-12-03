@@ -123,9 +123,8 @@ class VirtualMergingTest : public RedexTest {
     // Need to be in one vector to be "same dex.""
     std::vector<DexClass*> tmp;
     std::transform(
-        types.begin(), types.end(), std::back_inserter(tmp), [](const auto& p) {
-          return const_cast<DexClass*>(p.second);
-        });
+        types.begin(), types.end(), std::back_inserter(tmp),
+        [](const auto& p) { return const_cast<DexClass*>(p.second); });
     stores[0].add_classes(tmp);
   }
 
@@ -473,6 +472,97 @@ TEST_F(VirtualMergingTest, SkipsVirtualScopeThatMethodHandleCallsLikeSuper) {
     EXPECT_NE(get_method(idx, "bar"), nullptr) << idx;
   }
   EXPECT_EQ(get_method(1, "foo"), nullptr);
+}
+
+// `LM;` calls its own `LM;.baz` through an invoke-direct method handle, which
+// runs `LM;.baz` without virtual dispatch, also on an `LS;`. `LM;`'s
+// superclass has `baz` only from the interface `LG;`, whose default method a
+// Super search from there finds. `LS;.baz` must not be merged into `LM;.baz`.
+TEST_F(VirtualMergingTest,
+       KeepsOverrideOfMethodThatMethodHandleCallsLikeSuper) {
+  create_object_class();
+  auto make_vmethod = [](const std::string& name, int32_t val) {
+    auto* method = assembler::method_from_string(
+        "(method (public) \"" + name + "\" ((load-param-object v1) (const v0 " +
+        std::to_string(val) + ") (return v0)))");
+    method->get_code()->build_cfg();
+    return method;
+  };
+  auto* g_type = DexType::make_type("LG;");
+  ClassCreator g_creator(g_type);
+  g_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  g_creator.set_super(type::java_lang_Object());
+  g_creator.add_method(make_vmethod("LG;.baz:()I", 0));
+  auto* b_type = DexType::make_type("LB;");
+  ClassCreator b_creator(b_type);
+  b_creator.set_super(type::java_lang_Object());
+  b_creator.add_interface(g_type);
+  auto* m_type = DexType::make_type("LM;");
+  ClassCreator m_creator(m_type);
+  m_creator.set_super(b_type);
+  m_creator.add_method(make_vmethod("LM;.baz:()I", 1));
+  m_creator.add_method(
+      make_method_handle_user("LM;", R"(invoke-direct "LM;.baz:()I")", "LM;"));
+  ClassCreator s_creator(DexType::make_type("LS;"));
+  s_creator.set_super(m_type);
+  auto* s_baz = make_vmethod("LS;.baz:()I", 2);
+  s_creator.add_method(s_baz);
+  auto* s_cls = s_creator.create();
+  auto& dex = stores[0].get_dexen().front();
+  dex.push_back(g_creator.create());
+  dex.push_back(b_creator.create());
+  dex.push_back(m_creator.create());
+  dex.push_back(s_cls);
+
+  run_virtual_merging();
+
+  const auto& s_vmethods = s_cls->get_vmethods();
+  EXPECT_NE(std::find(s_vmethods.begin(), s_vmethods.end(), s_baz),
+            s_vmethods.end());
+}
+
+// The invoke-super in `LY;.baz` runs the default method `LG;.baz`, which no
+// merged override can change, so other methods named `baz` stay mergeable:
+// `LQ;.baz` is merged into `LP;.baz`.
+TEST_F(VirtualMergingTest, MergesNameWhoseInvokeSuperRunsDefaultMethod) {
+  create_object_class();
+  auto make_class = [](const std::string& name, const DexType* super_type,
+                       const std::string& baz_code) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(const_cast<DexType*>(super_type));
+    auto* baz = assembler::method_from_string("(method (public) \"" + name +
+                                              ".baz:()I\" (" + baz_code + "))");
+    baz->get_code()->build_cfg();
+    creator.add_method(baz);
+    return creator;
+  };
+  const std::string const_code =
+      "(load-param-object v1) (const v0 1) "
+      "(return v0)";
+  auto g_creator = make_class("LG;", type::java_lang_Object(), const_code);
+  g_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* g_type = DexType::make_type("LG;");
+  ClassCreator x_creator(DexType::make_type("LX;"));
+  x_creator.set_super(type::java_lang_Object());
+  x_creator.add_interface(g_type);
+  auto y_creator = make_class("LY;", DexType::make_type("LX;"),
+                              "(load-param-object v1) "
+                              "(invoke-super (v1) \"LX;.baz:()I\") "
+                              "(move-result v0) (return v0)");
+  auto p_creator = make_class("LP;", type::java_lang_Object(), const_code);
+  auto q_creator = make_class("LQ;", DexType::make_type("LP;"),
+                              "(load-param-object v1) (const v0 2) "
+                              "(return v0)");
+  auto* q_cls = q_creator.create();
+  auto& dex = stores[0].get_dexen().front();
+  for (auto* creator : {&g_creator, &x_creator, &y_creator, &p_creator}) {
+    dex.push_back(creator->create());
+  }
+  dex.push_back(q_cls);
+
+  run_virtual_merging();
+
+  EXPECT_TRUE(q_cls->get_vmethods().empty());
 }
 
 TEST_F(VirtualMergingTest, Armv7HardLimitSkipsLateMerge) {

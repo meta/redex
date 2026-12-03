@@ -129,8 +129,7 @@ void BuilderTransform::update_virtual_calls(
     const auto* current_instance = pair.second;
 
     if (opcode::is_invoke_virtual(insn->opcode())) {
-      auto* method =
-          resolve_method_deprecated(insn->get_method(), MethodSearch::Virtual);
+      auto* method = resolve_method(insn->get_method(), MethodSearch::Virtual);
       if (method == nullptr) {
         continue;
       }

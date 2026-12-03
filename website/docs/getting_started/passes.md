@@ -502,9 +502,14 @@ virtual methods that are not part of some overriding inheritance hierarchy.
 in APK size, obfuscating the code, and ordering classes to optimize performance
 of loading.
 
-`RenameClassesPassV2` will not rename any class mentioned in resources, nor will
+`RenameClassesPassV2` will not rename a class that resource XML names, such
+as a view or fragment in a layout, unless its package starts with a prefix
+listed in `allow_layout_rename_packages`, nor will
 it rename anything in blocklist either by direct class name or as part of
-an excluded package.
+an excluded package. Classes listed in `force_rename_hierarchies`, and every
+class that extends or implements one, are renamed despite these rules. When
+the pass renames a class that resource XML names, it writes the new name
+where the XML spells the name out.
 
 `RenameClassesPassV2` relies on the [app's config file](config.md), excluding
 of the class or hierarchy, or use of reflection.

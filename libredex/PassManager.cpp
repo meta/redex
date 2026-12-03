@@ -158,8 +158,7 @@ class CheckerConfig {
   }
 
   bool run_after_pass(const Pass* pass) {
-    return m_config.run_after_each_pass ||
-           m_config.run_after_passes.count(pass->name()) > 0;
+    return m_config.runs_after_pass(pass->name());
   }
 
   // Literate style.

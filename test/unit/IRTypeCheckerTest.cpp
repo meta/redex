@@ -4342,3 +4342,14 @@ TEST_F(IRTypeCheckerTest, make_ir_type_checker_follows_its_config) {
   ignores_this.run();
   EXPECT_TRUE(ignores_this.good()) << ignores_this.what();
 }
+
+// The build type-checks after every pass by default, and otherwise only after
+// the passes it names.
+TEST_F(IRTypeCheckerTest, config_runs_after_the_passes_it_names) {
+  IRTypeCheckerConfig config;
+  EXPECT_TRUE(config.runs_after_pass("AnyPass"));
+  config.run_after_each_pass = false;
+  config.run_after_passes.insert("NamedPass");
+  EXPECT_TRUE(config.runs_after_pass("NamedPass"));
+  EXPECT_FALSE(config.runs_after_pass("OtherPass"));
+}

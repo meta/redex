@@ -163,21 +163,15 @@ void try_desuperify(const DexMethod* caller,
   if (!opcode::is_invoke_super(insn->opcode())) {
     return;
   }
-  auto* cls = type_class(caller->get_class());
-  if (cls == nullptr) {
-    return;
-  }
-  // Skip if the callee is an interface default method (037).
-  auto* callee_cls = type_class(insn->get_method()->get_class());
-  if ((callee_cls == nullptr) || is_interface(callee_cls)) {
-    return;
-  }
-  // start resolve_method search in the superclass of :cls.
-  auto* callee = resolve_method_deprecated(
-      type_class(cls->get_super_class()), insn->get_method()->get_name(),
-      insn->get_method()->get_proto(), MethodSearch::Virtual);
-  // External methods may not always be final across runtime versions
-  if (callee == nullptr || callee->is_external() || !is_final(callee)) {
+  auto* callee =
+      resolve_method(insn->get_method(), MethodSearch::Super, caller);
+  // Only a final class method keeps its target under an invoke-virtual. An
+  // interface reference cannot be invoked virtually, and AccessMarking makes
+  // default methods final too, though an invoke-virtual of one fails for a
+  // subclass that inherits a conflicting default method. External methods may
+  // not be final on every runtime version.
+  if (callee == nullptr || callee->is_external() || !is_final(callee) ||
+      is_interface(type_class(callee->get_class()))) {
     return;
   }
 

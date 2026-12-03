@@ -6826,3 +6826,91 @@ TEST_F(InterproceduralConstantPropagationTest,
   m->get_code()->clear_cfg();
   EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
 }
+
+// Tests of the type references IPCP's rewrites add to a method's code. A
+// known `Class` argument is written into the callee as a `const-class`, and
+// turns a `Class.isInstance` or `Class.cast` call on it into an `instance-of`
+// or `check-cast`. Each names the class, so each must be a reference the
+// callee's class may make.
+struct IPCPAddedTypeRefsTest : public InterproceduralConstantPropagationTest {
+  // A body of `LFoo;.check` that calls `Class.cast` and `Class.isInstance`
+  // on its `Class` parameter.
+  static constexpr const char* kClassLiteralMethodsBody = R"(
+    (
+     (load-param-object v0)
+     (load-param-object v1)
+     (invoke-virtual (v0 v1) "Ljava/lang/Class;.cast:(Ljava/lang/Object;)Ljava/lang/Object;")
+     (invoke-virtual (v0 v1) "Ljava/lang/Class;.isInstance:(Ljava/lang/Object;)Z")
+     (move-result v2)
+     (return v2)
+    )
+  )";
+
+  IPCPAddedTypeRefsTest() {
+    ClassCreator creator(type::java_lang_Class());
+    creator.set_super(type::java_lang_Object());
+    creator.set_external();
+    creator.add_method(DexMethod::make_method(
+                           "Ljava/lang/Class;.isInstance:(Ljava/lang/Object;)Z")
+                           ->make_concrete(ACC_PUBLIC, true));
+    creator.add_method(
+        DexMethod::make_method(
+            "Ljava/lang/Class;.cast:(Ljava/lang/Object;)Ljava/lang/Object;")
+            ->make_concrete(ACC_PUBLIC, true));
+    creator.create();
+  }
+
+  // A class `LBar;` whose root method passes `Bar.class` and an object to
+  // `LFoo;.check`.
+  static DexClass* create_caller() {
+    ClassCreator creator(DexType::make_type("LBar;"));
+    creator.set_super(type::java_lang_Object());
+    auto* caller = assembler::method_from_string(R"(
+      (method (public static) "LBar;.caller:(Ljava/lang/Object;)Z"
+       (
+        (load-param-object v0)
+        (const-class "LBar;")
+        (move-result-pseudo-object v1)
+        (invoke-static (v1 v0) "LFoo;.check:(Ljava/lang/Class;Ljava/lang/Object;)Z")
+        (move-result v2)
+        (return v2)
+       )
+      )
+    )");
+    caller->rstate.set_root();
+    creator.add_method(caller);
+    return creator.create();
+  }
+
+  // A class `LFoo;` whose `check` is only called by `LBar;.caller`, and so
+  // receives `Bar.class`. `body` is its code.
+  static DexClass* create_callee(const std::string& body) {
+    ClassCreator creator(DexType::make_type("LFoo;"));
+    creator.set_super(type::java_lang_Object());
+    creator.add_method(assembler::method_from_string(
+        R"((method (public static) "LFoo;.check:(Ljava/lang/Class;Ljava/lang/Object;)Z" )" +
+        body + ")"));
+    return creator.create();
+  }
+};
+
+// `LFoo;` is in the root store and `LBar;` in a store that depends on it, so
+// code in `LFoo;` may not refer to `LBar;` (see `XStoreRefs`). The calls on the
+// known `Bar.class` must stay calls.
+TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsNotReplacedAcrossStores) {
+  auto* callee = create_callee(kClassLiteralMethodsBody);
+  auto* caller = create_caller();
+  auto root_store = DexStore("classes");
+  root_store.add_classes({callee});
+  auto feature_store = DexStore("feature");
+  feature_store.add_classes({caller});
+  DexStoresVector stores({root_store, feature_store});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  InterproceduralConstantPropagationPass().run(stores, conf);
+
+  auto* check = callee->get_dmethods().front();
+  check->get_code()->clear_cfg();
+  auto expected = assembler::ircode_from_string(kClassLiteralMethodsBody);
+  EXPECT_CODE_EQ(check->get_code(), expected.get());
+}

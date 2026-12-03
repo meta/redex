@@ -27,6 +27,15 @@ namespace constant_propagation {
 std::optional<std::string> verify_areequal_semantics();
 
 /*
+ * Whether a rewrite may make the code of a method of `declaring_type` refer to
+ * `type`, which that code may not refer to yet: the store rules of `xstores`
+ * must allow the reference. Without `xstores`, no type may be added.
+ */
+bool can_add_type_ref(const XStoreRefs* xstores,
+                      const DexType* declaring_type,
+                      const DexType* type);
+
+/*
  * Whether a value is known to be non-null.
  */
 bool is_known_non_null(const ConstantValue& val);
@@ -276,8 +285,7 @@ class value_to_instruction_visitor final
       return {};
     }
     auto* type = (*cst)->to_mutable();
-    if ((m_xstores == nullptr) ||
-        m_xstores->illegal_ref(m_declaring_type, type)) {
+    if (!can_add_type_ref(m_xstores, m_declaring_type, type)) {
       return {};
     }
     IRInstruction* insn = new IRInstruction(OPCODE_CONST_CLASS);

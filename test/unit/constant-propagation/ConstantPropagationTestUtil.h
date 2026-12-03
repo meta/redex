@@ -28,7 +28,9 @@ struct ConstantPropagationTest : public RedexTest {
       const std::function<void(const IRInstruction*, ConstantEnvironment*)>&
           insn_analyzer = cp::ConstantPrimitiveAnalyzer(),
       const cp::Transform::Config& transform_config = cp::Transform::Config(),
-      ConstPropMode mode = ConstPropMode::DontForwardTargets) {
+      ConstPropMode mode = ConstPropMode::DontForwardTargets,
+      const XStoreRefs* xstores = nullptr,
+      const DexType* declaring_type = nullptr) {
     code->build_cfg();
     cp::NullCheckMethods state;
     cp::intraprocedural::FixpointIterator intra_cp(
@@ -38,7 +40,8 @@ struct ConstantPropagationTest : public RedexTest {
     cp::Transform tf(transform_config, state);
     auto constants_and_prune_unreachable = [&]() {
       tf.legacy_apply_constants_and_prune_unreachable(
-          intra_cp, cp::WholeProgramState(), code->cfg(), nullptr, nullptr);
+          intra_cp, cp::WholeProgramState(), code->cfg(), xstores,
+          declaring_type);
     };
     auto forward_target = [&]() {
       tf.legacy_apply_forward_targets(intra_cp, code->cfg(), false, nullptr,

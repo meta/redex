@@ -11,6 +11,10 @@
 #include "Creators.h"
 #include "IRAssembler.h"
 
+using ConstantClassObjectAnalyzer =
+    InstructionAnalyzerCombiner<cp::ConstantClassObjectAnalyzer,
+                                cp::PrimitiveAnalyzer>;
+
 struct ConstantClassObjectPropagationTest : public ConstantPropagationTest {
  public:
   ConstantClassObjectPropagationTest() {
@@ -44,14 +48,21 @@ struct ConstantClassObjectPropagationTest : public ConstantPropagationTest {
       auto* a_class = DexMethod::make_method("LA;.klass:()Ljava/lang/Class;")
                           ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
       creator.add_method(a_class);
-      creator.create();
+      m_stores.front().add_classes({creator.create()});
     }
   }
-};
 
-using ConstantClassObjectAnalyzer =
-    InstructionAnalyzerCombiner<cp::ConstantClassObjectAnalyzer,
-                                cp::PrimitiveAnalyzer>;
+  // Runs constant propagation on `code` as code of `LA;`, which may refer to
+  // the classes of its own store.
+  void do_const_prop_in_a(IRCode* code) {
+    XStoreRefs xstores(m_stores, /* normal_primary_dex */ false);
+    do_const_prop(code, ConstantClassObjectAnalyzer(nullptr, nullptr),
+                  cp::Transform::Config(), ConstPropMode::DontForwardTargets,
+                  &xstores, DexType::get_type("LA;"));
+  }
+
+  DexStoresVector m_stores{DexStore("classes")};
+};
 
 TEST_F(ConstantClassObjectPropagationTest, isInstanceConst) {
   auto code = assembler::ircode_from_string(R"(
@@ -68,7 +79,7 @@ TEST_F(ConstantClassObjectPropagationTest, isInstanceConst) {
 )");
 
   // auto state = ConstantClassObjectDomain();
-  do_const_prop(code.get(), ConstantClassObjectAnalyzer(nullptr, nullptr));
+  do_const_prop_in_a(code.get());
 
   auto expected_code = assembler::ircode_from_string(R"(
     (
@@ -103,7 +114,7 @@ TEST_F(ConstantClassObjectPropagationTest, isInstanceNonConst) {
   auto code = assembler::ircode_from_string(code_str);
 
   // auto state = ConstantClassObjectDomain();
-  do_const_prop(code.get(), ConstantClassObjectAnalyzer(nullptr, nullptr));
+  do_const_prop_in_a(code.get());
 
   auto expected_code = assembler::ircode_from_string(code_str);
 
@@ -125,7 +136,7 @@ TEST_F(ConstantClassObjectPropagationTest, castConst) {
 )");
 
   // auto state = ConstantClassObjectDomain();
-  do_const_prop(code.get(), ConstantClassObjectAnalyzer(nullptr, nullptr));
+  do_const_prop_in_a(code.get());
 
   auto expected_code = assembler::ircode_from_string(R"(
     (
@@ -160,7 +171,7 @@ TEST_F(ConstantClassObjectPropagationTest, castNonConst) {
   auto code = assembler::ircode_from_string(code_str);
 
   // auto state = ConstantClassObjectDomain();
-  do_const_prop(code.get(), ConstantClassObjectAnalyzer(nullptr, nullptr));
+  do_const_prop_in_a(code.get());
 
   auto expected_code = assembler::ircode_from_string(code_str);
 

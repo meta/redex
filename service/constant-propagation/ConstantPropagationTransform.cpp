@@ -220,6 +220,12 @@ void Transform::generate_const_param(const ConstantEnvironment& env,
   ++m_stats.added_param_const;
 }
 
+bool can_add_type_ref(const XStoreRefs* xstores,
+                      const DexType* declaring_type,
+                      const DexType* type) {
+  return xstores != nullptr && !xstores->illegal_ref(declaring_type, type);
+}
+
 bool is_known_non_null(const ConstantValue& val) {
   return val.is_object() || val.is_nez();
 }
@@ -795,16 +801,11 @@ struct ClassLiteralMethodsReplacer {
   }
 
   static void replace_class_isinstance(const IRInstruction* insn,
-                                       const ConstantEnvironment& env,
+                                       const DexType* class_type,
                                        const cfg::InstructionIterator& cfg_it,
                                        cfg::CFGMutation& mutation,
                                        Transform::Stats& stats,
                                        Transform::Context& context) {
-    const auto* class_type = maybe_get_class(insn, env);
-    if (class_type == nullptr) {
-      return;
-    }
-
     // Replace with direct instance-of.
     auto* repl = new IRInstruction(OPCODE_INSTANCE_OF);
     repl->set_src(0, insn->src(1));
@@ -823,16 +824,11 @@ struct ClassLiteralMethodsReplacer {
   }
 
   static void replace_class_cast(const IRInstruction* insn,
-                                 const ConstantEnvironment& env,
+                                 const DexType* class_type,
                                  const cfg::InstructionIterator& cfg_it,
                                  cfg::CFGMutation& mutation,
                                  Transform::Stats& stats,
                                  Transform::Context& context) {
-    const auto* class_type = maybe_get_class(insn, env);
-    if (class_type == nullptr) {
-      return;
-    }
-
     // Replace with direct checkcast.
     auto* repl = new IRInstruction(OPCODE_CHECK_CAST);
     repl->set_src(0, insn->src(1));
@@ -850,19 +846,29 @@ struct ClassLiteralMethodsReplacer {
     ++stats.class_cast_replaced;
   }
 
+  // The replacement names the known class in the code of `declaring_type`, so
+  // it happens only where that code may refer to the class.
   static void replace(const IRInstruction* insn,
                       const DexMethodRef* ref,
                       const ConstantEnvironment& env,
+                      const XStoreRefs* xstores,
+                      const DexType* declaring_type,
                       const cfg::InstructionIterator& cfg_it,
                       cfg::CFGMutation& mutation,
                       Transform::Stats& stats,
                       Transform::Context& context) {
+    const auto* class_type = maybe_get_class(insn, env);
+    if (class_type == nullptr ||
+        !can_add_type_ref(xstores, declaring_type, class_type)) {
+      return;
+    }
     if (ref == context.clmr.class_isinstance) {
-      replace_class_isinstance(insn, env, cfg_it, mutation, stats, context);
+      replace_class_isinstance(insn, class_type, cfg_it, mutation, stats,
+                               context);
       return;
     }
     if (ref == context.clmr.class_cast) {
-      replace_class_cast(insn, env, cfg_it, mutation, stats, context);
+      replace_class_cast(insn, class_type, cfg_it, mutation, stats, context);
       return;
     }
   }
@@ -1050,8 +1056,9 @@ void Transform::simplify_instruction(const ConstantEnvironment& env,
   case OPCODE_INVOKE_DIRECT: {
     // It is OK not to resolve the method, as these are core Java classes.
     if (ClassLiteralMethodsReplacer::matches(insn->get_method(), context)) {
-      ClassLiteralMethodsReplacer::replace(
-          insn, insn->get_method(), env, cfg_it, *m_mutation, m_stats, context);
+      ClassLiteralMethodsReplacer::replace(insn, insn->get_method(), env,
+                                           xstores, declaring_type, cfg_it,
+                                           *m_mutation, m_stats, context);
       break;
     }
     remove_attribute_getter_call(env, cfg_it, xstores, declaring_type);

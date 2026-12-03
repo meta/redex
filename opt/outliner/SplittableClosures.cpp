@@ -267,16 +267,29 @@ SizeFloors floors_for(const Config& config,
   return floors;
 }
 
-// What the host keeps, block by block, once a split of `sc` is applied.
-// Emission sends to the launchpad the switch's edges into the grouped heads
-// (for a group), or every edge into the head (for one closure). It leaves every
-// other edge in place. That includes an edge from a closure block the host
-// still reaches, so the block that edge enters stays in the host too.
+// What the host keeps, block by block, once a split of `sc` is applied: what
+// the method entry still reaches and, for a region, what its call block jumps
+// back to. Emission sends to the call block the switch's edges into the grouped
+// heads (for a group), or every edge into the head (for one closure). It leaves
+// every other edge in place. That includes an edge from a closure block the
+// host still reaches, so the block that edge enters stays in the host too. A
+// region's call block then jumps to the continuation, which the entry alone may
+// reach only through the region: a walk from the entry alone would understate
+// what the host keeps, and the remaining floor could refuse a region it should
+// admit.
 UnorderedSet<cfg::Block*> host_blocks_kept(cfg::ControlFlowGraph& cfg,
                                            const ScoredClosure& sc) {
   always_assert(!sc.closures.empty());
   const auto* head = sc.closures.front()->target;
-  return reachable_blocks({cfg.entry_block()}, [&](const cfg::Edge* e) {
+  std::vector<cfg::Block*> roots{cfg.entry_block()};
+  for (const auto* c : sc.closures) {
+    if (c->region.has_value()) {
+      // Region discovery ends every region at a real block (`SingleExit`).
+      always_assert(c->region->rejoin_block() != nullptr);
+      roots.push_back(c->region->rejoin_block());
+    }
+  }
+  return reachable_blocks(roots, [&](const cfg::Edge* e) {
     return sc.switch_block != nullptr
                ? e->src() == sc.switch_block &&
                      sc.grouped_heads.contains(e->target()->id())
@@ -383,19 +396,11 @@ std::optional<ScoredClosure> score(const Config& config,
     }
   }
 
+  const auto remaining_cfg_blocks =
+      host_blocks_kept(mcs.method->get_code()->cfg(), sc);
   size_t raw_remaining = 0;
-  UnorderedSet<cfg::Block*> remaining_cfg_blocks;
-  if (!is_region) {
-    remaining_cfg_blocks = host_blocks_kept(mcs.method->get_code()->cfg(), sc);
-    for (const auto* b : UnorderedIterable(remaining_cfg_blocks)) {
-      raw_remaining += b->estimate_code_units();
-    }
-  } else {
-    // A region is entered only at its head, whose edges the call block takes,
-    // and leaves only to its continuation, where the call block hands control
-    // back. So the host keeps every block but the region's own, and copies
-    // none.
-    raw_remaining = mcs.original_size - reduced_components_code_size;
+  for (const auto* b : UnorderedIterable(remaining_cfg_blocks)) {
+    raw_remaining += b->estimate_code_units();
   }
   // `always_assert`, not `redex_assert`: what stays reachable must be part of
   // the input method, which this function does not establish, so the check

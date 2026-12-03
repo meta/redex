@@ -1104,7 +1104,11 @@ SharedState::SharedState(
   // - virtual methods defined in final classes
   // that do not mutate any fields or array elements that could be directly
   // accessed (read or written) by user code, and they will not invoke user
-  // code.
+  // code. The exception is class initialization: `Class.forName` and
+  // `Enum.valueOf` can run a static initializer, and CSE may reuse a value read
+  // before such a call even if that initializer changes it (see "Static
+  // initializer timing and order" in
+  // website/docs/fb/redex_team_internal/redex_introduction/decided_non_bugs.md).
   //
   // The list of methods is not exhaustive; it was derived by observing the most
   // common barriers encountered in real-life code, and then studying their spec

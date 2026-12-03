@@ -218,6 +218,16 @@ bool is_clinit_invoked_method_benign(const DexMethodRef* method_ref) {
     return true;
   }
 
+  // With benign invocations allowed, the static initializer analysis ignores a
+  // call of a listed method entirely; it does not inspect the receiver or the
+  // arguments. Ignoring the app code a listed method runs through callbacks or
+  // reflection is a documented liberty (see is_clinit_invoked_method_benign in
+  // MethodUtil.h).
+  // Ignoring a change the method itself makes to an object other code can see,
+  // such as a map entry, is not: check a method's own effects before adding it.
+  // Some listed methods, such as HashMap.put, change their receiver; ignoring
+  // that is only right when no other code can see the receiver, which this
+  // analysis does not check.
   static const UnorderedSet<std::string_view> methods = {
       // clang-format off
       "Landroid/content/Context;.getApplicationContext:()Landroid/content/Context;",

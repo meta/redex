@@ -46,6 +46,20 @@ inline bool is_any_init(const DexMethodRef* method) {
  */
 bool is_trivial_clinit(const IRCode& code);
 
+/**
+ * True if the static initializer analysis (clinit_may_have_side_effects) may
+ * ignore a call of this method. A true result does not prove the call is
+ * harmless: any method named clone, concat or append is accepted by name
+ * alone, whatever its class, app methods included.
+ *
+ * For listed library methods, ignoring the app code they run through
+ * callbacks (an override of toString, hashCode or equals, a CharsetProvider,
+ * a logging handler) or reflection (the static initializer that
+ * Class.forName(String) runs) is a deliberate liberty. It does not cover a
+ * change the library method itself makes to an object other code can see, or
+ * methods accepted by name alone. See "Static Initializers" in
+ * website/docs/fb/faq/specbreaker.md.
+ */
 bool is_clinit_invoked_method_benign(const DexMethodRef*);
 
 /**
@@ -191,8 +205,10 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * does not affect any children.
  *
  * When `allow_benign_method_invocations` is true, we assume that invocations to
- * certain framework methods are benign, i.e. trigger no side effects. This is
- * somewhat optimistic, and not currently conservative.
+ * certain framework methods are benign, i.e. trigger no side effects. Ignoring
+ * the app code that listed library methods run through callbacks or reflection
+ * is a documented liberty (see is_clinit_invoked_method_benign). Beyond that,
+ * this is somewhat optimistic, and not currently conservative.
  * TODO: Make this less optimistic and more precise.
  */
 const DexClass* clinit_may_have_side_effects(

@@ -7,6 +7,10 @@
 
 #include "TypeUtil.h"
 
+#include <latch>
+#include <thread>
+#include <vector>
+
 #include "Creators.h"
 #include "RedexTest.h"
 
@@ -208,6 +212,30 @@ TEST_F(TypeUtilTest, array_lookups_on_non_array_types) {
   EXPECT_EQ(get_array_component_type(object), nullptr);
   EXPECT_EQ(get_array_element_type(object), nullptr);
   EXPECT_EQ(get_element_type_if_array(object), object);
+}
+
+// A fresh context loads its well-known pointers on first use, which may come
+// from several threads at once.
+TEST_F(TypeUtilTest, concurrent_first_use_of_well_known_types) {
+  constexpr size_t kThreads = 8;
+  std::latch start(kThreads);
+  std::vector<DexType*> objects(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (size_t i = 0; i < kThreads; i++) {
+    threads.emplace_back([&start, &objects, i] {
+      start.arrive_and_wait();
+      objects[i] = type::java_lang_Object();
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  auto* object = DexType::get_type("Ljava/lang/Object;");
+  ASSERT_NE(object, nullptr);
+  for (auto* loaded : objects) {
+    EXPECT_EQ(loaded, object);
+  }
 }
 
 TEST_F(TypeUtilTest, is_instance_of_if_known) {

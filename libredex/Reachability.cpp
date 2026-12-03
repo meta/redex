@@ -937,8 +937,7 @@ void MethodReferencesGatherer::gather_invoke_targets(
     // A method handle can run a different method on different ART versions.
     std::vector<DexMethod*> callees;
     if (method_handle == nullptr) {
-      auto* callee =
-          resolve_method_deprecated(method_ref, MethodSearch::Super, m_method);
+      auto* callee = resolve_method(method_ref, MethodSearch::Super, m_method);
       if (callee != nullptr) {
         callees.push_back(callee);
       }

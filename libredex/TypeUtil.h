@@ -445,8 +445,7 @@ bool is_kotlin_internal_type(const DexType* type);
  *   interfaces, and fails at an external class that `api` lacks. An external
  *   class whose superclass route reaches the target fails, without trying its
  *   interfaces, if `api` records a different superclass. Interface edges are
- *   taken as declared now: `api` does not record which interfaces a framework
- *   class implements.
+ *   taken as declared now, not as `api` records them.
  * - If that search fails and neither type is an interface, only superclass
  *   edges are tried: the current ones of internal classes and those in `api`
  *   of external classes.

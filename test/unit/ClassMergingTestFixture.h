@@ -107,7 +107,7 @@ class ClassMergingTest : public RedexTest {
     const auto api_file = tmp_dir.path + "/api.txt";
     {
       std::ofstream out(api_file);
-      out << "Ljava/lang/Object; 1 Ljava/lang/Object; 1 0\n"
+      out << "Ljava/lang/Object; 1 Ljava/lang/Object; 0 1 0\n"
           << "  M Ljava/lang/Object;.<init>:()V 1\n";
     }
     Json::Value json;

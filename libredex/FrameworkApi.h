@@ -32,6 +32,8 @@ struct FRefInfo {
 struct FrameworkAPI {
   DexType* cls;
   DexType* super_cls;
+  // Direct interfaces, in the order the description lists them.
+  std::vector<DexType*> interfaces;
   std::vector<MRefInfo> mrefs_info;
   std::vector<FRefInfo> frefs_info;
   DexAccessFlags access_flags;

@@ -2328,17 +2328,25 @@ class File:
                     field.get_raw_access_flags()
                 )
 
+            interfaces = [
+                self.get_typename(interface)
+                for interface in cls.class_def.get_interface_ids()
+            ]
+
             f.write(
-                "%s %s %s %d %d\n"
+                "%s %s %s %d %d %d\n"
                 % (
                     cls.get_name(),
                     cls.get_raw_access_flags(),
                     cls.get_super_cls_name(),
+                    len(interfaces),
                     len(method_signature_to_access),
                     len(field_signature_to_access),
                 )
             )
 
+            for interface in interfaces:
+                f.write("    I %s\n" % interface)
             for meth_signature, meth_access_flags in method_signature_to_access.items():
                 f.write("    M %s %s\n" % (meth_signature, meth_access_flags))
             for (

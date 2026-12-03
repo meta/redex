@@ -66,7 +66,7 @@ TEST_F(CheckCastAnalysisTest, simple_string) {
   method->get_code()->build_cfg();
   check_casts::CheckCastConfig config;
   auto api = api::AndroidSDK::from_string(R"(
-    Ljava/lang/String; 1 Ljava/lang/Object; 0 0
+    Ljava/lang/String; 1 Ljava/lang/Object; 0 0 0
   )");
   auto analysis =
       check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
@@ -202,8 +202,8 @@ TEST_F(CheckCastAnalysisTest, array_to_cloneable_and_serializable) {
   method->get_code()->build_cfg();
   check_casts::CheckCastConfig config;
   auto api = api::AndroidSDK::from_string(R"(
-    Ljava/lang/Cloneable; 1537 Ljava/lang/Object; 0 0
-    Ljava/io/Serializable; 1537 Ljava/lang/Object; 0 0
+    Ljava/lang/Cloneable; 1537 Ljava/lang/Object; 0 0 0
+    Ljava/io/Serializable; 1537 Ljava/lang/Object; 0 0 0
   )");
   auto analysis =
       check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
@@ -644,29 +644,29 @@ INSTANTIATE_TEST_SUITE_P(SDKCombinations,
                          CheckCastAnalysisSDKTest,
                          testing::Values(std::make_tuple("Full_Chain",
                                                          R"(
-    LT1; 1 Ljava/lang/Object; 0 0
-    LT2; 1 LT1; 0 0
-    LT3; 1 LT2; 0 0
+    LT1; 1 Ljava/lang/Object; 0 0 0
+    LT2; 1 LT1; 0 0 0
+    LT3; 1 LT2; 0 0 0
   )",
                                                          true),
                                          std::make_tuple("Hierarchy_Bypass",
                                                          R"(
-    LT1; 1 Ljava/lang/Object; 0 0
-    LT2; 1 LT1; 0 0
-    LT3; 1 LT1; 0 0
+    LT1; 1 Ljava/lang/Object; 0 0 0
+    LT2; 1 LT1; 0 0 0
+    LT3; 1 LT1; 0 0 0
   )",
                                                          true),
                                          std::make_tuple("Source_Not_In_SDK",
                                                          R"(
-    LT1; 1 Ljava/lang/Object; 0 0
-    LT2; 1 LT1; 0 0
+    LT1; 1 Ljava/lang/Object; 0 0 0
+    LT2; 1 LT1; 0 0 0
   )",
                                                          false),
                                          std::make_tuple("SDK_Not_Related",
                                                          R"(
-    LT1; 1 Ljava/lang/Object; 0 0
-    LT2; 1 Ljava/lang/Object; 0 0
-    LT3; 1 LT2; 0 0
+    LT1; 1 Ljava/lang/Object; 0 0 0
+    LT2; 1 Ljava/lang/Object; 0 0 0
+    LT3; 1 LT2; 0 0 0
   )",
                                                          false)),
                          [](const auto& info) {

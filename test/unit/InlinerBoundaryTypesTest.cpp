@@ -1130,15 +1130,15 @@ TEST_F(InlinerFrameworkCastTest, mmiWithoutMinSdkRefusesResultCast) {
 // The minimum SDK lacks W, so `pick` is not inlined.
 TEST_F(InlinerFrameworkCastTest, mmiRefusesResultCastToTypeMissingAtMinSdk) {
   EXPECT_FALSE(
-      inline_with_min_sdk("Ljava/lang/Object; 1 Ljava/lang/Object; 0 0"));
+      inline_with_min_sdk("Ljava/lang/Object; 1 Ljava/lang/Object; 0 0 0"));
   EXPECT_NE(find_call(m_caller->get_code()->cfg(), m_callee), nullptr);
 }
 
 // The minimum SDK has W, so `pick` is inlined with the cast.
 TEST_F(InlinerFrameworkCastTest, mmiCastsResultToTypeOfMinSdk) {
   EXPECT_TRUE(inline_with_min_sdk(
-      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0\n"
-      "Landroid/view/WindowInsetsController; 1537 Ljava/lang/Object; 0 0"));
+      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0 0\n"
+      "Landroid/view/WindowInsetsController; 1537 Ljava/lang/Object; 0 0 0"));
   EXPECT_NE(show_code(m_caller).find(
                 "check-cast v3 \"[Landroid/view/WindowInsetsController;\""),
             std::string::npos)

@@ -780,7 +780,7 @@ bool is_min_sdk_acceptable_impl(const DexType* source_type,
   auto* intfs = cls->get_interfaces();
   for (auto* intf : *intfs) {
     if (is_min_sdk_acceptable_impl(source_type, intf, target_type, api, msg)) {
-      // We do not currently know implemented interfaces in AndroidSDK.
+      // This walk does not use the interfaces that `api` records.
       return true;
     }
   }

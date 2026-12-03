@@ -82,7 +82,11 @@ bool FrameworkAPI::has_field(const std::string& simple_deobfuscated_name,
 
 /**
  * File format:
- *  <framework_cls> <access_flags> <super_cls> <num_methods> <num_fields>
+ *  <framework_cls> <access_flags> <super_cls> <num_interfaces> <num_methods>
+ *    <num_fields>
+ *      I <interface0>
+ *      I <interface1>
+ *      ...
  *      M <method0>
  *      M <method1>
  *      ...
@@ -98,18 +102,29 @@ void parse_framework_description(
     UnorderedMap<const DexType*, FrameworkAPI>* framework_classes) {
   std::string framework_cls_str;
   std::string super_cls_str;
+  uint32_t num_interfaces;
   uint32_t num_methods;
   uint32_t num_fields;
   uint32_t access_flags;
 
   while (input >> framework_cls_str >> access_flags >> super_cls_str >>
-         num_methods >> num_fields) {
+         num_interfaces >> num_methods >> num_fields) {
     FrameworkAPI framework_api;
     framework_api.cls = DexType::make_type(framework_cls_str);
     always_assert_log(framework_classes->count(framework_api.cls) == 0,
                       "Duplicated class name!");
     framework_api.super_cls = DexType::make_type(super_cls_str);
     framework_api.access_flags = DexAccessFlags(access_flags);
+
+    while (num_interfaces-- > 0) {
+      std::string interface_str;
+      std::string tag;
+
+      input >> tag >> interface_str;
+
+      always_assert(tag == "I");
+      framework_api.interfaces.push_back(DexType::make_type(interface_str));
+    }
 
     while (num_methods-- > 0) {
       std::string method_str;

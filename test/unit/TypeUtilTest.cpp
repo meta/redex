@@ -184,7 +184,7 @@ TEST_F(TypeUtilTest, is_min_sdk_acceptable_for_an_array_of_arrays) {
   creator.create();
   const auto* nested = DexType::make_type("[[[LSeenComponent;");
   const auto api = api::AndroidSDK::from_string(
-      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0");
+      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0 0");
   EXPECT_TRUE(type::is_min_sdk_acceptable(nested, nested, api));
   const auto* missing = DexType::make_type("[[Lmissing/Elem;");
   ASSERT_EQ(DexType::get_type("Lmissing/Elem;"), nullptr);

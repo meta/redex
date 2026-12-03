@@ -80,7 +80,7 @@ class LiftVirtualMethodsTest : public RedexIntegrationTest {
   method_profiles::MethodProfiles m_method_profiles;
   // The forwarders reference no framework class but Object.
   api::AndroidSDK m_min_sdk_api = api::AndroidSDK::from_string(
-      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0");
+      "Ljava/lang/Object; 1 Ljava/lang/Object; 0 0 0");
 };
 
 using lift_virtual_methods::Rejection;

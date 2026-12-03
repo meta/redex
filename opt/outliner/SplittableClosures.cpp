@@ -129,12 +129,17 @@ struct ScoredClosure {
 
   int is_switch() const { return switch_block != nullptr ? 1 : 0; }
 
-  // id is unique among all splittable closures where is_switch() is the same.
+  // id is unique among all splittable closures where is_switch() is the same,
+  // except among the regions grown from one head, which share it.
   size_t id() const {
     if (switch_block != nullptr) {
       return switch_block->id();
     }
     return only(closures)->target->id();
+  }
+
+  size_t region_block_count() const {
+    return SplittableClosure::region_block_count(closures);
   }
 };
 
@@ -679,7 +684,8 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
           SplitKind::Region,
           [&] { return std::vector<cfg::BlockId>{c.target->id()}; },
           std::nullopt, CandidateFate::Scoring_HostUncompiled,
-          code_size(c.reduced_components));
+          code_size(c.reduced_components), /* split */ nullptr,
+          /* reason */ std::nullopt, c.region->members.blocks().size());
       continue;
     }
     SizeFloor refused_at{};
@@ -695,7 +701,8 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
         refused_at == SizeFloor::Split
             ? CandidateFate::Scoring_BelowSplitFloor
             : CandidateFate::Scoring_BelowRemainingFloor,
-        code_size(c.reduced_components));
+        code_size(c.reduced_components), /* split */ nullptr,
+        /* reason */ std::nullopt, c.region->members.blocks().size());
   }
   return scored_closures;
 }
@@ -2006,7 +2013,8 @@ std::vector<SplittableClosure> to_splittable_closures(
   auto record = [&stats](const ScoredClosure& sc, CandidateFate fate) {
     stats.record(
         sc.kind, [&sc] { return SplittableClosure::head_ids(sc.closures); },
-        sc.net_terms, fate, sc.covered_code_units);
+        sc.net_terms, fate, sc.covered_code_units, /* split */ nullptr,
+        /* reason */ std::nullopt, sc.region_block_count());
   };
 
   CandidateEvalContext ctx{ota,    liveness_fp_iter, uninitialized_objects,

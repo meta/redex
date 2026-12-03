@@ -13,6 +13,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <utility>
 
 #include "ArtTypeCheck.h"
@@ -391,8 +392,15 @@ std::vector<SeedDisposition> seedDispositions(const SplitResult& res) {
                                                        : std::nullopt,
                                   .reason = e.reason});
   }
-  std::sort(out.begin(), out.end(),
-            [](const auto& a, const auto& b) { return a.seed < b.seed; });
+  std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a.seed < b.seed;
+  });
+  // A head that discovery passed on can give several regions, and so several
+  // records that all say it was passed on.
+  out.erase(std::unique(
+                out.begin(), out.end(),
+                [](const auto& a, const auto& b) { return a.seed == b.seed; }),
+            out.end());
   return out;
 }
 
@@ -555,10 +563,10 @@ void expectEveryCandidateHasOneFate(
   }
   // Only the first iteration is checked. It scans the host alone; later
   // iterations also scan the splits, whose block ids repeat the host's.
-  std::set<std::pair<SplitKind, std::vector<cfg::BlockId>>> seen;
+  std::set<std::tuple<SplitKind, std::vector<cfg::BlockId>, size_t>> seen;
   for (const auto& e : records) {
     if (e.iteration == 0) {
-      always_assert_log(seen.emplace(e.kind, e.heads).second,
+      always_assert_log(seen.emplace(e.kind, e.heads, e.region_blocks).second,
                         "a candidate headed at B%zu has two records",
                         (size_t)e.heads.front());
     }

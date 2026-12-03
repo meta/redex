@@ -27,7 +27,8 @@ struct Stats; // MethodSplittingStats.h
 // the number of candidates a run considered equals the sum of its outcome
 // counts.
 //
-// A region candidate is a region head: a cold node with a hot predecessor. A
+// A region candidate is a head (a cold node with a hot predecessor) that
+// discovery refuses, or one of the regions grown from an admitted head. A
 // suffix candidate is one the overhead-ratio sweep scored. `Emitted` is the
 // only outcome that is not a drop.
 enum class CandidateFate : uint8_t {
@@ -279,9 +280,10 @@ class RegionMembers {
   UnorderedSet<cfg::BlockId> m_ids;
 };
 
-// Where control leaves a region. A single-exit region goes back to the host at
-// one block that every path out of the region passes through. That block is a
-// real block, never the synthetic exit block.
+// Where control leaves a region. A single-exit region has one continuation,
+// `rejoin`: the host block where every path out of the region goes. It is a
+// real block, never the synthetic exit block, and not always the head's
+// immediate post-dominator (see `grow_to_rejoin`).
 struct SingleExit {
   cfg::Block* rejoin;
 };
@@ -407,10 +409,11 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 };
 
 // Discovers cold regions. A region grows from a cold head block and ends where
-// control from the head goes back to the host: it is entered only at the head
-// and leaves only to the head's immediate post-dominator (the continuation,
-// where the host resumes). Returns one `Closure` per such region. Eligibility
-// includes these checks:
+// control from the head comes back to the host: it is entered only at the head
+// and leaves only to its continuation. A head may have several possible
+// continuations (`grow_to_rejoin`, farthest first), and each gives a region.
+// Returns one `Closure` per region; the regions of one head compete in
+// selection. Eligibility includes these checks:
 // - each region block is a node of the reduced CFG on its own;
 // - the continuation is a distinct block that control may land on;
 // - at most one register the region writes is live at the continuation;
@@ -419,8 +422,9 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 // - no region block is in the final-field-put exclusion set.
 class RegionStrategy : public ClosureDiscoveryStrategy {
  public:
-  // `stats` receives the outcome of every head discovery refuses and a
-  // candidate count for every head it considers.
+  // `stats` receives the outcome of every head discovery refuses, and counts
+  // as a candidate each head it considers and each further region a head
+  // yields.
   explicit RegionStrategy(Stats& stats) : m_stats(stats) {}
   std::vector<Closure> discover(
       DexMethod* method, const ReducedControlFlowGraph& rcfg) const override;

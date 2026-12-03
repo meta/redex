@@ -27,6 +27,7 @@
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "IROpcode.h"
 #include "MethodClosures.h"
 #include "MethodSplitterTestFixture.h"
 #include "MethodSplittingStats.h"
@@ -41,6 +42,120 @@ namespace msi = method_splitting_impl;
 namespace {
 
 using mt::countFieldRefs;
+
+// hot -> cold1(branch) -> {cold2a | cold2b} -> cold3(cold join) ->
+// `hot_rejoin`. The two arms of cold1 meet again at cold3, the first block
+// every path from cold1 reaches. cold3 is cold too, so the region goes past it,
+// ends at `hot_rejoin`, and takes cold3 with the rest. A region's head must be
+// a cold block with a hot predecessor; only cold1 has one, so every region
+// found here has cold1 as its head. Each cold block writes its own marker
+// fields.
+std::string farthestBoundaryCfg(size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb1") << "  (if-eqz v0 :cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2a") << "  (goto :cold3)\n"
+      << "  (:cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2b") << "  (goto :cold3)\n"
+      << "  (:cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb3") << "  (goto :hot_rejoin)\n"
+      << "  (:hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// `farthestBoundaryCfg` where cold3 also loads `System.out` into v1, which
+// hot_rejoin reads:
+//
+//   PrintStream out = System.out;
+//   if (rare) {                            // cold1
+//     if (other) { a(); } else { b(); }    // cold2a, cold2b
+//     out = System.out;                    // cold3
+//   }
+//   out.hashCode();                        // hot_rejoin
+//
+// Ending at hot_rejoin, the region returns `out`. Ending at cold3, it returns
+// nothing.
+std::string farthestBoundaryObjectCfg(size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (sget-object \"Ljava/lang/System;.out:Ljava/io/PrintStream;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb1") << "  (if-eqz v0 :cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2a") << "  (goto :cold3)\n"
+      << "  (:cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2b") << "  (goto :cold3)\n"
+      << "  (:cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb3")
+      << "  (sget-object \"Ljava/lang/System;.out:Ljava/io/PrintStream;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (goto :hot_rejoin)\n"
+      << "  (:hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (invoke-virtual (v1) \"Ljava/lang/Object;.hashCode:()I\")\n"
+      << "  (move-result v2)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// `farthestBoundaryObjectCfg` where cold1 also computes an int into v3, which
+// cold3 reads:
+//
+//   int n = 0;
+//   PrintStream out = System.out;
+//   if (rare) {                            // cold1
+//     n = x + x;
+//     if (other) { a(); } else { b(); }    // cold2a, cold2b
+//     sink = n;                            // cold3
+//     out = System.out;
+//   }
+//   out.hashCode();                        // hot_rejoin
+//
+// Ending at hot_rejoin, the region returns `out`. Ending at cold3, it returns
+// `n`. No end returns nothing.
+std::string farthestBoundaryIntThenObjectCfg(size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (const v3 0)\n"
+      << "  (sget-object \"Ljava/lang/System;.out:Ljava/io/PrintStream;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb1") << "  (add-int v3 v0 v0)\n"
+      << "  (if-eqz v0 :cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2a") << "  (goto :cold3)\n"
+      << "  (:cold2b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fb2b") << "  (goto :cold3)\n"
+      << "  (:cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << "  (sput v3 \"LFoo;.sink:I\")\n"
+      << mt::sputChain(body_instrs, "fb3")
+      << "  (sget-object \"Ljava/lang/System;.out:Ljava/io/PrintStream;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (goto :hot_rejoin)\n"
+      << "  (:hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (invoke-virtual (v1) \"Ljava/lang/Object;.hashCode:()I\")\n"
+      << "  (move-result v2)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
 
 } // namespace
 
@@ -1296,6 +1411,147 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(per_instance[0], 1u); // instance 0 splits the cold region
   EXPECT_EQ(per_instance[1], 0u); // extract is all-cold -> nothing to re-split
   EXPECT_EQ(per_instance[2], 0u); // converged
+}
+
+// =================================================================
+// Single-exit region boundary
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_FarthestBoundaryAbsorbsColdRejoin) {
+  // No hot suffix may take the hot continuation, so the host keeps all that the
+  // region leaves in it.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = std::numeric_limits<uint64_t>::max();
+  auto res = mt::runSplitter("(I)V", farthestBoundaryCfg(20), cfg);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSeeds(res);
+  // The cold join `cold3` is split out with the arms, and nothing cold stays in
+  // the host. The region ends at the hot continuation, whose `add-int` stays in
+  // the host.
+  auto* split = res.region_splits.front();
+  for (const char* marker : {"fb1", "fb2a", "fb2b", "fb3"}) {
+    EXPECT_GT(countFieldRefs(split, marker), 0u) << marker;
+    EXPECT_EQ(countFieldRefs(res.main_method, marker), 0u) << marker;
+  }
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_ADD_INT), 0u);
+  EXPECT_EQ(mt::countOpcode(res.main_method, OPCODE_ADD_INT), 1u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RefusedReturnAtFartherEndKeepsNearerRegion) {
+  // The farther end returns a `PrintStream`, a type this test treats as
+  // unloadable, so evaluation refuses that region. The nearer end at cold3
+  // returns nothing, and that region still splits.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = std::numeric_limits<uint64_t>::max();
+  auto res = mt::runSplitter("(I)V", farthestBoundaryObjectCfg(20), cfg);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutTypeIllegal],
+      1u)
+      << mt::describeSelection(res);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  for (const char* marker : {"fb1", "fb2a", "fb2b"}) {
+    EXPECT_GT(countFieldRefs(split, marker), 0u) << marker;
+  }
+  EXPECT_EQ(countFieldRefs(split, "fb3"), 0u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RefusedReturnAtFartherEndKeepsNearerValueRegion) {
+  // The farther end returns a `PrintStream`, which evaluation refuses. The
+  // nearer end at cold3 returns the int `n`, and that region still splits.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = std::numeric_limits<uint64_t>::max();
+  auto res = mt::runSplitter("(I)V", farthestBoundaryIntThenObjectCfg(20), cfg);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutTypeIllegal],
+      1u)
+      << mt::describeSelection(res);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(split->get_proto()->get_rtype()->str(), "I");
+  for (const char* marker : {"fb1", "fb2a", "fb2b"}) {
+    EXPECT_GT(countFieldRefs(split, marker), 0u) << marker;
+  }
+  EXPECT_EQ(countFieldRefs(split, "fb3"), 0u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_FarthestBoundaryDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    auto cfg = mt::regionTestConfig();
+    return mt::runSplitter("(I)V", farthestBoundaryCfg(20), cfg, prefix);
+  });
+  EXPECT_TRUE(ok);
+}
+
+// ---- Farthest-fitting boundary -------------------------------------
+
+namespace {
+// hot -> cold1(defines v1, branches) -> {cold2|cold3} -> cold4(defines v2) ->
+// hot_rejoin(uses v1,v2). The arms of cold1 meet again at cold4, the first
+// block every path from cold1 reaches, and only v1 is live there. Ending at
+// the farther hot_rejoin would leave both v1 and v2 live. A region returns at
+// most one value, so it ends at cold4 and takes {cold1,cold2,cold3}.
+std::string boundaryDiamondCfg(size_t body = 30) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v2 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n" // cold1
+      // Each cold block gets its own marker prefix, so a test can tell where
+      // the region ended. With one shared prefix, every cold block would write
+      // the same fields and the end would not be visible.
+      << mt::sputChain(body, "bd1") << "  (add-int v1 v0 v0)\n"
+      << "  (if-eqz v0 :cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n" // cold2
+      << mt::sputChain(body, "bd2") << "  (goto :cold4)\n"
+      << "  (:cold3)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n" // cold3
+      << mt::sputChain(body, "bd3") << "  (goto :cold4)\n"
+      << "  (:cold4)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n" // cold4
+      << mt::sputChain(body, "bd4") << "  (add-int v2 v0 v0)\n"
+      << "  (:hot_rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v1 v2)\n"
+      // The rest of the method. A suffix from cold1 would take cold4, which
+      // the region leaves behind, but it would also have to copy this hot
+      // code. At the OAT weight, that copy costs at least as much as taking
+      // cold4 saves.
+      << mt::hotContinuation(15 * mt::kRealisticCodeUnits)
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+} // namespace
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_FarthestFittingRetreatsAndAdmits) {
+  // A region returns at most one value. Only v1 is live at cold4, so the
+  // region ends there and is split.
+  auto res =
+      mt::runSplitter("(I)V", boundaryDiamondCfg(), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  // Check where the region ended, not only that it was split. Ending at cold4
+  // means the split holds cold1 but not cold4. A region that took cold4 too
+  // would still give one split, so the count alone would miss it.
+  auto* split = res.region_splits.front();
+  EXPECT_GT(countFieldRefs(split, "bd1"), 0u)
+      << "split does not reach the first cold block";
+  EXPECT_EQ(countFieldRefs(split, "bd4"), 0u)
+      << "split extended past the retreat boundary to the far cold block";
+  EXPECT_GT(countFieldRefs(split, "bd2"), 0u);
+  EXPECT_GT(countFieldRefs(split, "bd3"), 0u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_FarthestFittingDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    auto c = mt::regionTestConfig();
+    return mt::runSplitter("(I)V", boundaryDiamondCfg(), c, prefix);
+  });
+  EXPECT_TRUE(ok);
 }
 
 // hot -> cold A -> cold B -> hot. A region's head must be a cold block with a

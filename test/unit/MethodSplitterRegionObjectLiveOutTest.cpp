@@ -953,6 +953,69 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest,
   EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
 }
 
+// The two arms of a cold region leave an `LArrA;[]` or an `LArrB;[]` in v1,
+// whose classes share only the interface `LArrI;`, and join inside the region,
+// so the split returns v1 from one `return-object`. Redex's type join of the
+// two is `LArrI;[]`, but ART merges them to `Object[]` there, which a declared
+// `LArrI;[]` return type does not hold. A result is declared only at a type
+// that every merge order reaches (`art::declare_result`), and Redex's join is
+// not one, so the region is refused.
+TEST_F(MethodSplitterRegionObjectLiveOutTest,
+       ObjectLiveOut_RefusesAResultOfInterfaceArraysArtMergesWider) {
+  // Joining the arrays needs the definitions of their classes, up to `Object`.
+  ClassCreator object_creator(type::java_lang_Object());
+  auto* object_cls = object_creator.create();
+  ClassCreator i_creator(DexType::make_type("LArrI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* i_cls = i_creator.create();
+  std::vector<DexClass*> classes{object_cls, i_cls};
+  for (const auto* name : {"LArrA;", "LArrB;"}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_interface(i_cls->get_type());
+    classes.push_back(creator.create());
+  }
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (sget-object \"LFoo;.a0:[LArrA;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(30, "head") << "  (if-gtz v0 :b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(30, "a")
+      << "  (invoke-static () \"LFoo;.as:()[LArrA;\")\n"
+      << "  (move-result-object v1)\n"
+      << "  (goto :join)\n"
+      << "  (:b)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(30, "b")
+      << "  (invoke-static () \"LFoo;.bs:()[LArrB;\")\n"
+      << "  (move-result-object v1)\n"
+      << "  (:join)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << mt::sputChain(20, "join") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (sput-object v1 \"LFoo;.out:Ljava/lang/Object;\")\n"
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(),
+                             mt::withoutSuffixSplits(mt::regionTestConfig()),
+                             "LFoo", classes);
+  EXPECT_GE(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+      1u)
+      << mt::describeSelection(res);
+  const auto* i_array = DexType::make_type("[LArrI;");
+  for (auto* split : res.region_splits) {
+    EXPECT_NE(split->get_proto()->get_rtype(), i_array)
+        << mt::describeSelection(res);
+    EXPECT_EQ(mt::typeCheckFailure(split), "");
+  }
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+}
+
 TEST_F(MethodSplitterRegionObjectLiveOutTest,
        ObjectLiveOut_BypassFlowJoinDoesNotWidenRegionSupply) {
   // The walk over the uses after the region starts from the cold producer only.

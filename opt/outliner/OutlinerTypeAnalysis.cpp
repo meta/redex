@@ -526,7 +526,7 @@ bool accepts_argument(const DexType* parameter, const Value& passed) {
     return false;
   }
   // nullptr when the element type was never created, so no class defines it.
-  const auto* element = type::get_element_type_if_array(parameter);
+  const auto* element = type::make_element_type_if_array(parameter);
   if (element == parameter ||
       (element != nullptr &&
        (type::is_primitive(element) || element == type::java_lang_Object()))) {
@@ -1017,7 +1017,7 @@ const DexType* OutlinerTypeAnalysis::get_result_type_helper(
     auto& env = m_type_environments->at(insn);
     auto dex_type = env.get_dex_type(insn->src(0));
     return (dex_type && type::is_array(*dex_type))
-               ? type::get_array_component_type(*dex_type)
+               ? type::make_array_component_type(*dex_type)
                : nullptr;
   }
   case OPCODE_INVOKE_VIRTUAL:
@@ -1213,7 +1213,7 @@ const DexType* OutlinerTypeAnalysis::get_type_demand(IRInstruction* insn,
     return type::_int();
 
   case OPCODE_FILLED_NEW_ARRAY:
-    return type::get_array_component_type(insn->get_type());
+    return type::make_array_component_type(insn->get_type());
 
   case OPCODE_CMPL_FLOAT:
   case OPCODE_CMPG_FLOAT:
@@ -1313,7 +1313,7 @@ const DexType* OutlinerTypeAnalysis::get_type_demand(IRInstruction* insn,
       auto dex_type = env.get_dex_type(insn->src(1));
       return (dex_type && type::is_array(*dex_type))
                  ? primitive_put_value_demand(
-                       type::get_array_component_type(*dex_type))
+                       type::make_array_component_type(*dex_type))
                  : nullptr;
     }
     case OPCODE_APUT_BOOLEAN:

@@ -150,7 +150,7 @@ struct Rearranger {
       case OPCODE_SGET_OBJECT: {
         auto* f = insn->get_field();
         if (f->get_class() == values_method->get_class() &&
-            type::get_element_type_if_array(f->get_type()) == f->get_class()) {
+            type::make_element_type_if_array(f->get_type()) == f->get_class()) {
           return f;
         }
         return nullptr;

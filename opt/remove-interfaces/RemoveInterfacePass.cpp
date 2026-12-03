@@ -240,7 +240,7 @@ void remove_interface_references(
       return;
     }
     const auto* const ref_type = insn->get_type();
-    const auto* type = type::get_element_type_if_array(ref_type);
+    const auto* type = type::make_element_type_if_array(ref_type);
     if (interfaces.count(type) == 0) {
       return;
     }
@@ -349,7 +349,7 @@ size_t exclude_unremovables(
       if (!insn->has_type() || insn->get_type() == nullptr) {
         continue;
       }
-      const auto* type = type::get_element_type_if_array(insn->get_type());
+      const auto* type = type::make_element_type_if_array(insn->get_type());
       if (candidates.count(type) == 0) {
         continue;
       }

@@ -56,7 +56,7 @@ const DexType* get_receiver_type_demand(DexType* callee_rtype,
     always_assert(use.src_index == 0);
     return type::java_lang_Throwable();
   case OPCODE_FILLED_NEW_ARRAY:
-    return type::get_array_component_type(use.insn->get_type());
+    return type::make_array_component_type(use.insn->get_type());
   case OPCODE_INVOKE_VIRTUAL:
   case OPCODE_INVOKE_DIRECT:
   case OPCODE_INVOKE_STATIC:

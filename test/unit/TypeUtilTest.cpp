@@ -7,6 +7,7 @@
 
 #include "TypeUtil.h"
 
+#include "Creators.h"
 #include "RedexTest.h"
 
 class TypeUtilTest : public RedexTest {
@@ -207,4 +208,31 @@ TEST_F(TypeUtilTest, array_lookups_on_non_array_types) {
   EXPECT_EQ(get_array_component_type(object), nullptr);
   EXPECT_EQ(get_array_element_type(object), nullptr);
   EXPECT_EQ(get_element_type_if_array(object), object);
+}
+
+TEST_F(TypeUtilTest, is_instance_of_if_known) {
+  using namespace type;
+  auto* object = java_lang_Object();
+  auto* serializable = DexType::make_type("Ljava/io/Serializable;");
+  auto* number = DexType::make_type("Ljava/lang/Number;");
+  auto* integer = java_lang_Integer();
+  // Unlike `check_cast`, no answer while Integer's hierarchy is unknown.
+  EXPECT_EQ(is_instance_of_if_known(integer, serializable), std::nullopt);
+
+  ClassCreator(object).create();
+  ClassCreator sc(serializable);
+  sc.set_super(object);
+  sc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  sc.create();
+  ClassCreator nc(number);
+  nc.set_super(object);
+  nc.add_interface(serializable);
+  nc.create();
+  ClassCreator ic(integer);
+  ic.set_super(number);
+  ic.create();
+
+  EXPECT_EQ(is_instance_of_if_known(integer, serializable), true);
+  EXPECT_EQ(is_instance_of_if_known(integer, java_lang_String()), false);
+  EXPECT_EQ(is_instance_of_if_known(number, integer), false);
 }

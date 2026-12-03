@@ -156,9 +156,14 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
           }
           auto method_search = get_method_search(analysis_cls, invoke);
           auto* analysis_resolved_callee =
-              resolve_method_deprecated(analysis_cls, callee_ref->get_name(),
-                                        callee_ref->get_proto(), method_search);
-          if (analysis_resolved_callee == nullptr) {
+              resolve_method(analysis_cls, callee_ref->get_name(),
+                             callee_ref->get_proto(), method_search);
+          if (analysis_resolved_callee == nullptr ||
+              (is_abstract(analysis_resolved_callee) &&
+               !analysis_resolved_callee->is_external())) {
+            // For an abstract target, e.g. an interface method that the class
+            // does not implement, the call throws an AbstractMethodError; the
+            // general case below keeps that method.
             break;
           }
           analysis_resolved_callees.emplace_back(analysis_cls,
@@ -199,9 +204,12 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
         base_type = (*analysis_cls)->get_type();
       }
       auto method_search = get_method_search(*analysis_cls, invoke);
+      // Unlike an exact target above, this base target also covers overrides
+      // in instantiable subclasses, so an abstract result is fine here, as it
+      // is for the method reference's own resolution.
       analysis_resolved_callee =
-          resolve_method_deprecated(*analysis_cls, callee_ref->get_name(),
-                                    callee_ref->get_proto(), method_search);
+          resolve_method(*analysis_cls, callee_ref->get_name(),
+                         callee_ref->get_proto(), method_search);
       TRACE(TRMU, 5, "Analysis type %s", SHOW(*analysis_cls));
       if (analysis_resolved_callee != nullptr) {
         TRACE(TRMU, 5, "Push analysis resolved callee %s",
@@ -210,16 +218,18 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
         TRACE(TRMU, 5, "Resolved callee %s for analysis cls %s",
               SHOW(resolved_callee), SHOW(*analysis_cls));
       } else {
-        // If the analysis type is too generic and we cannot resolve a concrete
-        // callee based on that type, we fall back to the method reference at
-        // the call site.
+        // nullptr: the analysis type is too generic, or the target is unknown,
+        // e.g. through a supertype missing from the input. Either way this
+        // falls back to the method reference, which can miss what a missing
+        // supertype may run (T300139341).
         TRACE(TRMU, 5, "Unresolved callee at %s for analysis cls %s",
               SHOW(invoke), SHOW(*analysis_cls));
       }
     }
 
     if (resolved_callee == nullptr) {
-      // Typically clone() on an array, or other obscure external references
+      // e.g. clone() on an array, or a call whose target depends on a type
+      // missing from the input
       TRACE(TRMU, 2, "Unresolved callee at %s without analysis cls",
             SHOW(invoke));
       refs.unknown_invoke_virtual_targets = true;
@@ -270,7 +280,7 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
           continue;
         }
         auto* method_ref = insn->get_method();
-        auto* resolved_callee = resolve_method_deprecated(
+        auto* resolved_callee = resolve_method(
             method_ref, opcode_to_search(insn), resolved_refs, method);
         auto& refs = insns_refs[insn];
         if (!is_potentially_true_virtual(resolved_callee, insn)) {

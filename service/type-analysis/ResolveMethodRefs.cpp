@@ -75,11 +75,13 @@ size_t ResolveMethodRefs::analyze_method(
       if (ms == MethodSearch::Interface && !is_interface(*analysis_cls)) {
         ms = MethodSearch::Virtual;
       }
-      DexMethod* impl = resolve_method_deprecated(
-          *analysis_cls, intf->get_name(), intf->get_proto(), ms);
+      DexMethod* impl = resolve_method(*analysis_cls, intf->get_name(),
+                                       intf->get_proto(), ms);
       // Step2.  if this calle can be resolved, replace invoke-interface to
-      // invoke-virtual.
-      if ((impl == nullptr) || xstores.cross_store_ref(method, impl)) {
+      // invoke-virtual. A method of an interface, such as a default method,
+      // still needs an invoke-interface.
+      if ((impl == nullptr) || is_interface(type_class(impl->get_class())) ||
+          xstores.cross_store_ref(method, impl)) {
         continue;
       }
 

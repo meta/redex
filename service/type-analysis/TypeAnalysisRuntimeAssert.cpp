@@ -276,11 +276,10 @@ bool RuntimeAssertTransform::insert_return_value_assert(
     if (wps.invoke_is_dynamic(insn)) {
       return false;
     }
-    callee = resolve_invoke_method_deprecated(insn);
+    callee = resolve_invoke_method(insn, method);
     domain = wps.get_return_type_from_cg(insn);
   } else {
-    callee =
-        resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+    callee = resolve_invoke_method(insn, method);
     if (callee == nullptr) {
       return false;
     }

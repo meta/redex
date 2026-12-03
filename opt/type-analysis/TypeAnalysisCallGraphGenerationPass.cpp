@@ -113,14 +113,15 @@ class TypeAnalysisBasedStrategy : public MultipleCalleeBaseStrategy {
     if (analysis_cls) {
       auto method_search = get_method_search(*analysis_cls, insn);
       analysis_resolved_callee =
-          resolve_method_deprecated(*analysis_cls, callee_ref->get_name(),
-                                    callee_ref->get_proto(), method_search);
+          resolve_method(*analysis_cls, callee_ref->get_name(),
+                         callee_ref->get_proto(), method_search);
       if (analysis_resolved_callee != nullptr) {
         resolved_callee = analysis_resolved_callee;
       } else {
-        // If the analysis type is too generic and we cannot resolve a concrete
-        // callee based on that type, we fall back to the method reference at
-        // the call site.
+        // nullptr: the analysis type is too generic, or the target is unknown,
+        // e.g. through a supertype missing from the input. Either way this
+        // falls back to the method reference, which can miss what a missing
+        // supertype may run (T300139341).
         TRACE(TYPE, 5, "Unresolved callee at %s for analysis cls %s",
               SHOW(insn), SHOW(*analysis_cls));
       }

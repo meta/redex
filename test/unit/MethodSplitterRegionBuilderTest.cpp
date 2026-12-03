@@ -741,6 +741,153 @@ TEST_F(MethodSplitterRegionBuilderTest, FanSwitchCopyKeepsOnlyGroupedKeys) {
 
 namespace {
 
+// `candidate(closure)`, but returning `v1` and `v2` in one `int[]`.
+msi::SplittableClosure int_array_candidate(
+    const std::shared_ptr<msi::MethodClosures>& mcs,
+    const msi::Closure& closure) {
+  auto sc = candidate(mcs, closure);
+  msi::ReturnArray array{.element = type::_int(), .elements = {}};
+  for (reg_t r : {1, 2}) {
+    array.elements.push_back({.reg = r, .type = type::_int()});
+  }
+  sc.region_plan = msi::RegionPlan::make(sc.closures, std::move(array),
+                                         /* dispatch */ nullptr);
+  return sc;
+}
+
+// The register each `aput` (`aget`) of `b` stores (loads), with the literal
+// index the `const` before it put in its index register, in block order.
+std::vector<std::pair<reg_t, int64_t>> array_accesses(cfg::Block* b,
+                                                      IROpcode op) {
+  std::vector<std::pair<reg_t, int64_t>> out;
+  std::optional<int64_t> index;
+  IRInstruction* aget = nullptr;
+  for (const auto& mie : InstructionIterable(b)) {
+    auto* insn = mie.insn;
+    if (insn->opcode() == OPCODE_CONST) {
+      index = insn->get_literal();
+    } else if (insn->opcode() == op && op == OPCODE_APUT) {
+      out.emplace_back(insn->src(0), index.value_or(-1));
+    } else if (insn->opcode() == op) {
+      aget = insn;
+    } else if (insn->opcode() == IOPCODE_MOVE_RESULT_PSEUDO &&
+               aget != nullptr) {
+      out.emplace_back(insn->dest(), index.value_or(-1));
+      aget = nullptr;
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+// A split returning two results in an `int[]` allocates the array, stores each
+// value at its index and returns the array. The call block moves the array out
+// of the call's result, loads each element back into the register the value
+// had, then jumps to the continuation.
+TEST_F(MethodSplitterRegionBuilderTest,
+       ArrayReturnIsBuiltInTheSplitAndUnpackedInTheHost) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :cold)
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (goto :rejoin)
+      (:cold)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (add-int v1 v0 v0)
+      (mul-int v2 v0 v0)
+      (sput v0 "LFoo;.cold_0:I")
+      (sput v0 "LFoo;.cold_1:I")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto mcs = discover(host);
+  const auto& cold = closure_storing(*mcs, "cold");
+  auto* rejoin = cold.region->rejoin_block();
+  auto sc = int_array_candidate(mcs, cold);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& split_cfg = split->get_code()->cfg();
+  EXPECT_EQ(split->get_proto()->get_rtype(),
+            type::make_array_type(type::_int()));
+  cfg::Block* epilogue = nullptr;
+  for (auto* b : split_cfg.blocks()) {
+    auto last = b->get_last_insn();
+    if (last != b->end() && last->insn->opcode() == OPCODE_RETURN_OBJECT) {
+      ASSERT_EQ(epilogue, nullptr) << show(split_cfg);
+      epilogue = b;
+    }
+  }
+  ASSERT_NE(epilogue, nullptr) << show(split_cfg);
+  size_t new_arrays = 0;
+  for (const auto& mie : InstructionIterable(epilogue)) {
+    new_arrays += mie.insn->opcode() == OPCODE_NEW_ARRAY ? 1 : 0;
+  }
+  EXPECT_EQ(new_arrays, 1u) << show(split_cfg);
+  EXPECT_EQ(array_accesses(epilogue, OPCODE_APUT),
+            (std::vector<std::pair<reg_t, int64_t>>{{1, 0}, {2, 1}}))
+      << show(split_cfg);
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto* launchpad = launchpad_of(host, split);
+  ASSERT_NE(launchpad, nullptr) << show(host_cfg);
+  size_t move_results = 0;
+  for (const auto& mie : InstructionIterable(launchpad)) {
+    move_results += mie.insn->opcode() == OPCODE_MOVE_RESULT_OBJECT ? 1 : 0;
+  }
+  EXPECT_EQ(move_results, 1u) << show(host_cfg);
+  EXPECT_EQ(array_accesses(launchpad, OPCODE_AGET),
+            (std::vector<std::pair<reg_t, int64_t>>{{1, 0}, {2, 1}}))
+      << show(host_cfg);
+  EXPECT_EQ(launchpad->goes_to(), rejoin) << show(host_cfg);
+}
+
+// Each block that leaves the region gets a return block of its own that builds
+// and returns the array: one per exit site, the count the cost model charges.
+TEST_F(MethodSplitterRegionBuilderTest, ArrayEpilogueForEachExitSite) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (if-eqz v0 :cold)
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (goto :rejoin)
+      (:cold)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (add-int v1 v0 v0)
+      (mul-int v2 v0 v0)
+      (sput v0 "LFoo;.cold_0:I")
+      (if-nez v1 :arm)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.armA_0:I")
+      (goto :rejoin)
+      (:arm)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.armB_0:I")
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto mcs = discover(host);
+  const auto& cold = closure_storing(*mcs, "cold");
+  ASSERT_EQ(cold.region->members.exit_sites().size(), 2u);
+  auto* split = apply_split(int_array_candidate(mcs, cold), "bar$split$test");
+  size_t returns = 0;
+  for (const auto& mie : cfg::InstructionIterable(split->get_code()->cfg())) {
+    returns += mie.insn->opcode() == OPCODE_RETURN_OBJECT ? 1 : 0;
+  }
+  EXPECT_EQ(returns, 2u) << show(split->get_code()->cfg());
+}
+
+namespace {
+
 // A switch with two cold cases that continue at different blocks, `joina`
 // and `joinb`, beside a hot default.
 DexMethod* make_rejoins_apart_host() {

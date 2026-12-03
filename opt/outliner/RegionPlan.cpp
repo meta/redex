@@ -136,7 +136,8 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
   always_assert(members.size() == 1 ||
                 std::holds_alternative<ReturnVoid>(ret) ||
                 region_continuations(members).size() == 1);
-  return RegionPlan(ret, exit, host_switch_edit_for(members, dispatch));
+  return RegionPlan(std::move(ret), exit,
+                    host_switch_edit_for(members, dispatch));
 }
 
 HostSwitchEdit RegionPlan::host_switch_edit_for(
@@ -159,7 +160,11 @@ DexType* RegionPlan::split_rtype() const {
   if (std::holds_alternative<ReturnVoid>(m_ret)) {
     return type::_void();
   }
-  return const_cast<DexType*>(std::get<ReturnDirect>(m_ret).value.type);
+  if (const auto* direct = std::get_if<ReturnDirect>(&m_ret)) {
+    return const_cast<DexType*>(direct->value.type);
+  }
+  return type::make_array_type(
+      const_cast<DexType*>(std::get<ReturnArray>(m_ret).element));
 }
 
 void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
@@ -172,6 +177,9 @@ void RegionPlan::collect_refs(std::vector<const DexType*>& type_refs) const {
 std::vector<TypedLiveOut> RegionPlan::written_registers() const {
   if (const auto* direct = std::get_if<ReturnDirect>(&m_ret)) {
     return {direct->value};
+  }
+  if (const auto* array = std::get_if<ReturnArray>(&m_ret)) {
+    return array->elements;
   }
   return {};
 }

@@ -852,33 +852,86 @@ cfg::Block* emit_return_block(
   }
   if (std::holds_alternative<ReturnVoid>(ret)) {
     rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
+  } else if (const auto* direct = std::get_if<ReturnDirect>(&ret)) {
+    rb->push_back((new IRInstruction(opcode::return_opcode(direct->value.type)))
+                      ->set_src(0, direct->value.reg));
   } else {
-    const auto& direct = std::get<ReturnDirect>(ret).value;
-    rb->push_back((new IRInstruction(opcode::return_opcode(direct.type)))
-                      ->set_src(0, direct.reg));
+    // Allocate the array, store each result at its index, and return it.
+    // `new-array` and one `aput` per element build every array type, and
+    // `region_shape_cost` charges exactly that. `filled-new-array` would be
+    // shorter for an `int[]` of up to five values, but it builds no `float[]`,
+    // and more values need consecutive registers (`/range`), so one shape
+    // serves every array.
+    const auto& array = std::get<ReturnArray>(ret);
+    auto* array_type = type::make_array_type(array.element);
+    reg_t sz = split_cfg.allocate_temp();
+    reg_t arr = split_cfg.allocate_temp();
+    rb->push_back(
+        (new IRInstruction(OPCODE_CONST))
+            ->set_dest(sz)
+            ->set_literal(static_cast<int32_t>(array.elements.size())));
+    rb->push_back((new IRInstruction(OPCODE_NEW_ARRAY))
+                      ->set_type(array_type)
+                      ->set_src(0, sz));
+    rb->push_back(
+        (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))->set_dest(arr));
+    // One index register serves every element: each `const` sets it right
+    // before the `aput` that reads it. A register per element would only make
+    // the split need more registers.
+    reg_t idx = split_cfg.allocate_temp();
+    for (size_t i = 0; i < array.elements.size(); i++) {
+      rb->push_back((new IRInstruction(OPCODE_CONST))
+                        ->set_dest(idx)
+                        ->set_literal(static_cast<int32_t>(i)));
+      rb->push_back((new IRInstruction(OPCODE_APUT))
+                        ->set_src(0, array.elements[i].reg)
+                        ->set_src(1, arr)
+                        ->set_src(2, idx));
+    }
+    rb->push_back((new IRInstruction(OPCODE_RETURN_OBJECT))->set_src(0, arr));
   }
   return rb;
 }
 
 // Stores the split's result back into the host after the call block's invoke:
-// nothing for void, or the single value into its register.
+// nothing for void, the single value into its register, or each array element
+// into its result's register.
 void emit_unpack(cfg::ControlFlowGraph& cfg,
                  cfg::Block* launchpad,
                  const RegionPlan& plan,
                  DexMethod* split) {
-  const auto* ret = std::get_if<ReturnDirect>(&plan.ret());
-  if (ret == nullptr) {
+  const auto& ret = plan.ret();
+  if (std::holds_alternative<ReturnVoid>(ret)) {
     return;
   }
-  const auto* direct = &ret->value;
-  // A wide result lands in the register PAIR `reg`/`reg + 1`, so the register
-  // count must include the high half. The `move-result` opcode comes from the
-  // split's proto.
-  reg_t needed = direct->reg + (type::is_wide_type(direct->type) ? 2 : 1);
-  cfg.set_registers_size(std::max(cfg.get_registers_size(), needed));
+  if (const auto* ret_direct = std::get_if<ReturnDirect>(&ret)) {
+    const auto* direct = &ret_direct->value;
+    // A wide result lands in the register PAIR `reg`/`reg + 1`, so the
+    // register file has to include the high half. The `move-result` opcode
+    // comes from the split's proto.
+    reg_t needed = direct->reg + (type::is_wide_type(direct->type) ? 2 : 1);
+    cfg.set_registers_size(std::max(cfg.get_registers_size(), needed));
+    launchpad->push_back(
+        (new IRInstruction(opcode::move_result_for_invoke(split)))
+            ->set_dest(direct->reg));
+    return;
+  }
+  const auto& array = std::get<ReturnArray>(ret);
+  reg_t arr = cfg.allocate_temp();
   launchpad->push_back(
-      (new IRInstruction(opcode::move_result_for_invoke(split)))
-          ->set_dest(direct->reg));
+      (new IRInstruction(OPCODE_MOVE_RESULT_OBJECT))->set_dest(arr));
+  // One reusable index temp, as on the split side.
+  reg_t idx = cfg.allocate_temp();
+  for (size_t j = 0; j < array.elements.size(); j++) {
+    reg_t dst = array.elements[j].reg;
+    launchpad->push_back((new IRInstruction(OPCODE_CONST))
+                             ->set_dest(idx)
+                             ->set_literal(static_cast<int32_t>(j)));
+    launchpad->push_back(
+        (new IRInstruction(OPCODE_AGET))->set_src(0, arr)->set_src(1, idx));
+    launchpad->push_back(
+        (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO))->set_dest(dst));
+  }
 }
 
 // Type-checks a split as soon as it is built, while its CFG is built. A

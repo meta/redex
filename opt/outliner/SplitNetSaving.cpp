@@ -24,11 +24,35 @@ namespace {
 // form, one move per register.
 constexpr size_t kMaxNonRangeInvokeRegisters = 5;
 
+// The dex code units of a `const` of `literal`.
+size_t const_literal_code_units(int64_t literal) {
+  return instruction_lowering::const_code_units(OPCODE_CONST, literal);
+}
+
+// Code the call block adds to the host, counted two ways. `dex` is its size in
+// the dex. `compiled` sizes it the way `Block::estimate_code_units` sizes the
+// evicted code it is weighed against, with every `const` at its widest form.
+struct LaunchpadCost {
+  size_t dex{0};
+  size_t compiled{0};
+
+  void add(size_t units) {
+    dex += units;
+    compiled += units;
+  }
+
+  LaunchpadCost& operator+=(const LaunchpadCost& other) {
+    dex += other.dex;
+    compiled += other.compiled;
+    return *this;
+  }
+};
+
 // The code units a region's return shape adds: in the call block, the code
 // after its invoke that writes the split's result into the host's registers;
-// in the split, what its return blocks build for that result.
+// in the split, what each of its return blocks builds for that result.
 struct ShapeCost {
-  size_t launchpad{0};
+  LaunchpadCost launchpad;
   size_t split{0};
 };
 
@@ -37,7 +61,23 @@ ShapeCost region_shape_cost(const RegionPlan& plan) {
   const auto& ret = plan.ret();
   const size_t move_result = opcode_code_units(OPCODE_MOVE_RESULT);
   if (std::holds_alternative<ReturnDirect>(ret)) {
-    cost.launchpad = move_result;
+    cost.launchpad.add(move_result);
+  } else if (const auto* array = std::get_if<ReturnArray>(&ret)) {
+    // The call block moves the array out of the result; the split puts the
+    // array's size in a register for `new-array`.
+    cost.launchpad.add(move_result);
+    cost.split =
+        const_literal_code_units(static_cast<int64_t>(array->elements.size())) +
+        opcode_code_units(OPCODE_NEW_ARRAY);
+    // For each element, the split stores it and the call block loads it back.
+    // Both first put the element's index in a register with a `const`.
+    for (size_t i = 0; i < array->elements.size(); i++) {
+      const size_t index = const_literal_code_units(static_cast<int64_t>(i));
+      cost.launchpad.dex += index + opcode_code_units(OPCODE_AGET);
+      cost.launchpad.compiled +=
+          opcode_code_units(OPCODE_CONST) + opcode_code_units(OPCODE_AGET);
+      cost.split += index + opcode_code_units(OPCODE_APUT);
+    }
   }
   return cost;
 }
@@ -145,7 +185,7 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
   }
   // Code the call blocks add to the host. It costs dex, and in a compiled host
   // it is compiled code added back.
-  size_t hot = 0;
+  LaunchpadCost hot;
   // Code that costs dex only: the split's metadata and the code its body
   // gains, the duplicated code, and the parts of a launchpad that are not
   // compiled code.
@@ -159,17 +199,18 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
       input.passed_arg_registers > kMaxNonRangeInvokeRegisters
           ? input.passed_arg_registers * config.net_cu_range_spill_per_reg
           : 0;
-  hot += launchpads * (opcode_code_units(OPCODE_INVOKE_STATIC) + spill);
+  hot.add(launchpads * (opcode_code_units(OPCODE_INVOKE_STATIC) + spill));
   if (region == nullptr) {
-    hot += return_units +
-           (std::get<NetSavingInput::Suffix>(input.split).returns_value
-                ? move_result
-                : 0);
+    hot.add(return_units +
+            (std::get<NetSavingInput::Suffix>(input.split).returns_value
+                 ? move_result
+                 : 0));
   } else {
     dex_only += launchpads * opcode_code_units(OPCODE_GOTO);
     const auto shape = region_shape_cost(region->plan);
     hot += shape.launchpad;
-    dex_only += shape.split;
+    // The split builds the result in each of its return blocks.
+    dex_only += shape.split * input.return_sites;
   }
   // A split taking several cases of a switch starts with a copy of it over
   // the cases it takes. The host's switch sheds what the edit removes. It can
@@ -213,7 +254,7 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
     removed = (before - copies) *
               static_cast<int64_t>(input.copies_after->host_before);
     added = (after - copies) *
-            static_cast<int64_t>(input.copies_after->host_after + hot);
+            static_cast<int64_t>(input.copies_after->host_after + hot.compiled);
   }
   const auto evicted = static_cast<int64_t>(input.evicted);
   const auto saved = host_compiled
@@ -221,9 +262,10 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
                                (input.split_compiled ? evicted : 0)
                          : int64_t{0};
   const auto added_ccuc =
-      host_compiled ? copies * static_cast<int64_t>(hot) + added : int64_t{0};
+      host_compiled ? copies * static_cast<int64_t>(hot.compiled) + added
+                    : int64_t{0};
   const auto dex_added =
-      static_cast<int64_t>(hot + dex_only) - host_dispatch_shed;
+      static_cast<int64_t>(hot.dex + dex_only) - host_dispatch_shed;
   return ClosureNetTerms{.saved = saved,
                          .added_ccuc = added_ccuc,
                          .dex_added = dex_added,

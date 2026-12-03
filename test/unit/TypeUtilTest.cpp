@@ -339,3 +339,31 @@ TEST_F(TypeUtilTest, can_name_only_a_type_redex_can_see) {
   EXPECT_FALSE(
       type::can_name_type(in_q, DexType::make_type("[Lp/Uncreated;"), true));
 }
+
+// A class outside the app may be defined by another class loader, and so be in
+// another runtime package than an app class of a package of the same name.
+TEST_F(TypeUtilTest, can_name_external_class_only_if_public) {
+  for (const auto& [name, access] :
+       std::vector<std::pair<const char*, DexAccessFlags>>{
+           {"Lp/LibHidden;", DexAccessFlags(0)},
+           {"Lp/LibPublic;", ACC_PUBLIC},
+           {"Lp/AppHidden;", DexAccessFlags(0)}}) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(access);
+    if (std::string(name).find("Lib") != std::string::npos) {
+      creator.set_external();
+    }
+    creator.create();
+  }
+  auto* in_p = DexMethod::make_method("Lp/Caller;.run:()V")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  EXPECT_FALSE(
+      type::can_name_type(in_p, DexType::make_type("Lp/LibHidden;"), false));
+  EXPECT_FALSE(
+      type::can_name_type(in_p, DexType::make_type("[Lp/LibHidden;"), true));
+  EXPECT_TRUE(
+      type::can_name_type(in_p, DexType::make_type("Lp/LibPublic;"), false));
+  EXPECT_TRUE(
+      type::can_name_type(in_p, DexType::make_type("Lp/AppHidden;"), false));
+}

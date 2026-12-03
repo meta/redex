@@ -811,6 +811,7 @@ MethodReferencesGatherer::get_returning_dependency(
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
     if (refs->unknown_invoke_virtual_targets) {
+      // The call may run a method outside the program, which may return.
       return std::nullopt;
     }
     // We cannot have both exact and base targets.
@@ -964,10 +965,21 @@ void MethodReferencesGatherer::gather_invoke_targets(
     auto* resolved_callee =
         resolve_invoke_method_deprecated(op, method_ref, m_method);
     if (resolved_callee == nullptr) {
-      // Typically clone() on an array, or other obscure external references
+      // e.g. clone() on an array, or a call whose target depends on a type
+      // missing from the input
       TRACE(REACH, 2, "Unresolved virtual callee %s in %s", SHOW(method_ref),
             SHOW(m_method));
       refs->unknown_invoke_virtual_targets = true;
+      // Base, not exact, targets: a possible target may be abstract. Each
+      // target's base type is its own class, as the referenced class may be
+      // undefined, so every override of it is a target too, including ones in
+      // classes no receiver of the call can be: a safe superset.
+      m_shared_state->possible_targets.for_each(
+          method_ref, opcode_to_search(op), /* resolved */ nullptr,
+          [&](DexMethod* target) {
+            refs->base_invoke_virtual_targets_if_class_instantiable[target]
+                .insert(target->get_class());
+          });
       return;
     }
     auto* base_type = method_ref->get_class();
@@ -2015,6 +2027,7 @@ std::unique_ptr<ReachableObjects> compute_reachable_objects(
 
   size_t num_threads = redex_parallel::default_num_threads();
   Stats stats;
+  PossibleCallTargets possible_targets(scope);
   TransitiveClosureMarkerSharedState shared_state{
       std::move(scope_set),
       &ignore_sets,
@@ -2028,7 +2041,8 @@ std::unique_ptr<ReachableObjects> compute_reachable_objects(
       &cond_marked,
       reachable_objects.get(),
       reachable_aspects,
-      &stats};
+      &stats,
+      possible_targets};
 
   workqueue_run<ReachableObject>(
       [&](TransitiveClosureMarkerWorkerState* worker_state,

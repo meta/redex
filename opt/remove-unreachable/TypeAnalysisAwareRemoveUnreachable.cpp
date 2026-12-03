@@ -11,6 +11,7 @@
 #include "MethodOverrideGraph.h"
 #include "PassManager.h"
 #include "Reachability.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "Timer.h"
 #include "Trace.h"
@@ -112,9 +113,10 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
     always_assert(opcode::is_invoke_virtual(op) ||
                   opcode::is_invoke_interface(op));
     auto* callee_ref = invoke->get_method();
-    // If we failed to resolve the callee earlier and we know this is might be a
-    // true virtual call, resolve the callee in a more conservative way to
-    // ensure we don't miss potential callees.
+    // When the callee is unknown, this takes the first method a walk of the
+    // referenced class's hierarchy finds (`resolve_without_context`): it can be
+    // a method the call does not run, and it misses what a supertype missing
+    // from the input may declare (T300139341).
     if (resolved_callee == nullptr && opcode::is_invoke_virtual(op)) {
       resolved_callee = const_cast<DexMethod*>(resolve_without_context(
           callee_ref, type_class(callee_ref->get_class())));
@@ -376,12 +378,13 @@ std::unique_ptr<ReachableObjects> compute_reachable_objects_with_type_anaysis(
 
   size_t num_threads = redex_parallel::default_num_threads();
   Stats stats;
+  PossibleCallTargets possible_targets(scope);
   TypeAnalysisAwareClosureMarkerSharedState shared_state{
       {std::move(scope_set), &ignore_sets, &method_override_graph,
        record_reachability, relaxed_keep_class_members, relaxed_keep_interfaces,
        cfg_gathering_check_instantiable, cfg_gathering_check_instance_callable,
        cfg_gathering_check_returning, &cond_marked, reachable_objects.get(),
-       reachable_aspects, &stats},
+       reachable_aspects, &stats, possible_targets},
       gta};
 
   workqueue_run<ReachableObject>(

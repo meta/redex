@@ -422,6 +422,7 @@ void ReachableNativesPass::run_pass(DexStoresVector& stores,
   size_t num_threads = redex_parallel::default_num_threads();
   reachability::IgnoreSets ignore_sets;
   reachability::Stats stats;
+  PossibleCallTargets possible_targets(scope);
   reachability::TransitiveClosureMarkerSharedState shared_state{
       scope_set,
       &ignore_sets,
@@ -435,7 +436,8 @@ void ReachableNativesPass::run_pass(DexStoresVector& stores,
       &cond_marked,
       reachable_objects.get(),
       &reachable_aspects,
-      &stats};
+      &stats,
+      possible_targets};
   workqueue_run<reachability::ReachableObject>(
       [&](reachability::TransitiveClosureMarkerWorkerState* worker_state,
           const reachability::ReachableObject& obj) {

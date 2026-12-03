@@ -168,6 +168,27 @@ TEST_F(ReachabilityMethodHandleTest, InvokeInstanceHandleMarksOverride) {
   EXPECT_EQ(is_live(h.scope, h.sub_m), std::make_pair(true, true));
 }
 
+// LMissing; has no definition, so the handle's call has an unknown target;
+// the override in LSub; may run.
+TEST_F(ReachabilityMethodHandleTest,
+       InvokeInstanceHandleWithUnknownTargetMarksOverride) {
+  auto* base = make_class("LBase;", DexType::make_type("LMissing;"));
+  add_init(base, "LMissing;.<init>:()V");
+  auto* sub = make_class("LSub;", base->get_type());
+  add_init(sub, "LBase;.<init>:()V");
+  auto* sub_m = add_method(sub, "LSub;.m:()V", ACC_PUBLIC, true,
+                           "((load-param-object v0) (return-void))");
+  Scope scope{base, sub};
+  add_root_main(scope, std::string("(") + std::string(kNewSub) + R"(
+    (const-method-handle invoke-instance "LBase;.m:()V")
+    (move-result-pseudo-object v1)
+    (invoke-polymorphic (v1 v0) )" +
+                           std::string(kInvokeExact) + R"( "(LBase;)V")
+    (return-void)
+  ))");
+  EXPECT_EQ(is_live(scope, sub_m), std::make_pair(true, true));
+}
+
 TEST_F(ReachabilityMethodHandleTest,
        InvokeInstanceHandleBootstrapArgumentMarksOverride) {
   auto h = make_hierarchy();

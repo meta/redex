@@ -305,6 +305,77 @@ std::vector<Closure> RegionStrategy::discover(
   });
   auto excluded_blocks = get_blocks_with_final_field_puts(method, &rcfg);
 
+  // Monitors. Extracting code from inside a monitor would split the monitor
+  // across the invoke, so a block entered with a monitor held is refused. A
+  // block that itself holds a `monitor-enter` or `monitor-exit` is refused
+  // too: when the matching op stays outside the block, the split and the host
+  // each hold an unbalanced monitor, which the verifier rejects. This is
+  // conservative: it also refuses a self-contained synchronized block.
+  auto is_monitor_excluded = [&](const ReducedBlock* rb) {
+    auto expanded_preds = rb->expand_preds();
+    bool exclude = unordered_any_of(expanded_preds, [&mca](const cfg::Edge* e) {
+      return mca->get_exit_state_at(e->src()) !=
+             sparta::ConstantAbstractDomain<uint32_t>(0);
+    });
+    if (!exclude) {
+      exclude = unordered_any_of(rb->blocks, [](const cfg::Block* b) {
+        for (const auto& mie : InstructionIterable(b)) {
+          auto op = mie.insn->opcode();
+          if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
+            return true;
+          }
+        }
+        return false;
+      });
+    }
+    return exclude;
+  };
+
+  // Why the cold block `b` of node `rb` may not be part of a region, or
+  // nullopt when it may.
+  auto region_block_refusal =
+      [&](const ReducedBlock* rb,
+          cfg::Block* b) -> std::optional<BlockRefusal> {
+    if (rb->blocks.size() != 1) {
+      // A node of several blocks is a loop, which a region may not hold.
+      return BlockRefusal::Cycle;
+    }
+    // A block that ends in a return is a suffix, not a region.
+    auto branch = b->branchingness();
+    if (branch == opcode::BRANCH_RETURN) {
+      return BlockRefusal::Return;
+    }
+    // A block that ends in an `if` or a `switch` leaves by more than one edge,
+    // and a region here leaves by one, to its continuation.
+    if (branch == opcode::BRANCH_SWITCH || branch == opcode::BRANCH_IF) {
+      return BlockRefusal::Branch;
+    }
+    // A block that starts with move-result-* / move-exception cannot
+    // have its incoming edges redirected (the move-result pairs with
+    // an invoke / throw on the predecessor side).
+    if (b->starts_with_move_result() || b->starts_with_move_exception()) {
+      return BlockRefusal::ResultReadingHead;
+    }
+    // Not handled: a region on a try/catch boundary. A throw out of the region
+    // leaves the host's handler reading pre-region values, since the region's
+    // register writes happened in the split's frame. Regions that write nothing
+    // a reachable handler reads would be fine; we don't compute that.
+    auto is_throw = [](const cfg::Edge* e) {
+      return e->type() == cfg::EDGE_THROW;
+    };
+    if (std::any_of(b->preds().begin(), b->preds().end(), is_throw) ||
+        std::any_of(b->succs().begin(), b->succs().end(), is_throw)) {
+      return BlockRefusal::ThrowEdge;
+    }
+    if (is_monitor_excluded(rb)) {
+      return BlockRefusal::Monitor;
+    }
+    if (excluded_blocks.contains(rb)) {
+      return BlockRefusal::FinalFieldPut;
+    }
+    return std::nullopt;
+  };
+
   // Region heads: every cold node with a hot predecessor. Only these are
   // candidates: the call block that replaces the head and calls the split is
   // entered from a hot predecessor.
@@ -334,72 +405,8 @@ std::vector<Closure> RegionStrategy::discover(
           [&] { return std::vector<cfg::BlockId>{entry_block->id()}; },
           std::nullopt, fate, reduced_block->code_size);
     };
-    // Single-block regions only: a node of several blocks is a loop.
-    if (reduced_block->blocks.size() != 1) {
-      refuse(CandidateFate::Discovery_Cycle);
-      continue;
-    }
-    // A block that ends in a return is a suffix, not a region.
-    auto branch = entry_block->branchingness();
-    if (branch == opcode::BRANCH_RETURN) {
-      refuse(CandidateFate::Discovery_Return);
-      continue;
-    }
-    // A block that ends in an `if` or a `switch` leaves by more than one edge,
-    // and a region here leaves by one, to its continuation.
-    if (branch == opcode::BRANCH_SWITCH || branch == opcode::BRANCH_IF) {
-      refuse(CandidateFate::Discovery_Branch);
-      continue;
-    }
-    // A block that starts with move-result-* / move-exception cannot
-    // have its incoming edges redirected (the move-result pairs with
-    // an invoke / throw on the predecessor side).
-    if (entry_block->starts_with_move_result() ||
-        entry_block->starts_with_move_exception()) {
-      refuse(CandidateFate::Discovery_ResultReadingHead);
-      continue;
-    }
-    // Not handled: a region on a try/catch boundary. A throw out of the region
-    // leaves the host's handler reading pre-region values, since the region's
-    // register writes happened in the split's frame. Regions that write nothing
-    // a reachable handler reads would be fine; we don't compute that.
-    auto is_throw = [](const cfg::Edge* e) {
-      return e->type() == cfg::EDGE_THROW;
-    };
-    if (std::any_of(entry_block->preds().begin(), entry_block->preds().end(),
-                    is_throw) ||
-        std::any_of(entry_block->succs().begin(), entry_block->succs().end(),
-                    is_throw)) {
-      refuse(CandidateFate::Discovery_ThrowEdge);
-      continue;
-    }
-    // Monitors. Extracting code from inside a monitor would split the monitor
-    // across the invoke, so a block entered with a monitor held is refused. A
-    // block that itself holds a `monitor-enter` or `monitor-exit` is refused
-    // too: when the matching op stays outside the block, the split and the host
-    // each hold an unbalanced monitor, which the verifier rejects. This is
-    // conservative: it also refuses a self-contained synchronized block.
-    auto expanded_preds = reduced_block->expand_preds();
-    bool bad_monitor =
-        unordered_any_of(expanded_preds, [&mca](const cfg::Edge* e) {
-          return mca->get_exit_state_at(e->src()) !=
-                 sparta::ConstantAbstractDomain<uint32_t>(0);
-        });
-    if (!bad_monitor) {
-      for (const auto& mie : InstructionIterable(entry_block)) {
-        auto op = mie.insn->opcode();
-        if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
-          bad_monitor = true;
-          break;
-        }
-      }
-    }
-    if (bad_monitor) {
-      refuse(CandidateFate::Discovery_Monitor);
-      continue;
-    }
-    if (excluded_blocks.contains(reduced_block)) {
-      refuse(CandidateFate::Discovery_FinalFieldPut);
+    if (auto reason = region_block_refusal(reduced_block, entry_block)) {
+      refuse(seed_refusal_fate(*reason));
       continue;
     }
     // The continuation, where the host resumes, is where the block's goto

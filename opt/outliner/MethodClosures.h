@@ -34,7 +34,6 @@ enum class CandidateFate : uint8_t {
   // Region discovery, at the head's own node.
   Discovery_Cycle, // the region would hold a cycle
   Discovery_Return, // ends in a return
-  Discovery_Branch, // ends in a `switch`
   Discovery_ResultReadingHead, // starts with `move-result*`/`move-exception`
   Discovery_ThrowEdge, // a block with a throw edge
   Discovery_Monitor, // entered with a monitor held, or holds a monitor op
@@ -82,7 +81,6 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
     kCandidateFateNames{{
         {CandidateFate::Discovery_Cycle, "discovery_cycle"},
         {CandidateFate::Discovery_Return, "discovery_return"},
-        {CandidateFate::Discovery_Branch, "discovery_branch"},
         {CandidateFate::Discovery_ResultReadingHead,
          "discovery_result_reading_head"},
         {CandidateFate::Discovery_ThrowEdge, "discovery_throw_edge"},
@@ -140,7 +138,6 @@ enum class BlockRefusal : uint8_t {
   Hot, // a hot block, which stays in the host
   GhostExit, // the synthetic exit, which holds no code
   Return, // ends in a return
-  Branch, // ends in a `switch`
   ResultReadingHead, // starts with `move-result*` or `move-exception`
   ThrowEdge, // a throw edge enters or leaves it
   Monitor, // entered with a monitor held, or holds a monitor op
@@ -160,8 +157,6 @@ constexpr std::optional<CandidateFate> seed_refusal_fate(BlockRefusal refusal) {
     return std::nullopt;
   case BlockRefusal::Return:
     return CandidateFate::Discovery_Return;
-  case BlockRefusal::Branch:
-    return CandidateFate::Discovery_Branch;
   case BlockRefusal::ResultReadingHead:
     return CandidateFate::Discovery_ResultReadingHead;
   case BlockRefusal::ThrowEdge:
@@ -194,7 +189,7 @@ class RegionMembers {
 
   // Every edge from a member block to a block outside the region: grouped by
   // member, in member order, and within a member sorted by target id, then by
-  // edge type.
+  // edge type and case key.
   std::vector<cfg::Edge*> exit_edges() const;
 
   // `exit_edges`, grouped by return site: the edges from one member to one

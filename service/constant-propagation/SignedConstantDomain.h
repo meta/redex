@@ -687,6 +687,14 @@ class SignedConstantDomain final
     return m_low6bits.get_low6bits_state();
   }
 
+  // Returns the values that a read of a non-volatile long or double field can
+  // see when every write to it stores a value in this domain. Java treats
+  // such a write as two separate writes of 32 bits each (JLS 17.7), so a read
+  // that races with a write can combine the high 32 bits of one stored value
+  // with the low 32 bits of another: 0x1_FFFFFFFF and 0x2_00000000 can be
+  // read as 0x1_00000000 or 0x2_FFFFFFFF.
+  SignedConstantDomain close_under_word_tearing() const;
+
   SignedConstantDomain& left_shift_bits_int(int32_t shift);
   SignedConstantDomain& left_shift_bits_long(int32_t shift);
 

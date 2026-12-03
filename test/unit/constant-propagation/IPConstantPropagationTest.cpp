@@ -6914,3 +6914,203 @@ TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsNotReplacedAcrossStores) {
   auto expected = assembler::ircode_from_string(kClassLiteralMethodsBody);
   EXPECT_CODE_EQ(check->get_code(), expected.get());
 }
+
+namespace {
+
+// `Foo.x` (static, with access `access`) is 0x1_FFFFFFFF once `<clinit>` has
+// run, and `set` writes 0x2_00000000 to it, as from
+//
+//   static long x = 0x1FFFFFFFFL;
+//   static void set() { x = 0x200000000L; }
+//   static long read() {
+//     long v = x;
+//     return v == 0x100000000L ? -1L : v;
+//   }
+//
+// `read` never returns 0x1_00000000. Returns the class and `read`.
+std::pair<DexClass*, DexMethod*> create_wide_static_field_class(
+    DexAccessFlags access) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(DexField::make_field("LFoo;.x:J")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC | access));
+  add_methods(&creator, {},
+              {R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const-wide v0 8589934591)
+      (sput-wide v0 "LFoo;.x:J")
+      (return-void)
+     )
+    )
+  )",
+               R"(
+    (method (public static) "LFoo;.set:()V"
+     (
+      (const-wide v0 8589934592)
+      (sput-wide v0 "LFoo;.x:J")
+      (return-void)
+     )
+    )
+  )"});
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:()J"
+     (
+      (sget-wide "LFoo;.x:J")
+      (move-result-pseudo-wide v0)
+      (const-wide v2 4294967296)
+      (cmp-long v4 v0 v2)
+      (if-nez v4 :keep)
+      (const-wide v0 -1)
+      (:keep)
+      (return-wide v0)
+     )
+    )
+  )");
+  read->rstate.set_root();
+  creator.add_method(read);
+  return {creator.create(), read};
+}
+
+} // namespace
+
+// JLS 17.7 lets a read of a non-volatile long or double field that races with
+// a write see the high 32 bits of one write and the low 32 bits of another. A
+// read of `Foo.x` racing with `set` can see 0x1_00000000 (the high word of
+// 0x1_FFFFFFFF, the low word of 0x2_00000000), so `read` must keep its check:
+// without it, `read` could return 0x1_00000000.
+TEST_F(InterproceduralConstantPropagationTest,
+       nonVolatileWideStaticFieldReadsSeeTornWrites) {
+  auto [cls, read] = create_wide_static_field_class(ACC_PUBLIC);
+  auto expected = assembler::to_s_expr(read->get_code());
+  Scope scope{cls};
+  build_cfgs(scope);
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  auto value = fp_iter->get_whole_program_state().get_field_value(
+      DexField::get_field("LFoo;.x:J")->as_def());
+  for (int64_t torn : {0x100000000, 0x2FFFFFFFF}) {
+    EXPECT_TRUE(ConstantValue(SignedConstantDomain(torn)).leq(value))
+        << value << " misses " << torn;
+  }
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  read->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), expected);
+}
+
+// JLS 17.7 makes writes and reads of volatile long and double fields atomic,
+// so a read of `Foo.x` sees 0x1_FFFFFFFF or 0x2_00000000, never 0x1_00000000,
+// and the check in `read` is dead.
+TEST_F(InterproceduralConstantPropagationTest,
+       volatileWideStaticFieldReadsSeeWholeWrites) {
+  auto [cls, read] = create_wide_static_field_class(ACC_VOLATILE);
+  Scope scope{cls};
+  build_cfgs(scope);
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  EXPECT_EQ(fp_iter->get_whole_program_state().get_field_value(
+                DexField::get_field("LFoo;.x:J")->as_def()),
+            SignedConstantDomain::from_constants({0x1FFFFFFFF, 0x200000000}));
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  read->get_code()->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+     (sget-wide "LFoo;.x:J")
+     (move-result-pseudo-wide v0)
+     (const-wide v2 4294967296)
+     (cmp-long v4 v0 v2)
+     (return-wide v0)
+    )
+  )");
+  EXPECT_CODE_EQ(read->get_code(), expected.get());
+}
+
+// Every constructor writes 0x1_00000000 to `Bar.x` before any read, and `set`
+// writes 1, both nonzero, as from
+//
+//   long x;
+//   Bar() { x = 0x100000000L; }
+//   void set() { x = 1L; }
+//   long get() {
+//     long v = x;
+//     return v == 0L ? -1L : v;
+//   }
+//
+// `get` never returns 0. A read racing with `set` on an object that was
+// published safely, say through a volatile field, can see 0 (the high word of
+// 1, the low word of 0x1_00000000), so `get` must keep its check.
+TEST_F(InterproceduralConstantPropagationTest,
+       nonVolatileWideInstanceFieldReadsSeeTornWrites) {
+  ClassCreator creator(DexType::make_type("LBar;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(
+      DexField::make_field("LBar;.x:J")->make_concrete(ACC_PUBLIC));
+  add_methods(&creator, {},
+              {R"(
+    (method (public constructor) "LBar;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const-wide v1 4294967296)
+      (iput-wide v1 v0 "LBar;.x:J")
+      (return-void)
+     )
+    )
+  )",
+               R"(
+    (method (public) "LBar;.set:()V"
+     (
+      (load-param-object v0)
+      (const-wide v1 1)
+      (iput-wide v1 v0 "LBar;.x:J")
+      (return-void)
+     )
+    )
+  )"});
+  auto* get = assembler::method_from_string(R"(
+    (method (public) "LBar;.get:()J"
+     (
+      (load-param-object v0)
+      (iget-wide v0 "LBar;.x:J")
+      (move-result-pseudo-wide v1)
+      (const-wide v3 0)
+      (cmp-long v5 v1 v3)
+      (if-nez v5 :keep)
+      (const-wide v1 -1)
+      (:keep)
+      (return-wide v1)
+     )
+    )
+  )");
+  get->rstate.set_root();
+  creator.add_method(get);
+  auto expected = assembler::to_s_expr(get->get_code());
+  Scope scope{creator.create()};
+  build_cfgs(scope);
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  auto value = fp_iter->get_whole_program_state().get_field_value(
+      DexField::get_field("LBar;.x:J")->as_def());
+  EXPECT_TRUE(ConstantValue(SignedConstantDomain(0)).leq(value)) << value;
+
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  get->get_code()->clear_cfg();
+  EXPECT_EQ(assembler::to_s_expr(get->get_code()), expected);
+}

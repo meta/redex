@@ -102,6 +102,54 @@ TEST_F(SignedConstantDomainOperationsTest, numeric_intervals) {
             NumericIntervalDomain::top());
 }
 
+// A value made of the high word of one value in the domain and the low word of
+// another is in the closed domain.
+TEST_F(SignedConstantDomainOperationsTest, closeUnderWordTearing) {
+  auto join = [](int64_t a, int64_t b) {
+    return SignedConstantDomain(a).join(SignedConstantDomain(b));
+  };
+  auto combine = [](int64_t high, int64_t low) {
+    return static_cast<int64_t>((static_cast<uint64_t>(high) & ~0xffffffffull) |
+                                (static_cast<uint64_t>(low) & 0xffffffffull));
+  };
+  for (auto [a, b] : std::initializer_list<std::pair<int64_t, int64_t>>{
+           {0x1ffffffff, 0x200000000},
+           {1, 0x100000000},
+           {-1, 0},
+           {std::numeric_limits<int64_t>::min(), 5},
+           {std::numeric_limits<int64_t>::max(), -7},
+           {0x100000003, 0x100000009}}) {
+    auto closed = join(a, b).close_under_word_tearing();
+    for (auto [high, low] : std::initializer_list<std::pair<int64_t, int64_t>>{
+             {a, a}, {a, b}, {b, a}, {b, b}}) {
+      EXPECT_TRUE(SignedConstantDomain(combine(high, low)).leq(closed))
+          << closed << " misses " << combine(high, low);
+    }
+  }
+
+  // Values that share their high word are closed already.
+  EXPECT_EQ(join(0x100000003, 0x100000009).close_under_word_tearing(),
+            join(0x100000003, 0x100000009));
+  EXPECT_EQ(one.close_under_word_tearing(), one);
+  EXPECT_EQ(minus_one.join(SignedConstantDomain(-5)).close_under_word_tearing(),
+            minus_one.join(SignedConstantDomain(-5)));
+  EXPECT_EQ(SignedConstantDomain::bottom().close_under_word_tearing(),
+            SignedConstantDomain::bottom());
+
+  // Otherwise the bounds cover whole high words; whether they exclude zero
+  // follows from them, and known bits stay known.
+  auto closed = join(0x1ffffffff, 0x200000000).close_under_word_tearing();
+  EXPECT_EQ(closed.min_element(), 0x100000000);
+  EXPECT_EQ(closed.max_element(), 0x2ffffffff);
+  EXPECT_TRUE(closed.is_nez());
+  EXPECT_FALSE(join(1, 0x100000000).close_under_word_tearing().is_nez());
+  EXPECT_EQ(join(1, 0x100000000)
+                .close_under_word_tearing()
+                .get_determined_zero_bits(),
+            ~0x100000001ull);
+  EXPECT_TRUE(not_zero.close_under_word_tearing().is_top());
+}
+
 TEST_F(SignedConstantDomainOperationsTest, binaryOperations) {
   using namespace sign_domain;
 

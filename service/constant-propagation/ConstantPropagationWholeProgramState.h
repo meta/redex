@@ -21,6 +21,7 @@
 #include "InstructionAnalyzer.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
+#include "TypeUtil.h"
 
 namespace constant_propagation {
 
@@ -185,12 +186,23 @@ class WholeProgramState {
    * value, Bottom included, describes it only after its class initializer
    * completes; code that the initializer runs can read it earlier (see
    * analyze_clinits).
+   *
+   * For a non-volatile long or double field, the value also covers what a read
+   * that races with a write can see: halves of two different stored values
+   * (see SignedConstantDomain::close_under_word_tearing). The field partition
+   * keeps only the stored values.
    */
   ConstantValue get_field_value(const DexField* field) const {
     if (m_known_fields.count(field) == 0u) {
       return ConstantValue::top();
     }
-    return m_field_partition.get(field);
+    auto value = m_field_partition.get(field);
+    if (type::is_wide_type(field->get_type()) && !is_volatile(field)) {
+      if (auto scd = value.maybe_get<SignedConstantDomain>()) {
+        return scd->close_under_word_tearing();
+      }
+    }
+    return value;
   }
 
   /*

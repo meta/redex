@@ -28,6 +28,33 @@ std::unique_ptr<const MinimizeSubdomainsBase>
 
 } // namespace signed_constant_domain_internal
 
+SignedConstantDomain SignedConstantDomain::close_under_word_tearing() const {
+  if (is_bottom()) {
+    return *this;
+  }
+  // When all values in the bounds share their high word, combining the halves
+  // of two of them gives one of them.
+  if ((m_bounds.l >> 32) == (m_bounds.u >> 32)) {
+    return *this;
+  }
+  // Otherwise a combined value takes its high word from some value in the
+  // bounds, so that word lies between the bounds' high words, and its low word
+  // can be anything. The new bounds are therefore the lower bound's high word
+  // with low word 0 and the upper bound's high word with low word 0xffffffff.
+  // Both are reached: the bounds hold the upper bound's high word with low
+  // word 0, and the lower bound's high word with low word 0xffffffff. Whether
+  // the values exclude zero follows from these new bounds: nonzero values such
+  // as 1 and 0x1_00000000 combine to zero. The bitset and the low six bits
+  // need no change: they describe each bit separately, and a combined value
+  // takes each bit from one of the stored values.
+  constexpr uint64_t LOW_WORD = 0xffffffff;
+  const auto l =
+      static_cast<int64_t>(static_cast<uint64_t>(m_bounds.l) & ~LOW_WORD);
+  const auto u =
+      static_cast<int64_t>(static_cast<uint64_t>(m_bounds.u) | LOW_WORD);
+  return SignedConstantDomain(Bounds::from_range(l, u), m_low6bits, m_bitset);
+}
+
 SignedConstantDomain& SignedConstantDomain::left_shift_bits_int(int32_t shift) {
   return left_shift_bits(shift, BitShiftMask::Int);
 }

@@ -459,4 +459,14 @@ bool is_min_sdk_acceptable_impl(const DexType* source_type,
                                 const DexType* target_type,
                                 const api::AndroidSDK& api,
                                 Lazy<std::ostringstream>& msg);
+
+/**
+ * Whether `type` is `target` or a subtype of it in the class hierarchy of the
+ * min SDK that `api` describes. A framework class that `api` describes takes
+ * its superclass and interfaces from `api`, an app class its own; the walk
+ * stops at any other external class. Array types are not handled.
+ */
+bool is_subtype_at_min_sdk(const DexType* type,
+                           const DexType* target,
+                           const api::AndroidSDK& api);
 }; // namespace type

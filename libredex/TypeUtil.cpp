@@ -7,6 +7,8 @@
 
 #include "TypeUtil.h"
 
+#include <algorithm>
+
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexUtil.h"
@@ -816,6 +818,50 @@ bool is_min_sdk_acceptable_sdk_chain(const DexType* cur_type,
 
   return is_min_sdk_acceptable_sdk_chain(superclass, target_type, api);
   // No support for interfaces.
+}
+
+namespace {
+
+bool is_subtype_at_min_sdk(const DexType* type,
+                           const DexType* target,
+                           const api::AndroidSDK& api,
+                           UnorderedSet<const DexType*>& visited) {
+  if (type == target) {
+    return true;
+  }
+  if (!visited.insert(type).second) {
+    return false;
+  }
+  auto is_subtype = [&](const DexType* supertype) {
+    return is_subtype_at_min_sdk(supertype, target, api, visited);
+  };
+
+  // The min SDK's description of a framework class decides its superclass
+  // and interfaces, also for classes that were removed or changed later.
+  const auto& framework_classes = api.get_framework_classes();
+  auto it = framework_classes.find(type);
+  if (it != framework_classes.end()) {
+    const auto& framework_cls = it->second;
+    return is_subtype(framework_cls.super_cls) ||
+           std::ranges::any_of(framework_cls.interfaces, is_subtype);
+  }
+
+  auto* cls = type_class(type);
+  if (cls == nullptr || cls->is_external()) {
+    return false;
+  }
+  auto* super_cls = cls->get_super_class();
+  return (super_cls != nullptr && is_subtype(super_cls)) ||
+         std::ranges::any_of(*cls->get_interfaces(), is_subtype);
+}
+
+} // namespace
+
+bool is_subtype_at_min_sdk(const DexType* type,
+                           const DexType* target,
+                           const api::AndroidSDK& api) {
+  UnorderedSet<const DexType*> visited;
+  return is_subtype_at_min_sdk(type, target, api, visited);
 }
 
 // Ensure that the relationship is available in the MinSdk. Assumes a type

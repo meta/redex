@@ -647,3 +647,122 @@ TEST_F(TypeUtilTest, is_instance_of_if_known_array_of_unnamed_type) {
   EXPECT_EQ(unnamed, type::is_instance_of_if_known(known_array, missing_array));
   EXPECT_EQ(unnamed, false);
 }
+
+namespace {
+
+DexType* make_class(const char* name,
+                    DexType* super_cls,
+                    const std::vector<DexType*>& interfaces,
+                    bool external,
+                    bool is_interface = false) {
+  auto* type = DexType::make_type(name);
+  ClassCreator cc(type);
+  cc.set_super(super_cls);
+  for (auto* interface : interfaces) {
+    cc.add_interface(interface);
+  }
+  cc.set_access(is_interface ? ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT
+                             : ACC_PUBLIC);
+  if (external) {
+    cc.set_external();
+  }
+  cc.create();
+  return type;
+}
+
+} // namespace
+
+// A framework class that the min SDK describes takes its superclass and
+// interfaces from the description, not from today's class.
+TEST_F(TypeUtilTest, is_subtype_at_min_sdk_framework_class) {
+  auto* object = type::java_lang_Object();
+  auto* closeable = make_class("Ljava/lang/AutoCloseable;", object, {},
+                               /* external */ true, /* is_interface */ true);
+  auto* retriever = make_class("Landroid/media/MediaMetadataRetriever;", object,
+                               {closeable}, /* external */ true);
+  auto api_28 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 0 0 0
+  )");
+  auto api_29 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+  )");
+
+  EXPECT_FALSE(type::is_subtype_at_min_sdk(retriever, closeable, api_28));
+  EXPECT_TRUE(type::is_subtype_at_min_sdk(retriever, closeable, api_29));
+}
+
+// The walk follows a superclass that only the min SDK has: at API 23, `NfcA`
+// implements `TagTechnology` through `BasicTagTechnology`.
+TEST_F(TypeUtilTest, is_subtype_at_min_sdk_superclass_removed_later) {
+  auto* object = type::java_lang_Object();
+  auto* tag_technology =
+      make_class("Landroid/nfc/tech/TagTechnology;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  auto* nfc_a = make_class("Landroid/nfc/tech/NfcA;", object, {tag_technology},
+                           /* external */ true);
+  auto api_23 = api::AndroidSDK::from_string(R"(
+    Landroid/nfc/tech/TagTechnology; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/nfc/tech/BasicTagTechnology; 1024 Ljava/lang/Object; 1 0 0
+      I Landroid/nfc/tech/TagTechnology;
+    Landroid/nfc/tech/NfcA; 17 Landroid/nfc/tech/BasicTagTechnology; 0 0 0
+  )");
+
+  EXPECT_TRUE(type::is_subtype_at_min_sdk(nfc_a, tag_technology, api_23));
+}
+
+// An app class keeps its own superclass and interfaces, and reaches the
+// framework through them.
+TEST_F(TypeUtilTest, is_subtype_at_min_sdk_app_class) {
+  auto* object = type::java_lang_Object();
+  auto* closeable = make_class("Ljava/lang/AutoCloseable;", object, {},
+                               /* external */ true, /* is_interface */ true);
+  auto* retriever = make_class("Landroid/media/MediaMetadataRetriever;", object,
+                               {closeable}, /* external */ true);
+  auto* app_retriever =
+      make_class("LAppRetriever;", retriever, {}, /* external */ false);
+  auto* app_closeable =
+      make_class("LAppCloseable;", object, {closeable}, /* external */ false);
+  auto api_28 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 0 0 0
+  )");
+
+  EXPECT_FALSE(type::is_subtype_at_min_sdk(app_retriever, closeable, api_28));
+  EXPECT_TRUE(type::is_subtype_at_min_sdk(app_closeable, closeable, api_28));
+}
+
+// An external class that the min SDK lacks ends the walk: nothing is known
+// about its hierarchy there.
+TEST_F(TypeUtilTest, is_subtype_at_min_sdk_missing_external_class) {
+  auto* object = type::java_lang_Object();
+  auto* closeable = make_class("Ljava/lang/AutoCloseable;", object, {},
+                               /* external */ true, /* is_interface */ true);
+  auto* missing = make_class("Ljava/nio/channels/AsynchronousSocketChannel;",
+                             object, {closeable}, /* external */ true);
+  auto* app_channel =
+      make_class("LAppChannel;", missing, {}, /* external */ false);
+  auto api_23 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+  )");
+
+  EXPECT_FALSE(type::is_subtype_at_min_sdk(missing, closeable, api_23));
+  EXPECT_FALSE(type::is_subtype_at_min_sdk(app_channel, closeable, api_23));
+  EXPECT_TRUE(type::is_subtype_at_min_sdk(app_channel, app_channel, api_23));
+}
+
+// A cycle in the described hierarchy ends the walk instead of looping.
+TEST_F(TypeUtilTest, is_subtype_at_min_sdk_cycle) {
+  auto* object = type::java_lang_Object();
+  auto* a = make_class("LFrameworkA;", object, {}, /* external */ true);
+  auto* unrelated = make_class("LUnrelated;", object, {}, /* external */ true);
+  auto api = api::AndroidSDK::from_string(R"(
+    LFrameworkA; 1 LFrameworkB; 0 0 0
+    LFrameworkB; 1 LFrameworkA; 0 0 0
+    LUnrelated; 1 Ljava/lang/Object; 0 0 0
+  )");
+
+  EXPECT_FALSE(type::is_subtype_at_min_sdk(a, unrelated, api));
+}

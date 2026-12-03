@@ -19,6 +19,7 @@
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "Debug.h"
+#include "DedupBlocks.h"
 #include "DeterministicContainers.h"
 #include "DexAccess.h"
 #include "DexStore.h"
@@ -28,6 +29,7 @@
 #include "IRTypeChecker.h"
 #include "MethodSplitter.h"
 #include "MethodSplittingTestUtil.h"
+#include "ReduceGotos.h"
 #include "Show.h"
 #include "SplitNetSaving.h"
 
@@ -208,6 +210,7 @@ SplitResult run_splitter(std::string_view sig,
                          std::string_view code_sexpr,
                          const method_splitting_impl::Config& cfg,
                          std::string_view class_prefix,
+                         const std::vector<DexClass*>& extra_classes,
                          const std::function<void(DexMethod*)>& before_split,
                          bool host_compiled,
                          std::string_view method_name = "bar") {
@@ -218,7 +221,11 @@ SplitResult run_splitter(std::string_view sig,
   }
   DexStoresVector stores;
   stores.emplace_back("test_store");
-  stores.front().get_dexen().push_back({cls});
+  // One dex holding the method under test AND every extra class, so
+  // `XStoreRefs::illegal_ref` sees them as same-store rather than foreign.
+  DexClasses dex{cls};
+  dex.insert(dex.end(), extra_classes.begin(), extra_classes.end());
+  stores.front().get_dexen().push_back(std::move(dex));
   method_splitting_impl::Stats stats;
   method_splitting_impl::EvaluationLog evaluations;
   stats.evaluations = &evaluations;
@@ -272,8 +279,10 @@ SplitResult runSplitter(std::string_view sig,
                         std::string_view code_sexpr,
                         const method_splitting_impl::Config& cfg,
                         std::string_view class_prefix,
+                        const std::vector<DexClass*>& extra_classes,
                         const std::function<void(DexMethod*)>& before_split) {
-  return run_splitter(sig, code_sexpr, cfg, class_prefix, before_split,
+  return run_splitter(sig, code_sexpr, cfg, class_prefix, extra_classes,
+                      before_split,
                       /*host_compiled=*/true);
 }
 
@@ -281,14 +290,14 @@ SplitResult runSplitterOnUncompiledHost(
     std::string_view sig,
     std::string_view code_sexpr,
     const method_splitting_impl::Config& cfg) {
-  return run_splitter(sig, code_sexpr, cfg, "LFoo", {},
+  return run_splitter(sig, code_sexpr, cfg, "LFoo", {}, {},
                       /*host_compiled=*/false);
 }
 
 SplitResult runSplitterOnConstructor(std::string_view sig,
                                      std::string_view code_sexpr,
                                      const method_splitting_impl::Config& cfg) {
-  return run_splitter(sig, code_sexpr, cfg, "LCtor", {},
+  return run_splitter(sig, code_sexpr, cfg, "LCtor", {}, {},
                       /*host_compiled=*/true, "<init>");
 }
 
@@ -322,6 +331,23 @@ std::vector<method_splitting_impl::CandidateEvaluation> evaluationsOf(
     }
   }
   return out;
+}
+
+std::optional<method_splitting_impl::ClosureNetTerms> firstNetSaving(
+    const SplitResult& res, method_splitting_impl::SplitKind kind) {
+  for (const auto& e : res.evaluations) {
+    if (e.kind == kind && e.terms) {
+      return e.terms;
+    }
+  }
+  return std::nullopt;
+}
+
+int64_t dexAddedCost(const std::string& code,
+                     const method_splitting_impl::Config& cfg) {
+  const auto terms = firstNetSaving(runSplitter("(I)V", code, cfg));
+  always_assert_log(terms.has_value(), "the region was never evaluated");
+  return terms->dex_added;
 }
 
 size_t admittedSeeds(const SplitResult& res) {
@@ -430,6 +456,22 @@ size_t countFieldRefsIn(const SplitResult& res,
     }
   }
   return n;
+}
+
+size_t countReturns(DexMethod* m) {
+  size_t n = 0;
+  for (const auto& mie : cfg::InstructionIterable(m->get_code()->cfg())) {
+    n += opcode::is_a_return(mie.insn->opcode()) ? 1 : 0;
+  }
+  return n;
+}
+
+size_t countReturnsAfterCleanup(DexMethod* m) {
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks(&config, m).run();
+  ReduceGotosPass::process_code(m->get_code());
+  m->get_code()->cfg().remove_unreachable_blocks();
+  return countReturns(m);
 }
 
 // A structural fingerprint of the outcome: which markers ended up in which

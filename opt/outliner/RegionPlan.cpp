@@ -13,6 +13,24 @@ namespace method_splitting_impl {
 
 namespace {
 
+// The region's CURRENT successors outside the region, read from the CFG as it
+// is now rather than from the blocks discovery recorded. Emission is
+// single-threaded and handles candidates one at a time, so an EARLIER split in
+// the same method may already have redirected one of this region's out-edges,
+// typically into that split's own call block. The continuation discovery
+// recorded is then unreachable but not deleted. Wiring this region's call
+// block to it would make it reachable again: its body runs again and the
+// eviction it was split out for is undone. Nothing asserts, because the
+// revived code is byte-identical. Sorted by id for determinism.
+std::vector<cfg::Block*> current_exit_targets(const Closure& member) {
+  UnorderedSet<cfg::Block*> exits;
+  for (auto* e : member.region->members.exit_edges()) {
+    exits.insert(e->target());
+  }
+  return unordered_to_ordered(
+      exits, [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+}
+
 // A continuation that reads the result of an instruction the split copied
 // has nothing left to read.
 void assert_region_boundary(const cfg::Block* exit) {
@@ -32,20 +50,21 @@ RegionPlan RegionPlan::make(const std::vector<const Closure*>& members) {
 }
 
 cfg::Block* live_continuation(const Closure& member) {
-  // Read from the live CFG rather than from the block discovery recorded.
-  // Emission is single-threaded and handles candidates one at a time, so an
-  // EARLIER split in the same method may already have redirected the region's
-  // out-edge, typically into that split's own call block. The continuation
-  // discovery recorded is then orphaned but not deleted. Wiring this call block
-  // to it would bring the orphan back to life: its body runs again and the move
-  // out of the host it was split for is undone. Nothing asserts, because the
-  // revived code is byte-identical. A single-block region leaves by its one
-  // goto.
-  auto* next = member.target->goes_to();
-  always_assert_log(next != nullptr, "region at B%zu has no goto",
-                    member.target->id());
-  assert_region_boundary(next);
-  return next;
+  // A region leaves only to its continuation, and its exits still agree here.
+  // Selection keeps no candidate whose entry is among a kept candidate's
+  // blocks, nor one whose blocks hold the entry of a kept candidate ranked by
+  // net saving, and it ranks every region by net saving, ahead of every
+  // candidate that is not. So an earlier split in the same method has its
+  // entries outside this region. If it takes one entry, it redirects every edge
+  // into that entry, all of this region's included. If it takes cases of a
+  // switch, it redirects only that switch's edges into them, and no member ends
+  // in a switch.
+  auto exits = current_exit_targets(member);
+  always_assert_log(exits.size() == 1,
+                    "region at B%zu leaves to %zu blocks in the live CFG",
+                    member.target->id(), exits.size());
+  assert_region_boundary(exits.front());
+  return exits.front();
 }
 
 } // namespace method_splitting_impl

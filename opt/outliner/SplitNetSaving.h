@@ -105,7 +105,7 @@ struct NetSavingInput {
   // copies while the host keeps it.
   size_t evicted;
   size_t duplicated;
-  // The return sites the split adds to the dex.
+  // The return blocks the split is emitted with, one return each.
   size_t return_sites;
   // The arguments the launchpad passes, and the registers they take in the
   // invoke.

@@ -154,6 +154,19 @@ std::vector<method_splitting_impl::CandidateEvaluation> evaluationsOf(
     method_splitting_impl::SplitKind kind,
     std::optional<method_splitting_impl::CandidateFate> fate = std::nullopt);
 
+// The net saving the first evaluation phase computed for the first candidate of
+// `kind` it evaluated.
+std::optional<method_splitting_impl::ClosureNetTerms> firstNetSaving(
+    const SplitResult& res,
+    method_splitting_impl::SplitKind kind =
+        method_splitting_impl::SplitKind::Region);
+
+// The `dex_added` the first evaluation phase charged for the first region
+// candidate of a run of `code` under `cfg`. Throws when no region was
+// evaluated.
+int64_t dexAddedCost(const std::string& code,
+                     const method_splitting_impl::Config& cfg);
+
 // The region heads discovery passed on to scoring as region closures.
 size_t admittedSeeds(const SplitResult& res);
 
@@ -187,13 +200,18 @@ std::string typeCheckFailure(DexMethod* m);
 
 // Construct a class with a single method `bar` from the given IR
 // S-expression and signature, run `split_methods_in_stores` on it,
-// and return the result by value. `before_split`, when set, gets the method
-// before the splitter does.
+// and return the result by value. `extra_classes` are placed in the SAME dex
+// as the generated class.
+// A test that builds a class hierarchy with `ClassCreator` must pass it here:
+// checks that scan the stores, such as the argument-type `RefChecker`, do not
+// see a class that exists only in the global type registry. `before_split`,
+// when set, gets the method before the splitter does.
 SplitResult runSplitter(
     std::string_view sig,
     std::string_view code_sexpr,
     const method_splitting_impl::Config& cfg = splitterTestConfig(),
     std::string_view class_prefix = "LFoo",
+    const std::vector<DexClass*>& extra_classes = {},
     const std::function<void(DexMethod*)>& before_split = {});
 
 // The fates of a run's candidates, for failure messages.
@@ -215,6 +233,15 @@ SplitResult runSplitterOnConstructor(std::string_view sig,
 // The field markers a split can reach, sorted. This is the part of
 // `splitSignature` that discriminates WHERE a split landed.
 std::vector<std::string> reachableFieldNames(DexMethod* m);
+
+// The number of `return*` instructions in `m`, whose CFG is built.
+size_t countReturns(DexMethod* m);
+
+// The number of `return*` instructions `m` keeps in the dex. Every app config
+// that runs `MethodSplittingPass` follows it with `DedupBlocksPass`, then
+// `ReduceGotosPass`; this runs both on `m` and counts what is left. Rewrites
+// `m`.
+size_t countReturnsAfterCleanup(DexMethod* m);
 
 // Structural fingerprint of a run: kind, split name, and the sorted field
 // markers each split can reach. Two runs that split the same shape in different

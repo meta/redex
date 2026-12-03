@@ -21,6 +21,7 @@
 #include "MethodClosures.h"
 #include "MethodProfiles.h"
 #include "PassManager.h"
+#include "RedexContext.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
@@ -711,17 +712,62 @@ void edit_host_switch(
   }
 }
 
-// A fresh return block in the split, standing in for the region's exit from
-// `sb_donor`. Its SourceBlock is modeled on `sb_donor`'s: that is recorded in
-// `pending_source_blocks` and applied once the split method exists. It needs
-// no position of its own: layout places it right after `sb_donor`, whose
-// position is still in force there.
+// The position in effect where `from` leaves the region, to clone into a block
+// synthesized in its place. Null if no position with a file is in effect there.
+//
+// Nothing supplies a position for a block created after the CFG was built.
+// `ControlFlowGraph::linearize` never derives one. The propagation in
+// `find_block_boundaries` runs only on the NEXT build, and it reads the LINEAR
+// predecessor. So it would keep the position of whatever block the layout
+// happened to place first, not that of the CFG exit.
+//
+// This is line attribution, not correctness: `needs_pos` (DedupBlocks,
+// MethodClosures) and `needs_position` (DexAssessments) both ask whether an
+// instruction can throw, and a `return` cannot. On a goto or fallthrough exit
+// the clone is redundant and cleans itself up: layout puts the synthesized
+// block right after `from`, the clone equals the position already in force, and
+// `remove_redundant_positions` drops it at linearize time. The clone matters on
+// a branch-target exit, where the synthesized block lands elsewhere entirely,
+// as on an `if` whose arms both exit.
+DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
+  // The last position entry in `from` is the one in effect where it ends. It
+  // can follow the last instruction, as the position
+  // `InstructionSequenceOutliner` restores after an outlined invoke does.
+  DexPosition* pos = nullptr;
+  for (const auto& mie : *from) {
+    if (mie.type == MFLOW_POSITION) {
+      pos = mie.pos.get();
+    }
+  }
+  // A block with no position of its own continues the one its predecessors
+  // leave in effect, which `get_dbg_pos` finds.
+  if (pos == nullptr) {
+    auto first = from->get_first_insn();
+    if (first != from->end()) {
+      pos = cfg.get_dbg_pos(from->to_cfg_instruction_iterator(first));
+    }
+  }
+  // The debug-info writer drops a position with no file, so clone the nearest
+  // position up the parent chain that has one.
+  return pos == nullptr ? nullptr : skip_fileless(pos);
+}
+
+// A fresh return block in the split, standing in for the region exits that
+// leave `from` for the continuation. `from` supplies its line attribution (see
+// `exit_position`) and its SourceBlock, which is recorded in
+// `pending_source_blocks` and applied once the split method exists. Taking both
+// from one block keeps position and hotness together, the way `split_blocks` in
+// `MethodClosures` does.
 cfg::Block* emit_return_block(
     cfg::ControlFlowGraph& split_cfg,
-    cfg::Block* sb_donor,
+    cfg::Block* from,
     std::vector<std::pair<cfg::Block*, cfg::Block*>>& pending_source_blocks) {
   auto* rb = split_cfg.create_block();
-  pending_source_blocks.emplace_back(rb, sb_donor);
+  if (auto* pos = exit_position(split_cfg, from)) {
+    split_cfg.insert_before(rb, rb->begin(),
+                            std::make_unique<DexPosition>(*pos));
+  }
+  pending_source_blocks.emplace_back(rb, from);
   rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   return rb;
 }
@@ -766,7 +812,7 @@ void assert_type_consistent(
 // Builds the split method for a region closure by copying the WHOLE source
 // method and trimming the copy. `deep_copy` brings DexPositions, SourceBlocks
 // and try/catch markers across with their parent chains remapped. The copy then
-// keeps only the region's block, redirects the edge leaving the region to a
+// keeps only the region's blocks, redirects every edge leaving the region to a
 // fresh return block, and routes the fresh entry to the region head. After
 // trimming, no copied region block has an edge into the copied continuation, so
 // nothing runs twice.
@@ -805,13 +851,21 @@ SplitMethod SplitMethod::create_region_split(
   // block with the donor block whose SourceBlock it is modeled on.
   std::vector<std::pair<cfg::Block*, cfg::Block*>> pending_source_blocks;
 
-  // A single-block region leaves by its one goto. Point that edge at a fresh
-  // return block.
-  auto* copy = split_cfg.get_block(closures.front()->target->id());
-  auto* exit = split_cfg.get_succ_edge_of_type(copy, cfg::EDGE_GOTO);
-  always_assert(exit != nullptr && copy->succs().size() == 1);
-  split_cfg.set_edge_target(
-      exit, emit_return_block(split_cfg, copy, pending_source_blocks));
+  // Point every edge that leaves the region at a fresh return block. The edges
+  // that leave one block for the continuation share one: their return, its
+  // line and its SourceBlock all come from that block, so separate blocks
+  // would be identical. An `if` whose arms both exit then branches to one
+  // block. `exit_sites` fixes the order, so the new blocks' ids are
+  // deterministic. `set_edge_target` keeps the edge's type and case key, so a
+  // branch edge that stays in the region is untouched while an exiting one now
+  // returns.
+  for (const auto& site : members.in(split_cfg).exit_sites()) {
+    auto* rb = emit_return_block(split_cfg, site.front()->src(),
+                                 pending_source_blocks);
+    for (auto* e : site) {
+      split_cfg.set_edge_target(e, rb);
+    }
+  }
 
   // Entry block: load-param for each typed arg; const-def synthesis for args
   // without a type (mirrors suffix path).

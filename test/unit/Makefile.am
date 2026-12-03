@@ -45,6 +45,7 @@ check_PROGRAMS = \
     array_propagation_test \
     arsc_attribution_test \
     art_profile_writer_never_inline_min_hot_callsites_test \
+    art_type_check_test \
     assert_test \
     atomic_field_updater_lowering_test \
     atomic_map_test \
@@ -253,6 +254,8 @@ arsc_attribution_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tools/arsc -I$(t
 
 art_profile_writer_never_inline_min_hot_callsites_test_SOURCES = \
     ArtProfileWriterNeverInlineMinHotCallsitesTest.cpp
+
+art_type_check_test_SOURCES = ArtTypeCheckTest.cpp
 
 assert_test_SOURCES = AssertTest.cpp
 

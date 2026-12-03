@@ -38,6 +38,7 @@ endef
 ####
 
 check_PROGRAMS = \
+    accessibility_checker_test \
     aliased_registers_test \
     analysis_usage_test \
     api_utils_test \
@@ -235,6 +236,8 @@ check_PROGRAMS = \
     work_queue_test \
     xstorerefs_test \
     string_tree_test
+
+accessibility_checker_test_SOURCES = AccessibilityCheckerTest.cpp
 
 aliased_registers_test_SOURCES = AliasedRegistersTest.cpp
 

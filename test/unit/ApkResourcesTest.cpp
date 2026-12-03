@@ -198,6 +198,47 @@ TEST(ApkResources, TestReadManifest) {
       });
 }
 
+namespace {
+// Runs `callback` on an APK directory holding only the manifest named by the
+// environment variable `manifest_env`.
+void run_with_manifest(const char* manifest_env,
+                       const std::function<void(ApkResources*)>& callback) {
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  redex::copy_file(get_env(manifest_env),
+                   (path(tmp_dir.path) / "AndroidManifest.xml").string());
+  ApkResources resources(tmp_dir.path);
+  callback(&resources);
+}
+} // namespace
+
+TEST(ApkResources, ManifestAttributesInOtherNamespacesAreIgnored) {
+  run_with_manifest(
+      "foreign_attributes_first_manifest_path", [](ApkResources* resources) {
+        EXPECT_EQ(resources->get_min_sdk(), std::optional<int32_t>(21));
+        EXPECT_EQ(resources->get_manifest_package_name(),
+                  std::optional<std::string>("com.a"));
+        auto manifest_info = resources->get_manifest_class_info();
+        EXPECT_EQ(manifest_info.application_classes.size(), 1);
+        EXPECT_EQ(
+            manifest_info.application_classes.count("Lcom/a/MyApplication;"),
+            1);
+        ASSERT_EQ(manifest_info.component_tags.size(), 1);
+        const auto& activity = manifest_info.component_tags[0];
+        EXPECT_EQ(activity.classname, "Lcom/a/MainActivity;");
+        EXPECT_EQ(activity.is_exported, BooleanXMLAttribute::True);
+      });
+  run_with_manifest(
+      "foreign_attributes_only_manifest_path", [](ApkResources* resources) {
+        EXPECT_EQ(resources->get_min_sdk(), std::nullopt);
+        auto manifest_info = resources->get_manifest_class_info();
+        EXPECT_EQ(manifest_info.application_classes.size(), 0);
+        ASSERT_EQ(manifest_info.component_tags.size(), 1);
+        const auto& activity = manifest_info.component_tags[0];
+        EXPECT_EQ(activity.classname, "Lcom/a/MainActivity;");
+        EXPECT_EQ(activity.is_exported, BooleanXMLAttribute::Undefined);
+      });
+}
+
 TEST(ApkResources, ReadLayoutResolveRefs) {
   setup_resources_and_run(
       [&](const std::string& /* unused */, ApkResources* resources) {

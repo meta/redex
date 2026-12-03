@@ -820,14 +820,15 @@ ManifestClassInfo extract_classes_from_manifest(const std::string& package_name,
       {service, ComponentTag::Service},
   };
 
-  // Attributes
-  android::String16 authorities("authorities");
-  android::String16 exported("exported");
-  android::String16 protection_level("protectionLevel");
-  android::String16 permission("permission");
-  android::String16 name("name");
-  android::String16 target_activity("targetActivity");
-  android::String16 app_component_factory("appComponentFactory");
+  // Attributes, all in the android namespace
+  const char* android_ns = resources::ANDROID_XML_NAMESPACE;
+  const char* authorities = "authorities";
+  const char* exported = "exported";
+  const char* protection_level = "protectionLevel";
+  const char* permission = "permission";
+  const char* name = "name";
+  const char* target_activity = "targetActivity";
+  const char* app_component_factory = "appComponentFactory";
 
   android::ResXMLTree parser;
   parser.setTo(data, size);
@@ -845,22 +846,24 @@ ManifestClassInfo extract_classes_from_manifest(const std::string& package_name,
       size_t len;
       android::String16 tag(parser.getElementName(&len));
       if (tag == application) {
-        std::string classname = get_string_attribute_value(parser, name);
+        std::string classname =
+            get_string_attribute_value(parser, android_ns, name);
         // android:name is an optional attribute for <application>
         if (!classname.empty()) {
           manifest_classes.application_classes.emplace(
               resources::fully_qualified_external_name(package_name,
                                                        classname));
         }
-        std::string app_factory_cls =
-            get_string_attribute_value(parser, app_component_factory);
+        std::string app_factory_cls = get_string_attribute_value(
+            parser, android_ns, app_component_factory);
         if (!app_factory_cls.empty()) {
           manifest_classes.application_classes.emplace(
               resources::fully_qualified_external_name(package_name,
                                                        app_factory_cls));
         }
       } else if (tag == instrumentation) {
-        std::string classname = get_string_attribute_value(parser, name);
+        std::string classname =
+            get_string_attribute_value(parser, android_ns, name);
         always_assert(!classname.empty());
         manifest_classes.instrumentation_classes.emplace(
             resources::fully_qualified_external_name(package_name, classname));
@@ -870,17 +873,19 @@ ManifestClassInfo extract_classes_from_manifest(const std::string& package_name,
         skip_nested_tags(&parser);
       } else if (string_to_tag.count(tag) != 0u) {
         std::string classname = get_string_attribute_value(
-            parser, tag != activity_alias ? name : target_activity);
+            parser, android_ns, tag != activity_alias ? name : target_activity);
         always_assert(!classname.empty());
 
-        bool has_exported_attribute = has_bool_attribute(parser, exported);
+        bool has_exported_attribute =
+            has_bool_attribute(parser, android_ns, exported);
         android::Res_value ignore_output;
-        bool has_permission_attribute =
-            has_raw_attribute_value(parser, permission, ignore_output);
-        bool has_protection_level_attribute =
-            has_raw_attribute_value(parser, protection_level, ignore_output);
-        bool is_exported = get_bool_attribute_value(parser, exported,
-                                                    /* default_value */ false);
+        bool has_permission_attribute = has_raw_attribute_value(
+            parser, android_ns, permission, ignore_output);
+        bool has_protection_level_attribute = has_raw_attribute_value(
+            parser, android_ns, protection_level, ignore_output);
+        bool is_exported =
+            get_bool_attribute_value(parser, android_ns, exported,
+                                     /* default_value */ false);
 
         BooleanXMLAttribute export_attribute;
         if (has_exported_attribute) {
@@ -895,11 +900,12 @@ ManifestClassInfo extract_classes_from_manifest(const std::string& package_name,
         std::string permission_attribute;
         std::string protection_level_attribute;
         if (has_permission_attribute) {
-          permission_attribute = get_string_attribute_value(parser, permission);
+          permission_attribute =
+              get_string_attribute_value(parser, android_ns, permission);
         }
         if (has_protection_level_attribute) {
           protection_level_attribute =
-              get_string_attribute_value(parser, protection_level);
+              get_string_attribute_value(parser, android_ns, protection_level);
         }
 
         ComponentTagInfo tag_info(
@@ -910,7 +916,8 @@ ManifestClassInfo extract_classes_from_manifest(const std::string& package_name,
             protection_level_attribute);
 
         if (tag == provider) {
-          std::string text = get_string_attribute_value(parser, authorities);
+          std::string text =
+              get_string_attribute_value(parser, android_ns, authorities);
           parse_authorities(text, &tag_info.authority_classes);
         } else {
           tag_info.has_intent_filters = find_nested_tag(intent_filter, &parser);
@@ -932,23 +939,32 @@ std::string convert_from_string16(const android::String16& string16) {
   return converted;
 }
 
+namespace {
+// Returns the index of the current element's attribute with the given
+// namespace URI (nullptr: no namespace) and name, if it has one.
+std::optional<size_t> find_attribute(const android::ResXMLTree& parser,
+                                     const char* attribute_namespace,
+                                     const char* attribute_name) {
+  auto idx = parser.indexOfAttribute(attribute_namespace, attribute_name);
+  if (idx < 0) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(idx);
+}
+} // namespace
+
 // Returns the attribute with the given name for the current XML element
-std::string get_string_attribute_value(
-    const android::ResXMLTree& parser,
-    const android::String16& attribute_name) {
-
-  const size_t attr_count = parser.getAttributeCount();
-
-  for (size_t i = 0; i < attr_count; ++i) {
+std::string get_string_attribute_value(const android::ResXMLTree& parser,
+                                       const char* attribute_namespace,
+                                       const char* attribute_name) {
+  auto idx = find_attribute(parser, attribute_namespace, attribute_name);
+  if (idx) {
     size_t len;
-    android::String16 key(parser.getAttributeName(i, &len));
-    if (key == attribute_name) {
-      const char16_t* p = parser.getAttributeStringValue(i, &len);
-      if (p != nullptr) {
-        android::String16 target(p, len);
-        std::string converted = convert_from_string16(target);
-        return converted;
-      }
+    const char16_t* p = parser.getAttributeStringValue(*idx, &len);
+    if (p != nullptr) {
+      android::String16 target(p, len);
+      std::string converted = convert_from_string16(target);
+      return converted;
     }
   }
   return std::string("");
@@ -973,36 +989,35 @@ get_attribute_string_or_reference_value(const android::ResXMLTree& parser,
 }
 
 bool has_raw_attribute_value(const android::ResXMLTree& parser,
-                             const android::String16& attribute_name,
+                             const char* attribute_namespace,
+                             const char* attribute_name,
                              android::Res_value& out_value) {
-  const size_t attr_count = parser.getAttributeCount();
-
-  for (size_t i = 0; i < attr_count; ++i) {
-    size_t len;
-    android::String16 key(parser.getAttributeName(i, &len));
-    if (key == attribute_name) {
-      parser.getAttributeValue(i, &out_value);
-      return true;
-    }
+  auto idx = find_attribute(parser, attribute_namespace, attribute_name);
+  if (!idx) {
+    return false;
   }
-
-  return false;
+  parser.getAttributeValue(*idx, &out_value);
+  return true;
 }
 
 bool has_bool_attribute(const android::ResXMLTree& parser,
-                        const android::String16& attribute_name) {
+                        const char* attribute_namespace,
+                        const char* attribute_name) {
   android::Res_value raw_value;
-  if (has_raw_attribute_value(parser, attribute_name, raw_value)) {
+  if (has_raw_attribute_value(parser, attribute_namespace, attribute_name,
+                              raw_value)) {
     return raw_value.dataType == android::Res_value::TYPE_INT_BOOLEAN;
   }
   return false;
 }
 
 bool get_bool_attribute_value(const android::ResXMLTree& parser,
-                              const android::String16& attribute_name,
+                              const char* attribute_namespace,
+                              const char* attribute_name,
                               bool default_value) {
   android::Res_value raw_value;
-  if (has_raw_attribute_value(parser, attribute_name, raw_value)) {
+  if (has_raw_attribute_value(parser, attribute_namespace, attribute_name,
+                              raw_value)) {
     if (raw_value.dataType == android::Res_value::TYPE_INT_BOOLEAN) {
       return static_cast<bool>(raw_value.data);
     }
@@ -1011,10 +1026,12 @@ bool get_bool_attribute_value(const android::ResXMLTree& parser,
 }
 
 int get_int_attribute_or_default_value(const android::ResXMLTree& parser,
-                                       const android::String16& attribute_name,
+                                       const char* attribute_namespace,
+                                       const char* attribute_name,
                                        int32_t default_value) {
   android::Res_value raw_value;
-  if (has_raw_attribute_value(parser, attribute_name, raw_value)) {
+  if (has_raw_attribute_value(parser, attribute_namespace, attribute_name,
+                              raw_value)) {
     if (raw_value.dataType == android::Res_value::TYPE_INT_DEC) {
       return static_cast<int>(raw_value.data);
     }
@@ -1392,6 +1409,7 @@ std::optional<ValueType> read_xml_value(
     const std::string& file_path,
     const std::string& tag_name,
     const uint8_t& data_type,
+    const char* attribute_namespace,
     const std::string& attribute,
     const std::function<std::optional<ValueType>(android::ResXMLTree&, size_t)>&
         attribute_reader) {
@@ -1417,7 +1435,6 @@ std::optional<ValueType> read_xml_value(
   }
 
   const android::String16 tag(tag_name.c_str());
-  const android::String16 attr(attribute.c_str());
   android::ResXMLParser::event_code_t event_code;
   do {
     event_code = parser.next();
@@ -1425,13 +1442,10 @@ std::optional<ValueType> read_xml_value(
       size_t outLen;
       auto el_name = android::String16(parser.getElementName(&outLen));
       if (el_name == tag) {
-        const size_t attr_count = parser.getAttributeCount();
-        for (size_t i = 0; i < attr_count; ++i) {
-          size_t len;
-          android::String16 key(parser.getAttributeName(i, &len));
-          if (key == attr && parser.getAttributeDataType(i) == data_type) {
-            return attribute_reader(parser, i);
-          }
+        auto idx =
+            find_attribute(parser, attribute_namespace, attribute.c_str());
+        if (idx && parser.getAttributeDataType(*idx) == data_type) {
+          return attribute_reader(parser, *idx);
         }
       }
     }
@@ -1443,7 +1457,8 @@ std::optional<ValueType> read_xml_value(
 
 std::optional<int32_t> ApkResources::get_min_sdk() {
   return read_xml_value<int32_t>(
-      m_manifest, "uses-sdk", android::Res_value::TYPE_INT_DEC, "minSdkVersion",
+      m_manifest, "uses-sdk", android::Res_value::TYPE_INT_DEC,
+      resources::ANDROID_XML_NAMESPACE, "minSdkVersion",
       [](android::ResXMLTree& parser, size_t idx) {
         return std::optional<int32_t>(parser.getAttributeData(idx));
       });
@@ -1477,7 +1492,8 @@ ManifestClassInfo ApkResources::get_manifest_class_info() {
 
 std::optional<std::string> ApkResources::get_manifest_package_name() {
   return read_xml_value<std::string>(
-      m_manifest, "manifest", android::Res_value::TYPE_STRING, "package",
+      m_manifest, "manifest", android::Res_value::TYPE_STRING,
+      /* attribute_namespace */ nullptr, "package",
       [](android::ResXMLTree& parser, size_t idx) {
         size_t len;
         const auto* chars = parser.getAttributeStringValue(idx, &len);

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Attributes Android reads in the android namespace appear here only in
+  another namespace, so Android sees no minimum SDK, no application class
+  and no exported value.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:foo="http://example.com/foo"
+    package="com.a">
+
+  <uses-sdk foo:minSdkVersion="15" android:targetSdkVersion="29" />
+
+  <application foo:name=".ForeignApplication">
+    <activity
+        android:name=".MainActivity"
+        foo:exported="true" />
+  </application>
+</manifest>

@@ -25,22 +25,33 @@
 
 // Compiled XML reading helper functions. Only applicable to APK input files.
 std::string convert_from_string16(const android::String16& string16);
+
+// The helpers below read the attribute of the parser's current element that
+// has the name `attribute_name` and the namespace URI `attribute_namespace`
+// (such as `resources::ANDROID_XML_NAMESPACE`), or no namespace when
+// `attribute_namespace` is nullptr. Attributes of that name in other
+// namespaces are ignored.
 std::string get_string_attribute_value(const android::ResXMLTree& parser,
-                                       const android::String16& attribute_name);
+                                       const char* attribute_namespace,
+                                       const char* attribute_name);
 
 bool has_raw_attribute_value(const android::ResXMLTree& parser,
-                             const android::String16& attribute_name,
+                             const char* attribute_namespace,
+                             const char* attribute_name,
                              android::Res_value& out_value);
 
 int get_int_attribute_or_default_value(const android::ResXMLTree& parser,
-                                       const android::String16& attribute_name,
+                                       const char* attribute_namespace,
+                                       const char* attribute_name,
                                        int32_t default_value);
 
 bool has_bool_attribute(const android::ResXMLTree& parser,
-                        const android::String16& attribute_name);
+                        const char* attribute_namespace,
+                        const char* attribute_name);
 
 bool get_bool_attribute_value(const android::ResXMLTree& parser,
-                              const android::String16& attribute_name,
+                              const char* attribute_namespace,
+                              const char* attribute_name,
                               bool default_value);
 
 namespace apk {

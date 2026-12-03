@@ -19,6 +19,7 @@
 #include <stack>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <boost/filesystem.hpp>
 
@@ -65,44 +66,58 @@ void read_protobuf_file_contents(
   });
 }
 
-bool has_attribute(const aapt::pb::XmlElement& element,
-                   const std::string& name) {
+// The attribute helpers below read the attribute of `element` that has the
+// name `name` and the namespace URI `attribute_namespace` (such as
+// `resources::ANDROID_XML_NAMESPACE`), or no namespace when
+// `attribute_namespace` is empty. Attributes of that name in other namespaces
+// are ignored.
+
+// The `attribute_namespace` of an attribute without a namespace, such as the
+// manifest's `package`.
+constexpr std::string_view NO_XML_NAMESPACE;
+
+const aapt::pb::XmlAttribute* find_attribute(
+    const aapt::pb::XmlElement& element,
+    std::string_view attribute_namespace,
+    std::string_view name) {
   for (const aapt::pb::XmlAttribute& pb_attr : element.attribute()) {
-    if (pb_attr.name() == name) {
+    if (pb_attr.namespace_uri() == attribute_namespace &&
+        pb_attr.name() == name) {
+      return &pb_attr;
+    }
+  }
+  return nullptr;
+}
+
+bool has_attribute(const aapt::pb::XmlElement& element,
+                   std::string_view attribute_namespace,
+                   const std::string& name) {
+  return find_attribute(element, attribute_namespace, name) != nullptr;
+}
+
+bool has_primitive_attribute(const aapt::pb::XmlElement& element,
+                             std::string_view attribute_namespace,
+                             const std::string& name,
+                             const aapt::pb::Primitive::OneofValueCase type) {
+  const auto* pb_attr = find_attribute(element, attribute_namespace, name);
+  if (pb_attr != nullptr && pb_attr->has_compiled_item()) {
+    const auto& pb_item = pb_attr->compiled_item();
+    if (pb_item.has_prim() && pb_item.prim().oneof_value_case() == type) {
       return true;
     }
   }
   return false;
 }
 
-bool has_primitive_attribute(const aapt::pb::XmlElement& element,
-                             const std::string& name,
-                             const aapt::pb::Primitive::OneofValueCase type) {
-  for (const aapt::pb::XmlAttribute& pb_attr : element.attribute()) {
-    if (pb_attr.name() == name) {
-      if (pb_attr.has_compiled_item()) {
-        const auto& pb_item = pb_attr.compiled_item();
-        if (pb_item.has_prim() && pb_item.prim().oneof_value_case() == type) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
-  return false;
-}
-
 int get_int_attribute_value(const aapt::pb::XmlElement& element,
+                            std::string_view attribute_namespace,
                             const std::string& name) {
-  for (const aapt::pb::XmlAttribute& pb_attr : element.attribute()) {
-    if (pb_attr.name() == name) {
-      if (pb_attr.has_compiled_item()) {
-        const auto& pb_item = pb_attr.compiled_item();
-        if (pb_item.has_prim() && pb_item.prim().oneof_value_case() ==
-                                      aapt::pb::Primitive::kIntDecimalValue) {
-          return pb_item.prim().int_decimal_value();
-        }
-      }
+  const auto* pb_attr = find_attribute(element, attribute_namespace, name);
+  if (pb_attr != nullptr && pb_attr->has_compiled_item()) {
+    const auto& pb_item = pb_attr->compiled_item();
+    if (pb_item.has_prim() && pb_item.prim().oneof_value_case() ==
+                                  aapt::pb::Primitive::kIntDecimalValue) {
+      return pb_item.prim().int_decimal_value();
     }
   }
   throw std::runtime_error("Expected element " + element.name() +
@@ -110,34 +125,31 @@ int get_int_attribute_value(const aapt::pb::XmlElement& element,
 }
 
 bool get_bool_attribute_value(const aapt::pb::XmlElement& element,
+                              std::string_view attribute_namespace,
                               const std::string& name,
                               bool default_value) {
-  for (const aapt::pb::XmlAttribute& pb_attr : element.attribute()) {
-    if (pb_attr.name() == name) {
-      if (pb_attr.has_compiled_item()) {
-        const auto& pb_item = pb_attr.compiled_item();
-        if (pb_item.has_prim() && pb_item.prim().oneof_value_case() ==
-                                      aapt::pb::Primitive::kBooleanValue) {
-          return pb_item.prim().boolean_value();
-        }
-      }
-      return default_value;
+  const auto* pb_attr = find_attribute(element, attribute_namespace, name);
+  if (pb_attr != nullptr && pb_attr->has_compiled_item()) {
+    const auto& pb_item = pb_attr->compiled_item();
+    if (pb_item.has_prim() && pb_item.prim().oneof_value_case() ==
+                                  aapt::pb::Primitive::kBooleanValue) {
+      return pb_item.prim().boolean_value();
     }
   }
   return default_value;
 }
 
 std::string get_string_attribute_value(const aapt::pb::XmlElement& element,
+                                       std::string_view attribute_namespace,
                                        const std::string& name) {
-  for (const aapt::pb::XmlAttribute& pb_attr : element.attribute()) {
-    if (pb_attr.name() == name) {
-      always_assert_log(!pb_attr.has_compiled_item(),
-                        "Attribute %s expected to be a string!",
-                        name.c_str());
-      return pb_attr.value();
-    }
+  const auto* pb_attr = find_attribute(element, attribute_namespace, name);
+  if (pb_attr == nullptr) {
+    return std::string("");
   }
-  return std::string("");
+  always_assert_log(!pb_attr->has_compiled_item(),
+                    "Attribute %s expected to be a string!",
+                    name.c_str());
+  return pb_attr->value();
 }
 
 std::optional<resources::StringOrReference>
@@ -327,6 +339,7 @@ std::vector<aapt::pb::Reference> get_references(
 
 void read_single_manifest(const std::string& manifest,
                           ManifestClassInfo* manifest_classes) {
+  constexpr std::string_view android_ns = resources::ANDROID_XML_NAMESPACE;
   TRACE(RES, 1, "Reading proto manifest at %s", manifest.c_str());
   read_protobuf_file_contents(
       manifest,
@@ -345,27 +358,29 @@ void read_single_manifest(const std::string& manifest,
                           manifest.c_str());
         if (pb_node.has_element() && pb_node.element().name() == "manifest") {
           const auto& manifest_element = pb_node.element();
-          auto package_name =
-              get_string_attribute_value(manifest_element, "package");
+          auto package_name = get_string_attribute_value(
+              manifest_element, NO_XML_NAMESPACE, "package");
           traverse_element_and_children(
               manifest_element, [&](const aapt::pb::XmlElement& element) {
                 const auto& tag = element.name();
                 if (tag == "application") {
-                  auto classname = get_string_attribute_value(element, "name");
+                  auto classname =
+                      get_string_attribute_value(element, android_ns, "name");
                   if (!classname.empty()) {
                     manifest_classes->application_classes.emplace(
                         resources::fully_qualified_external_name(package_name,
                                                                  classname));
                   }
                   auto app_factory_cls = get_string_attribute_value(
-                      element, "appComponentFactory");
+                      element, android_ns, "appComponentFactory");
                   if (!app_factory_cls.empty()) {
                     manifest_classes->application_classes.emplace(
                         resources::fully_qualified_external_name(
                             package_name, app_factory_cls));
                   }
                 } else if (tag == "instrumentation") {
-                  auto classname = get_string_attribute_value(element, "name");
+                  auto classname =
+                      get_string_attribute_value(element, android_ns, "name");
                   always_assert(!classname.empty());
                   manifest_classes->instrumentation_classes.emplace(
                       resources::fully_qualified_external_name(package_name,
@@ -378,17 +393,21 @@ void read_single_manifest(const std::string& manifest,
                 } else if (string_to_tag.count(tag) != 0u) {
                   std::string classname = get_string_attribute_value(
                       element,
+                      android_ns,
                       tag != "activity-alias" ? "name" : "targetActivity");
                   always_assert(!classname.empty());
 
                   bool has_exported_attribute = has_primitive_attribute(
-                      element, "exported", aapt::pb::Primitive::kBooleanValue);
+                      element,
+                      android_ns,
+                      "exported",
+                      aapt::pb::Primitive::kBooleanValue);
                   bool has_permission_attribute =
-                      has_attribute(element, "permission");
+                      has_attribute(element, android_ns, "permission");
                   bool has_protection_level_attribute =
-                      has_attribute(element, "protectionLevel");
+                      has_attribute(element, android_ns, "protectionLevel");
                   bool is_exported =
-                      get_bool_attribute_value(element, "exported",
+                      get_bool_attribute_value(element, android_ns, "exported",
                                                /* default_value */ false);
 
                   BooleanXMLAttribute export_attribute;
@@ -408,12 +427,12 @@ void read_single_manifest(const std::string& manifest,
                   std::string permission_attribute;
                   std::string protection_level_attribute;
                   if (has_permission_attribute) {
-                    permission_attribute =
-                        get_string_attribute_value(element, "permission");
+                    permission_attribute = get_string_attribute_value(
+                        element, android_ns, "permission");
                   }
                   if (has_protection_level_attribute) {
-                    protection_level_attribute =
-                        get_string_attribute_value(element, "protectionLevel");
+                    protection_level_attribute = get_string_attribute_value(
+                        element, android_ns, "protectionLevel");
                   }
 
                   ComponentTagInfo tag_info(
@@ -424,8 +443,8 @@ void read_single_manifest(const std::string& manifest,
                       permission_attribute,
                       protection_level_attribute);
                   if (tag == "provider") {
-                    auto text =
-                        get_string_attribute_value(element, "authorities");
+                    auto text = get_string_attribute_value(element, android_ns,
+                                                           "authorities");
                     parse_authorities(text, &tag_info.authority_classes);
                   } else {
                     tag_info.has_intent_filters =
@@ -801,10 +820,12 @@ std::optional<int32_t> BundleResources::get_min_sdk() {
               if (pb_element.name() == "uses-sdk") {
                 if (has_primitive_attribute(
                         pb_element,
+                        resources::ANDROID_XML_NAMESPACE,
                         "minSdkVersion",
                         aapt::pb::Primitive::kIntDecimalValue)) {
-                  result = std::optional<int32_t>(
-                      get_int_attribute_value(pb_element, "minSdkVersion"));
+                  result = std::optional<int32_t>(get_int_attribute_value(
+                      pb_element, resources::ANDROID_XML_NAMESPACE,
+                      "minSdkVersion"));
                   return;
                 }
               }
@@ -845,12 +866,10 @@ std::optional<std::string> BundleResources::get_manifest_package_name() {
         always_assert_log(read_finish, "BundleResource failed to read %s",
                           base_manifest.c_str());
         if (pb_node.has_element()) {
-          const auto& manifest_element = pb_node.element();
-          for (const aapt::pb::XmlAttribute& pb_attr :
-               manifest_element.attribute()) {
-            if (pb_attr.name() == "package") {
-              result = pb_attr.value();
-            }
+          const auto* pb_attr =
+              find_attribute(pb_node.element(), NO_XML_NAMESPACE, "package");
+          if (pb_attr != nullptr) {
+            result = pb_attr->value();
           }
         }
       });

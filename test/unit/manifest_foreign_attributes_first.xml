@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Every attribute Android reads here has a namesake in another namespace,
+  written first. Android reads `package` without a namespace and the others
+  in the android namespace, so the foo attributes must be ignored.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:foo="http://example.com/foo"
+    package="com.a"
+    foo:package="com.b">
+
+  <uses-sdk foo:minSdkVersion="15" android:minSdkVersion="21" />
+
+  <application
+      foo:name=".ForeignApplication"
+      android:name=".MyApplication">
+
+    <activity
+        foo:name=".ForeignActivity"
+        android:name=".MainActivity"
+        foo:exported="false"
+        android:exported="true" />
+  </application>
+</manifest>

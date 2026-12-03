@@ -55,10 +55,8 @@ std::string wideLiveOutFixture(
 } // namespace
 
 TEST_F(MethodSplitterRegionWideLiveOutTest, FlagOffRejectsWideLiveOut) {
-  auto off = mt::regionTestConfig();
-  off.region_wide_result = false;
-  auto res =
-      mt::runSplitter("(I)V", wideLiveOutFixture("add-long v1 v1 v1"), off);
+  auto res = mt::runSplitter("(I)V", wideLiveOutFixture("add-long v1 v1 v1"),
+                             mt::without({"region_wide_result"}));
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 

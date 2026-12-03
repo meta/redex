@@ -22,7 +22,7 @@ void verify_layout(const std::string& filename) {
   resources.collect_layout_classes_and_attributes_for_file(
       filename, {}, &classes, &unused_attr_values);
 
-  EXPECT_EQ(classes.size(), 1)
+  ASSERT_EQ(classes.size(), 1)
       << "Expected 1 View in layout file: " << filename;
   auto cls_name = *unordered_any(classes);
   EXPECT_FALSE(cls_name.is_reference());

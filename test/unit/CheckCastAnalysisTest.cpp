@@ -972,3 +972,228 @@ TEST_F(CheckCastAnalysisTest, cast_merged_in_method_with_dead_handler) {
   EXPECT_TRUE(replacements.empty());
   method->get_code()->clear_cfg();
 }
+
+namespace {
+
+// Today, `MediaMetadataRetriever` implements `AutoCloseable` (since API 29),
+// and an app class extends it.
+void create_retriever_classes() {
+  auto* auto_closeable = DexType::make_type("Ljava/lang/AutoCloseable;");
+  {
+    ClassCreator cc(auto_closeable);
+    cc.set_super(type::java_lang_Object());
+    cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    cc.set_external();
+    cc.create();
+  }
+  auto* retriever =
+      DexType::make_type("Landroid/media/MediaMetadataRetriever;");
+  {
+    ClassCreator cc(retriever);
+    cc.set_super(type::java_lang_Object());
+    cc.add_interface(auto_closeable);
+    cc.set_access(ACC_PUBLIC);
+    cc.set_external();
+    cc.create();
+  }
+  {
+    ClassCreator cc(DexType::make_type("LAppRetriever;"));
+    cc.set_super(retriever);
+    cc.set_access(ACC_PUBLIC);
+    cc.create();
+  }
+}
+
+} // namespace
+
+// Parameters: name, the class instantiated, the min-SDK description, and
+// whether the cast is removed.
+class CheckCastAnalysisInterfaceSDKTest
+    : public RedexTest,
+      public testing::WithParamInterface<
+          std::tuple<const char*, const char*, const char*, bool>> {};
+
+//   try {
+//     ((AutoCloseable) new <class>()).close();
+//     return false;
+//   } catch (ClassCastException e) {
+//     return true;
+//   }
+//
+// The cast may only go when it succeeds on every version from the min SDK on;
+// where it fails, the handler observes the ClassCastException.
+TEST_P(CheckCastAnalysisInterfaceSDKTest, parameter) {
+  create_retriever_classes();
+  std::string cls = std::get<1>(GetParam());
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.close:()Z"
+      (
+        (new-instance ")" + cls + R"(")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) ")" + cls + R"(.<init>:()V")
+        (.try_start a)
+        (check-cast v0 "Ljava/lang/AutoCloseable;")
+        (move-result-pseudo-object v0)
+        (invoke-interface (v0) "Ljava/lang/AutoCloseable;.close:()V")
+        (.try_end a)
+        (const v1 0)
+        (return v1)
+        (.catch (a) "Ljava/lang/ClassCastException;")
+        (const v1 1)
+        (return v1)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto api = api::AndroidSDK::from_string(std::get<2>(GetParam()));
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto replacements = analysis.collect_redundant_checks_replacement();
+
+  EXPECT_EQ(replacements.size(), std::get<3>(GetParam()) ? 1 : 0);
+  method->get_code()->clear_cfg();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SDKCombinations,
+    CheckCastAnalysisInterfaceSDKTest,
+    testing::Values(
+        // As in API 28.
+        std::make_tuple("Interface_Added_Later",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 0 0 0
+  )",
+                        false),
+        // As in API 29.
+        std::make_tuple("Interface_Present",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+  )",
+                        true),
+        std::make_tuple("Class_Added_Later",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+  )",
+                        false),
+        std::make_tuple("Interface_Of_A_Superclass_Removed_Later",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/BaseRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+    Landroid/media/MediaMetadataRetriever; 1 Landroid/media/BaseRetriever; 0 0 0
+  )",
+                        true),
+        std::make_tuple("Superinterface_Present",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Ljava/io/Closeable; 1537 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/io/Closeable;
+  )",
+                        true),
+        std::make_tuple("Superinterface_Added_Later",
+                        "Landroid/media/MediaMetadataRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Ljava/io/Closeable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/io/Closeable;
+  )",
+                        false),
+        std::make_tuple("App_Subclass_Interface_Added_Later",
+                        "LAppRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 0 0 0
+  )",
+                        false),
+        std::make_tuple("App_Subclass_Interface_Present",
+                        "LAppRetriever;",
+                        R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+  )",
+                        true)),
+    [](const auto& info) { return std::get<0>(info.param); });
+
+namespace {
+
+// Counts the casts CheckCastAnalysis removes from a method that casts its
+// parameter of `param_type` to `cast_type` and returns it, at the min SDK `api`
+// describes.
+size_t removed_casts_of_param(const std::string& param_type,
+                              const std::string& cast_type,
+                              const api::AndroidSDK& api) {
+  auto* method = assembler::method_from_string(
+      "(method (public static) \"LFoo;.cast:(" + param_type + ")" + cast_type +
+      "\" ((load-param-object v0) (check-cast v0 \"" + cast_type +
+      "\") (move-result-pseudo-object v1) (return-object v1)))");
+  method->get_code()->build_cfg();
+  check_casts::CheckCastConfig config;
+  auto analysis =
+      check_casts::impl::CheckCastAnalysis::forMethod(config, method, api);
+  auto removed = analysis.collect_redundant_checks_replacement().size();
+  method->get_code()->clear_cfg();
+  return removed;
+}
+
+} // namespace
+
+// Arrays of a class are arrays of its interfaces only where the class
+// implements them: here, as in API 28, it does not yet.
+TEST_F(CheckCastAnalysisTest, array_of_class_whose_interface_came_later) {
+  create_retriever_classes();
+  auto api_28 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Landroid/media/MediaMetadataRetriever; 1 Ljava/lang/Object; 0 0 0
+  )");
+  EXPECT_EQ(removed_casts_of_param("[Landroid/media/MediaMetadataRetriever;",
+                                   "[Ljava/lang/AutoCloseable;", api_28),
+            0);
+}
+
+// `Closeable` extends `AutoCloseable` only since API 19.
+TEST_F(CheckCastAnalysisTest, interface_whose_superinterface_came_later) {
+  auto* auto_closeable = DexType::make_type("Ljava/lang/AutoCloseable;");
+  {
+    ClassCreator cc(auto_closeable);
+    cc.set_super(type::java_lang_Object());
+    cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    cc.set_external();
+    cc.create();
+  }
+  {
+    ClassCreator cc(DexType::make_type("Ljava/io/Closeable;"));
+    cc.set_super(type::java_lang_Object());
+    cc.add_interface(auto_closeable);
+    cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    cc.set_external();
+    cc.create();
+  }
+  auto api_18 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Ljava/io/Closeable; 1537 Ljava/lang/Object; 0 0 0
+  )");
+  auto api_19 = api::AndroidSDK::from_string(R"(
+    Ljava/lang/AutoCloseable; 1537 Ljava/lang/Object; 0 0 0
+    Ljava/io/Closeable; 1537 Ljava/lang/Object; 1 0 0
+      I Ljava/lang/AutoCloseable;
+  )");
+  EXPECT_EQ(removed_casts_of_param("Ljava/io/Closeable;",
+                                   "Ljava/lang/AutoCloseable;", api_18),
+            0);
+  EXPECT_EQ(removed_casts_of_param("Ljava/io/Closeable;",
+                                   "Ljava/lang/AutoCloseable;", api_19),
+            1);
+}

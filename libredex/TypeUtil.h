@@ -441,24 +441,12 @@ bool is_kotlin_internal_type(const DexType* type);
  *
  * - False when the target has no class, or is external and missing from
  *   `api`. Without an API file `api` is empty.
- * - The first search tries a class's current superclass, then its current
- *   interfaces, and fails at an external class that `api` lacks. An external
- *   class whose superclass route reaches the target fails, without trying its
- *   interfaces, if `api` records a different superclass. Interface edges are
- *   taken as declared now, not as `api` records them.
- * - If that search fails and neither type is an interface, only superclass
- *   edges are tried: the current ones of internal classes and those in `api`
- *   of external classes.
+ * - Otherwise `is_subtype_at_min_sdk` decides, following the superclasses
+ *   and interfaces that `api` records for framework classes.
  */
 bool is_min_sdk_acceptable(const DexType* source_type,
                            const DexType* target_type,
                            const api::AndroidSDK& api);
-
-bool is_min_sdk_acceptable_impl(const DexType* source_type,
-                                const DexType* cur_type,
-                                const DexType* target_type,
-                                const api::AndroidSDK& api,
-                                Lazy<std::ostringstream>& msg);
 
 /**
  * Whether `type` is `target` or a subtype of it in the class hierarchy of the

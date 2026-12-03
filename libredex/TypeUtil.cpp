@@ -13,7 +13,6 @@
 #include "DeterministicContainers.h"
 #include "DexUtil.h"
 #include "KotlinLambdaAnalyzer.h"
-#include "Lazy.h"
 #include "RedexContext.h"
 #include "Show.h"
 #include "Trace.h"
@@ -744,82 +743,6 @@ bool is_kotlin_internal_type(const DexType* type) {
          type == type::kotlin_coroutines_jvm_internal_SuspendLambda();
 }
 
-bool is_min_sdk_acceptable_impl(const DexType* source_type,
-                                const DexType* cur_type,
-                                const DexType* target_type,
-                                const api::AndroidSDK& api,
-                                Lazy<std::ostringstream>& msg) {
-  // Adapted check_cast algorithm.
-  if (cur_type == target_type) {
-    return true;
-  }
-
-  auto* const cls = type_class(cur_type);
-  if (cls == nullptr) {
-    return false;
-  }
-
-  bool is_external = cls->is_external();
-  if (is_external && !api.has_type(cur_type)) {
-    *msg << "Filtering " << show(source_type) << " -> " << show(target_type)
-         << " because " << show(cur_type) << " is not available in min-sdk";
-    return false;
-  }
-
-  if (is_min_sdk_acceptable_impl(source_type, cls->get_super_class(),
-                                 target_type, api, msg)) {
-    if (is_external && api.get_framework_classes().at(cur_type).super_cls !=
-                           cls->get_super_class()) {
-      *msg << "Filtering " << show(source_type) << " -> " << show(target_type)
-           << " because " << show(cur_type) << "'s superclass is "
-           << show(api.get_framework_classes().at(cur_type).super_cls)
-           << " in min-sdk but " << show(cls->get_super_class()) << " now.";
-      return false;
-    }
-    return true;
-  }
-
-  auto* intfs = cls->get_interfaces();
-  for (auto* intf : *intfs) {
-    if (is_min_sdk_acceptable_impl(source_type, intf, target_type, api, msg)) {
-      // This walk does not use the interfaces that `api` records.
-      return true;
-    }
-  }
-
-  return false;
-}
-
-bool is_min_sdk_acceptable_sdk_chain(const DexType* cur_type,
-                                     const DexType* target_type,
-                                     const api::AndroidSDK& api) {
-  // Adapted check_cast algorithm.
-  if (cur_type == target_type) {
-    return true;
-  }
-
-  auto* const cls = type_class(cur_type);
-  if (cls == nullptr) {
-    return false;
-  }
-
-  bool is_external = cls->is_external();
-  if (is_external && !api.has_type(cur_type)) {
-    return false;
-  }
-
-  auto* superclass = cls->get_super_class();
-  if (is_external) {
-    superclass = api.get_framework_classes().at(cur_type).super_cls;
-  }
-  if (superclass == nullptr) {
-    return false;
-  }
-
-  return is_min_sdk_acceptable_sdk_chain(superclass, target_type, api);
-  // No support for interfaces.
-}
-
 namespace {
 
 bool is_subtype_at_min_sdk(const DexType* type,
@@ -910,29 +833,11 @@ bool is_min_sdk_acceptable(const DexType* source_type,
     return false;
   }
 
-  Lazy<std::ostringstream> impl_msg{
-      []() { return std::make_unique<std::ostringstream>(); }};
-
-  // This checks whether the current hierarchy is accepted at MinSDK.
-  if (is_min_sdk_acceptable_impl(source_type, source_type, target_type, api,
-                                 impl_msg)) {
+  if (is_subtype_at_min_sdk(source_type, target_type, api)) {
     return true;
   }
-
-  // There are common cases around exceptions where the hierarchy changed.
-  // Attempt to walk along the superclass chain.
-  if (!is_interface(type_class(source_type)) &&
-      !is_interface(type_class(target_type))) {
-    if (is_min_sdk_acceptable_sdk_chain(source_type, target_type, api)) {
-      TRACE(RMRCC, 1, "%s -> %s accepted with MinSDK superclass chain",
-            SHOW(source_type), SHOW(target_type));
-      return true;
-    }
-  }
-
-  redex_assert(impl_msg);
-  TRACE(RMRCC, 1, "%s", impl_msg->str().c_str());
-
+  TRACE(RMRCC, 1, "Filtering %s -> %s: not a subtype in min-sdk",
+        SHOW(source_type), SHOW(target_type));
   return false;
 }
 

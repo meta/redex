@@ -36,7 +36,7 @@ DexMethod* resolve_invoke_method_if_unambiguous(
     const method_override_graph::Graph& method_override_graph,
     const IRInstruction* insn,
     const DexMethod* caller) {
-  auto* callee = resolve_invoke_method_deprecated(insn, caller);
+  auto* callee = resolve_invoke_method(insn, caller);
   if ((callee == nullptr) || callee->is_external() ||
       (callee->get_code() == nullptr)) {
     return nullptr;
@@ -102,7 +102,7 @@ const Callees* resolve_invoke_callees(
     const IRInstruction* insn,
     const DexMethod* caller,
     CalleesCache* callees_cache) {
-  auto* callee = resolve_invoke_method_deprecated(insn, caller);
+  auto* callee = resolve_invoke_method(insn, caller);
   auto [callees, _] =
       get_or_create_callees(method_override_graph, insn->opcode(), callee,
                             insn->get_method()->get_class(), callees_cache);
@@ -132,9 +132,9 @@ DexMethod* resolve_invoke_inlinable_callee(
       type::check_cast(inlinable_type, method_ref->get_class()),
       "Inlinable type %s is compatible with declaring type of method in {%s}",
       SHOW(inlinable_type), SHOW(insn));
-  auto* callee = resolve_method_deprecated(
-      type_class(inlinable_type), method_ref->get_name(),
-      method_ref->get_proto(), MethodSearch::Virtual, caller);
+  auto* callee =
+      resolve_method(type_class(inlinable_type), method_ref->get_name(),
+                     method_ref->get_proto(), MethodSearch::Virtual, caller);
   always_assert_log(callee, "Could not resolve callee for %s in %s", SHOW(insn),
                     SHOW(inlinable_type));
   always_assert_log(callee->get_code(), "Callee %s for %s in %s has no code",
@@ -289,12 +289,19 @@ void analyze_scope(const Scope& scope,
                    Dependencies* dependencies,
                    CalleesCache* callees_cache) {
   Timer t("analyze_scope");
+  PossibleCallTargets possible_targets(scope);
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     always_assert(code.cfg_built());
     using Map = UnorderedMap<CalleesKey, const Callees*, CalleesKeyHash>;
     std::array<Map, 2> local_callees_cache;
     auto resolve_invoke_callees = [&](auto* insn) {
-      auto* resolved_callee = resolve_invoke_method_deprecated(insn, method);
+      auto* resolved_callee = resolve_invoke_method(insn, method);
+      if (resolved_callee == nullptr) {
+        // The Callees of an unknown target list none of the methods it may run.
+        possible_targets.for_each(
+            insn->get_method(), opcode_to_search(insn), nullptr,
+            [&](DexMethod* target) { multi_callee_invokes->insert(target); });
+      }
       auto* static_base_type = insn->get_method()->get_class();
       auto op = insn->opcode();
       bool no_overrides = opcode::is_invoke_static(op) ||
@@ -409,7 +416,7 @@ const MethodSummary* resolve_invoke_method_summary(
     const DexMethod* caller,
     CalleesCache* callees_cache,
     MethodSummaryCache* method_summary_cache) {
-  auto* callee = resolve_invoke_method_deprecated(insn, caller);
+  auto* callee = resolve_invoke_method(insn, caller);
   auto [callees, _] =
       get_or_create_callees(method_override_graph, insn->opcode(), callee,
                             insn->get_method()->get_class(), callees_cache);
@@ -697,7 +704,7 @@ std::pair<DexMethod*, const DexType*> resolve_inlinable(
   DexMethod* first_callee{nullptr};
   while (insn->opcode() != OPCODE_NEW_INSTANCE) {
     always_assert(opcode::is_a_method_invoke(insn->opcode()));
-    method = resolve_invoke_method_deprecated(insn, method);
+    method = resolve_invoke_method(insn, method);
     if (first_callee == nullptr) {
       first_callee = method;
     }

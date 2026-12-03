@@ -17,6 +17,8 @@
 
 #include "BaselineProfile.h"
 #include "BranchPrefixHoistingPass.h"
+#include "ConfigFiles.h"
+#include "Creators.h"
 #include "Debug.h"
 #include "DexClass.h"
 #include "DexUtil.h"
@@ -1171,4 +1173,86 @@ TEST_F(ObjectEscapeAnalysisTest, FactoredDependenciesMatchExpandedCallers) {
   EXPECT_EQ(show_all(dependencies.compute_next_frontier(
                 UnorderedSet<DexMethod*>(methods.begin(), methods.end()))),
             show_in_walk_order(all_callers));
+}
+
+class ObjectEscapeAnalysisUnknownCallTest : public RedexTest {};
+
+// interface Maker { T make(); }
+// class D extends Missing implements Maker {} // Missing is not in the input
+// class E extends D { T make() { return new T(); } }
+// static int root(E e) { return e.make().x; }
+// static void leak(D d) { Leak.f = d.make(); } // target unknown, may run
+//                                              // E.make()
+// A T that E.make() creates may escape through leak(), so not all uses of T
+// are in root methods.
+TEST_F(ObjectEscapeAnalysisUnknownCallTest,
+       possibleTargetOfUnknownCallMakesTypeIncomplete) {
+  create_object_class();
+  auto* object_ctor = method::java_lang_Object_ctor();
+  object_ctor->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+  object_ctor->set_external();
+  type_class(type::java_lang_Object())->add_method(object_ctor);
+  type_class(type::java_lang_Object())->set_external();
+
+  auto* t_cls = assembler::class_from_string(R"(
+    (class (public final) "LT;"
+      (field (public) "LT;.x:I")
+      (method (public constructor) "LT;.<init>:()V"
+        ((load-param-object v0)
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (const v1 42)
+         (iput v1 v0 "LT;.x:I")
+         (return-void)))))");
+  auto* maker_cls = assembler::class_from_string(
+      R"((interface (public) "LMaker;" (method "LMaker;.make:()LT;")))");
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.add_interface(maker_cls->get_type());
+  auto* d_cls = d_creator.create();
+  auto* e_cls = assembler::class_from_string(R"(
+    (class (public) "LE;" extends "LD;"
+      (method (public) "LE;.make:()LT;"
+        ((load-param-object v0)
+         (new-instance "LT;")
+         (move-result-pseudo-object v1)
+         (invoke-direct (v1) "LT;.<init>:()V")
+         (return-object v1)))))");
+  auto* root_cls = assembler::class_from_string(R"(
+    (class (public) "LRoot;"
+      (method (public static) "LRoot;.root:(LE;)I"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "LE;.make:()LT;")
+         (move-result-object v1)
+         (iget v1 "LT;.x:I")
+         (move-result-pseudo v2)
+         (return v2))))
+  )");
+  auto* leak_cls = assembler::class_from_string(R"(
+    (class (public) "LLeak;"
+      (field (public static) "LLeak;.f:LT;")
+      (method (public static) "LLeak;.leak:(LD;)V"
+        ((load-param-object v0)
+         (invoke-virtual (v0) "LD;.make:()LT;")
+         (move-result-object v1)
+         (sput-object v1 "LLeak;.f:LT;")
+         (return-void))))
+  )");
+
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes({t_cls, maker_cls, d_cls, e_cls, root_cls, leak_cls});
+  stores.push_back(std::move(store));
+  Json::Value config;
+  ConfigFiles conf(config);
+  conf.parse_global_config();
+  ObjectEscapeAnalysisPass pass(/* register_plugins */ false);
+  PassManager manager({&pass}, conf);
+  manager.run_passes(stores, conf);
+
+  const auto& metrics = manager.get_pass_info().at(0).metrics;
+  EXPECT_EQ(metrics.at("candidate types CompleteSingleRoot"), 0);
+  EXPECT_EQ(metrics.at("candidate types Incomplete") +
+                metrics.at("root_methods_incomplete_estimated_delta_threshold_"
+                           "exceeded"),
+            1);
 }

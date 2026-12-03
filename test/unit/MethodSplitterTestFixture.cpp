@@ -226,6 +226,12 @@ namespace {
 
 void switch_off(method_splitting_impl::Config& c, std::string_view name) {
   capability(name).set(c, false);
+  for (const auto& cap : kCapabilities) {
+    if (std::find(cap.required.begin(), cap.required.end(), name) !=
+        cap.required.end()) {
+      switch_off(c, cap.name);
+    }
+  }
 }
 
 } // namespace

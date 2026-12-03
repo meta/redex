@@ -111,6 +111,12 @@ void MethodSplittingPass::bind_config() {
        "Also consider cold switch cases that share the switch and the rejoin, "
        "and return at most one value, as one region whose split dispatches on "
        "a copy of the switch; it competes with the single regions.");
+  bind("region_aggregation_different_rejoin",
+       m_config.region_aggregation_different_rejoin,
+       m_config.region_aggregation_different_rejoin,
+       "Also group cold switch cases that share the switch but not the rejoin, "
+       "each case returning to its own rejoin through its own launchpad. Only "
+       "for cases that return no value. Requires region_aggregation.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,

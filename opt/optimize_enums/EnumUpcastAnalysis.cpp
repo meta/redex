@@ -678,9 +678,12 @@ class EnumUpcastDetector {
    *  INVOKE_VIRTUAL LCandidateEnum;.equals:(Ljava/lang/Object;)Z
    *  INVOKE_VIRTUAL LCandidateEnum;.compareTo:(Ljava/lang/Enum;)I
    *
-   *  # We reject the candidate enum if it overrides `toString()` previously,
-   *  # so the CandidateEnum.toString() is Enum.toString() and it behaves
-   *  # the same as CandidateEnum.name().
+   *  # A toString() call through CandidateEnum or Enum is safe when
+   *  # the receiver holds one candidate type: the transformation
+   *  # calls the candidate's toString() override, converted to a
+   *  # static method, or the generated static name() method when
+   *  # there is no override (`update_invoke_user_method` in
+   *  # EnumTransformer.cpp).
    *  INVOKE_VIRTUAL LCandidateEnum;.toString:()String
    *  INVOKE_VIRTUAL LCandidateEnum;.name:()String
    *

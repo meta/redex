@@ -54,16 +54,6 @@ bool has_typedef_annos(const ParamAnnotations* param_annos,
 
 namespace {
 
-DexMethod* resolve_method(DexMethod* caller, IRInstruction* insn) {
-  auto* def_method = resolve_method_deprecated(insn->get_method(),
-                                               opcode_to_search(insn), caller);
-  if (def_method == nullptr && insn->opcode() == OPCODE_INVOKE_VIRTUAL) {
-    def_method = resolve_method_deprecated(insn->get_method(),
-                                           MethodSearch::InterfaceVirtual);
-  }
-  return def_method;
-}
-
 // Type inference attaches a typedef annotation only to a typedef param, a read
 // of a typedef field or the result of a call to a typedef-annotated method, and
 // every candidate needs one of those or a write to a typedef field. A method
@@ -92,7 +82,7 @@ bool may_have_candidates(
     } else if (insn->has_method()) {
       auto* callee = insn->get_method();
       if ((callee->is_def() && is_typedef_method(callee->as_def())) ||
-          is_typedef_method(resolve_method(m, insn))) {
+          is_typedef_method(resolve_invoke_method(insn, m))) {
         return true;
       }
     }
@@ -276,11 +266,11 @@ void patch_param_from_method_invoke(TypeEnvironments& envs,
                                     live_range::UseDefChains* ud_chains,
                                     PatchingCandidates& candidates) {
   always_assert(opcode::is_a_method_invoke(invoke->opcode()));
-  auto* def_method = resolve_method(caller, invoke);
+  auto* def_method = resolve_invoke_method(invoke, caller);
   if ((def_method == nullptr) || ((def_method->get_param_anno() == nullptr) &&
                                   (def_method->get_anno_set() == nullptr))) {
-    // callee cannot be resolved, has no param annotation, or has no return
-    // annotation
+    // The call's target is unknown, which proves nothing about its params, or
+    // the callee has no param annotation, or has no return annotation.
     return;
   }
 

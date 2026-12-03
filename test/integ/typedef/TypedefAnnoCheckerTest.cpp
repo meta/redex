@@ -2155,3 +2155,74 @@ TEST_F(TypedefAnnoCheckerTest, TestUnknownTargetCallResultIsNotChecked) {
   auto checker = run_checker(scope, use, *method_override_graph);
   EXPECT_TRUE(checker.complete()) << checker.error();
 }
+
+// abstract class D extends Missing implements TakesIntDef {}
+// void use(D d, int x) { d.takesIntDef(x); }
+// `Missing` is not in the input and could declare `takesIntDef`, so the call
+// has an unknown target, and the patcher leaves `x` as it is.
+TEST_F(TypedefAnnoCheckerTest, TestUnknownTargetCallPatchesNothing) {
+  ClassCreator d_creator(DexType::make_type("LD;"));
+  d_creator.set_super(DexType::make_type("LMissing;"));
+  d_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  d_creator.add_interface(
+      DexType::make_type("Lcom/facebook/redextest/TakesIntDef;"));
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LD;.use:(LD;I)V"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (invoke-virtual (v0 v1) "LD;.takesIntDef:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  d_creator.add_method(use);
+  auto scope = build_class_scope(stores);
+  scope.push_back(d_creator.create());
+  build_cfg(scope);
+  auto method_override_graph = mog::build_graph(scope);
+
+  run_patcher(scope, *method_override_graph);
+  auto* param_annos = use->get_param_anno();
+  EXPECT_TRUE(param_annos == nullptr || param_annos->count(1) == 0);
+  auto checker = run_checker(scope, use, *method_override_graph);
+  EXPECT_TRUE(checker.complete()) << checker.error();
+}
+
+// abstract class U extends MissingBase implements TakesIntDef {}
+// void use(MissingFoo f, int x) { f.takesIntDef(5); f.takesIntDef(x); }
+// The calls name a class missing from the input, so their target is unknown:
+// `U.takesIntDef` has the same name and prototype but says nothing about them.
+TEST_F(TypedefAnnoCheckerTest, TestCallOnMissingClassIsNotChecked) {
+  ClassCreator u_creator(DexType::make_type("LU;"));
+  u_creator.set_super(DexType::make_type("LMissingBase;"));
+  u_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  u_creator.add_interface(
+      DexType::make_type("Lcom/facebook/redextest/TakesIntDef;"));
+  ClassCreator caller_creator(DexType::make_type("LCaller;"));
+  caller_creator.set_super(type::java_lang_Object());
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LCaller;.use:(LMissingFoo;I)V"
+     (
+      (load-param-object v0)
+      (load-param v2)
+      (const v1 5)
+      (invoke-virtual (v0 v1) "LMissingFoo;.takesIntDef:(I)V")
+      (invoke-virtual (v0 v2) "LMissingFoo;.takesIntDef:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  caller_creator.add_method(use);
+  auto scope = build_class_scope(stores);
+  scope.push_back(u_creator.create());
+  scope.push_back(caller_creator.create());
+  build_cfg(scope);
+  auto method_override_graph = mog::build_graph(scope);
+
+  auto checker = run_checker(scope, use, *method_override_graph);
+  EXPECT_TRUE(checker.complete()) << checker.error();
+  run_patcher(scope, *method_override_graph);
+  auto* param_annos = use->get_param_anno();
+  EXPECT_TRUE(param_annos == nullptr || param_annos->count(1) == 0);
+}

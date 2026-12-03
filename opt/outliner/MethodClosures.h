@@ -28,9 +28,10 @@ struct Stats; // MethodSplittingStats.h
 // counts.
 //
 // A region candidate is a head (a cold node with a hot predecessor) that
-// discovery refuses, or one of the regions grown from an admitted head. A
-// suffix candidate is one the overhead-ratio sweep scored. `Emitted` is the
-// only outcome that is not a drop.
+// discovery refuses, one of the regions grown from an admitted head, or a
+// switch group that scoring builds from the regions of several heads. A suffix
+// candidate is one the overhead-ratio sweep scored. `Emitted` is the only
+// outcome that is not a drop.
 enum class CandidateFate : uint8_t {
   // Region discovery, at the head's own node.
   Discovery_Cycle, // the region would hold a cycle
@@ -376,6 +377,24 @@ struct Closure {
   // Set for region closures; nullopt for suffix closures.
   std::optional<RegionInfo> region;
 };
+
+// The switch a closure's case branches from, for grouping the cold cases of
+// one switch into a switch group: the lowest-id `BRANCH_SWITCH` block among
+// the closure's `srcs`, or nullptr when there is none (as for the cold arm of
+// an `if`, which is never grouped). This block is part of the key that groups
+// cases. `srcs` is an `UnorderedSet` whose iteration order varies between
+// runs, so the first switch found would group cases differently from build to
+// build; the lowest id does not.
+inline cfg::Block* region_switch_pred(const UnorderedSet<cfg::Block*>& srcs) {
+  cfg::Block* sw = nullptr;
+  for (auto* s : UnorderedIterable(srcs)) {
+    if (s->branchingness() == opcode::BRANCH_SWITCH &&
+        (sw == nullptr || s->id() < sw->id())) {
+      sw = s;
+    }
+  }
+  return sw;
+}
 
 // A set of closures associated with a particular method.
 struct MethodClosures {

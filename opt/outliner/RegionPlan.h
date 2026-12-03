@@ -47,6 +47,10 @@ class RegionPlan {
   static RegionPlan make(const std::vector<const Closure*>& members,
                          ReturnShape ret,
                          const SwitchPartition* dispatch);
+  // How emission edits the host's switch for a candidate whose `dispatch` is
+  // given as for `make`: the edit `make` puts in the plan. Scoring reads it
+  // before the plan exists.
+  static HostSwitchEdit host_switch_edit_for(const SwitchPartition* dispatch);
 
   const ReturnShape& ret() const { return m_ret; }
   HostSwitchEdit host_switch_edit() const { return m_host_switch_edit; }

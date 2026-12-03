@@ -9,10 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <compare>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -34,6 +37,7 @@
 #include "RedexTest.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "SplitNetSaving.h"
 #include "SplittableClosures.h"
 
 namespace mt = method_splitting_test;
@@ -109,6 +113,192 @@ std::string farthestBoundaryObjectCfg(size_t body_instrs) {
       << "  (invoke-virtual (v1) \"Ljava/lang/Object;.hashCode:()I\")\n"
       << "  (move-result v2)\n"
       << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A switch whose cold cases form a switch group, where `:case1` also has a
+// second predecessor that is not the switch. Emission redirects only the
+// switch's edges into the grouped cases, so `:case1` stays reachable in the
+// host while the split also holds a copy of it: it is duplicated, not moved
+// out.
+std::string switchFanExternalPredCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(24, "zzH") << "  (if-eqz v0 :ext)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(8, "zzA")
+      << "  (goto :rejoin)\n"
+      // `:ext` has no terminator, so it FALLS THROUGH into `:case1`, giving
+      // that case head a second predecessor whose edge does not originate at
+      // the switch. A `goto :case1` cannot be used: the IR assembler refuses a
+      // label that is both a switch-case target and a branch target.
+      << "  (:ext)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << mt::sputChain(1, "zzX") << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (0.0 0.0))\n"
+      << mt::sputChain(20, "zzB") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A hot switch on v0 with `n_cases` cold cases (each `body_instrs` sputs) that
+// all `goto` one shared hot continuation. Each case alone is a region that
+// returns no value, entered from the switch; `region_aggregation` puts the
+// cases that share both the switch and the continuation into one switch group.
+std::string switchFanCfg(size_t n_cases, size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << ":case" << i << (i + 1 < n_cases ? " " : "");
+  }
+  oss << "))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n";
+  for (size_t i = 0; i < n_cases; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + i) << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "fan" + std::to_string(i))
+        << "  (goto :rejoin)\n";
+  }
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + n_cases) << " (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+cfg::Block* findSwitchBlock(DexMethod* method) {
+  for (auto* b : method->get_code()->cfg().blocks()) {
+    auto last = b->get_last_insn();
+    if (last != b->end() && opcode::is_switch(last->insn->opcode())) {
+      return b;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<std::optional<int32_t>> rawSwitchKeys(cfg::Block* block) {
+  std::vector<std::optional<int32_t>> keys;
+  for (auto* e : block->succs()) {
+    keys.push_back(e->case_key());
+  }
+  return keys;
+}
+
+bool hasAggregateMarkers(const mt::SplitResult& res,
+                         std::string_view first,
+                         std::string_view second) {
+  for (auto* split : res.region_splits) {
+    if (countFieldRefs(split, first) != 0u &&
+        countFieldRefs(split, second) != 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Two cold cases form a switch group; the default and one case stay hot and are
+// dropped from the copy of the switch in the split. Varying the grouped keys
+// moves that copy between a packed and a sparse payload without changing how
+// much code the switch group takes.
+std::string prunedSwitchFanCfg(int32_t first_key,
+                               int32_t second_key,
+                               int32_t ungrouped_key) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "prunedHot")
+      << "  (switch v0 (:cold_a :cold_b :hot_case))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n"
+      << "  (:cold_a " << first_key << ")\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(20, "prunedA") << "  (goto :rejoin)\n"
+      << "  (:cold_b " << second_key << ")\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(20, "prunedB") << "  (goto :rejoin)\n"
+      << "  (:hot_case " << ungrouped_key << ")\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      // The rest of the method, which a suffix taking a case has to copy.
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The first grouped member has two edges leaving its two-block region: the
+// branch edge from its head and the goto ending its fallthrough tail. The
+// second member has one exit, and the ungrouped default is a fourth exit edge.
+// The split gets four return blocks: the later passes fold them into one, then
+// each of the three goto edges keeps a return of its own, and the branch edge
+// shares one: three returns.
+std::string twoExitMemberSwitchFanCfg() {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "returnHot") << "  (switch v0 (:cold_a :cold_b))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n"
+      << "  (:cold_a 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(10, "returnA") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(9, "returnATail") << "  (goto :rejoin)\n"
+      << "  (:cold_b 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << mt::sputChain(20, "returnB") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      // The rest of the method, which a suffix taking a case has to copy.
+      << mt::hotContinuation(mt::kRealisticCodeUnits) << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// Both cold cases are also reached from hot code that falls through into them,
+// not only from the switch. A split of both cases together therefore copies
+// every block it takes, even though each case alone is still a valid region.
+std::string allDuplicatedSwitchFanCfg() {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (load-param v1)\n"
+      << "  (load-param v2)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 0 (1.0 1.0))\n"
+      << mt::sputChain(50, "dupHot") << "  (if-eqz v1 :ext0)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 1 (1.0 1.0))\n"
+      << "  (if-eqz v2 :ext1)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 2 (1.0 1.0))\n"
+      << "  (switch v0 (:case0 :case1))\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 3 (1.0 1.0))\n"
+      << "  (goto :rejoin)\n"
+      << "  (:ext0)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 4 (1.0 1.0))\n"
+      << mt::sputChain(1, "ext0") << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 5 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan0") << "  (goto :rejoin)\n"
+      << "  (:ext1)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 6 (1.0 1.0))\n"
+      << mt::sputChain(1, "ext1") << "  (:case1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 7 (0.0 0.0))\n"
+      << mt::sputChain(20, "fan1") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 8 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (return-void)\n"
+      << ")\n";
   return oss.str();
 }
 
@@ -1077,6 +1267,89 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
          "floor was applied to it";
 }
 
+// For a switch group, the net saving may credit only the code that actually
+// leaves the host. A single region leaves the host whole, because
+// `apply_code_changes` redirects every predecessor of its head. A switch group
+// redirects only the switch's edges into its cases, so a case also entered from
+// elsewhere stays in the host while the split holds a copy. Crediting that copy
+// would overstate the compiled code removed and leave the duplicate out of
+// `dex_added`, both of which push toward admitting it.
+//
+// Here `:case1` is reached from the switch and from `:ext`. Credited whole, the
+// switch group scores net +72 and holds both case bodies; charged for the
+// duplicate, it scores net -48, and only the region of `:case1` alone survives.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_FanDoesNotCreditADuplicatedCaseHead) {
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", switchFanExternalPredCfg(), cfg);
+
+  ASSERT_GE(res.region_splits.size(), 1u) << "fixture admitted no region";
+  size_t b_total = 0;
+  for (auto* s : res.region_splits) {
+    b_total += countFieldRefs(s, "zzB");
+  }
+  EXPECT_GT(b_total, 0u) << "nothing was extracted";
+  for (auto* s : res.region_splits) {
+    EXPECT_FALSE(countFieldRefs(s, "zzA") > 0 && countFieldRefs(s, "zzB") > 0)
+        << "a fan aggregated a case head that stays reachable in the host";
+  }
+  // The switch group is still scored; its net saving refuses it.
+  auto fans = mt::fanEvaluations(res);
+  ASSERT_EQ(fans.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(fans.front().fate, msi::CandidateFate::Evaluation_NetNotPositive)
+      << "a fan carrying duplicated mass was admitted";
+}
+
+// The region floor counts the code a candidate moves out of the host. The
+// switch group of the fixture above takes 56 code units but moves out only
+// `:case0`'s 16, since the host keeps `:case1`'s 40. A floor of 50 refuses the
+// switch group and each case alone, even though a heavy OAT weight would make
+// them pay.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_RegionFloorCountsOnlyWhatTheFanEvicts) {
+  auto cfg = mt::regionTestConfig();
+  cfg.net_oat_weight = 100;
+  cfg.min_region_evicted_code_units = 50;
+  auto res = mt::runSplitter("(I)V", switchFanExternalPredCfg(), cfg);
+  EXPECT_EQ(res.region_splits.size(), 0u) << mt::splitSignature(res);
+  EXPECT_TRUE(mt::fanEvaluations(res).empty())
+      << "the fan was scored past the floor";
+}
+
+// The remaining floor counts what the host keeps, `:case1` included: the switch
+// group's split copies it while the host still reaches it from `:ext`. The host
+// keeps the entry (24 sputs and its `if-eqz`), the switch (11 code units with
+// its payload), `:ext`'s sput, `:case1` (20 sputs) and the continuation
+// (`add-int`, `return-void`). The switch keeps both keys: the switch group
+// does not take the default, so emission retargets its edges instead of
+// deleting their keys, and no `cost_split_switch_case` comes off. A floor of
+// exactly that scores the switch group; one more refuses it. A floor that took
+// the host to be the method less the blocks the switch group takes would see
+// 40 code units fewer.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_RemainingFloorCountsADuplicatedCaseHead) {
+  auto cfg = mt::regionTestConfig();
+  const size_t kept = 24 * mt::kSputCodeUnits + 2 + 11 + mt::kSputCodeUnits +
+                      20 * mt::kSputCodeUnits + 2 + 1;
+  cfg.min_region_remaining_code_units = kept;
+  auto at = mt::runSplitter("(I)V", switchFanExternalPredCfg(), cfg);
+  EXPECT_EQ(mt::fanEvaluations(at).size(), 1u) << mt::describeSelection(at);
+  cfg.min_region_remaining_code_units = kept + 1;
+  auto above = mt::runSplitter("(I)V", switchFanExternalPredCfg(), cfg);
+  EXPECT_TRUE(mt::fanEvaluations(above).empty())
+      << mt::describeSelection(above);
+}
+
+// When every case of the switch group is reached only through the switch,
+// nothing is duplicated and `saved` is unchanged.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_SwitchOnlyFanHasNoDuplicatedMass) {
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", switchFanCfg(3, 20), cfg);
+  EXPECT_GE(res.region_splits.size(), 1u);
+  EXPECT_EQ(res.stats.region_emitted_dup_code_units, 0u);
+}
+
 // A region parameter must satisfy every use of the value inside the region, not
 // only describe the value arriving at its entry. Here the object argument `v1`
 // is the receiver of an `Integer` call and of a `String` call in one cold
@@ -1203,6 +1476,240 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DeterminismRunTwice) {
                            mt::regionTestConfig(), prefix);
   });
   EXPECT_TRUE(ok);
+}
+
+// =================================================================
+// Switch groups that return no value
+// =================================================================
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_SwitchFanEmitsSoloWithoutFlag) {
+  // Baseline: with aggregation off, each cold case is split as a region of its
+  // own.
+  std::string code = switchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto cfg = mt::without({"region_aggregation"});
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  EXPECT_EQ(res.region_splits.size(), 3u);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_SwitchFanAggregatesWithFlag) {
+  // With aggregation on, the cases with one continuation merge into strictly
+  // fewer splits: one switch group, dispatching on a copy of the switch, takes
+  // them all and, saving more than the single regions, wins over them in
+  // selection.
+  std::string code = switchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto off = mt::without({"region_aggregation"});
+  auto on = mt::regionTestConfig();
+  auto res_off = mt::runSplitter("(I)V", code, off);
+  auto res_on = mt::runSplitter("(I)V", code, on);
+  EXPECT_GE(res_on.region_splits.size(), 1u);
+  EXPECT_LT(res_on.region_splits.size(), res_off.region_splits.size())
+      << "aggregation should merge co-rejoining cases: off="
+      << res_off.region_splits.size() << " on=" << res_on.region_splits.size();
+  // The switch group's split copies the switch to dispatch on the case.
+  for (auto* split : res_on.region_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(split), "") << show(split);
+  }
+}
+
+// The split's copy of the switch must keep only the grouped case keys. The host
+// sends only the grouped keys' edges to the call block, so an ungrouped key
+// cannot reach the split, and leaving it on the copy would keep a dead key in
+// the switch's payload table. That table is real dex that DedupBlocks cannot
+// fold: it is data on the instruction, not a duplicated block.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_SplitSwitchCarriesOnlyGroupedKeys) {
+  std::string code = switchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  ASSERT_GE(res.region_splits.size(), 1u) << "fixture produced no aggregate";
+
+  // Every assertion below lives inside `if (is_switch)`, so if no emitted split
+  // contains a switch the loop body never runs and the test passes having
+  // checked nothing. Track that and assert it after the walk.
+  bool saw_switch = false;
+  for (auto* split : res.region_splits) {
+    auto& scfg = split->get_code()->cfg();
+    for (auto* b : scfg.blocks()) {
+      auto last = b->get_last_insn();
+      if (last == b->end() || !opcode::is_switch(last->insn->opcode())) {
+        continue;
+      }
+      saw_switch = true;
+      auto branch_edges = scfg.get_succ_edges_of_type(b, cfg::EDGE_BRANCH);
+      EXPECT_GT(branch_edges.size(), 0u)
+          << "a case-less switch is malformed; it should have been collapsed";
+      // Every remaining case edge must land on a real case body, never on the
+      // shared return block a dropped key would have been retargeted to.
+      //
+      // This asserts that property directly rather than bounding the edge
+      // count. A count bound is slack by construction, and deduplicating
+      // targets would be wrong: two case keys may legitimately share one target
+      // (`case 1: case 2:` compiles to exactly that), so distinct targets are
+      // not a property of correct grouping.
+      for (auto* e : branch_edges) {
+        auto* t = e->target();
+        auto first = t->get_first_insn();
+        bool is_return_block =
+            first != t->end() && opcode::is_a_return(first->insn->opcode());
+        EXPECT_FALSE(is_return_block)
+            << "case key retargeted to the shared return block B" << t->id();
+      }
+    }
+  }
+  EXPECT_TRUE(saw_switch)
+      << "no emitted split contains a switch; the per-key assertions never ran";
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_AggregateIsRegionAndNeverHot) {
+  std::string code = switchFanCfg(/* n_cases */ 3, /* body_instrs */ 20);
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  ASSERT_FALSE(res.region_splits.empty());
+  std::string name(res.region_splits.front()->str());
+  EXPECT_NE(name.find("$region"), std::string::npos) << name;
+  EXPECT_EQ(name.find("$hot$"), std::string::npos) << name;
+}
+
+namespace {
+
+// The config for the switch-group cost tests below. A single case takes at most
+// 40 code units out of the host and a two-case switch group 80, so a floor of
+// 59 drops the single cases but keeps the switch group. No suffix may take the
+// cases.
+method_splitting_impl::Config fanCostConfig() {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  cfg.min_region_evicted_code_units = 59;
+  return cfg;
+}
+
+// For the one switch group that `code` emits: the dex growth the model charges
+// it, and the dex code units its emission added.
+std::pair<int64_t, int64_t> fanDexCostAndEmission(
+    const std::string& code, const method_splitting_impl::Config& cfg) {
+  auto res = mt::runSplitter("(I)V", code, cfg);
+  auto fans = mt::evaluationsOf(res, msi::SplitKind::Region,
+                                msi::CandidateFate::Emitted);
+  EXPECT_EQ(fans.size(), 1u) << mt::describeSelection(res);
+  if (fans.size() != 1 || fans.front().heads.size() < 2) {
+    ADD_FAILURE() << "no switch fan was emitted" << mt::describeSelection(res);
+    return {0, 0};
+  }
+  return {fans.front().terms->dex_added,
+          mt::emittedDexDelta(res, "(I)V", code)};
+}
+
+} // namespace
+
+// Two switch groups whose copied switch, pruned to the grouped keys, is packed
+// in one and sparse in the other. The model must charge the sparse one exactly
+// the extra dex code units it emits.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_ChargesPrunedPackedAndSparseDispatchersAsEmitted) {
+  const auto cfg = fanCostConfig();
+  const auto [packed_cost, packed_emitted] =
+      fanDexCostAndEmission(prunedSwitchFanCfg(0, 1, 100), cfg);
+  const auto [sparse_cost, sparse_emitted] =
+      fanDexCostAndEmission(prunedSwitchFanCfg(0, 100, 1), cfg);
+  EXPECT_GT(sparse_emitted, packed_emitted) << "the payloads do not differ";
+  EXPECT_EQ(sparse_cost - packed_cost, sparse_emitted - packed_emitted);
+}
+
+// The model charges every return block the switch group's split is emitted
+// with: one for each member block that leaves the group, and one for the
+// ungrouped default. The base fixture's split has four, and later passes keep
+// three of them. A twin whose first case's head branches to a cold block of its
+// own instead of the continuation also has four, and keeps four. Each is
+// charged what it emits.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_ChargesEveryReturnSiteAsEmitted) {
+  const auto cfg = fanCostConfig();
+  const auto code = twoExitMemberSwitchFanCfg();
+  const std::string branch = "(if-eqz v0 :rejoin)";
+  const auto at = code.find(branch);
+  ASSERT_NE(at, std::string::npos);
+  auto side_exit = code;
+  side_exit.replace(at, branch.size(), "(if-eqz v0 :side)");
+  side_exit.insert(
+      side_exit.rfind(')'),
+      "  (:side)\n  (.src_block \"LFoo;.bar:(I)V\" 6 (0.0 0.0))\n" +
+          mt::sputChain(3, "returnASide") + "  (goto :rejoin)\n");
+  // The returns the switch group's split is emitted with, and those the later
+  // passes leave.
+  auto returns = [&](const std::string& c) {
+    auto res = mt::runSplitter("(I)V", c, cfg);
+    EXPECT_TRUE(hasAggregateMarkers(res, "returnA", "returnB"))
+        << mt::describeSelection(res);
+    std::pair<size_t, size_t> counts{0, 0};
+    for (auto* split : res.region_splits) {
+      if (findSwitchBlock(split) != nullptr) {
+        counts.first = mt::countReturns(split);
+        counts.second = mt::countReturnsAfterCleanup(split);
+      }
+    }
+    return counts;
+  };
+  EXPECT_EQ(returns(code), std::make_pair(size_t{4}, size_t{3}));
+  EXPECT_EQ(returns(side_exit), std::make_pair(size_t{4}, size_t{4}));
+  const auto [base_cost, base_emitted] = fanDexCostAndEmission(code, cfg);
+  const auto [side_cost, side_emitted] = fanDexCostAndEmission(side_exit, cfg);
+  EXPECT_EQ(side_cost - base_cost, side_emitted - base_emitted);
+}
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_AllDuplicatedMassHasZeroEviction) {
+  auto cfg = mt::regionTestConfig();
+  // Isolate region aggregation. Suffix splitting could copy these cold chains
+  // too, and the marker counts over the host and splits below would double.
+  cfg.min_hot_split_size = 1000000;
+  cfg.min_hot_cold_split_size = 1000000;
+  cfg.min_cold_split_size = 1000000;
+  // The two 40-code-unit cases alone fall below this floor, and so does the
+  // 80-code-unit switch group, which evicts nothing: the floor counts what a
+  // split evicts. Generous ratio caps leave the floor the only thing that
+  // refuses it.
+  cfg.min_region_evicted_code_units = 59;
+  cfg.max_overhead_ratio = 1000.0f;
+  cfg.max_hot_overhead_ratio = 1000.0f;
+  cfg.max_huge_overhead_ratio = 1000.0f;
+
+  // With no floor, the two cases form a switch group, and it evicts nothing:
+  // the hot `ext0` and `ext1` still enter each case, so the host keeps both.
+  auto no_floor = cfg;
+  no_floor.min_region_evicted_code_units = 0;
+  auto formed =
+      mt::runSplitter("(III)V", allDuplicatedSwitchFanCfg(), no_floor);
+  const auto fans = mt::fanEvaluations(formed);
+  ASSERT_EQ(fans.size(), 1u) << mt::describeSelection(formed);
+  EXPECT_EQ(fans.front().heads.size(), 2u);
+  ASSERT_TRUE(fans.front().terms.has_value());
+  EXPECT_EQ(fans.front().terms->saved, 0);
+
+  auto res = mt::runSplitter("(III)V", allDuplicatedSwitchFanCfg(), cfg);
+
+  EXPECT_EQ(mt::admittedSeeds(res), 2u);
+  EXPECT_TRUE(mt::fanEvaluations(res).empty()) << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_NetNotPositive],
+      0u);
+  EXPECT_TRUE(res.region_splits.empty());
+  auto conserved_count = [&](std::string_view marker) {
+    size_t count = countFieldRefs(res.main_method, marker);
+    for (auto* split : res.region_splits) {
+      count += countFieldRefs(split, marker);
+    }
+    for (auto* split : res.suffix_splits) {
+      count += countFieldRefs(split, marker);
+    }
+    return count;
+  };
+  EXPECT_EQ(conserved_count("fan0"), 20u);
+  EXPECT_EQ(conserved_count("fan1"), 20u);
 }
 
 TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TryCatchMethodRegion) {
@@ -1671,6 +2178,175 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 
 namespace {
 
+// A switch whose two cold cases and its cold default all have one hot
+// continuation, beside one hot case. The switch group takes the default with
+// the cold cases.
+std::string groupedDefaultFanCfg(size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (:case0 :case1 :hot))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "dflt") << "  (goto :rejoin)\n";
+  for (size_t i = 0; i < 2; ++i) {
+    oss << "  (:case" << i << " " << i << ")\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << (2 + i) << " (0.0 0.0))\n"
+        << mt::sputChain(body_instrs, "fan" + std::to_string(i))
+        << "  (goto :rejoin)\n";
+  }
+  oss << "  (:hot 2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_GroupedDefaultDeletesGroupedKeysInTheHost) {
+  // When the switch group takes the switch's default too, the grouped case keys
+  // can simply go: they fall through to the default, which now goes to the call
+  // block. The host switch keeps only the hot key, before any later pass cleans
+  // up.
+  auto res =
+      mt::runSplitter("(I)V", groupedDefaultFanCfg(20), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  for (const auto* marker : {"dflt", "fan0", "fan1"}) {
+    EXPECT_EQ(mt::countFieldRefsIn(res, marker, mt::Where::RegionSplits), 20u)
+        << marker;
+  }
+  auto* sw = findSwitchBlock(res.main_method);
+  ASSERT_NE(sw, nullptr);
+  auto keys = rawSwitchKeys(sw);
+  std::sort(keys.begin(), keys.end());
+  EXPECT_EQ(keys, (std::vector<std::optional<int32_t>>{std::nullopt, 2}));
+}
+
+namespace {
+
+// A switch whose two cold cases continue at the same block, beside a hot case
+// and a hot default. Each block writes its own field marker.
+std::string ungroupedDefaultFanCfg(size_t body_instrs) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (switch v0 (:case0 :hot1 :case2))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (1.0 1.0))\n"
+      << mt::sputChain(1, "hotDefault") << "  (goto :rejoin)\n"
+      << "  (:case0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fan0") << "  (goto :rejoin)\n"
+      << "  (:hot1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (1.0 1.0))\n"
+      << mt::sputChain(1, "hotCase") << "  (goto :rejoin)\n"
+      << "  (:case2 2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "fan2") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (1.0 1.0))\n"
+      << mt::sputChain(1, "after") << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_UngroupedDefaultRetargetsGroupedKeys) {
+  // A switch group that leaves the default in the host keeps the host switch
+  // and points each grouped key at the call block, so every cold case is still
+  // entered by its own key. Deleting the grouped keys instead would send them
+  // to the hot default, and the cold cases would never run.
+  std::map<std::optional<int32_t>, cfg::BlockId> target_before;
+  auto before_split = [&](DexMethod* method) {
+    auto* sw = findSwitchBlock(method);
+    ASSERT_NE(sw, nullptr);
+    for (auto* e : sw->succs()) {
+      target_before[e->case_key()] = e->target()->id();
+    }
+  };
+  // No suffix split: one would retarget the hot case's and the default's edges
+  // after the switch group, and the targets checked are the ones the switch
+  // group leaves.
+  auto config = mt::regionTestConfig();
+  config.min_hot_split_size = config.min_hot_cold_split_size =
+      config.min_cold_split_size = config.min_suffix_sub_floor_split_size =
+          1000;
+  auto res = mt::runSplitter("(I)V", ungroupedDefaultFanCfg(20), config, "LFoo",
+                             {}, before_split);
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  ASSERT_TRUE(res.suffix_splits.empty());
+  ASSERT_TRUE(hasAggregateMarkers(res, "fan0", "fan2"));
+  auto* sw = findSwitchBlock(res.main_method);
+  ASSERT_NE(sw, nullptr);
+  auto keys = rawSwitchKeys(sw);
+  std::sort(keys.begin(), keys.end());
+  EXPECT_EQ(keys, (std::vector<std::optional<int32_t>>{std::nullopt, 0, 1, 2}));
+  // The grouped keys 0 and 2 enter the call block; the hot key 1 and the
+  // default keep the targets they had.
+  const auto* split = res.region_splits.front();
+  auto invokes_split = [split](cfg::Block* b) {
+    for (const auto& mie : ir_list::InstructionIterable(b)) {
+      if (mie.insn->has_method() && mie.insn->get_method() == split) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (auto* e : sw->succs()) {
+    const auto key = e->case_key();
+    if (key == 0 || key == 2) {
+      EXPECT_TRUE(invokes_split(e->target())) << "key " << *key;
+    } else {
+      EXPECT_EQ(e->target()->id(), target_before.at(key))
+          << "key " << (key ? std::to_string(*key) : "default");
+    }
+  }
+}
+
+namespace {
+
+// A candidate with only what `precedes_by_identity` reads.
+struct IdentityOnly {
+  bool sw;
+  size_t ident;
+  std::vector<cfg::BlockId> heads;
+  bool is_switch() const { return sw; }
+  size_t id() const { return ident; }
+  std::vector<cfg::BlockId> head_ids() const { return heads; }
+  size_t blocks{0};
+  size_t region_block_count() const { return blocks; }
+};
+
+} // namespace
+
+// Every switch group off one switch shares its `id()`, so two such groups are
+// told apart by their heads' ids. Without that the order is not total, and
+// which switch group selection keeps depends on the order the candidates arrive
+// in.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOutAgg_FansOffOneSwitchAreOrderedByHeads) {
+  const IdentityOnly a{true, 7, {3, 4}};
+  const IdentityOnly b{true, 7, {5, 6}};
+  EXPECT_TRUE(msi::precedes_by_identity(a, b));
+  EXPECT_FALSE(msi::precedes_by_identity(b, a));
+}
+
+// One head can give two regions: one that returns a value and a nearer one that
+// returns none. They are told apart by size, the nearer, smaller one first.
+TEST_F(MethodSplitterRegionNoLiveOutTest, RegionsOfOneSeedAreOrderedBySize) {
+  const IdentityOnly near{false, 3, {3}, 2};
+  const IdentityOnly far{false, 3, {3}, 4};
+  EXPECT_TRUE(msi::precedes_by_identity(near, far));
+  EXPECT_FALSE(msi::precedes_by_identity(far, near));
+}
+
+namespace {
+
 // The ratio caps and per-split scoring costs at their default values, so the
 // overhead-ratio sweep steps through 0.01 and 0.02 for a hot host.
 msi::Config defaultSweepConfig() {
@@ -1720,6 +2396,23 @@ std::string sweepRegion(bool cold) {
   return oss.str();
 }
 
+// A switch group of two cold cases of 60 code units each, continuing at the hot
+// code after the switch.
+std::string sweepFan() {
+  std::ostringstream oss;
+  oss << "  (switch v0 (:c0 :c1))\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (goto :rejoin)\n"
+      << "  (:c0 0)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(60, "fan0") << "  (goto :rejoin)\n"
+      << "  (:c1 1)\n"
+      << "  (.src_block \"LFoo;.bar:(II)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(60, "fan1") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n";
+  return oss.str();
+}
+
 } // namespace
 
 // Regions are not part of the overhead-ratio sweep, which stops at the first
@@ -1745,6 +2438,46 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
         << mt::splitSignature(res);
     if (with_region) {
       EXPECT_EQ(res.region_splits.size(), 1u) << mt::splitSignature(res);
+    }
+  }
+}
+
+// The other direction: a suffix the sweep admits at the first ratio does not
+// hide a switch group, which is scored outside the sweep. Each case alone is
+// below the region floor.
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOutAgg_SuffixDoesNotHideAFan) {
+  auto cfg = defaultSweepConfig();
+  cfg.min_region_evicted_code_units = 64;
+  std::ostringstream tail;
+  tail << "  (.src_block \"LFoo;.bar:(II)V\" 10 " << mt::kHotWeights << ")\n"
+       << "  (if-eqz v1 :tail)\n"
+       << "  (.src_block \"LFoo;.bar:(II)V\" 11 " << mt::kHotWeights << ")\n"
+       << "  " << mt::nonMergeableRejoin() << "\n  (return-void)\n"
+       << "  (:tail)\n"
+       << "  (.src_block \"LFoo;.bar:(II)V\" 12 " << mt::kColdWeights << ")\n"
+       << mt::sizedChain(100, "tail") << "  (return-void)\n";
+  for (bool with_tail : {false, true}) {
+    std::ostringstream oss;
+    oss << "(\n  (load-param v0)\n  (load-param v1)\n"
+        << "  (.src_block \"LFoo;.bar:(II)V\" 0 " << mt::kHotWeights << ")\n"
+        << mt::sizedChain(1700, "hot") << sweepFan()
+        << "  (.src_block \"LFoo;.bar:(II)V\" 5 " << mt::kHotWeights << ")\n";
+    if (with_tail) {
+      oss << tail.str();
+    } else {
+      oss << "  " << mt::nonMergeableRejoin() << "\n  (return-void)\n";
+    }
+    oss << ")\n";
+    auto res = mt::runSplitter("(II)V", oss.str(), cfg);
+    EXPECT_TRUE(hasAggregateMarkers(res, "fan0", "fan1"))
+        << (with_tail ? "with" : "without") << " the tail"
+        << mt::splitSignature(res);
+    if (with_tail) {
+      EXPECT_EQ(mt::countFieldRefsIn(res, "tail", mt::Where::SuffixSplits),
+                mt::countFieldRefsIn(res, "tail", mt::Where::AllSplits))
+          << mt::splitSignature(res);
+      EXPECT_GT(mt::countFieldRefsIn(res, "tail", mt::Where::SuffixSplits), 0u)
+          << mt::splitSignature(res);
     }
   }
 }

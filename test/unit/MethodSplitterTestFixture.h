@@ -161,6 +161,7 @@ struct Capability {
 // Every region option. A test fails when `MethodSplittingPass` binds a
 // `region_*` option that has no entry here.
 inline constexpr auto kCapabilities = std::to_array<Capability>({
+    {"region_aggregation", &method_splitting_impl::Config::region_aggregation},
     {"region_wide_result", &method_splitting_impl::Config::region_wide_result},
 });
 
@@ -226,9 +227,21 @@ std::optional<method_splitting_impl::ClosureNetTerms> firstNetSaving(
 int64_t dexAddedCost(const std::string& code,
                      const method_splitting_impl::Config& cfg);
 
+// The dex code units emission added: the host and every split of `res`, less
+// the original host `code_sexpr` (signature `sig`). Both sides are measured
+// after DedupBlocks and ReduceGotos, as the dex holds them. Runs that cleanup
+// on `res`'s methods in place, so call it last.
+int64_t emittedDexDelta(const SplitResult& res,
+                        std::string_view sig,
+                        std::string_view code_sexpr);
+
 // The region candidates of `res` that were refused when typing their results or
 // the plan built from that typing.
 size_t typingRefusals(const SplitResult& res);
+
+// The evaluation records of `res`'s switch groups.
+std::vector<method_splitting_impl::CandidateEvaluation> fanEvaluations(
+    const SplitResult& res);
 
 // The heads discovery passed on to scoring as region closures, in the first
 // iteration.

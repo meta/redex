@@ -120,6 +120,18 @@ TEST_F(IRAssemblerTest, rejectsMalformedRegister) {
   }
 }
 
+TEST_F(IRAssemblerTest, findOpcodeMapsANameToItsOpcode) {
+  EXPECT_EQ(assembler::find_opcode("const-string"), OPCODE_CONST_STRING);
+}
+
+TEST_F(IRAssemblerTest, findOpcodeRejectsAnUnknownName) {
+  EXPECT_EQ(assembler::find_opcode("frobnicate"), std::nullopt);
+}
+
+TEST_F(IRAssemblerTest, getOpcodeNameReturnsTheAssemblerSpelling) {
+  EXPECT_EQ(assembler::get_opcode_name(OPCODE_CONST_STRING), "const-string");
+}
+
 // The assembler preserves the authored source-block id verbatim: it does not
 // renumber (DFS renumbering only happens in insert_source_blocks). Cover a
 // mid-range id, 0, and the reserved kSyntheticId (UINT32_MAX).

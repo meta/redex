@@ -30,8 +30,15 @@ std::optional<std::string> verify_areequal_semantics();
  * Whether a rewrite may make the code of a method of `declaring_type` refer to
  * `type`, which that code may not refer to yet: the store rules of `xstores`
  * must allow the reference. Without `xstores`, no type may be added.
+ *
+ * With `x_dex_refs`, the snapshot of every dex's references taken after
+ * InterDex packed the dexes up to their limits, the dex of `declaring_type`
+ * must also refer to `type` already, so that no dex refers to more types than
+ * before. The snapshot does not change while methods are rewritten, so the
+ * answer does not depend on the order in which they are rewritten.
  */
 bool can_add_type_ref(const XStoreRefs* xstores,
+                      const XDexMethodRefs* x_dex_refs,
                       const DexType* declaring_type,
                       const DexType* type);
 
@@ -66,6 +73,8 @@ class Transform final {
     const ConcurrentSet<DexMethod*>* getter_methods_for_immutable_fields{
         nullptr};
     const UnorderedSet<DexMethodRef*>* pure_methods{nullptr};
+    // Set when the code is rewritten after InterDex; see `can_add_type_ref`.
+    const XDexMethodRefs* x_dex_refs{nullptr};
     Config() {}
   };
 
@@ -247,11 +256,15 @@ class Transform final {
 class value_to_instruction_visitor final
     : public boost::static_visitor<std::vector<IRInstruction*>> {
  public:
+  // `xstores`, `x_dex_refs` and `declaring_type` decide whether a constant
+  // may name a type, as `can_add_type_ref` says.
   explicit value_to_instruction_visitor(const IRInstruction* original,
                                         const XStoreRefs* xstores,
+                                        const XDexMethodRefs* x_dex_refs,
                                         const DexType* declaring_type)
       : m_original(original),
         m_xstores(xstores),
+        m_x_dex_refs(x_dex_refs),
         m_declaring_type(declaring_type) {}
 
   std::vector<IRInstruction*> operator()(
@@ -285,7 +298,7 @@ class value_to_instruction_visitor final
       return {};
     }
     auto* type = (*cst)->to_mutable();
-    if (!can_add_type_ref(m_xstores, m_declaring_type, type)) {
+    if (!can_add_type_ref(m_xstores, m_x_dex_refs, m_declaring_type, type)) {
       return {};
     }
     IRInstruction* insn = new IRInstruction(OPCODE_CONST_CLASS);
@@ -314,6 +327,7 @@ class value_to_instruction_visitor final
  private:
   const IRInstruction* m_original;
   const XStoreRefs* m_xstores;
+  const XDexMethodRefs* m_x_dex_refs;
   const DexType* m_declaring_type;
 };
 

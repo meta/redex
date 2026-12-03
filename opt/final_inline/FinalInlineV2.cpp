@@ -469,10 +469,13 @@ FinalInlinePassV2::Stats inline_final_gets(
             continue;
           }
           auto cfg_it = block->to_cfg_instruction_iterator(it);
+          // This pass does not preserve `DexLimitsObeyed`, so it runs before
+          // InterDex packs the dexes.
           auto replacement = ConstantValue::apply_visitor(
               cp::value_to_instruction_visitor(
                   code.cfg().move_result_of(cfg_it)->insn,
                   xstores,
+                  /* x_dex_refs */ nullptr,
                   method->get_class()),
               wps.get_field_value(field));
           if (replacement.empty()) {

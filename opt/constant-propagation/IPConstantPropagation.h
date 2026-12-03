@@ -240,9 +240,11 @@ program resolves to (JLS 3.10.5):
   void compute_analysis_stats(const WholeProgramState&,
                               const UnorderedSet<const DexField*>&);
 
+  // `x_dex_refs` is set after InterDex; see `can_add_type_ref`.
   void optimize(const Scope&,
                 const TypeSystem& type_system,
                 const XStoreRefs& xstores,
+                const XDexMethodRefs* x_dex_refs,
                 const FixpointIterator&,
                 const ImmutableAttributeAnalyzerState*,
                 const NullCheckMethods& null_check_methods);

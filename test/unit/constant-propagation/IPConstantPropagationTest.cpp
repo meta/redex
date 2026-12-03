@@ -21,6 +21,7 @@
 #include "DebugUtils.h"
 #include "DefinitelyAssignedIFields.h"
 #include "DexAnnotation.h"
+#include "DexLimits.h"
 #include "DexUtil.h"
 #include "IPConstantPropagationAnalysis.h"
 #include "IRAssembler.h"
@@ -6892,11 +6893,135 @@ struct IPCPAddedTypeRefsTest : public InterproceduralConstantPropagationTest {
         body + ")"));
     return creator.create();
   }
+
+  // A class with fields of fresh types, so many that `dex` plus this class
+  // refers to one type fewer than a dex may hold for `min_sdk`: the fullest
+  // dex that passes which add code after InterDex may leave (see
+  // `TypeRefRoom::can_add`).
+  static DexClass* create_type_ref_filler(const DexClasses& dex,
+                                          int32_t min_sdk) {
+    auto* filler_type = DexType::make_type("LFiller;");
+    UnorderedSet<const DexType*> type_refs{filler_type,
+                                           type::java_lang_Object()};
+    for (auto* cls : dex) {
+      cls->gather_types(type_refs);
+    }
+    ClassCreator creator(filler_type);
+    creator.set_super(type::java_lang_Object());
+    const size_t max_type_refs = get_max_type_refs(min_sdk);
+    for (size_t i = 0; type_refs.size() + i < max_type_refs - 1; ++i) {
+      auto name = std::to_string(i);
+      creator.add_field(
+          DexField::make_field("LFiller;.f" + name + ":LT" + name + ";")
+              ->make_concrete(ACC_PUBLIC));
+    }
+    auto* filler = creator.create();
+    filler->gather_types(type_refs);
+    always_assert(type_refs.size() == max_type_refs - 1);
+    return filler;
+  }
+
+  // Runs IPCP on `stores` through a PassManager, which tells it whether
+  // InterDex has run. Returns the min_sdk the pass ran with.
+  static int32_t run_through_pass_manager(DexStoresVector& stores,
+                                          bool interdex_has_run) {
+    Json::Value json_config(Json::objectValue);
+    json_config["InterproceduralConstantPropagationPass"] =
+        Json::Value(Json::objectValue);
+    ConfigFiles pass_conf(json_config);
+    pass_conf.parse_global_config();
+    InterproceduralConstantPropagationPass pass;
+    std::vector<Pass*> passes{&pass};
+    PassManager manager(passes, pass_conf);
+    if (interdex_has_run) {
+      manager.record_running_interdex();
+    }
+    manager.run_passes(stores, pass_conf);
+    return manager.get_redex_options().min_sdk;
+  }
+
+  // Runs IPCP on one store with the dexes `{callee, filler}` and `{caller}`.
+  // After InterDex, checks that every dex stays within its type reference
+  // limit, as IPCP's `DexLimitsObeyed` promises. Returns the callee's code.
+  std::string run_on_full_dex(const std::string& callee_body,
+                              bool interdex_has_run) {
+    auto* caller = create_caller();
+    auto* callee = create_callee(callee_body);
+    // The default `RedexOptions` a PassManager starts from.
+    const auto min_sdk = RedexOptions().min_sdk;
+    DexClasses full_dex{callee};
+    full_dex.push_back(create_type_ref_filler(full_dex, min_sdk));
+    auto store = DexStore("classes");
+    store.add_classes(full_dex);
+    store.add_classes({caller});
+    DexStoresVector stores({store});
+    always_assert(run_through_pass_manager(stores, interdex_has_run) ==
+                  min_sdk);
+
+    if (interdex_has_run) {
+      // The dex writer requires each dex to refer to fewer types than this.
+      for (const auto& dex : stores.front().get_dexen()) {
+        UnorderedSet<const DexType*> type_refs;
+        for (auto* cls : dex) {
+          cls->gather_types(type_refs);
+        }
+        EXPECT_LT(type_refs.size(), get_max_type_refs(min_sdk));
+      }
+    }
+    return assembler::to_string(callee->get_dmethods().front()->get_code());
+  }
 };
+
+// The callee's dex is full, and only `LBar;.caller` in another dex refers to
+// `LBar;`: writing `Bar.class` into the callee as a parameter constant
+// overflows its dex.
+TEST_F(IPCPAddedTypeRefsTest, knownClassParamNotMaterializedIntoFullDex) {
+  run_on_full_dex(R"(
+    (
+     (load-param-object v0)
+     (load-param-object v1)
+     (if-eqz v0 :null)
+     (const v2 1)
+     (return v2)
+     (:null)
+     (const v2 0)
+     (return v2)
+    )
+  )",
+                  /* interdex_has_run */ true);
+}
+
+// As above, but the callee calls `Class.isInstance` and `Class.cast` on the
+// known class, which would become an `instance-of` and a `check-cast` naming
+// `LBar;`.
+TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsNotReplacedIntoFullDex) {
+  run_on_full_dex(kClassLiteralMethodsBody, /* interdex_has_run */ true);
+}
+
+// Before InterDex, which packs the dexes only later, the same rewrites happen.
+TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsReplacedBeforeInterDex) {
+  auto code =
+      run_on_full_dex(kClassLiteralMethodsBody, /* interdex_has_run */ false);
+  auto expected = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (load-param-object v1)
+     (const-class "LBar;")
+     (move-result-pseudo-object v0)
+     (check-cast v1 "LBar;")
+     (move-result-pseudo-object v3)
+     (instance-of v1 "LBar;")
+     (move-result-pseudo v2)
+     (return v2)
+    )
+  )");
+  EXPECT_EQ(code, assembler::to_string(expected.get()));
+}
 
 // `LFoo;` is in the root store and `LBar;` in a store that depends on it, so
 // code in `LFoo;` may not refer to `LBar;` (see `XStoreRefs`). The calls on the
-// known `Bar.class` must stay calls.
+// known `Bar.class` must stay calls. The pass runs before InterDex, so that
+// only the store rules keep them.
 TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsNotReplacedAcrossStores) {
   auto* callee = create_callee(kClassLiteralMethodsBody);
   auto* caller = create_caller();
@@ -6905,12 +7030,9 @@ TEST_F(IPCPAddedTypeRefsTest, classLiteralMethodsNotReplacedAcrossStores) {
   auto feature_store = DexStore("feature");
   feature_store.add_classes({caller});
   DexStoresVector stores({root_store, feature_store});
-  walk::code(build_class_scope(stores),
-             [](DexMethod*, IRCode& code) { code.build_cfg(); });
-  InterproceduralConstantPropagationPass().run(stores, conf);
+  run_through_pass_manager(stores, /* interdex_has_run */ false);
 
   auto* check = callee->get_dmethods().front();
-  check->get_code()->clear_cfg();
   auto expected = assembler::ircode_from_string(kClassLiteralMethodsBody);
   EXPECT_CODE_EQ(check->get_code(), expected.get());
 }

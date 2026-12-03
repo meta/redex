@@ -8,6 +8,7 @@
 #include "IPConstantPropagation.h"
 
 #include <future>
+#include <optional>
 
 #include "AtomicStatCounter.h"
 #include "ConfigFiles.h"
@@ -17,6 +18,7 @@
 #include "ConstructorParams.h"
 #include "Debug.h"
 #include "DefinitelyAssignedIFields.h"
+#include "DexStore.h"
 #include "DexUtil.h"
 #include "IPConstantPropagationAnalysis.h"
 #include "MethodOverrideGraph.h"
@@ -313,6 +315,7 @@ void PassImpl::optimize(
     const Scope& scope,
     const TypeSystem& type_system,
     const XStoreRefs& xstores,
+    const XDexMethodRefs* x_dex_refs,
     const FixpointIterator& fp_iter,
     const ImmutableAttributeAnalyzerState* immut_analyzer_state,
     const NullCheckMethods& null_check_methods) {
@@ -343,6 +346,7 @@ void PassImpl::optimize(
           config.getter_methods_for_immutable_fields =
               &immut_analyzer_state->attribute_methods;
           config.pure_methods = &pure_methods;
+          config.x_dex_refs = x_dex_refs;
           Transform tf(config, null_check_methods);
           tf.legacy_apply_constants_and_prune_unreachable(
               ipa->fp_iter,
@@ -400,6 +404,12 @@ void PassImpl::run(const DexStoresVector& stores,
 
   auto scope = build_class_scope(stores);
   XStoreRefs xstores(stores, conf.normal_primary_dex());
+  // InterDex packed each dex up to its reference limits, so a rewrite may add
+  // only types its method's dex already refers to.
+  std::optional<XDexMethodRefs> x_dex_refs;
+  if (m_interdex_has_run) {
+    x_dex_refs.emplace(stores);
+  }
 
   walk::parallel::code(scope, [&](const DexMethod* /*method*/, IRCode& code) {
     always_assert(code.cfg_built());
@@ -429,8 +439,8 @@ void PassImpl::run(const DexStoresVector& stores,
               &string_analyzer_state, &package_name_state, null_check_methods);
   m_stats.fp_iter = fp_iter->get_stats();
   auto type_system = type_system_future.get();
-  optimize(scope, type_system, xstores, *fp_iter, &immut_analyzer_state,
-           null_check_methods);
+  optimize(scope, type_system, xstores, x_dex_refs ? &*x_dex_refs : nullptr,
+           *fp_iter, &immut_analyzer_state, null_check_methods);
 }
 
 void PassImpl::eval_pass(DexStoresVector& /*stores*/,

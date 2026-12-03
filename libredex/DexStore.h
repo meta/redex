@@ -472,7 +472,8 @@ class XDexMethodRefs : public XDexRefs {
       const cfg::ControlFlowGraph& callee_cfg,
       UnorderedSet<const DexType*> refined_init_class_types) const;
 
-  bool has_cross_dex_refs(const Refs& callee_refs, DexType* caller_class) const;
+  bool has_cross_dex_refs(const Refs& callee_refs,
+                          const DexType* caller_class) const;
 
  private:
   std::vector<Refs> m_dex_refs;

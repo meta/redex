@@ -367,7 +367,7 @@ XDexMethodRefs::Refs XDexMethodRefs::get_for_callee(
 }
 
 bool XDexMethodRefs::has_cross_dex_refs(const Refs& callee_refs,
-                                        DexType* caller_class) const {
+                                        const DexType* caller_class) const {
   const auto& caller_refs = m_dex_refs.at(get_dex_idx(caller_class));
 
   // Check if there's init-class instructions in the callee that might

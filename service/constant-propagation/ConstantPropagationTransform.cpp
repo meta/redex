@@ -142,7 +142,9 @@ bool Transform::replace_with_const(const ConstantEnvironment& env,
     return replace_primary_with_const(value, cfg_it, xstores, declaring_type);
   }
   auto replacement = ConstantValue::apply_visitor(
-      value_to_instruction_visitor(insn, xstores, declaring_type), value);
+      value_to_instruction_visitor(insn, xstores, m_config.x_dex_refs,
+                                   declaring_type),
+      value);
   if (replacement.empty()) {
     return false;
   }
@@ -162,7 +164,7 @@ bool Transform::replace_primary_with_const(
     const DexType* declaring_type) {
   auto replacement = ConstantValue::apply_visitor(
       value_to_instruction_visitor(move_result_it->insn, xstores,
-                                   declaring_type),
+                                   m_config.x_dex_refs, declaring_type),
       value);
   if (replacement.empty()) {
     return false;
@@ -211,7 +213,9 @@ void Transform::generate_const_param(const ConstantEnvironment& env,
   auto* insn = cfg_it->insn;
   auto value = env.get(insn->dest());
   auto replacement = ConstantValue::apply_visitor(
-      value_to_instruction_visitor(insn, xstores, declaring_type), value);
+      value_to_instruction_visitor(insn, xstores, m_config.x_dex_refs,
+                                   declaring_type),
+      value);
   if (replacement.empty()) {
     return;
   }
@@ -221,9 +225,18 @@ void Transform::generate_const_param(const ConstantEnvironment& env,
 }
 
 bool can_add_type_ref(const XStoreRefs* xstores,
+                      const XDexMethodRefs* x_dex_refs,
                       const DexType* declaring_type,
                       const DexType* type) {
-  return xstores != nullptr && !xstores->illegal_ref(declaring_type, type);
+  if (xstores == nullptr || xstores->illegal_ref(declaring_type, type)) {
+    return false;
+  }
+  if (x_dex_refs == nullptr) {
+    return true;
+  }
+  XDexMethodRefs::Refs refs;
+  refs.types.insert(type);
+  return !x_dex_refs->has_cross_dex_refs(refs, declaring_type);
 }
 
 bool is_known_non_null(const ConstantValue& val) {
@@ -852,6 +865,7 @@ struct ClassLiteralMethodsReplacer {
                       const DexMethodRef* ref,
                       const ConstantEnvironment& env,
                       const XStoreRefs* xstores,
+                      const XDexMethodRefs* x_dex_refs,
                       const DexType* declaring_type,
                       const cfg::InstructionIterator& cfg_it,
                       cfg::CFGMutation& mutation,
@@ -859,7 +873,7 @@ struct ClassLiteralMethodsReplacer {
                       Transform::Context& context) {
     const auto* class_type = maybe_get_class(insn, env);
     if (class_type == nullptr ||
-        !can_add_type_ref(xstores, declaring_type, class_type)) {
+        !can_add_type_ref(xstores, x_dex_refs, declaring_type, class_type)) {
       return;
     }
     if (ref == context.clmr.class_isinstance) {
@@ -1056,9 +1070,9 @@ void Transform::simplify_instruction(const ConstantEnvironment& env,
   case OPCODE_INVOKE_DIRECT: {
     // It is OK not to resolve the method, as these are core Java classes.
     if (ClassLiteralMethodsReplacer::matches(insn->get_method(), context)) {
-      ClassLiteralMethodsReplacer::replace(insn, insn->get_method(), env,
-                                           xstores, declaring_type, cfg_it,
-                                           *m_mutation, m_stats, context);
+      ClassLiteralMethodsReplacer::replace(
+          insn, insn->get_method(), env, xstores, m_config.x_dex_refs,
+          declaring_type, cfg_it, *m_mutation, m_stats, context);
       break;
     }
     remove_attribute_getter_call(env, cfg_it, xstores, declaring_type);

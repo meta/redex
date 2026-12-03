@@ -249,7 +249,7 @@ std::optional<ReturnShape> plan_region_return(
     }
     return ReturnDirect{.value = live_outs[0]};
   }
-  if (!config.region_multi_primitive_array) {
+  if (!is_array_tier_enabled(config, ArrayTier::Primitive)) {
     return std::nullopt;
   }
   const auto* element = primitive_array_element(live_outs, may_write_back);

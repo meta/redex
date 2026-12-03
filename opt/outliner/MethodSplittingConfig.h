@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -178,33 +180,62 @@ struct Config {
   // Refuses a configuration no run may use. Config is untrusted input, so the
   // checks run in opt builds too. Region capability rules apply only while
   // `enable_region_splitting` is on.
-  void validate() const {
-    // The weight multiplies every net saving: an infinite one makes them NaN or
-    // infinite and breaks the ranking.
-    always_assert_log(std::isfinite(net_oat_weight) && net_oat_weight > 0,
-                      "net_oat_weight must be finite and positive, got %f",
-                      static_cast<double>(net_oat_weight));
-    if (!enable_region_splitting) {
-      return;
-    }
-    always_assert_log(
-        !region_aggregation_different_rejoin || region_aggregation,
-        "region_aggregation_different_rejoin requires region_aggregation");
-    always_assert_log(max_region_outputs >= 2 || !region_multi_primitive_array,
-                      "an array return needs max_region_outputs >= 2, got %u",
-                      max_region_outputs);
-  }
+  void validate() const;
 };
 
 // The ways a region can return two or more values. Each packs the values into
 // one array.
 enum class ArrayTier : uint8_t { Primitive, Object };
 
+struct ArrayTierFlag {
+  ArrayTier tier;
+  bool Config::* flag;
+};
+
+// The flag that turns on each kind of array return. Every check of a kind
+// reads its flag through this table (`is_array_tier_enabled`).
+inline constexpr auto kArrayTierFlags = std::to_array<ArrayTierFlag>({
+    {ArrayTier::Primitive, &Config::region_multi_primitive_array},
+});
+
+inline bool is_array_tier_enabled(const Config& config, ArrayTier tier) {
+  for (const auto& row : kArrayTierFlags) {
+    if (row.tier == tier) {
+      return config.*row.flag;
+    }
+  }
+  not_reached();
+}
+
+inline bool is_any_array_tier_enabled(const Config& config) {
+  return std::any_of(
+      kArrayTierFlags.begin(), kArrayTierFlags.end(),
+      [&](const ArrayTierFlag& row) { return config.*row.flag; });
+}
+
 // The most results a region may return to its host: one when no array return
 // is enabled, else `max_region_outputs`, which `validate` requires to be at
 // least 2.
 inline size_t max_marshalable_live_outs(const Config& config) {
-  return config.region_multi_primitive_array ? config.max_region_outputs : 1;
+  return is_any_array_tier_enabled(config) ? config.max_region_outputs : 1;
+}
+
+inline void Config::validate() const {
+  // The weight multiplies every net saving: an infinite one makes them NaN or
+  // infinite and breaks the ranking.
+  always_assert_log(std::isfinite(net_oat_weight) && net_oat_weight > 0,
+                    "net_oat_weight must be finite and positive, got %f",
+                    static_cast<double>(net_oat_weight));
+  if (!enable_region_splitting) {
+    return;
+  }
+  always_assert_log(
+      !region_aggregation_different_rejoin || region_aggregation,
+      "region_aggregation_different_rejoin requires region_aggregation");
+  always_assert_log(max_region_outputs >= 2 ||
+                        !is_any_array_tier_enabled(*this),
+                    "an array return needs max_region_outputs >= 2, got %u",
+                    max_region_outputs);
 }
 
 } // namespace method_splitting_impl

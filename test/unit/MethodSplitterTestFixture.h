@@ -27,6 +27,7 @@
 // errors when two `.cpp` files in the same `redex_test` target both
 // pull it in.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <functional>
@@ -189,8 +190,22 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
 
 // The flags of every array return: without them a region returns at most one
 // value.
-inline constexpr std::array<std::string_view, 1> kMultiOutputTiers{
-    "region_multi_primitive_array"};
+inline constexpr auto kMultiOutputTiers = [] {
+  std::array<std::string_view, method_splitting_impl::kArrayTierFlags.size()>
+      names{};
+  for (size_t i = 0; i < names.size(); i++) {
+    for (const auto& cap : kCapabilities) {
+      if (cap.flag == method_splitting_impl::kArrayTierFlags[i].flag) {
+        names[i] = cap.name;
+      }
+    }
+  }
+  return names;
+}();
+static_assert(std::none_of(kMultiOutputTiers.begin(),
+                           kMultiOutputTiers.end(),
+                           [](std::string_view n) { return n.empty(); }),
+              "every array return flag needs a row in kCapabilities");
 
 // The entry of `kCapabilities` named `name`.
 const Capability& capability(std::string_view name);

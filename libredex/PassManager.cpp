@@ -232,16 +232,8 @@ class CheckerConfig {
     };
 
     auto run_checker_tmpl = [&](DexMethod* dex_method, auto fn) {
-      IRTypeChecker checker(dex_method, m_validate_access,
-                            m_config.validate_invoke_super);
-      if (m_config.verify_moves) {
-        checker.verify_moves();
-      }
-      if (m_config.check_no_overwrite_this) {
-        checker.check_no_overwrite_this();
-      }
-      checker.relaxed_init_check();
-      return fn(std::move(checker));
+      return fn(make_ir_type_checker(dex_method, m_config, m_validate_access,
+                                     m_config.check_no_overwrite_this));
     };
     auto run_checker = [&](DexMethod* dex_method) {
       return run_checker_tmpl(dex_method, [](auto checker) {

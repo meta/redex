@@ -15,6 +15,7 @@
 class DexMethod;
 class DexType;
 class IRInstruction;
+struct IRTypeCheckerConfig;
 
 /*
  * This class takes a method, infers the type of all registers and checks that
@@ -195,3 +196,14 @@ class IRTypeChecker final {
 };
 
 std::ostream& operator<<(std::ostream& output, const IRTypeChecker& checker);
+
+/*
+ * The checker that the build's own type checks (`ir_type_checker`, run by
+ * PassManager) run on `method` under `config`. `validate_access` and
+ * `check_no_overwrite_this` depend on when the check runs, not on `config`:
+ * PassManager checks neither between passes.
+ */
+IRTypeChecker make_ir_type_checker(DexMethod* method,
+                                   const IRTypeCheckerConfig& config,
+                                   bool validate_access,
+                                   bool check_no_overwrite_this);

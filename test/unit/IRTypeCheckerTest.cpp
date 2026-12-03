@@ -16,6 +16,7 @@
 #include "Creators.h"
 #include "DexAsm.h"
 #include "DexClass.h"
+#include "GlobalConfig.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IROpcode.h"
@@ -4295,4 +4296,49 @@ TEST_F(IRTypeCheckerFinalFieldTest, iput_unresolvable_final_field) {
   checker.validate_access();
   checker.run();
   EXPECT_TRUE(checker.good()) << checker.what();
+}
+
+// `make_ir_type_checker` applies the settings of the build's configuration
+// that PassManager's checks read, and the per-check options it is given.
+TEST_F(IRTypeCheckerTest, make_ir_type_checker_follows_its_config) {
+  using namespace dex_asm;
+  std::vector<IRInstruction*> insns = {
+      dasm(OPCODE_MOVE_OBJECT, {1_v, 0_v}),
+      dasm(OPCODE_MOVE, {1_v, 9_v}),
+      dasm(OPCODE_RETURN, {1_v}),
+  };
+  add_code(insns);
+  IRTypeCheckerConfig config;
+  config.verify_moves = false;
+  auto lax = make_ir_type_checker(m_method, config, /* validate_access */ false,
+                                  /* check_no_overwrite_this */ false);
+  lax.run();
+  EXPECT_TRUE(lax.good()) << lax.what();
+  config.verify_moves = true;
+  auto strict =
+      make_ir_type_checker(m_method, config, /* validate_access */ false,
+                           /* check_no_overwrite_this */ false);
+  strict.run();
+  EXPECT_TRUE(strict.fail());
+
+  auto* method = DexMethod::make_method("LFoo;.overwrite:(LBar;)LFoo;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (load-param-object v1)
+      (const v0 0)
+      (return-object v0)
+    )
+  )"));
+  auto keeps_this =
+      make_ir_type_checker(method, config, /* validate_access */ false,
+                           /* check_no_overwrite_this */ true);
+  keeps_this.run();
+  EXPECT_FALSE(keeps_this.good());
+  auto ignores_this =
+      make_ir_type_checker(method, config, /* validate_access */ false,
+                           /* check_no_overwrite_this */ false);
+  ignores_this.run();
+  EXPECT_TRUE(ignores_this.good()) << ignores_this.what();
 }

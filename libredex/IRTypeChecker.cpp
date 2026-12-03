@@ -14,6 +14,7 @@
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "DexPosition.h"
+#include "GlobalConfig.h"
 #include "MethodUtil.h"
 #include "MonitorCount.h"
 #include "OptionalIO.h"
@@ -2029,4 +2030,19 @@ std::string IRTypeChecker::dump_annotated_cfg_reduced_impl(
 
   TypeInferenceReducedSpecial special(inf, error_insn, error_message);
   return show(method->get_code()->cfg(), special);
+}
+
+IRTypeChecker make_ir_type_checker(DexMethod* method,
+                                   const IRTypeCheckerConfig& config,
+                                   bool validate_access,
+                                   bool check_no_overwrite_this) {
+  IRTypeChecker checker(method, validate_access, config.validate_invoke_super);
+  if (config.verify_moves) {
+    checker.verify_moves();
+  }
+  if (check_no_overwrite_this) {
+    checker.check_no_overwrite_this();
+  }
+  checker.relaxed_init_check();
+  return checker;
 }

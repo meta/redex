@@ -184,6 +184,7 @@ check_PROGRAMS = \
     reg_alloc_test \
     region_growth_test \
     region_plan_test \
+    region_reaching_defs_test \
     registers_test \
     remark_test \
     remove_null_check_string_arg_test \
@@ -607,6 +608,8 @@ reg_alloc_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 region_growth_test_SOURCES = RegionGrowthTest.cpp
 
 region_plan_test_SOURCES = RegionPlanTest.cpp
+
+region_reaching_defs_test_SOURCES = RegionReachingDefsTest.cpp
 
 registers_test_SOURCES = RegistersTest.cpp OpcodeList.cpp
 

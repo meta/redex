@@ -335,8 +335,7 @@ class EarlyReadFinder {
    */
   bool visit_invoke(const IRInstruction* insn, const DexMethod* caller) {
     auto* insn_method = insn->get_method();
-    auto* callee =
-        resolve_method_deprecated(insn_method, opcode_to_search(insn), caller);
+    auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
     if (insn->opcode() == OPCODE_INVOKE_DIRECT ||
         insn->opcode() == OPCODE_INVOKE_STATIC) {
       // For invoke on a direct/static method, if we can't resolve them or
@@ -464,8 +463,8 @@ class EarlyReadFinder {
         blocklist_all();
         return;
       }
-      auto* callee = resolve_method_deprecated(insn->get_method(),
-                                               opcode_to_search(insn), ctor);
+      auto* callee =
+          resolve_method(insn->get_method(), opcode_to_search(insn), ctor);
       if ((insn->opcode() == OPCODE_INVOKE_STATIC ||
            insn->opcode() == OPCODE_INVOKE_DIRECT) &&
           (callee == nullptr || callee->get_code() == nullptr)) {
@@ -554,8 +553,8 @@ InsertOnlyConcurrentSet<DexField*> get_ifields_read_in_callees(
   });
   walk::parallel::classes(
       relevant_classes,
-      [&return_ifields, &override_graph, &hierarchy,
-       &allowlist_method_names](DexClass* cls) {
+      [&return_ifields, &override_graph, &hierarchy, &allowlist_method_names](
+          DexClass* cls) {
         auto* ctor = cls->get_ctors().front();
         auto* code = ctor->get_code();
         always_assert(code != nullptr);

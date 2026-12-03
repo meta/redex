@@ -4882,3 +4882,60 @@ TEST_F(IRTypeCheckerTest, joinOfArraysOfDifferentRanks) {
   checker.run();
   EXPECT_TRUE(checker.good()) << checker.what();
 }
+
+class IRTypeCheckerAccessTest : public RedexTest {};
+
+// javac compiles `I.super.m()` in
+//   package p; public class B { void m() {} }
+//   package q; interface I { default void m() {} }
+//   package q; class C extends p.B implements I {
+//     public void m() { I.super.m(); }
+//   }
+// to an invoke-super that names `I`. It runs `I.m`, which `C` can access; the
+// package-private `B.m` of the superclass plays no part.
+TEST_F(IRTypeCheckerAccessTest, invoke_super_of_interface_resolves_in_it) {
+  create_object_class();
+  auto* b_m =
+      DexMethod::make_method("Lp/B;.m:()V")
+          ->make_concrete(DexAccessFlags(0),
+                          assembler::ircode_from_string("((return-void))"),
+                          /* is_virtual */ true);
+  ClassCreator b_creator(DexType::make_type("Lp/B;"));
+  b_creator.set_super(type::java_lang_Object());
+  b_creator.set_access(ACC_PUBLIC);
+  b_creator.add_method(b_m);
+  b_creator.create();
+
+  auto* i_m = DexMethod::make_method("Lq/I;.m:()V")
+                  ->make_concrete(ACC_PUBLIC,
+                                  assembler::ircode_from_string(R"(
+                                    ((load-param-object v0) (return-void))
+                                  )"),
+                                  /* is_virtual */ true);
+  ClassCreator i_creator(DexType::make_type("Lq/I;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_INTERFACE | ACC_ABSTRACT);
+  i_creator.add_method(i_m);
+  i_creator.create();
+
+  auto* c_m = assembler::method_from_string(R"(
+    (method (public) "Lq/C;.m:()V"
+     (
+      (load-param-object v0)
+      (invoke-super (v0) "Lq/I;.m:()V")
+      (return-void)
+     )
+    )
+  )");
+  ClassCreator c_creator(DexType::make_type("Lq/C;"));
+  c_creator.set_super(DexType::make_type("Lp/B;"));
+  c_creator.add_interface(DexType::make_type("Lq/I;"));
+  c_creator.add_method(c_m);
+  c_creator.create();
+
+  // Without the check for Dex versions that lack default methods.
+  IRTypeChecker checker(c_m, /* validate_access */ true,
+                        /* validate_invoke_super */ false);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+}

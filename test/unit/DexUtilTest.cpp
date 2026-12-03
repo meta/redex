@@ -175,6 +175,36 @@ TEST_F(DexUtilTest, create_abstract_method_error_block_emits_throw_sequence) {
   }
 }
 
+// A call of a method marked `assumenosideeffects` still runs the static
+// initializer of the method's class, but initialization need not be kept for
+// it: a later pass may remove the call.
+TEST_F(DexUtilTest, init_class_type_trigger_and_demand) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.f:()V"
+     (
+      (return-void)
+     )
+    )
+  )");
+  ClassCreator cc(DexType::make_type("LFoo;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_method(method);
+  auto* foo = cc.create()->get_type();
+
+  IRInstruction call(OPCODE_INVOKE_STATIC);
+  call.set_method(method);
+  EXPECT_EQ(get_init_class_type_trigger(&call), foo);
+  EXPECT_EQ(get_init_class_type_demand(&call), foo);
+  method->rstate.set_assumenosideeffects();
+  EXPECT_EQ(get_init_class_type_trigger(&call), foo);
+  EXPECT_EQ(get_init_class_type_demand(&call), nullptr);
+
+  IRInstruction init_class(IOPCODE_INIT_CLASS);
+  init_class.set_type(foo);
+  EXPECT_EQ(get_init_class_type_trigger(&init_class), foo);
+  EXPECT_EQ(get_init_class_type_demand(&init_class), foo);
+}
+
 // Moving a method body that calls a method handle to another class needs no
 // visibility change for `MethodHandle.invokeExact`, which is public.
 TEST_F(DexUtilTest, visibility_changes_of_invoke_polymorphic) {

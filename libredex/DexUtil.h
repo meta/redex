@@ -35,7 +35,18 @@ class ControlFlowGraph;
 } // namespace cfg
 
 /**
+ * The class whose static initializer `insn` runs if it has not run yet: the
+ * class of the static field it reads or writes or of the static method it
+ * calls, the class it instantiates, or the class an init-class instruction
+ * names. Null for any other instruction, and when the field or method that
+ * `insn` references does not resolve.
+ */
+const DexType* get_init_class_type_trigger(const IRInstruction* insn);
+
+/**
  * Given an instruction, determine which class' would get initialized, if any.
+ * Like `get_init_class_type_trigger`, except that a call of a method marked
+ * `assumenosideeffects` initializes nothing.
  */
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 

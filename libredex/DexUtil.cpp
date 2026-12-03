@@ -69,6 +69,10 @@ const DexType* get_init_class_type_demand(const IRInstruction* insn,
 
 } // namespace
 
+const DexType* get_init_class_type_trigger(const IRInstruction* insn) {
+  return get_init_class_type_demand(insn, /* skip_assumenosideeffects */ false);
+}
+
 const DexType* get_init_class_type_demand(const IRInstruction* insn) {
   return get_init_class_type_demand(insn, /* skip_assumenosideeffects */ true);
 }

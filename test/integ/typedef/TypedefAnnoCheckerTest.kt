@@ -493,3 +493,9 @@ class NoBoolLevel : Level {
 fun testCallParamWithDifferentTypedefOnOverride(level: Level) {
   level.set(TestIntDef.ONE)
 }
+
+fun takesKtStringDef(@KtStringDef str: String): String = str
+
+fun testValidKtStringDefArg(): String = takesKtStringDef(KtStringDef.ONE)
+
+fun testInvalidKtStringDefArg(): String = takesKtStringDef("three")

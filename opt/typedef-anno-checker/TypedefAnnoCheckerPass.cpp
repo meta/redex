@@ -688,9 +688,18 @@ void TypedefAnnoCheckerPass::gather_typedef_values(
     StrDefConstants& strdef_constants,
     IntDefConstants& intdef_constants) {
   const std::vector<DexField*>& fields = cls->get_sfields();
+  // A Kotlin typedef annotation class declares its constants in a companion
+  // object, which adds a static field holding the companion instance.
+  auto is_companion_field = [](const DexField* field) {
+    const auto* type = field->get_type();
+    return type::is_object(type) && type != type::java_lang_String();
+  };
   if (get_annotation(cls, m_config.str_typedef) != nullptr) {
     UnorderedSet<const DexString*> str_values;
     for (auto* field : fields) {
+      if (is_companion_field(field)) {
+        continue;
+      }
       auto* str_val =
           dynamic_cast<DexEncodedValueString*>(field->get_static_value());
       always_assert_log(str_val != nullptr,
@@ -702,6 +711,9 @@ void TypedefAnnoCheckerPass::gather_typedef_values(
   } else if (get_annotation(cls, m_config.int_typedef) != nullptr) {
     UnorderedSet<uint64_t> int_values;
     for (auto* field : fields) {
+      if (is_companion_field(field)) {
+        continue;
+      }
       always_assert_log(field->get_static_value() != nullptr,
                         "IntDef field %s has no static value",
                         SHOW(field));

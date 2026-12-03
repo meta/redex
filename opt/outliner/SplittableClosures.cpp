@@ -199,33 +199,42 @@ bool is_packed(cfg::Block* switch_block,
   return !ckeb->sufficiently_sparse();
 }
 
-// The two size floors of a candidate: what it must take and what the host
-// must keep.
+// The two size floors of a candidate: what it must take (a suffix's estimated
+// split size; the code units a region evicts) and what the host must keep.
 struct SizeFloors {
   uint64_t split;
   uint64_t remaining;
 };
 
-// The size floors of a candidate of `kind`. They are the floors of its kind,
-// except that the host of a hot-cold suffix must keep the hot floor. A net gate
-// that applies to the candidate (`gate`) lowers both floors to
-// `min_suffix_sub_floor_split_size` where that is lower, so that its net saving
-// can admit a candidate below its kind's floors.
-SizeFloors floors_for(const Config& config, HotSplitKind kind, bool gate) {
+// The size floors of a candidate of `kind`. A suffix uses its kind's floors,
+// except that the host of a hot-cold suffix must keep the hot floor. A region
+// has a pair of floors of its own. A net gate that applies to the candidate
+// (`gate`) lowers both floors to `min_suffix_sub_floor_split_size` where that
+// is lower, so that its net saving can admit a candidate below its kind's
+// floors.
+SizeFloors floors_for(const Config& config,
+                      HotSplitKind kind,
+                      bool is_region,
+                      bool gate) {
+  // Every region's head is a cold block entered from hot code.
+  always_assert(!is_region || kind == HotSplitKind::HotCold);
   SizeFloors floors{};
   switch (kind) {
   case HotSplitKind::Hot:
     floors = {config.min_hot_split_size, config.min_hot_split_size};
     break;
   case HotSplitKind::HotCold:
-    floors = {config.min_hot_cold_split_size, config.min_hot_split_size};
+    floors = is_region ? SizeFloors{config.min_region_evicted_code_units,
+                                    config.min_region_remaining_code_units}
+                       : SizeFloors{config.min_hot_cold_split_size,
+                                    config.min_hot_split_size};
     break;
   case HotSplitKind::Cold:
     floors = {config.min_cold_split_size, config.min_cold_split_size};
     break;
   }
   if (gate) {
-    always_assert(kind != HotSplitKind::Hot);
+    always_assert(!is_region && kind != HotSplitKind::Hot);
     floors.split =
         std::min(floors.split, config.min_suffix_sub_floor_split_size);
     floors.remaining =
@@ -272,15 +281,25 @@ void size_eviction(const UnorderedSet<cfg::Block*>& remaining_cfg_blocks,
   sc->evicted_size = sc->covered_code_units - duplicated_size;
 }
 
+// The size floor `score()` refused a candidate at.
+enum class SizeFloor : uint8_t { Split, Remaining };
+
 // Measures one candidate: its sizes, its hot-split kind and the code it moves
-// out of the host. Returns nullopt for a candidate below a size floor.
-std::optional<ScoredClosure> score(
-    const Config& config,
-    const MethodClosures& mcs,
-    bool host_compiled,
-    cfg::Block* switch_block,
-    bool is_large_packed_switch,
-    const std::vector<const Closure*>& closures) {
+// out of the host. Returns nullopt for a candidate below a size floor, and then
+// names that floor in `refused_at` when `refused_at` is not null.
+std::optional<ScoredClosure> score(const Config& config,
+                                   const MethodClosures& mcs,
+                                   bool host_compiled,
+                                   cfg::Block* switch_block,
+                                   bool is_large_packed_switch,
+                                   const std::vector<const Closure*>& closures,
+                                   SizeFloor* refused_at) {
+  auto refuse = [refused_at](SizeFloor floor) {
+    if (refused_at != nullptr) {
+      *refused_at = floor;
+    }
+    return std::nullopt;
+  };
   // A region closure is always scored alone, never in a switch group, so the
   // first closure tells whether this is a region.
   const bool is_region =
@@ -311,10 +330,11 @@ std::optional<ScoredClosure> score(
       !is_region && host_compiled &&
       ((kind == HotSplitKind::HotCold && config.suffix_net_gate) ||
        (kind == HotSplitKind::Cold && config.suffix_net_gate_cold));
-  const auto floors = floors_for(config, kind, gate);
-  // A region has no size floors: its net saving alone decides it.
+  const auto floors = floors_for(config, kind, is_region, gate);
+  // A region's split floor applies to the code units it evicts, which
+  // `size_eviction` sizes below, so that floor is checked there.
   if (!is_region && sc.split_size < floors.split) {
-    return std::nullopt;
+    return refuse(SizeFloor::Split);
   }
   always_assert(reduced_components_code_size <= mcs.original_size);
   auto remaining_size_reduction =
@@ -366,11 +386,11 @@ std::optional<ScoredClosure> score(
                           : raw_remaining - remaining_size_reduction;
   // The host's floor counts what the host keeps, including a block the split
   // copies that the host still reaches.
-  if (!is_region && sc.remaining_size < floors.remaining) {
-    return std::nullopt;
+  if (sc.remaining_size < floors.remaining) {
+    return refuse(SizeFloor::Remaining);
   }
   if (gate) {
-    const auto legacy = floors_for(config, kind, /*gate=*/false);
+    const auto legacy = floors_for(config, kind, is_region, /*gate=*/false);
     sc.below_legacy_floors =
         sc.split_size < legacy.split || sc.remaining_size < legacy.remaining;
   }
@@ -390,6 +410,9 @@ std::optional<ScoredClosure> score(
   // `size_eviction` sizes from `covered_code_units`, which is this size.
   always_assert(sc.covered_code_units == reduced_components_code_size);
   size_eviction(remaining_cfg_blocks, &sc);
+  if (is_region && sc.evicted_size < floors.split) {
+    return refuse(SizeFloor::Split);
+  }
   return std::optional<ScoredClosure>(std::move(sc));
 };
 
@@ -438,7 +461,8 @@ std::optional<ScoredClosure> select_prefix(
     std::vector<const Closure*> aggregated) {
   while (aggregated.size() > 1) {
     auto opt_sc = score(config, mcs, host_compiled, switch_block,
-                        is_large_packed_switch, aggregated);
+                        is_large_packed_switch, aggregated,
+                        /*refused_at=*/nullptr);
     if (opt_sc && fits_overhead_ratio(*opt_sc, mcs, max_overhead_ratio)) {
       return opt_sc;
     }
@@ -575,8 +599,9 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
     if (c.region.has_value()) {
       continue;
     }
-    auto opt_sc = score(config, mcs, host_compiled, /* switch_block */ nullptr,
-                        /* is_large_packed_switch */ false, {&c});
+    auto opt_sc =
+        score(config, mcs, host_compiled, /* switch_block */ nullptr,
+              /* is_large_packed_switch */ false, {&c}, /*refused_at=*/nullptr);
     if (opt_sc && fits_overhead_ratio(*opt_sc, mcs, max_overhead_ratio)) {
       scored_closures.push_back(std::move(*opt_sc));
     }
@@ -612,7 +637,7 @@ std::vector<ScoredClosure> get_scored_closures(const Config& config,
 };
 
 // The region candidates of `mcs`: every region closure on its own. Each is
-// scored once. The overhead-ratio sweep that
+// scored once, against the size floors only. The overhead-ratio sweep that
 // selects suffixes does not apply, because the net cost model evaluates
 // regions. A region pays only by moving code out of a compiled host; on any
 // other host its net is `-dex_added`. So on an uncompiled host no region is
@@ -634,11 +659,20 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
           code_size(c.reduced_components));
       continue;
     }
+    SizeFloor refused_at{};
     auto opt_sc = score(config, mcs, host_compiled, /* switch_block */ nullptr,
-                        /* is_large_packed_switch */ false, {&c});
-    // A region has no size floor to fall below, so scoring always measures it.
-    always_assert(opt_sc.has_value());
-    scored_closures.push_back(std::move(*opt_sc));
+                        /* is_large_packed_switch */ false, {&c}, &refused_at);
+    if (opt_sc) {
+      scored_closures.push_back(std::move(*opt_sc));
+      continue;
+    }
+    stats.record(
+        SplitKind::Region,
+        [&] { return std::vector<cfg::BlockId>{c.target->id()}; }, std::nullopt,
+        refused_at == SizeFloor::Split
+            ? CandidateFate::Scoring_BelowSplitFloor
+            : CandidateFate::Scoring_BelowRemainingFloor,
+        code_size(c.reduced_components));
   }
   return scored_closures;
 }

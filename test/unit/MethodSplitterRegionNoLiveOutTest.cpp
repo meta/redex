@@ -46,6 +46,55 @@ using mt::countFieldRefs;
 
 class MethodSplitterRegionNoLiveOutTest : public RedexTest {};
 
+// =================================================================
+// Size floors
+// =================================================================
+
+// The remaining-size floor counts the code the region continues at as kept in
+// the host, even when, as here, only the region reaches it. The host keeps
+// everything but the cold block; a floor of exactly that admits the region, and
+// one higher refuses it. Counting only what the method entry reaches once the
+// edges into the region are cut would leave that code out and wrongly refuse
+// the region.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ContinuationPastRegionStaysInHost) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(200, "prologue") << "  (if-eqz v0 :hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(200, "hota") << "  (goto :cold)\n"
+      << "  (:hotb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(200, "hotb") << "  (goto :cold)\n"
+      << "  (:cold)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(200, "cold") << "  (goto :epi)\n"
+      << "  (:epi)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(200, "epilogue") << "  " << mt::nonMergeableRejoin()
+      << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  constexpr size_t kKept = size_t{4} * 200 * mt::kSputCodeUnits +
+                           2 /* if-eqz */ + 2 /* add-int */ +
+                           1 /* return-void */;
+  // No hot-cold suffix is a candidate, so only the region's floors decide.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_region_remaining_code_units = kKept;
+  auto at = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(at.region_splits.size(), 1u) << mt::describeSelection(at);
+  cfg.min_region_remaining_code_units = kKept + 1;
+  auto above = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(above.region_splits.size(), 0u) << mt::describeSelection(above);
+  EXPECT_EQ(
+      above.stats.region_fates[msi::CandidateFate::Scoring_BelowRemainingFloor],
+      1u)
+      << mt::describeSelection(above);
+}
+
 namespace {
 
 // Region discovery alone, on the CFG the splitter hands it: normalized, then
@@ -476,6 +525,103 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_FlagOffEmitsNothing) {
   EXPECT_EQ(mt::admittedSeeds(res), 0u);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
+
+// The remaining floor is compared with what the host keeps once the region is
+// split. A floor equal to that amount admits the region; a floor one higher
+// refuses it.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RemainingFloorAtItsBoundary) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "pre") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(20, "cold") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << mt::sputChain(10, "post") << "  (return-void)\n"
+      << ")\n";
+  constexpr size_t kKept = 30 * mt::kSputCodeUnits + 2 /* if-eqz */ +
+                           2 /* add-int */ + 10 * mt::kSputCodeUnits +
+                           1 /* return-void */;
+  // No suffix competes for the cold block.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_region_remaining_code_units = kKept;
+  auto at = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(at.region_splits.size(), 1u) << mt::describeSelection(at);
+  cfg.min_region_remaining_code_units = kKept + 1;
+  auto above = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(above.region_splits.size(), 0u) << mt::describeSelection(above);
+}
+
+// The split floor is compared with the code units the region evicts: its cold
+// block. A floor equal to that admits the region; a floor one higher refuses
+// it at that floor.
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_SplitFloorAtItsBoundary) {
+  constexpr size_t kEvicted = 20 * mt::kSputCodeUnits;
+  // No suffix competes for the cold block.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_region_evicted_code_units = kEvicted;
+  const auto code = mt::hotColdHotCfg(mt::sputChain(20, ""));
+  auto at = mt::runSplitter("(I)V", code, cfg);
+  EXPECT_EQ(at.region_splits.size(), 1u) << mt::describeSelection(at);
+  cfg.min_region_evicted_code_units = kEvicted + 1;
+  auto above = mt::runSplitter("(I)V", code, cfg);
+  EXPECT_EQ(above.region_splits.size(), 0u) << mt::describeSelection(above);
+  EXPECT_EQ(
+      above.stats.region_fates[msi::CandidateFate::Scoring_BelowSplitFloor], 1u)
+      << mt::describeSelection(above);
+}
+
+// Regions are scored once, outside the overhead-ratio sweep, so each region a
+// size floor refuses is booked once however many ratios the sweep tries.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_ScoringBooksEachRefusalOnce) {
+  // Two cold regions: one big enough to survive scoring, one far below the
+  // split floor.
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "hf") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(30, "cold") << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(30, "hot2") << "  (if-eqz v0 :rejoin2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(2, "tiny") << "  (goto :rejoin2)\n"
+      << "  (:rejoin2)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  // Make the suffix sweep escalate. The first ratio is tiny but non-zero,
+  // since `r *= 2` on 0.0 never terminates. The ceiling is unreachable, and
+  // `huge_threshold = 0` makes the method `is_huge`, so the ceiling is the
+  // huge ratio rather than `end == begin`.
+  cfg.max_overhead_ratio = 0.0001f;
+  cfg.max_huge_overhead_ratio = 10.0f;
+  cfg.huge_threshold = 0;
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+
+  EXPECT_EQ(mt::admittedSeeds(res), 2u) << mt::describeSelection(res);
+  EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Scoring_BelowSplitFloor],
+            1u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Scoring_BelowRemainingFloor],
+      0u)
+      << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+}
+
 // A method marked `no_outlining` is not split at all, and none of its
 // candidates is even evaluated; the same method unmarked gets a region split.
 TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_NoOutliningMethodSkipped) {
@@ -549,6 +695,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TooManyLiveInsRefused) {
       res.stats.region_fates[msi::CandidateFate::Evaluation_TooManyLiveIns], 1u)
       << mt::describeSelection(res);
 }
+
 // =================================================================
 // Emission
 // =================================================================
@@ -585,9 +732,11 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_EmissionDontInlineSet) {
 
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        NoLiveOut_NetRejectsWhenSavingsBelowCost) {
-  // The host is compiled (SAVED credited), but the cold body of 2 sputs is
-  // tiny: net = W*(SAVED - ADDED_ccuc) - dex_added with W = `net_oat_weight`
-  // is negative, so the region is net-rejected.
+  // Two sputs (4 code units) are above the region floor (3), so the net-saving
+  // check decides. The host is compiled, so the moved code is credited, but the
+  // body is tiny: net = W*(SAVED - ADDED_ccuc) - dex_added with W =
+  // `net_oat_weight` is negative, and the region is refused. This tells the
+  // net-saving refusal apart from the size-floor refusal.
   auto res = mt::runSplitter("(I)V", mt::hotColdHotCfg(mt::sputChain(2, "")),
                              mt::regionTestConfig());
   EXPECT_GE(
@@ -648,19 +797,19 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   EXPECT_EQ(res.stats.region_emitted_predicted_dex_added, terms.dex_added);
 }
 
-// The registers live at a region's entry also include every register the code
-// AFTER the continuation reads and the region does not redefine. The split
-// never reads those pass-throughs. Passing them would widen the invoke that
-// sits in the AOT-compiled host, inflate dex_added, and could refuse the
-// candidate over a register the split never touches.
+// Registers live at a region's entry also include every register the code after
+// the region reads and the region does not write. The split never reads those,
+// so they must not become arguments: passing them would widen the call in the
+// compiled host, inflate dex_added, and could refuse the candidate over a
+// register the split never touches.
 //
-// v1/v2/v3 are written by `sget` and read only at the continuation; the cold
-// body reads v0 alone. They are NOT written by `const`: an argument with a
-// single const definition takes the rematerialisation path and never becomes a
-// proto parameter, which would make this test vacuous.
+// v1/v2/v3 are written by `sget` and read only after the region; the cold body
+// reads v0 alone. They are not written by `const`: a value with a single
+// `const` definition is recreated in the split instead of passed as an
+// argument, which would make this test vacuous.
 //
-// The region clears the net gate, so the test checks the split's arity, not
-// whether the region is admitted.
+// The region clears both region floors and the net-saving check, so the test
+// checks the split's argument count, not whether the region is admitted.
 TEST_F(MethodSplitterRegionNoLiveOutTest,
        NoLiveOut_RegionArgsExcludePassThroughs) {
   std::ostringstream oss;
@@ -789,6 +938,42 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
       << "extracted body still reachable in the host -- a launchpad followed a "
          "stale continuation pointer and resurrected an orphaned block";
 }
+
+// A region's remaining-size floor must be the region floor, not the suffix
+// floor. A region is always a hot-cold split, so the suffix floor would be
+// `min_hot_split_size`, and admission would require
+// `region_size <= original_size - min_hot_split_size`. That refuses the
+// largest, most profitable region of a host while admitting smaller ones.
+//
+// The test keeps a realistic `min_hot_split_size` (at the standard fixture's 4,
+// the wrong floor would pass unnoticed) and a host only a little larger than
+// it, and checks that a big cold region is still split.
+TEST_F(MethodSplitterRegionNoLiveOutTest,
+       NoLiveOut_RegionFloorNotCoupledToSuffixFloor) {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_split_size = 1500; // realistic suffix floor
+  // The default region floors.
+  cfg.min_region_evicted_code_units =
+      msi::Config{}.min_region_evicted_code_units;
+  cfg.min_region_remaining_code_units =
+      msi::Config{}.min_region_remaining_code_units;
+  // Hot prefix ~120 code units, cold region ~800. What remains after the split
+  // lands between the region's remaining floor (24) and the suffix floor
+  // (1500), a band that only the region's own floor admits.
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sputChain(60, "hot") << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(400, "cold") << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(res.region_splits.size(), 1u)
+      << "a large cold region was rejected because the suffix remaining-size "
+         "floor was applied to it";
+}
+
 // A region parameter must satisfy every use of the value inside the region, not
 // only describe the value arriving at its entry. Here the object argument `v1`
 // is the receiver of an `Integer` call and of a `String` call in one cold

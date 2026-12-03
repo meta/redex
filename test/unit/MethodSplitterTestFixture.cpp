@@ -188,6 +188,8 @@ method_splitting_impl::Config splitterTestConfig() {
 method_splitting_impl::Config regionTestConfig() {
   auto c = splitterTestConfig();
   c.enable_region_splitting = true;
+  c.min_region_evicted_code_units = 3;
+  c.min_region_remaining_code_units = 3;
   return c;
 }
 

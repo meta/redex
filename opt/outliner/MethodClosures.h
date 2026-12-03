@@ -45,6 +45,8 @@ enum class CandidateFate : uint8_t {
   // Scoring.
   // The host is not compiled, and a region saves only compiled code.
   Scoring_HostUncompiled,
+  Scoring_BelowSplitFloor,
+  Scoring_BelowRemainingFloor,
   // Per-candidate evaluation.
   Evaluation_EmptyHead,
   Evaluation_TooManyLiveIns,
@@ -87,6 +89,9 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Discovery_TooManyLiveOuts,
          "discovery_too_many_live_outs"},
         {CandidateFate::Scoring_HostUncompiled, "scoring_host_uncompiled"},
+        {CandidateFate::Scoring_BelowSplitFloor, "scoring_below_split_floor"},
+        {CandidateFate::Scoring_BelowRemainingFloor,
+         "scoring_below_remaining_floor"},
         {CandidateFate::Evaluation_EmptyHead, "evaluation_empty_head"},
         {CandidateFate::Evaluation_TooManyLiveIns,
          "evaluation_too_many_live_ins"},

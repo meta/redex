@@ -63,6 +63,22 @@ struct Config {
   // baseline-profile-compiled would save no compiled code, so it is refused
   // (`Scoring_HostUncompiled`) before it is typed or evaluated.
   bool enable_region_splitting{false};
+  // Size floor of a REGION split: the code units it takes out of the host. Code
+  // the split copies while the host keeps it does not count. This floor is
+  // separate from the suffix floors (`min_hot_cold_split_size`), so tuning it
+  // leaves those floors alone, though a region it refuses no longer competes
+  // with overlapping suffixes. Cold regions in compiled/hot methods are the
+  // `compiled_code_units_cold` (OAT) lever; lowering this floor admits smaller
+  // such regions.
+  //
+  // Judge it on the terminal metric,
+  // `ArtProfileWriterPass.profile_default_compiled_code_units_cold` (ccuc), not
+  // on the code units emitted regions take. Those add up over every splitting
+  // iteration and ignore the call blocks added back into the compiled host, so
+  // they always favour a lower floor.
+  uint64_t min_region_evicted_code_units{24};
+  // The code units a host must keep for a region to be split out of it.
+  uint64_t min_region_remaining_code_units{24};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.

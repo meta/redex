@@ -13,6 +13,7 @@
 #include "DexUtil.h"
 #include "IRAssembler.h"
 #include "JarLoader.h"
+#include "NoResolvablePureRefsChecker.h"
 #include "RedexOptions.h"
 #include "RedexTest.h"
 #include "ResolveRefsPass.h"
@@ -276,6 +277,23 @@ IRInstruction* find_invoke(DexMethod* method, std::string_view name) {
   return nullptr;
 }
 
+// Like run_resolve_refs, with a new class LFoo; whose static method bar() has
+// the code `code`; returns the instruction in bar() that invokes a method
+// named `name`.
+IRInstruction* resolve_refs_and_find_invoke(
+    RedexIntegrationTest& test,
+    std::vector<DexStore>& stores,
+    const std::vector<DexClass*>& classes,
+    std::string_view code,
+    std::string_view name) {
+  auto* bar = make_method("LFoo;.bar:()V", ACC_PUBLIC | ACC_STATIC, code);
+  auto all_classes = classes;
+  all_classes.push_back(
+      make_class("LFoo;", "Ljava/lang/Object;", ACC_PUBLIC, {}, {bar}));
+  run_resolve_refs(test, stores, all_classes);
+  return find_invoke(bar, name);
+}
+
 } // namespace
 
 // An invoke-super of a final method becomes an invoke-virtual of it: no
@@ -357,4 +375,259 @@ TEST_F(ResolveRefsTest, test_interface_super_of_final_default_method_stays) {
   ASSERT_NE(invoke, nullptr);
   EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_SUPER);
   EXPECT_EQ(invoke->get_method(), j_m);
+}
+
+// `super.m()` in `Sub` runs the default method `J.m()`, but an invoke-super can
+// name an interface method only as `I.super.m()` with `I` a direct
+// superinterface, so the reference to `Base.m()` stays.
+//   interface J { default void m() {} }
+//   class Base implements J {}
+//   class Sub extends Base { public void m() { super.m(); } }
+TEST_F(ResolveRefsTest,
+       test_invoke_super_of_inherited_default_method_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* j_cls = make_class("LJ;", "Ljava/lang/Object;", kInterface, {},
+                           {make_method("LJ;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* base_cls =
+      make_class("LBase;", "Ljava/lang/Object;", ACC_PUBLIC, {"LJ;"});
+  auto* sub_m = make_method("LSub;.m:()V", ACC_PUBLIC, R"(
+    ((load-param-object v0)
+     (invoke-super (v0) "LBase;.m:()V")
+     (return-void))
+  )");
+  auto* sub_cls = make_class("LSub;", "LBase;", ACC_PUBLIC, {}, {sub_m});
+
+  run_resolve_refs(*this, stores, {j_cls, base_cls, sub_cls});
+
+  auto* invoke = find_invoke(sub_m, "m");
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_SUPER);
+  EXPECT_EQ(invoke->get_method(), DexMethod::get_method("LBase;.m:()V"));
+  // The checker accepts the reference that the pass keeps.
+  EXPECT_NO_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// `Named.super.name()` in `Dog extends Animal implements Named` runs
+// `Named.name()`, not the same-signature `Animal.name()`, so the reference
+// stays. The reference is its own definition, so the checker skips it.
+TEST_F(ResolveRefsTest, test_interface_super_call_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* named_name = make_method("LNamed;.name:()V", ACC_PUBLIC, kReturnVoid);
+  auto* named_cls =
+      make_class("LNamed;", "Ljava/lang/Object;", kInterface, {}, {named_name});
+  auto* animal_cls =
+      make_class("LAnimal;", "Ljava/lang/Object;", ACC_PUBLIC, {},
+                 {make_method("LAnimal;.name:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* dog_name = make_method("LDog;.name:()V", ACC_PUBLIC, R"(
+    ((load-param-object v0)
+     (invoke-super (v0) "LNamed;.name:()V")
+     (return-void))
+  )");
+  auto* dog_cls =
+      make_class("LDog;", "LAnimal;", ACC_PUBLIC, {"LNamed;"}, {dog_name});
+
+  run_resolve_refs(*this, stores, {named_cls, animal_cls, dog_cls},
+                   /* validate_invoke_super */ false);
+
+  auto* invoke = find_invoke(dog_name, "name");
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_SUPER);
+  EXPECT_EQ(invoke->get_method(), named_name);
+  EXPECT_NO_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// `I.super.m()` in `C extends S implements I` runs the default method `K.m()`
+// that `I` inherits, not the same-signature `S.m()`. Rebinding it to `K.m()`
+// would name an interface that `C` does not implement directly, so the
+// reference to `I.m()` stays.
+//   interface K { default void m() {} }
+//   interface I extends K {}
+//   class S { public void m() {} }
+//   class C extends S implements I { public void m() { I.super.m(); } }
+TEST_F(ResolveRefsTest,
+       test_interface_super_of_inherited_default_method_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* k_cls = make_class("LK;", "Ljava/lang/Object;", kInterface, {},
+                           {make_method("LK;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* i_cls = make_class("LI;", "Ljava/lang/Object;", kInterface, {"LK;"});
+  auto* s_cls = make_class("LS;", "Ljava/lang/Object;", ACC_PUBLIC, {},
+                           {make_method("LS;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* c_m = make_method("LC;.m:()V", ACC_PUBLIC, R"(
+    ((load-param-object v0)
+     (invoke-super (v0) "LI;.m:()V")
+     (return-void))
+  )");
+  auto* c_cls = make_class("LC;", "LS;", ACC_PUBLIC, {"LI;"}, {c_m});
+
+  run_resolve_refs(*this, stores, {k_cls, i_cls, s_cls, c_cls},
+                   /* validate_invoke_super */ false);
+
+  auto* invoke = find_invoke(c_m, "m");
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_SUPER);
+  EXPECT_EQ(invoke->get_method(), DexMethod::get_method("LI;.m:()V"));
+  EXPECT_NO_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// The checker still rejects an invoke-super left unbound whose target is a
+// class method: `super.m()` resolves to `GrandBase.m()`, which it must name.
+//   class GrandBase { public void m() {} }
+//   class Base extends GrandBase {}
+//   class Sub extends Base { public void n() { super.m(); } }
+TEST_F(ResolveRefsTest,
+       test_checker_rejects_unbound_invoke_super_of_class_method) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* grand_base_m =
+      make_method("LGrandBase;.m:()V", ACC_PUBLIC, kReturnVoid);
+  auto* grand_base_cls = make_class("LGrandBase;", "Ljava/lang/Object;",
+                                    ACC_PUBLIC, {}, {grand_base_m});
+  auto* base_cls = make_class("LBase;", "LGrandBase;", ACC_PUBLIC);
+  auto* sub_n = make_method("LSub;.n:()V", ACC_PUBLIC, R"(
+    ((load-param-object v0)
+     (invoke-super (v0) "LBase;.m:()V")
+     (return-void))
+  )");
+  auto* sub_cls = make_class("LSub;", "LBase;", ACC_PUBLIC, {}, {sub_n});
+
+  run_resolve_refs(*this, stores, {grand_base_cls, base_cls, sub_cls});
+
+  auto* invoke = find_invoke(sub_n, "m");
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->get_method(), grand_base_m);
+  invoke->set_method(DexMethod::get_method("LBase;.m:()V"));
+  EXPECT_ANY_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// `D`'s superclass has no definition and could declare `get()`, so the target
+// of `d.get()` is unknown and the reference stays:
+//   interface Getter { Object get(); }
+//   abstract class D extends Missing implements Getter {}
+TEST_F(ResolveRefsTest,
+       test_call_through_missing_superclass_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* getter_cls =
+      make_class("LGetter;", "Ljava/lang/Object;", kInterface, {},
+                 {make_method("LGetter;.get:()Ljava/lang/Object;",
+                              ACC_PUBLIC | ACC_ABSTRACT)});
+  auto* d_cls =
+      make_class("LD;", "LMissing;", ACC_PUBLIC | ACC_ABSTRACT, {"LGetter;"});
+
+  auto* invoke =
+      resolve_refs_and_find_invoke(*this, stores, {getter_cls, d_cls}, R"(
+    ((const v0 0)
+     (invoke-virtual (v0) "LD;.get:()Ljava/lang/Object;")
+     (move-result-object v1)
+     (return-void))
+  )",
+                                   "get");
+
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_VIRTUAL);
+  EXPECT_EQ(invoke->get_method(),
+            DexMethod::get_method("LD;.get:()Ljava/lang/Object;"));
+  // The checker accepts the reference that the pass keeps.
+  EXPECT_NO_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// An invoke-virtual of a method that only an interface of the class declares
+// becomes an invoke-interface of that method:
+//   interface A { void something(); }
+//   abstract class B implements A {}
+TEST_F(ResolveRefsTest,
+       test_invoke_virtual_of_interface_only_method_becomes_invoke_interface) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* a_something =
+      make_method("LA;.something:()V", ACC_PUBLIC | ACC_ABSTRACT);
+  auto* a_cls =
+      make_class("LA;", "Ljava/lang/Object;", kInterface, {}, {a_something});
+  auto* b_cls = make_class("LB;", "Ljava/lang/Object;",
+                           ACC_PUBLIC | ACC_ABSTRACT, {"LA;"});
+
+  auto* invoke = resolve_refs_and_find_invoke(*this, stores, {a_cls, b_cls}, R"(
+    ((const v0 0)
+     (invoke-virtual (v0) "LB;.something:()V")
+     (return-void))
+  )",
+                                              "something");
+
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(invoke->get_method(), a_something);
+}
+
+// An invoke-virtual whose class inherits two default methods of the same
+// signature, neither more specific, has no single target, so the reference
+// stays (JVMS 5.4.3.3):
+//   interface I1 { default void m() {} }
+//   interface I2 { default void m() {} }
+//   abstract class B implements I1, I2 {}
+TEST_F(ResolveRefsTest,
+       test_invoke_virtual_of_conflicting_default_methods_keeps_its_reference) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* i1_cls =
+      make_class("LI1;", "Ljava/lang/Object;", kInterface, {},
+                 {make_method("LI1;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* i2_cls =
+      make_class("LI2;", "Ljava/lang/Object;", kInterface, {},
+                 {make_method("LI2;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* b_cls = make_class("LB;", "Ljava/lang/Object;",
+                           ACC_PUBLIC | ACC_ABSTRACT, {"LI1;", "LI2;"});
+
+  auto* invoke =
+      resolve_refs_and_find_invoke(*this, stores, {i1_cls, i2_cls, b_cls}, R"(
+    ((const v0 0)
+     (invoke-virtual (v0) "LB;.m:()V")
+     (return-void))
+  )",
+                                   "m");
+
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_VIRTUAL);
+  EXPECT_EQ(invoke->get_method(), DexMethod::get_method("LB;.m:()V"));
+  EXPECT_NO_THROW(redex_properties::NoResolvablePureRefsChecker().run_checker(
+      stores, *conf, *pass_manager, /* established */ true));
+}
+
+// An invoke-virtual whose class inherits two default methods, one overriding
+// the other, is rebound to the more specific one, even when the class lists
+// the less specific interface first (JVMS 5.4.3.3):
+//   interface I1 { default void m() {} }
+//   interface I2 extends I1 { default void m() {} }
+//   abstract class B implements I1, I2 {}
+TEST_F(ResolveRefsTest,
+       test_invoke_virtual_of_default_methods_names_the_most_specific) {
+  ASSERT_TRUE(
+      load_jar_file(DexLocation::make_location("", android_sdk_jar_path())));
+  auto* i1_cls =
+      make_class("LI1;", "Ljava/lang/Object;", kInterface, {},
+                 {make_method("LI1;.m:()V", ACC_PUBLIC, kReturnVoid)});
+  auto* i2_m = make_method("LI2;.m:()V", ACC_PUBLIC, kReturnVoid);
+  auto* i2_cls =
+      make_class("LI2;", "Ljava/lang/Object;", kInterface, {"LI1;"}, {i2_m});
+  auto* b_cls = make_class("LB;", "Ljava/lang/Object;",
+                           ACC_PUBLIC | ACC_ABSTRACT, {"LI1;", "LI2;"});
+
+  auto* invoke =
+      resolve_refs_and_find_invoke(*this, stores, {i1_cls, i2_cls, b_cls}, R"(
+    ((const v0 0)
+     (invoke-virtual (v0) "LB;.m:()V")
+     (return-void))
+  )",
+                                   "m");
+
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_INTERFACE);
+  EXPECT_EQ(invoke->get_method(), i2_m);
 }

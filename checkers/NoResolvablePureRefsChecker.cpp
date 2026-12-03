@@ -98,8 +98,7 @@ void NoResolvablePureRefsChecker::run_checker(DexStoresVector& stores,
       if (mref->is_def()) {
         return;
       }
-      auto* mdef =
-          resolve_method_deprecated(mref, opcode_to_search(insn), method);
+      auto* mdef = resolve_method(mref, opcode_to_search(insn), method);
       if (!is_resolvable(mref)) {
         // Method ref references type w/ no definition in scope.
         TRACE(RESO,
@@ -110,9 +109,8 @@ void NoResolvablePureRefsChecker::run_checker(DexStoresVector& stores,
         return;
       }
       if (mdef == nullptr) {
-        // The existing Resolver logic cannot find the method definition. Other
-        // passes probably cannot do anything with the pure ref. Therefore, it's
-        // harmless.
+        // The input does not determine the target (see Resolver.h), so there
+        // is no definition to rebind the reference to.
         TRACE(RESO,
               3,
               "Pure ref Checker: Resolver cannot handle method ref %s",
@@ -128,6 +126,19 @@ void NoResolvablePureRefsChecker::run_checker(DexStoresVector& stores,
               "method ref %s def %s",
               SHOW(mref),
               SHOW(mdef));
+        return;
+      }
+      if (opcode::is_invoke_super(insn->opcode()) &&
+          is_interface(type_class(mdef->get_class()))) {
+        // ResolveRefsPass keeps the reference: an invoke-super names an
+        // interface method only as `I.super.m()` with `I` a direct
+        // superinterface of the caller, which `mdef`'s interface need not be.
+        TRACE(
+            RESO,
+            3,
+            "Pure ref Checker: invoke-super of interface method ref %s def %s",
+            SHOW(mref),
+            SHOW(mdef));
         return;
       }
       always_assert_log(mref->is_def(),

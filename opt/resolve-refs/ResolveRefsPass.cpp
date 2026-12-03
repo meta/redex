@@ -265,8 +265,8 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
   always_assert(insn->has_method());
   auto* mref = insn->get_method();
   bool resolved_virtual_to_interface;
-  auto* mdef = resolve_invoke_method_deprecated(insn, caller,
-                                                &resolved_virtual_to_interface);
+  auto* mdef =
+      resolve_invoke_method(insn, caller, &resolved_virtual_to_interface);
   if ((mdef == nullptr) && is_array_clone(insn)) {
     auto* object_array_clone = method::java_lang_Objects_clone();
     TRACE(RESO, 3, "Resolving %s\n\t=>%s", SHOW(mref),
@@ -294,6 +294,14 @@ void ResolveRefsPass::resolve_method_refs(const DexMethod* caller,
     return;
   }
   redex_assert(cls != nullptr || !cls->is_external());
+  if (opcode::is_invoke_super(insn->opcode()) && is_interface(cls)) {
+    // `mdef` is an interface method that the reference does not name. An
+    // invoke-super may name an interface method only of a direct
+    // superinterface of the caller (`I.super.m()`, JVMS 4.9.2), which `cls`
+    // need not be, so the reference stays.
+    TRACE(RESO, 4, "Kept invoke-super of interface method %s", SHOW(mdef));
+    return;
+  }
   if (!is_public(cls)) {
     set_public(cls);
   }

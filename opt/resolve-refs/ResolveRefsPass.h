@@ -21,6 +21,12 @@ struct SubtypeMaps;
  * method/field references to its definition in the most accurate way possible.
  * It is supposed to be done early on, so that the rest of the optimizations
  * don't have to deal with the distinction between a `ref` and a `def`.
+ * A method reference stays when the input does not determine its target (see
+ * Resolver.h), when its target is an external method the pass may not name
+ * (refinement to externals off, missing from the min SDK API, or of a
+ * non-public class), and for an invoke-super whose target is an interface
+ * method it does not name: an invoke-super may name an interface method only
+ * of a direct superinterface of the caller (JVMS 4.9.2).
  *
  * Unlike RebindRefs, the goal here is to bind the method/field reference to the
  * most accurate one possible to produce an accurate reachability graph of the

@@ -864,7 +864,7 @@ CallTargets resolve_call_targets(
     // its reference resolves to. The lookup from the superclass above can
     // pick a package-private method of the same signature that does not
     // override it, so that method and its overrides count too.
-    auto* named = resolve_method_deprecated(method_ref, MethodSearch::Virtual);
+    auto* named = resolve_method(method_ref, MethodSearch::Virtual);
     if (named == nullptr || named->is_external()) {
       targets.unknown = show(method_ref) + ", which is not app code";
       return targets;

@@ -1644,7 +1644,7 @@ bool StringAnalyzer::analyze_invoke(const StringAnalyzerState* state,
                                     const IRInstruction* insn,
                                     ConstantEnvironment* env) {
   DexMethod* method =
-      resolve_method_deprecated(insn->get_method(), opcode_to_search(insn));
+      resolve_method(insn->get_method(), opcode_to_search(insn));
   if (method == nullptr) {
     return false;
   }
@@ -2017,7 +2017,7 @@ DexMethod* resolve_attribute_getter_call(
   }
   // This also resolves an invoke-virtual of a method that only an interface of
   // the class declares.
-  const auto* called = resolve_invoke_method_deprecated(insn);
+  const auto* called = resolve_invoke_method(insn);
   if (called == nullptr || !(is_public(called) || is_protected(called))) {
     return nullptr;
   }
@@ -2028,19 +2028,7 @@ DexMethod* resolve_attribute_getter_call(
   }
   const bool implements_interface_method =
       is_interface(type_class(called->get_class()));
-  // An invoke-virtual resolves to an interface method only when no superclass
-  // of the referenced class declares the method. A superclass missing from the
-  // input could declare it, even package-private, and the call would then reach
-  // that method instead of the getter.
-  if (implements_interface_method && insn->opcode() == OPCODE_INVOKE_VIRTUAL &&
-      !type::is_subclass(type::java_lang_Object(),
-                         insn->get_method()->get_class())) {
-    return nullptr;
-  }
-  // Registered getters are class methods, so only superclasses are searched,
-  // not the default methods of interfaces.
-  auto* getter =
-      resolve_virtual_deprecated(cls, called->get_name(), called->get_proto());
+  auto* getter = resolve_virtual(cls, called->get_name(), called->get_proto());
   if (getter == nullptr || attribute_methods.count_unsafe(getter) == 0u) {
     return nullptr;
   }
@@ -2059,8 +2047,7 @@ bool ImmutableAttributeAnalyzer::analyze_invoke(
     const IRInstruction* insn,
     ConstantEnvironment* env) {
   auto* method_ref = insn->get_method();
-  DexMethod* method =
-      resolve_method_deprecated(method_ref, opcode_to_search(insn));
+  DexMethod* method = resolve_method(method_ref, opcode_to_search(insn));
   if (method == nullptr) {
     // Redex may run without sdk as input, so the method resolving may fail.
     // Example: Integer.valueOf(I) is an external method.

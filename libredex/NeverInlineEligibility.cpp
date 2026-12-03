@@ -226,7 +226,7 @@ ExactCallSiteSkips for_each_exact_call_site(
         // default.
         continue;
       }
-      auto* callee = resolve_invoke_method_deprecated(insn, caller);
+      auto* callee = resolve_invoke_method(insn, caller);
       if (callee == nullptr) {
         skips.unresolved++;
         continue;

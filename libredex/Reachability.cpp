@@ -976,8 +976,7 @@ void MethodReferencesGatherer::gather_invoke_targets(
       }
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
-    auto* resolved_callee =
-        resolve_invoke_method_deprecated(op, method_ref, m_method);
+    auto* resolved_callee = resolve_invoke_method(op, method_ref, m_method);
     if (resolved_callee == nullptr) {
       // e.g. clone() on an array, or a call whose target depends on a type
       // missing from the input

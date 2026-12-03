@@ -243,3 +243,30 @@ TEST_F(CallTargetsTest, superCallRunsMethodFoundFromSuperclass) {
   EXPECT_EQ(names(result),
             (std::vector<std::string>{"LB;.m:()V", "LA;.m:()V", "LC;.m:()V"}));
 }
+
+// interface J { default void m() {} }
+// class Base implements J {}
+// class Sub extends Base { void m() { super.m(); } }
+// The super call names Base.m(), which Base inherits from J: it runs J.m(),
+// and counts the overrides of J.m().
+TEST_F(CallTargetsTest, superCallRunsInheritedDefaultMethod) {
+  create_object_class();
+  auto* j =
+      make_class("LJ;", type::java_lang_Object(), {returning_void("LJ;.m:()V")},
+                 ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* base =
+      make_class("LBase;", type::java_lang_Object(), {}, ACC_PUBLIC, {"LJ;"});
+  auto* sub =
+      make_class("LSub;", base->get_type(), {returning_void("LSub;.m:()V")});
+  Scope scope{j, base, sub};
+  auto graph = mog::build_graph(scope);
+  const auto subtypes = build_subtype_maps(scope);
+
+  auto result = mog::resolve_call_targets(
+      *graph, OPCODE_INVOKE_SUPER, DexMethod::make_method("LBase;.m:()V"),
+      method("LJ;.m:()V"), [&]() -> const SubtypeMaps& { return subtypes; });
+
+  EXPECT_FALSE(result.unknown);
+  EXPECT_EQ(names(result),
+            (std::vector<std::string>{"LJ;.m:()V", "LSub;.m:()V"}));
+}

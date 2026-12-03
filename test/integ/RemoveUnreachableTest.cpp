@@ -365,6 +365,36 @@ void add_unknown_super_target_class_method_classes(DexStoresVector& stores) {
             )")});
 }
 
+// LibBase has no definition and could declare m(), so `d.m()` has an unknown
+// target, although D implements I; the override in E of the interface method
+// may run.
+//   interface I { void m(); }
+//   abstract class D extends LibBase implements I {}
+//   class E extends D { public void m() {} }
+//   class Test { public static void test(D d) { new E(); d.m(); } }
+void add_unknown_virtual_target_of_interface_classes(DexStoresVector& stores) {
+  add_class(stores, "LIU4;", "Ljava/lang/Object;", {},
+            ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            {DexMethod::make_method("LIU4;.m:()V")
+                 ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                 /* is_virtual */ true)});
+  add_class(stores, "LDU4;", "LLibBaseU4;", {"LIU4;"},
+            ACC_PUBLIC | ACC_ABSTRACT, {make_init("LDU4;", "LLibBaseU4;")});
+  add_class(stores, "LEU4;", "LDU4;", {}, ACC_PUBLIC,
+            {make_init("LEU4;", "LDU4;"),
+             make_method("LEU4;.m:()V", ACC_PUBLIC,
+                         "((load-param-object v0) (return-void))")});
+  add_class(stores, "LTestU4;", "Ljava/lang/Object;", {}, ACC_PUBLIC,
+            {make_method("LTestU4;.test:(LDU4;)V", ACC_PUBLIC | ACC_STATIC, R"(
+              ((load-param-object v0)
+               (new-instance "LEU4;")
+               (move-result-pseudo-object v1)
+               (invoke-direct (v1) "LEU4;.<init>:()V")
+               (invoke-virtual (v0) "LDU4;.m:()V")
+               (return-void))
+            )")});
+}
+
 // The invoke-super names I, so it runs I's default method, not S.m().
 //   interface I { default void m() {} }
 //   class S { public void m() {} }
@@ -1076,6 +1106,23 @@ TEST_F(RemoveUnreachableTest, UnknownExternalTargetKeepsOverride) {
 
   EXPECT_TRUE(
       has_original_body(find_vmethod(*classes, "LChooserU11;", "V", "m", {})));
+}
+
+TEST_F(RemoveUnreachableTest,
+       UnknownVirtualTargetKeepsOverrideOfInterfaceMethod) {
+  add_unknown_virtual_target_of_interface_classes(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclasseswithmembers public class TestU4 {
+      public static void test(DU4);
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config),
+             prune_uncallable_config({"RemoveUnreachablePass"}));
+
+  ASSERT_TRUE(find_class(*classes, "LEU4;"));
+  EXPECT_TRUE(has_original_body(find_vmethod(*classes, "LEU4;", "V", "m", {})));
 }
 
 TEST_F(RemoveUnreachableTest, InvokeSuperOfInterfaceRunsDefaultMethod) {

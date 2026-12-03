@@ -13,6 +13,7 @@
 #include "ConstructorParams.h"
 #include "Creators.h"
 #include "Debug.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "JarLoader.h"
 
@@ -724,6 +725,8 @@ TEST_F(ImmutableTest, final_getter_through_interface) {
 // An invoke-virtual of `Abstract.value()`, which only the interface Named
 // declares, dispatches to the getter `Base.value()` like the interface call.
 TEST_F(ImmutableTest, getter_through_method_declared_only_by_interface) {
+  // The class chain must be complete for the call to resolve to the interface.
+  create_object_class();
   auto* intf = create_interface();
   auto* abstract_type = DexType::make_type("LAbstract;");
   ClassCreator abstract_creator(abstract_type);
@@ -758,9 +761,10 @@ TEST_F(ImmutableTest, getter_through_interface_method_with_missing_superclass) {
       "LBase;.value:()I", R"((invoke-virtual (v0) "LAbstract;.value:()I"))"));
 }
 
-// The getter search does not look at the default methods of interfaces, so an
-// interface missing from the input does not stop it.
-TEST_F(ImmutableTest, default_method_of_interface_not_searched) {
+// An interface missing from the input could provide a more specific default
+// `value()` than Named, so the getter is unknown and the call is left alone.
+TEST_F(ImmutableTest, getter_through_interface_with_missing_interface) {
+  create_object_class();
   auto* intf = create_interface(ACC_PUBLIC);
   ClassCreator creator(DexType::make_type("LBase;"));
   creator.set_super(type::java_lang_Object());

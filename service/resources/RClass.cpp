@@ -493,8 +493,7 @@ InitializerReach::Edges InitializerReach::compute_edges(
         }
         return;
       }
-      auto* callee =
-          resolve_method_deprecated(method_ref, opcode_to_search(op), method);
+      auto* callee = resolve_method(method_ref, opcode_to_search(op), method);
       if (callee == nullptr || callee->is_external()) {
         edges.unknown = show(method) + " calls " + show(method_ref) +
                         ", which is not app code";

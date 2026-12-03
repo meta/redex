@@ -257,7 +257,7 @@ std::optional<ParamIndex> ReturnParamResolver::get_return_param_index(
     return 0;
   }
 
-  auto* callee = resolve_invoke_method_deprecated(insn, resolved_refs);
+  auto* callee = resolve_invoke_method(insn, resolved_refs);
   // Classes that Redex never sees, such as the framework's own `Property`
   // behind `View.ALPHA`, can override an external method, so what a call to
   // it returns is unknown.
@@ -504,10 +504,9 @@ void ResultPropagation::patch(PassManager& mgr, cfg::ControlFlowGraph& cfg) {
       }
     }
 
-    if (m_callee_blocklist.count(
-            resolve_method_deprecated(primary_insn->get_method(),
-                                      opcode_to_search(primary_insn),
-                                      m_resolved_refs)) != 0u) {
+    if (m_callee_blocklist.count(resolve_method(primary_insn->get_method(),
+                                                opcode_to_search(primary_insn),
+                                                m_resolved_refs)) != 0u) {
       continue;
     }
 

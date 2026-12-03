@@ -1029,7 +1029,7 @@ static size_t analyze_read_locations(
                     }
                   }
                 } else if (opcode::is_a_method_invoke(opcode)) {
-                  auto* invoke_method = resolve_method_deprecated(
+                  auto* invoke_method = resolve_method(
                       insn->get_method(), opcode_to_search(opcode), method);
                   if (((invoke_method != nullptr) &&
                        opcode::is_invoke_static(opcode) &&

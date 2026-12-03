@@ -310,9 +310,9 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
       return;
     }
     auto* callee_method_def =
-        method_handle == nullptr ? resolve_method_deprecated(
-                                       method_ref, opcode_to_search(op), method)
-                                 : resolve_method_handle(method_handle, method);
+        method_handle == nullptr
+            ? resolve_method(method_ref, opcode_to_search(op), method)
+            : resolve_method_handle(method_handle, method);
     if (skip_unseen(callee_method_def)) {
       return;
     }

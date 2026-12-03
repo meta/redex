@@ -523,8 +523,7 @@ namespace {
 bool invoked_method_prevents_relocation(const DexMethod* caller,
                                         IROpcode opcode,
                                         DexMethodRef* method_ref) {
-  auto* meth =
-      resolve_method_deprecated(method_ref, opcode_to_search(opcode), caller);
+  auto* meth = resolve_method(method_ref, opcode_to_search(opcode), caller);
   if (meth == nullptr) {
     return opcode != OPCODE_INVOKE_VIRTUAL ||
            !unknown_virtuals::is_method_known_to_be_public(method_ref);

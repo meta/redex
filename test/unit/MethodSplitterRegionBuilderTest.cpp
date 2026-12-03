@@ -13,9 +13,12 @@
 #include <gtest/gtest.h>
 #include <json/value.h>
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
@@ -33,6 +36,7 @@
 #include "RegionPlan.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "SplitNetSaving.h"
 #include "SplittableClosures.h"
 #include "TypeUtil.h"
 
@@ -105,19 +109,20 @@ msi::SplittableClosure candidate(
       .kind = msi::SplitKind::Region,
       .hot_split_kind = msi::HotSplitKind::HotCold,
   };
-  sc.region_plan = msi::RegionPlan::make(sc.closures, msi::ReturnVoid{});
+  sc.region_plan = msi::RegionPlan::make(sc.closures, msi::ReturnVoid{},
+                                         /* dispatch */ nullptr);
   return sc;
 }
 
-// Builds the split of `sc` and applies it to the host, with the continuation
-// read from the live CFG at this point.
+// Builds the split of `sc` and applies it to the host, with the exits read
+// from the live CFG at this point.
 DexMethod* apply_split(
     const msi::SplittableClosure& sc,
     std::string_view name,
     const IRTypeCheckerConfig& type_checker_config = IRTypeCheckerConfig()) {
-  const msi::RegionEmission emission{
-      .plan = &*sc.region_plan,
-      .continuation = msi::live_continuation(*sc.closures.front())};
+  auto exits = msi::resolve_live_exits(sc.closures);
+  always_assert(exits.has_value());
+  const msi::RegionEmission emission{.plan = &*sc.region_plan, .exits = *exits};
   auto split = msi::SplitMethod::create(
       sc, sc.method_closures->method->get_class(), DexString::make_string(name),
       sc.get_arg_types(), type_checker_config, emission);
@@ -364,9 +369,11 @@ TEST_F(MethodSplitterRegionBuilderTest,
   auto* split_a = apply_split(sc_a, "bar$split$test0");
   auto* launchpad_a = launchpad_of(host, split_a);
   ASSERT_NE(launchpad_a, nullptr);
-  EXPECT_EQ(msi::live_continuation(region_b), launchpad_a);
-
   auto sc_b = candidate(mcs, region_b);
+  auto exits_b = msi::resolve_live_exits(sc_b.closures);
+  ASSERT_TRUE(exits_b.has_value());
+  EXPECT_EQ(exits_b->target, launchpad_a);
+
   auto* split_b = apply_split(sc_b, "bar$split$test1");
   auto* launchpad_b = launchpad_of(host, split_b);
   ASSERT_NE(launchpad_b, nullptr);
@@ -379,4 +386,354 @@ TEST_F(MethodSplitterRegionBuilderTest,
   EXPECT_EQ(count_fields(host, "bodyb_"), 0u) << show(host->get_code()->cfg());
   EXPECT_EQ(count_fields(split_a, "bodya_"), 2u);
   EXPECT_EQ(count_fields(split_b, "bodyb_"), 2u);
+}
+
+namespace {
+
+// The block of `m` that ends in a switch.
+cfg::Block* switch_of(DexMethod* m) {
+  for (auto* b : m->get_code()->cfg().blocks()) {
+    auto last = b->get_last_insn();
+    if (last != b->end() && opcode::is_switch(last->insn->opcode())) {
+      return b;
+    }
+  }
+  return nullptr;
+}
+
+// The case key of each successor of the switch block `sw`, in its successor
+// order; nullopt is the default edge.
+std::vector<std::optional<int32_t>> switch_keys(const cfg::Block* sw) {
+  std::vector<std::optional<int32_t>> keys;
+  for (const auto* e : sw->succs()) {
+    keys.push_back(e->case_key());
+  }
+  return keys;
+}
+
+// The target of the edge of `sw` with case key `key` (nullopt: the default).
+cfg::Block* switch_target(const cfg::Block* sw, std::optional<int32_t> key) {
+  for (const auto* e : sw->succs()) {
+    if (e->case_key() == key) {
+      return e->target();
+    }
+  }
+  return nullptr;
+}
+
+// Whether `b` invokes `m`.
+bool invokes(cfg::Block* b, const DexMethod* m) {
+  for (const auto& mie : InstructionIterable(b)) {
+    if (opcode::is_an_invoke(mie.insn->opcode()) &&
+        mie.insn->get_method() == m) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The candidate that takes the cases `members` of the host switch `sw` into one
+// switch group and passes the selector `v0` as its one argument. The split
+// dispatches on a copy of `sw`.
+msi::SplittableClosure fan_candidate(
+    const std::shared_ptr<msi::MethodClosures>& mcs,
+    cfg::Block* sw,
+    std::vector<const msi::Closure*> members) {
+  std::sort(members.begin(), members.end(),
+            [](const msi::Closure* a, const msi::Closure* b) {
+              return a->target->id() < b->target->id();
+            });
+  UnorderedSet<cfg::BlockId> heads;
+  for (const auto* c : members) {
+    heads.insert(c->target->id());
+  }
+  msi::SplittableClosure sc{
+      .method_closures = mcs,
+      .switch_block = sw,
+      .closures = std::move(members),
+      .grouped_heads = std::move(heads),
+      .args = {msi::ClosureArgument{
+          .reg = 0, .type = type::_int(), .def = nullptr}},
+      .kind = msi::SplitKind::Region,
+      .hot_split_kind = msi::HotSplitKind::HotCold,
+  };
+  const auto dispatch = msi::partition_switch(sw, sc.grouped_heads);
+  sc.region_plan =
+      msi::RegionPlan::make(sc.closures, msi::ReturnVoid{}, &dispatch);
+  return sc;
+}
+
+} // namespace
+
+// A switch group that takes the switch's default edge deletes its other grouped
+// keys from the host switch: they fall through to the default, which now goes
+// to the call block. The split's copy of the switch keeps the grouped key and
+// the default, and drops the hot key.
+TEST_F(MethodSplitterRegionBuilderTest, FanTakingTheDefaultDeletesItsKeys) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:case0 :hot1))
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      (sput v0 "LFoo;.dflt_0:I")
+      (sput v0 "LFoo;.dflt_1:I")
+      (goto :rejoin)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (goto :rejoin)
+      (:hot1 1)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.hot1_0:I")
+      (goto :rejoin)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto* hot1 = switch_target(sw, 1);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& dflt = closure_storing(*mcs, "dflt");
+  auto* rejoin = c0.region->rejoin_block();
+  ASSERT_EQ(dflt.region->rejoin_block(), rejoin);
+  auto sc = fan_candidate(mcs, sw, {&c0, &dflt});
+  EXPECT_EQ(sc.region_plan->host_switch_edit(),
+            msi::HostSwitchEdit::DeleteGrouped);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto host_keys = switch_keys(sw);
+  std::sort(host_keys.begin(), host_keys.end());
+  EXPECT_EQ(host_keys, (std::vector<std::optional<int32_t>>{std::nullopt, 1}))
+      << show(host_cfg);
+  EXPECT_EQ(switch_target(sw, 1), hot1);
+  auto* launchpad = sw->goes_to();
+  ASSERT_NE(launchpad, nullptr);
+  EXPECT_TRUE(invokes(launchpad, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad->goes_to(), rejoin);
+
+  auto* dispatcher = switch_of(split);
+  ASSERT_NE(dispatcher, nullptr) << show(split->get_code()->cfg());
+  auto split_keys = switch_keys(dispatcher);
+  std::sort(split_keys.begin(), split_keys.end());
+  EXPECT_EQ(split_keys, (std::vector<std::optional<int32_t>>{std::nullopt, 0}))
+      << show(split->get_code()->cfg());
+  EXPECT_EQ(count_fields(split, "dflt_"), 2u);
+  EXPECT_EQ(count_fields(split, "case0_"), 2u);
+  EXPECT_EQ(count_fields(split, "hot1_"), 0u);
+  EXPECT_EQ(count_fields(split, "rejoin_"), 0u);
+
+  host_cfg.simplify();
+  EXPECT_EQ(count_fields(host, "dflt_"), 0u) << show(host_cfg);
+  EXPECT_EQ(count_fields(host, "case0_"), 0u) << show(host_cfg);
+}
+
+// A switch group that leaves the default edge in the host cannot delete its
+// keys: they would fall through to the hot default, and the cold cases would
+// never run. So each grouped edge is retargeted to the call block. In the
+// split's copy of the switch, the default leads to a fresh `return-void` that
+// never runs, with a SourceBlock of its own.
+TEST_F(MethodSplitterRegionBuilderTest, FanLeavingTheDefaultRetargetsItsKeys) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:case0 :hot1 :case2))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :rejoin)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (goto :rejoin)
+      (:hot1 1)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.hot1_0:I")
+      (goto :rejoin)
+      (:case2 2)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.case2_0:I")
+      (sput v0 "LFoo;.case2_1:I")
+      (goto :rejoin)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto* hot_default = switch_target(sw, std::nullopt);
+  auto* hot1 = switch_target(sw, 1);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c2 = closure_storing(*mcs, "case2");
+  auto sc = fan_candidate(mcs, sw, {&c0, &c2});
+  EXPECT_EQ(sc.region_plan->host_switch_edit(), msi::HostSwitchEdit::Retarget);
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& host_cfg = host->get_code()->cfg();
+  auto host_keys = switch_keys(sw);
+  std::sort(host_keys.begin(), host_keys.end());
+  EXPECT_EQ(host_keys,
+            (std::vector<std::optional<int32_t>>{std::nullopt, 0, 1, 2}))
+      << show(host_cfg);
+  EXPECT_EQ(switch_target(sw, std::nullopt), hot_default);
+  EXPECT_EQ(switch_target(sw, 1), hot1);
+  auto* launchpad = switch_target(sw, 0);
+  ASSERT_NE(launchpad, nullptr);
+  EXPECT_EQ(switch_target(sw, 2), launchpad);
+  EXPECT_TRUE(invokes(launchpad, split)) << show(host_cfg);
+  EXPECT_EQ(launchpad->goes_to(), c0.region->rejoin_block());
+
+  auto& split_cfg = split->get_code()->cfg();
+  auto* dispatcher = switch_of(split);
+  ASSERT_NE(dispatcher, nullptr) << show(split_cfg);
+  auto split_keys = switch_keys(dispatcher);
+  std::sort(split_keys.begin(), split_keys.end());
+  EXPECT_EQ(split_keys,
+            (std::vector<std::optional<int32_t>>{std::nullopt, 0, 2}))
+      << show(split_cfg);
+  auto* split_default = switch_target(dispatcher, std::nullopt);
+  ASSERT_NE(split_default, nullptr);
+  auto last = split_default->get_last_insn();
+  ASSERT_NE(last, split_default->end()) << show(split_cfg);
+  EXPECT_EQ(last->insn->opcode(), OPCODE_RETURN_VOID) << show(split_cfg);
+  EXPECT_NE(source_blocks::get_first_source_block(split_default), nullptr)
+      << show(split_cfg);
+  EXPECT_EQ(count_fields(split, "hotd_"), 0u);
+  EXPECT_EQ(count_fields(split, "hot1_"), 0u);
+
+  host_cfg.simplify();
+  EXPECT_EQ(count_fields(host, "case0_"), 0u) << show(host_cfg);
+  EXPECT_EQ(count_fields(host, "case2_"), 0u) << show(host_cfg);
+}
+
+// The split's copy of the host switch loses the switch block's SourceBlock
+// with the code it drops, so the builder gives it one modeled on the host
+// switch's. The default return that never runs takes the switch's line.
+TEST_F(MethodSplitterRegionBuilderTest,
+       FanSwitchCopyKeepsTheSwitchProfileAndLine) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)V" "Foo.java" 300)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:case0 :hot1 :case2))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :rejoin)
+      (:case0 0)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
+      (sput v0 "LFoo;.case0_0:I")
+      (sput v0 "LFoo;.case0_1:I")
+      (goto :rejoin)
+      (:hot1 1)
+      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
+      (sput v0 "LFoo;.hot1_0:I")
+      (goto :rejoin)
+      (:case2 2)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.case2_0:I")
+      (sput v0 "LFoo;.case2_1:I")
+      (goto :rejoin)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& c0 = closure_storing(*mcs, "case0");
+  const auto& c2 = closure_storing(*mcs, "case2");
+  auto sc = fan_candidate(mcs, sw, {&c0, &c2});
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& split_cfg = split->get_code()->cfg();
+  auto* dispatcher = switch_of(split);
+  ASSERT_NE(dispatcher, nullptr) << show(split_cfg);
+  EXPECT_NE(source_blocks::get_first_source_block(dispatcher), nullptr)
+      << show(split_cfg);
+  auto* split_default = switch_target(dispatcher, std::nullopt);
+  ASSERT_NE(split_default, nullptr);
+  DexPosition* own = nullptr;
+  for (auto& mie : *split_default) {
+    if (mie.type == MFLOW_POSITION) {
+      own = mie.pos.get();
+      break;
+    }
+  }
+  ASSERT_NE(own, nullptr) << show(split_cfg);
+  EXPECT_EQ(own->line, 300u);
+}
+
+// The split's copy of the switch keeps exactly the grouped keys, two of which
+// share a case, and deletes every edge into a case it does not take, so those
+// keys leave its payload table too.
+TEST_F(MethodSplitterRegionBuilderTest, FanSwitchCopyKeepsOnlyGroupedKeys) {
+  auto* host = make_host(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (switch v0 (:hot0 :cold1 :cold2 :cold3 :hot4))
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (sput v0 "LFoo;.hotd_0:I")
+      (goto :rejoin)
+      (:hot0 0)
+      (:hot4 4)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (sput v0 "LFoo;.hot_0:I")
+      (goto :rejoin)
+      (:cold1 1)
+      (:cold3 3)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      (sput v0 "LFoo;.odd_0:I")
+      (sput v0 "LFoo;.odd_1:I")
+      (goto :rejoin)
+      (:cold2 2)
+      (.src_block "LFoo;.bar:(I)V" 4 (0.0 0.0))
+      (sput v0 "LFoo;.two_0:I")
+      (sput v0 "LFoo;.two_1:I")
+      (goto :rejoin)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 5 (1.0 1.0))
+      (sput v0 "LFoo;.rejoin_0:I")
+      (return-void)
+    )
+  )");
+  auto* sw = switch_of(host);
+  ASSERT_NE(sw, nullptr);
+  auto mcs = discover(host);
+  const auto& odd = closure_storing(*mcs, "odd");
+  const auto& two = closure_storing(*mcs, "two");
+  auto sc = fan_candidate(mcs, sw, {&odd, &two});
+  auto* split = apply_split(sc, "bar$split$test");
+
+  auto& split_cfg = split->get_code()->cfg();
+  auto* dispatcher = switch_of(split);
+  ASSERT_NE(dispatcher, nullptr) << show(split_cfg);
+  auto split_keys = switch_keys(dispatcher);
+  std::sort(split_keys.begin(), split_keys.end());
+  EXPECT_EQ(split_keys,
+            (std::vector<std::optional<int32_t>>{std::nullopt, 1, 2, 3}))
+      << show(split_cfg);
+  EXPECT_EQ(switch_target(dispatcher, 1), switch_target(dispatcher, 3));
+  EXPECT_EQ(count_fields(split, "odd_"), 2u);
+  EXPECT_EQ(count_fields(split, "two_"), 2u);
+  EXPECT_EQ(count_fields(split, "hot_"), 0u);
+
+  auto* launchpad = switch_target(sw, 1);
+  ASSERT_NE(launchpad, nullptr);
+  EXPECT_TRUE(invokes(launchpad, split)) << show(host->get_code()->cfg());
+  EXPECT_EQ(switch_target(sw, 2), launchpad);
+  EXPECT_EQ(switch_target(sw, 3), launchpad);
 }

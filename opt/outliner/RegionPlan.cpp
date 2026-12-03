@@ -9,6 +9,7 @@
 
 #include "Debug.h"
 #include "DexClass.h"
+#include "SplitNetSaving.h"
 #include "TypeUtil.h"
 
 namespace method_splitting_impl {
@@ -45,11 +46,25 @@ void assert_region_boundary(const cfg::Block* exit) {
 } // namespace
 
 RegionPlan RegionPlan::make(const std::vector<const Closure*>& members,
-                            ReturnShape ret) {
-  always_assert(members.size() == 1);
-  always_assert(members.front() != nullptr &&
-                members.front()->region.has_value());
-  return RegionPlan(ret, HostSwitchEdit::None);
+                            ReturnShape ret,
+                            const SwitchPartition* dispatch) {
+  always_assert(!members.empty());
+  for (const auto* c : members) {
+    always_assert(c != nullptr && c->region.has_value());
+  }
+  // A switch group returns no value.
+  always_assert(members.size() == 1 || std::holds_alternative<ReturnVoid>(ret));
+  always_assert((dispatch != nullptr) == (members.size() > 1));
+  // A switch group that also takes the switch's default edge can delete its
+  // grouped case keys from the host switch: a deleted key falls through to the
+  // default, which goes to the call block. Otherwise each grouped edge is
+  // retargeted to the call block.
+  HostSwitchEdit edit = HostSwitchEdit::None;
+  if (dispatch != nullptr) {
+    edit = dispatch->default_grouped ? HostSwitchEdit::DeleteGrouped
+                                     : HostSwitchEdit::Retarget;
+  }
+  return RegionPlan(ret, edit);
 }
 
 DexType* RegionPlan::split_rtype() const {
@@ -86,24 +101,36 @@ std::optional<ReturnShape> plan_region_return(
   return ReturnDirect{.value = live_outs[0]};
 }
 
-cfg::Block* live_continuation(const Closure& member) {
-  // A region leaves only to its continuation, and its exits still agree here.
-  // Selection keeps no candidate whose entry is among a kept candidate's
-  // blocks, nor one whose blocks hold the entry of a kept candidate ranked by
-  // net saving, and it ranks every region by net saving, ahead of every
-  // candidate that is not. So an earlier split in the same method has its
-  // entries outside this region. If it takes one entry, it redirects every edge
-  // into that entry, all of this region's included. If it takes cases of a
-  // switch, it redirects only that switch's edges into them, and that switch is
-  // not a member here: every case of a member's switch leads to a member or to
-  // the continuation, and a switch split takes at least two cases, so one of
-  // them would be a member.
-  auto exits = current_exit_targets(member);
-  always_assert_log(exits.size() == 1,
-                    "region at B%zu leaves to %zu blocks in the live CFG",
-                    member.target->id(), exits.size());
-  assert_region_boundary(exits.front());
-  return exits.front();
+std::optional<SharedExit> resolve_live_exits(
+    const std::vector<const Closure*>& members) {
+  always_assert(!members.empty());
+  // Each member still leaves only to its continuation. Selection keeps no
+  // candidate whose entry is among a kept candidate's blocks, nor one whose
+  // blocks hold the entry of a kept candidate ranked by net saving, and it
+  // ranks every region by net saving, ahead of every candidate that is not. So
+  // an earlier split in the same method has its entries outside these regions.
+  // If it takes one entry, it redirects every edge into that entry, all of a
+  // member's included. If it takes cases of a switch, it redirects only that
+  // switch's edges into them, and that switch is in no member: every case of a
+  // member's switch leads into the member or to its continuation, and a switch
+  // split takes at least two cases, so one of them would be in the member.
+  //
+  // For the same reason, the members of a switch group still continue at the
+  // one block they continued at when the group was costed. The check that they
+  // do is defensive.
+  cfg::Block* shared = nullptr;
+  for (const auto* c : members) {
+    auto exits = current_exit_targets(*c);
+    always_assert_log(exits.size() == 1,
+                      "region at B%zu leaves to %zu blocks in the live CFG",
+                      c->target->id(), exits.size());
+    if (shared != nullptr && shared != exits.front()) {
+      return std::nullopt;
+    }
+    shared = exits.front();
+    assert_region_boundary(shared);
+  }
+  return SharedExit{shared};
 }
 
 } // namespace method_splitting_impl

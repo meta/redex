@@ -7,6 +7,8 @@
 
 #include "MethodSplitter.h"
 
+#include <algorithm>
+
 #include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
@@ -200,12 +202,18 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       auto* method = splittable_closure->method_closures->method;
       // The block the region hands control back to, in the live CFG: an
       // earlier split in the same method may have redirected the out-edge
-      // discovery saw.
+      // discovery saw. A region with no unique live block shared by every
+      // member is not emitted, rather than wired to a stale block.
       std::optional<RegionEmission> region;
       if (splittable_closure->is_region()) {
+        auto live_exits = resolve_live_exits(splittable_closure->closures);
+        if (!live_exits) {
+          record(*splittable_closure,
+                 CandidateFate::Emission_StaleContinuation);
+          continue;
+        }
         region = RegionEmission{.plan = &*splittable_closure->region_plan,
-                                .continuation = live_continuation(
-                                    *splittable_closure->closures.front())};
+                                .exits = *live_exits};
       }
       std::string id =
           method->get_class()->str() + "." + method->get_name()->str();
@@ -701,8 +709,8 @@ SplitDispatcher make_split_dispatcher(cfg::ControlFlowGraph& split_cfg,
 
 // Applies `edit` to the host switch `sw`; the split takes the switch's edges
 // into `taken_heads`. Each edge gets the edit that `host_switch_edge_edit`
-// gives it. An edge sent to a launchpad goes to the launchpad `launchpad_for`
-// returns, and `launchpad_for` is called once per such edge.
+// gives it. An edge redirected to a call block goes to the block
+// `launchpad_for` returns, and `launchpad_for` is called once per such edge.
 void edit_host_switch(
     cfg::ControlFlowGraph& cfg,
     cfg::Block* sw,
@@ -716,6 +724,18 @@ void edit_host_switch(
   switch (edit) {
   case HostSwitchEdit::None:
     not_reached();
+  case HostSwitchEdit::Retarget: {
+    // Retargeting an edge moves it within `sw`'s successor list, so walk a
+    // copy.
+    const std::vector<cfg::Edge*> edges(sw->succs().begin(), sw->succs().end());
+    for (auto* e : edges) {
+      always_assert(edge_edit(e) != SwitchEdgeEdit::Delete);
+      if (edge_edit(e) == SwitchEdgeEdit::ToLaunchpad) {
+        cfg.set_edge_target(e, launchpad_for(e));
+      }
+    }
+    return;
+  }
   case HostSwitchEdit::DeleteGrouped: {
     cfg.delete_succ_edge_if(sw, [&](const cfg::Edge* e) {
       return e->type() != cfg::EDGE_THROW &&
@@ -773,22 +793,25 @@ DexPosition* exit_position(cfg::ControlFlowGraph& cfg, cfg::Block* from) {
 }
 
 // A fresh return block in the split, standing in for the region exits that
-// leave `from` for the continuation, and returning the plan's shape. `from`
-// supplies its line attribution (see `exit_position`) and its SourceBlock,
-// which is recorded in `pending_source_blocks` and applied once the split
-// method exists. Taking both from one block keeps position and hotness
-// together, the way `split_blocks` in `MethodClosures` does.
+// leave one block for the continuation, or for the ungrouped default edge of a
+// switch group's dispatcher, and returning the plan's shape. `pos_from`
+// supplies its line attribution (see `exit_position`) and `sb_donor` its
+// SourceBlock, which is recorded in `pending_source_blocks` and applied once
+// the split method exists. For region exits both are the block they leave,
+// which keeps position and hotness together, the way `split_blocks` in
+// `MethodClosures` does.
 cfg::Block* emit_return_block(
     cfg::ControlFlowGraph& split_cfg,
     const RegionPlan& plan,
-    cfg::Block* from,
+    cfg::Block* pos_from,
+    cfg::Block* sb_donor,
     std::vector<std::pair<cfg::Block*, cfg::Block*>>& pending_source_blocks) {
   auto* rb = split_cfg.create_block();
-  if (auto* pos = exit_position(split_cfg, from)) {
+  if (auto* pos = exit_position(split_cfg, pos_from)) {
     split_cfg.insert_before(rb, rb->begin(),
                             std::make_unique<DexPosition>(*pos));
   }
-  pending_source_blocks.emplace_back(rb, from);
+  pending_source_blocks.emplace_back(rb, sb_donor);
   if (std::holds_alternative<ReturnVoid>(plan.ret())) {
     rb->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   } else {
@@ -857,12 +880,16 @@ void assert_type_consistent(
 
 } // namespace
 
-// Builds the split method for a region closure by copying the WHOLE source
-// method and trimming the copy. `deep_copy` brings DexPositions, SourceBlocks
-// and try/catch markers across with their parent chains remapped. The copy then
-// keeps only the region's blocks, redirects every edge leaving the region to a
-// fresh return block, and routes the fresh entry to the region head. After
-// trimming, no copied region block has an edge into the copied continuation, so
+// Builds the split method for a region candidate: a single region (one closure,
+// no dispatcher), or a switch group, cold cases of one switch that share the
+// continuation, dispatched by a copy of that switch.
+//
+// Both are built by deep_copy and trim. Cloning the WHOLE source method brings
+// DexPositions, SourceBlocks and try/catch markers across with their parent
+// chains remapped. The trim keeps only the union of the case blocks, plus the
+// dispatcher switch for a switch group. Every region-exit edge goes to a fresh
+// return block, and the fresh entry goes to the case body or bodies. After
+// trimming, no copied case block has any edge into the cloned continuation, so
 // nothing runs twice.
 SplitMethod SplitMethod::create_region_split(
     const SplittableClosure& splittable_closure,
@@ -873,6 +900,9 @@ SplitMethod SplitMethod::create_region_split(
     RegionEmission region) {
   const auto& plan = *region.plan;
   const auto& closures = splittable_closure.closures;
+  // The host switch a switch group's cases branch from; its copy in the split
+  // becomes the dispatcher. Null for a single region.
+  auto* switch_block = splittable_closure.switch_block;
   auto* method = splittable_closure.method_closures->method;
 
   // `deep_copy` clears the destination, so new (entry/return) blocks are built
@@ -880,16 +910,18 @@ SplitMethod SplitMethod::create_region_split(
   auto split_code = clone_host_cfg(method);
   auto& split_cfg = split_code->cfg();
 
-  // Region membership by stable block id (ids survive `deep_copy`).
-  const auto& members = closures.front()->region->members;
+  // The union of every case's blocks, by stable block id (ids survive
+  // `deep_copy`).
+  const RegionMembers members(closures);
 
-  // List the copied blocks to discard: every block outside the region, such as
-  // the hot prefix, the continuation and the original entry and exit. Take the
-  // list BEFORE creating the new entry and return blocks, so those are not on
-  // it.
+  // List the copied blocks to discard: every block outside the region and a
+  // switch group's switch, such as the hot prefix, the continuation, other
+  // cases and the original entry and exit. Take the list BEFORE creating the
+  // new entry and return blocks, so those are not on it.
   std::vector<cfg::Block*> to_remove;
   for (auto* b : split_cfg.blocks()) {
-    if (!members.contains(b->id())) {
+    if (!members.contains(b->id()) &&
+        (switch_block == nullptr || b->id() != switch_block->id())) {
       to_remove.push_back(b);
     }
   }
@@ -910,29 +942,58 @@ SplitMethod SplitMethod::create_region_split(
   // branch edge that stays in the region is untouched while an exiting one now
   // returns.
   for (const auto& site : members.in(split_cfg).exit_sites()) {
-    auto* rb = emit_return_block(split_cfg, plan, site.front()->src(),
-                                 pending_source_blocks);
+    auto* from = site.front()->src();
+    auto* rb =
+        emit_return_block(split_cfg, plan, from, from, pending_source_blocks);
     for (auto* e : site) {
       split_cfg.set_edge_target(e, rb);
     }
   }
 
   // Entry block: load-param for each typed arg; const-def synthesis for args
-  // without a type (mirrors suffix path).
+  // without a type (mirrors suffix path). The switch selector, if any, is among
+  // the args, so the dispatcher below reads it.
   auto* split_entry_block =
       create_split_entry_block(split_cfg, splittable_closure);
 
-  // Goto the copy of the true region HEAD (`closures.front()->target`), NOT
-  // `members.blocks().front()` (the lowest-id block need not be the head). The
-  // call block's SourceBlock is modeled on the head's.
+  // Dispatch from the entry to the case body or bodies. The call block's
+  // SourceBlock is modeled on the region head's. For a switch group that is
+  // the front member's head, just as a single region's call block is modeled
+  // on its own head.
   cfg::Block* launchpad_template = closures.front()->target;
-  split_cfg.add_edge(split_entry_block,
-                     split_cfg.get_block(launchpad_template->id()),
-                     cfg::EDGE_GOTO);
+  std::optional<SplitDispatcher> dispatcher;
+  if (switch_block != nullptr) {
+    // Switch group: a copy of the hot switch dispatches on the selector to
+    // the case heads. The host sends only the grouped heads' edges into the
+    // call block, so an ungrouped case key never reaches this split and its
+    // branch edge is dead. Deleting that edge, rather than retargeting it,
+    // also drops the key from the copied switch's payload table. The payload
+    // table is real dex: data on the switch, which DedupBlocks cannot fold.
+    dispatcher = make_split_dispatcher(split_cfg, splittable_closure);
+    // An ungrouped default edge goes to a fresh `return-void`, since a switch
+    // group returns no value. That block takes its line from the copied
+    // dispatcher and its SourceBlock from the ORIGINAL switch, since
+    // `strip_dispatcher` removed the copy's.
+    if (dispatcher->ungrouped_default != nullptr) {
+      split_cfg.set_edge_target(
+          dispatcher->ungrouped_default,
+          emit_return_block(split_cfg, plan, dispatcher->block, switch_block,
+                            pending_source_blocks));
+    }
+    split_cfg.add_edge(split_entry_block, dispatcher->block, cfg::EDGE_GOTO);
+  } else {
+    // Solo: goto the copy of the true region HEAD (`closures.front()->target`),
+    // NOT `members.blocks().front()` (the lowest-id block need not be the
+    // head).
+    split_cfg.add_edge(split_entry_block,
+                       split_cfg.get_block(launchpad_template->id()),
+                       cfg::EDGE_GOTO);
+  }
 
-  // Drop the cloned hot prefix + continuation. After the edge redirection
-  // above, nothing in the region references them; `remove_blocks` frees their
-  // edges, clears a dangling entry/exit, and re-parents dangling positions.
+  // Drop the cloned hot prefix + continuation + other blocks. After the edge
+  // redirection above, nothing in the region references them; `remove_blocks`
+  // frees their edges, clears a dangling entry/exit, and re-parents dangling
+  // positions.
   split_cfg.remove_blocks(to_remove);
 
   auto* split_method = make_split_method(
@@ -950,6 +1011,9 @@ SplitMethod SplitMethod::create_region_split(
   }
   // Give the synthesized blocks SourceBlocks now that `split_method` can be
   // named as the `src` ref.
+  if (dispatcher) {
+    dispatcher->seed_source_block(splittable_closure, split_method);
+  }
   for (const auto& [rb, donor] : pending_source_blocks) {
     if (source_blocks::get_first_source_block(rb) != nullptr) {
       continue;
@@ -1075,7 +1139,7 @@ void SplitMethod::apply_code_changes() {
     // the continuation so the original method continues its hot tail. The
     // continuation comes from the live CFG.
     emit_unpack(cfg, launchpad, *m_region->plan, m_new_method);
-    cfg.add_edge(launchpad, m_region->continuation, cfg::EDGE_GOTO);
+    cfg.add_edge(launchpad, m_region->exits.target, cfg::EDGE_GOTO);
   } else if (proto->is_void()) {
     launchpad->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   } else {

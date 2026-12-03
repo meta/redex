@@ -124,8 +124,6 @@ ClosureNetTerms split_net_saving(const NetSavingInput& input,
                                  const Config& config,
                                  bool host_compiled) {
   const auto* region = std::get_if<NetSavingInput::Region>(&input.split);
-  // A region split takes one block's predecessors, not cases of a switch.
-  always_assert(region == nullptr || !input.dispatch);
   // The edit the host's switch gets. A region's plan decides it. A suffix
   // taking several cases deletes them, because it takes the switch's edges
   // into them.

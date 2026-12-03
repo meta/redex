@@ -20,6 +20,8 @@ class DexType;
 
 namespace method_splitting_impl {
 
+struct SwitchPartition;
+
 // A register and the type of the value the split returns in it.
 struct TypedLiveOut {
   reg_t reg;
@@ -39,11 +41,12 @@ using ReturnShape = std::variant<ReturnVoid, ReturnDirect>;
 // net saving, its return blocks and proto, and its call block.
 class RegionPlan {
  public:
-  // `members` are the candidate's closures, one per region. A plan takes
-  // exactly one region: several would need the host's switch edited to take
-  // each of their cases, which no plan here makes.
+  // `members` are the candidate's closures, one per region. `dispatch` is
+  // null for a single region. For several, it partitions the cases of the
+  // switch they take by the region head each case leads to.
   static RegionPlan make(const std::vector<const Closure*>& members,
-                         ReturnShape ret);
+                         ReturnShape ret,
+                         const SwitchPartition* dispatch);
 
   const ReturnShape& ret() const { return m_ret; }
   HostSwitchEdit host_switch_edit() const { return m_host_switch_edit; }
@@ -68,8 +71,16 @@ class RegionPlan {
 std::optional<ReturnShape> plan_region_return(
     const Config& config, std::span<const TypedLiveOut> live_outs);
 
-// The block the region of `member` hands control back to, read from the live
-// CFG at emission.
-cfg::Block* live_continuation(const Closure& member);
+// The continuation the members of a planned region hand control back to, read
+// from the live CFG at emission.
+struct SharedExit {
+  cfg::Block* target;
+};
+
+// The live exit of `members`, or nullopt when the live CFG no longer has the
+// shape it was costed for: an earlier split in the same method redirected one
+// of their out-edges.
+std::optional<SharedExit> resolve_live_exits(
+    const std::vector<const Closure*>& members);
 
 } // namespace method_splitting_impl

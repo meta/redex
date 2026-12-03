@@ -353,7 +353,7 @@ void RareSuffixMethodSplittingPass::run_pass(DexStoresVector& stores,
   auto candidates =
       unordered_to_ordered(concurrent_candidates, compare_dexmethods);
 
-  auto env = make_split_environment(stores, conf, mgr);
+  auto env = make_split_environment(stores, conf, mgr, name());
   RareSuffixSelectionStats selection_stats;
   Stats stats;
   RareSuffixSelection selection(

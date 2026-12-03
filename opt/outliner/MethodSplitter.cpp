@@ -120,7 +120,7 @@ DexProto* get_split_proto(const SplittableClosure& splittable_closure,
 
 ConcurrentSet<DexMethod*> split_splittable_closures(
     bool fix_new_hot_split_registration,
-    const IRTypeCheckerConfig& type_checker_config,
+    const std::optional<IRTypeCheckerConfig>& type_checker_config,
     const std::vector<DexClasses*>& dexen,
     int32_t min_sdk,
     const init_classes::InitClassesWithSideEffects&
@@ -296,7 +296,7 @@ class SplitRun {
            bool create_init_class_insns,
            size_t reserved_mrefs,
            size_t reserved_trefs,
-           const IRTypeCheckerConfig& type_checker_config)
+           const std::optional<IRTypeCheckerConfig>& type_checker_config)
       : m_scope(build_class_scope(stores)),
         m_init_classes_with_side_effects(m_scope, create_init_class_insns),
         m_min_sdk(min_sdk),
@@ -358,7 +358,7 @@ class SplitRun {
   Scope m_scope;
   init_classes::InitClassesWithSideEffects m_init_classes_with_side_effects;
   int32_t m_min_sdk;
-  const IRTypeCheckerConfig& m_type_checker_config;
+  const std::optional<IRTypeCheckerConfig>& m_type_checker_config;
   size_t m_reserved_mrefs;
   size_t m_reserved_trefs;
   std::vector<DexClasses*> m_dexen;
@@ -697,6 +697,41 @@ cfg::Block* emit_return_block(
   return rb;
 }
 
+// Type-checks a split as soon as it is built, while its CFG is built. A
+// malformed split, such as one with a parameter type its uses do not accept,
+// then fails HERE and names the offending method. Otherwise it would surface
+// only after the pass: in a later type check, or, in a debug build where
+// register kinds conflict, as a RegAlloc "Type violation" assert
+// (Interference.cpp) whose only context is a dump of the whole CFG. This is an
+// assertion: it never decides what is split.
+//
+// Checking every split is real work. It is accepted because the failure it
+// catches is otherwise near-impossible to diagnose. Input that ART rejects can
+// give a split that fails it.
+//
+// It is the per-method check PassManager runs between passes, with the
+// build's own settings, so it rejects nothing that check accepts. That
+// includes PassManager's constructor rule: from API 21 on, ART lets a
+// superclass's `<init>` initialize a `new-instance`, as constructor inlining
+// leaves it in a host and so in the host's splits.
+//
+// Where the build does not type-check after the pass that builds the split,
+// the caller passes nullopt and the check is skipped.
+void assert_type_consistent(
+    DexMethod* split_method,
+    const std::optional<IRTypeCheckerConfig>& type_checker_config) {
+  if (!type_checker_config) {
+    return;
+  }
+  auto checker = make_ir_type_checker(split_method, *type_checker_config,
+                                      /* validate_access */ false,
+                                      /* check_no_overwrite_this */ false);
+  checker.run();
+  always_assert_log(checker.good(),
+                    "split %s is not type-consistent at emission: %s",
+                    SHOW(split_method), checker.what().c_str());
+}
+
 } // namespace
 
 // Builds the split method for a region closure by copying the WHOLE source
@@ -711,7 +746,7 @@ SplitMethod SplitMethod::create_region_split(
     DexType* target_type,
     const DexString* split_name,
     const std::vector<const DexType*>& arg_types,
-    const IRTypeCheckerConfig& type_checker_config,
+    const std::optional<IRTypeCheckerConfig>& type_checker_config,
     RegionEmission region) {
   const auto& closures = splittable_closure.closures;
   auto* method = splittable_closure.method_closures->method;
@@ -798,39 +833,19 @@ SplitMethod SplitMethod::create_region_split(
   auto launchpad_sb = make_synthetic_sb(launchpad_template, method,
                                         splittable_closure.hot_split_kind);
 
-  // Type-check the split now, while its CFG is built. A malformed split, such
-  // as one with a parameter type its uses do not accept, then fails HERE and
-  // names the offending method. Otherwise it would surface much later as a
-  // RegAlloc "Type violation" assert (Interference.cpp) whose only context is a
-  // dump of the whole CFG.
-  //
-  // Checking every split this emits is real work. It is accepted because the
-  // failure it catches is otherwise near-impossible to diagnose.
-  //
-  // It is the per-method check PassManager runs between passes, with the
-  // build's own settings, so it rejects nothing that check accepts. That
-  // includes PassManager's constructor rule: from API 21 on, ART lets a
-  // superclass's `<init>` initialize a `new-instance`, as constructor inlining
-  // leaves it in a host and so in the host's splits.
-  auto checker = make_ir_type_checker(split_method, type_checker_config,
-                                      /* validate_access */ false,
-                                      /* check_no_overwrite_this */ false);
-  checker.run();
-  always_assert_log(
-      checker.good(),
-      "cold-region split %s is not type-consistent at emission: %s",
-      SHOW(split_method), checker.what().c_str());
+  assert_type_consistent(split_method, type_checker_config);
 
   return SplitMethod{splittable_closure, split_method, launchpad_template,
                      std::move(launchpad_sb), region};
 }
 
-SplitMethod SplitMethod::create(const SplittableClosure& splittable_closure,
-                                DexType* target_type,
-                                const DexString* split_name,
-                                const std::vector<const DexType*>& arg_types,
-                                const IRTypeCheckerConfig& type_checker_config,
-                                std::optional<RegionEmission> region) {
+SplitMethod SplitMethod::create(
+    const SplittableClosure& splittable_closure,
+    DexType* target_type,
+    const DexString* split_name,
+    const std::vector<const DexType*>& arg_types,
+    const std::optional<IRTypeCheckerConfig>& type_checker_config,
+    std::optional<RegionEmission> region) {
   always_assert(region.has_value() == splittable_closure.is_region());
   // Region splits use their own builder, which deep-copies the method and
   // trims to the region's blocks -- see `create_region_split`.
@@ -880,6 +895,12 @@ SplitMethod SplitMethod::create(const SplittableClosure& splittable_closure,
     dispatcher->seed_source_block(splittable_closure, split_method);
   }
   // TODO: (Un)scale all source blocks in split method
+
+  // The copy keeps every block of the host, including its parameter loads,
+  // which the split never reaches. Removed now, they cannot fail the type
+  // check.
+  split_method->get_code()->cfg().remove_unreachable_blocks();
+  assert_type_consistent(split_method, type_checker_config);
 
   return SplitMethod{splittable_closure, split_method, launchpad_template,
                      make_synthetic_sb(launchpad_template, method,
@@ -1001,9 +1022,13 @@ void split_methods_in_stores(
 
 SplitEnvironment make_split_environment(const DexStoresVector& stores,
                                         ConfigFiles& conf,
-                                        PassManager& mgr) {
+                                        PassManager& mgr,
+                                        const std::string& pass_name) {
   auto reserved = interdex::get_interdex_reserved_refs(mgr);
   int32_t min_sdk = mgr.get_redex_options().min_sdk;
+  const auto& type_checker_config =
+      *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
+          "ir_type_checker");
   const api::AndroidSDK* min_sdk_api{nullptr};
   if (conf.get_android_sdk_api_file(min_sdk)) {
     min_sdk_api = &conf.get_android_sdk_api(min_sdk);
@@ -1016,9 +1041,16 @@ SplitEnvironment make_split_environment(const DexStoresVector& stores,
       conf.create_init_class_insns(),
       reserved.mrefs,
       reserved.trefs,
-      *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
-          "ir_type_checker"),
+      split_type_checker_config(type_checker_config, pass_name),
   };
+}
+
+std::optional<IRTypeCheckerConfig> split_type_checker_config(
+    const IRTypeCheckerConfig& build_config, const std::string& pass_name) {
+  if (!build_config.runs_after_pass(pass_name)) {
+    return std::nullopt;
+  }
+  return build_config;
 }
 
 SelectedSplits split_selected_closures(

@@ -9,6 +9,8 @@
 
 #include <optional>
 
+#include <sparta/MonotonicFixpointIterator.h>
+
 #include "DeterministicContainers.h"
 #include "GraphUtil.h"
 
@@ -94,5 +96,20 @@ class SimpleFastDominators {
   std::vector<NodeId> m_postordering;
   UnorderedMap<NodeId, size_t> m_postorder_map;
 };
+
+// Post-dominators are just dominators over the reversed graph. sparta's
+// BackwardsFixpointIterationAdaptor provides the reversal (swaps entry<->exit
+// and pred<->succ), so this alias is the canonical, readable way to spell
+// post-dominators instead of repeating the verbose adaptor at every call site
+// (e.g. the std::conditional_t form in SourceBlockConsistencyCheck.h).
+//
+// For `cfg::GraphInterface`, callers that construct the analysis through
+// `cfg::ControlFlowGraph` must call `calculate_exit_block()` first; the graph
+// interface's exit node is the root of the reversed traversal. Only nodes that
+// can reach that exit are included, so check `has_idom()` before `get_idom()`
+// for nodes that may be unreachable from it.
+template <class GraphInterface>
+using SimpleFastPostDominators = SimpleFastDominators<
+    sparta::BackwardsFixpointIterationAdaptor<GraphInterface>>;
 
 } // namespace dominators

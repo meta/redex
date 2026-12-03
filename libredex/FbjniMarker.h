@@ -18,6 +18,7 @@ class FbjniMarker {
   DexType* process_class_path(const std::string& class_path);
   DexField* process_field(DexType* type, const std::string& field_str);
   DexMethod* process_method(DexType* type, const std::string& method_str);
+  DexType* process_exception(const std::string& class_path);
 
  private:
   std::string to_internal_type(std::string_view str);
@@ -25,5 +26,13 @@ class FbjniMarker {
   std::unordered_set<DexType*> types;
 };
 
+// Each entry of an fbjni JSON config declares what native code reaches through
+// JNI: a class, the fields and methods native code looks up by name, and the
+// exception classes it throws. Native code throws each exception with a
+// message, through fbjni's throwNewJavaException or JNI's ThrowNew; both create
+// the exception with the `(Ljava/lang/String;)V` constructor that JNI finds in
+// the class or, if the class declares none, in its nearest superclass. Native
+// code needs each of these to exist under its original name, so each is kept as
+// a `-keep` rule keeps it: neither deleted nor renamed.
 void mark_native_classes_from_fbjni_configs(
     const std::vector<std::string>& json_files);

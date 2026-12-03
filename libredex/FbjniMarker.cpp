@@ -11,6 +11,7 @@
 #include "DexMemberRefs.h"
 #include "DexUtil.h"
 #include "JavaParserUtil.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "TypeUtil.h"
 
@@ -20,7 +21,7 @@
 
 template <class DexMember>
 static void mark_member_reachable_by_native(DexMember* member) {
-  member->rstate.set_keepnames(keep_reason::NATIVE);
+  member->rstate.set_root(keep_reason::NATIVE);
 }
 
 static void mark_class_reachable_by_native(const DexType* dtype) {
@@ -113,6 +114,28 @@ DexMethod* FbjniMarker::process_method(DexType* type,
   return method;
 }
 
+DexType* FbjniMarker::process_exception(const std::string& class_path) {
+  auto* type = process_class_path(class_path);
+
+  // Find the (String) constructor where JNI finds it (see FbjniMarker.h).
+  // Redex never deletes a framework constructor, so only one of the program
+  // needs keeping.
+  auto* ctor = resolve_method(
+      type_class(type), DexString::make_string("<init>"),
+      DexProto::make_proto(type::_void(), DexTypeList::make_type_list(
+                                              {type::java_lang_String()})),
+      MethodSearch::Static);
+  if (ctor != nullptr && !ctor->is_external()) {
+    mark_member_reachable_by_native(ctor);
+    // With relaxed_keep_class_members, RemoveUnreachablePass keeps a rooted
+    // constructor only while its class is dynamically referenced, and nothing
+    // references a superclass that way. Mark the class referenced by string,
+    // as the rule for the superclasses of Serializable classes does.
+    type_class(ctor->get_class())->rstate.referenced_by_string();
+  }
+  return type;
+}
+
 std::string FbjniMarker::to_internal_type(std::string_view str) {
   auto array_level = std::count(str.begin(), str.end(), '[');
   std::string array_name(array_level, '[');
@@ -169,7 +192,7 @@ void mark_native_classes_from_fbjni_configs(
 
       Json::Value& exceptions = json[i]["exceptions"];
       for (Json::Value::ArrayIndex j = 0; j < exceptions.size(); j++) {
-        marker.process_class_path(exceptions[j].asString());
+        marker.process_exception(exceptions[j].asString());
       }
     }
   }

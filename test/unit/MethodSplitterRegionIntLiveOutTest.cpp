@@ -618,8 +618,9 @@ TEST_F(MethodSplitterRegionIntLiveOutTest,
 }
 
 TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsWideLong) {
-  // Wide result: int-to-long writes v0/v1; the continuation reads the low half
-  // v0 as an int, which no return form can type -> rejected.
+  // A wide result: int-to-long writes v0/v1, and the continuation reads the low
+  // half v0 as an int. The wide pair conflicts with that register class, so the
+  // region is rejected.
   const char* code = R"(
     (
       (load-param v0)
@@ -655,15 +656,15 @@ TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsWideLong) {
   auto res = mt::runSplitter("(I)V", code,
                              mt::withoutSuffixSplits(mt::regionTestConfig()));
   EXPECT_EQ(
-      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
-      1u)
+      res.stats.region_fates[msi::CandidateFate::Evaluation_RegisterClass], 1u)
       << mt::describeSelection(res);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 
 TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsWideDouble) {
-  // int-to-double writes v0/v1; the continuation reads the low half v0 as an
-  // int, which no return form can type -> rejected.
+  // int-to-double writes v0/v1, and the continuation reads the low half v0 as
+  // an int. The wide pair conflicts with that register class, so the region is
+  // rejected.
   const char* code = R"(
     (
       (load-param v0)
@@ -699,8 +700,7 @@ TEST_F(MethodSplitterRegionIntLiveOutTest, IntLiveOut_RejectsWideDouble) {
   auto res = mt::runSplitter("(I)V", code,
                              mt::withoutSuffixSplits(mt::regionTestConfig()));
   EXPECT_EQ(
-      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
-      1u)
+      res.stats.region_fates[msi::CandidateFate::Evaluation_RegisterClass], 1u)
       << mt::describeSelection(res);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }

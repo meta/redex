@@ -79,6 +79,13 @@ struct Config {
   uint64_t min_region_evicted_code_units{24};
   // The code units a host must keep for a region to be split out of it.
   uint64_t min_region_remaining_code_units{24};
+  // Let a region return its single result when that value is WIDE
+  // (long/double). The split returns it with `return-wide`, and the call block
+  // stores it into the register PAIR (lo_reg, lo_reg+1) with
+  // `move-result-wide`. The register-class scan also refuses the region when
+  // code outside it reads the high half apart from the pair, or overwrites it
+  // before a use of the pair.
+  bool region_wide_result{true};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.

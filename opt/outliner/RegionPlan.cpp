@@ -73,12 +73,16 @@ std::vector<TypedLiveOut> RegionPlan::written_registers() const {
   return {};
 }
 
-ReturnShape plan_region_return(std::span<const TypedLiveOut> live_outs) {
+std::optional<ReturnShape> plan_region_return(
+    const Config& config, std::span<const TypedLiveOut> live_outs) {
   if (live_outs.empty()) {
     return ReturnVoid{};
   }
   // Discovery caps a region at one result that the host reads afterwards.
   always_assert(live_outs.size() == 1);
+  if (type::is_wide_type(live_outs[0].type) && !config.region_wide_result) {
+    return std::nullopt;
+  }
   return ReturnDirect{.value = live_outs[0]};
 }
 

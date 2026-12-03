@@ -809,17 +809,10 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     return;
   }
   const auto* direct = &ret->value;
-  // A directly returned value is int-family, float or object, never wide, so it
-  // occupies ONE register. `type_region_live_out` refuses wide values, but
-  // that check is in type analysis, far from here, so assert it in opt builds
-  // too. If that check regressed, this function would emit a narrow
-  // `move-result` for a split with a wide return type, and the first sign
-  // would be a verifier failure on device.
-  always_assert_log(!type::is_wide_type(direct->type),
-                    "wide region live-out %s reached the single-value "
-                    "launchpad in %s",
-                    SHOW(direct->type), SHOW(split));
-  reg_t needed = direct->reg + 1;
+  // A wide result lands in the register PAIR `reg`/`reg + 1`, so the register
+  // count must include the high half. The `move-result` opcode comes from the
+  // split's proto.
+  reg_t needed = direct->reg + (type::is_wide_type(direct->type) ? 2 : 1);
   cfg.set_registers_size(std::max(cfg.get_registers_size(), needed));
   launchpad->push_back(
       (new IRInstruction(opcode::move_result_for_invoke(split)))

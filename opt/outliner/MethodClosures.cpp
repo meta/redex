@@ -441,6 +441,7 @@ std::vector<Closure> RegionStrategy::discover(
     return exclude;
   };
 
+  const bool try_with_handler = m_config.region_try_with_handler;
   // Why block `b` of node `rb` may not be part of a region, or nullopt when it
   // may. The same checks apply to the seed and to every block that growing the
   // region reaches. Whether a whole node may join is decided by
@@ -466,22 +467,38 @@ std::vector<Closure> RegionStrategy::discover(
     if (b->branchingness() == opcode::BRANCH_RETURN) {
       return BlockRefusal::Return;
     }
-    // A block that starts with move-result-* / move-exception cannot
-    // have its incoming edges redirected (the move-result pairs with
-    // an invoke / throw on the predecessor side).
-    if (b->starts_with_move_result() || b->starts_with_move_exception()) {
+    // A `move-result` head is refused everywhere, interior blocks included: it
+    // pairs with the invoke in the predecessor, so the block's incoming edges
+    // cannot be redirected.
+    if (b->starts_with_move_result()) {
       return BlockRefusal::ResultReadingHead;
     }
-    // Not handled: a region on a try/catch boundary. A throw out of the region
-    // leaves the host's handler reading pre-region values, since the region's
-    // register writes happened in the split's frame. Regions that write nothing
-    // a reachable handler reads would be fine; we don't compute that.
-    auto is_throw = [](const cfg::Edge* e) {
-      return e->type() == cfg::EDGE_THROW;
-    };
-    if (std::any_of(b->preds().begin(), b->preds().end(), is_throw) ||
-        std::any_of(b->succs().begin(), b->succs().end(), is_throw)) {
-      return BlockRefusal::ThrowEdge;
+    // A block headed by `move-exception` is a catch handler, entered only by a
+    // throw edge. With `region_try_with_handler` it may be an interior block: a
+    // handler reached by a throw edge from inside the region is exactly what
+    // that flag exists to bring along. It is never a region's entry: the
+    // split's entry block would have to `goto` it, and only a throw may enter
+    // a `move-exception` block (see the loop over candidate heads below).
+    if (b->starts_with_move_exception() && !try_with_handler) {
+      return BlockRefusal::ResultReadingHead;
+    }
+    // A throw out of the region leaves the host's handler reading pre-region
+    // values, since the region's register writes happened in the split's frame.
+    // Regions that write nothing a reachable handler reads would be fine; we
+    // don't compute that.
+    //
+    // Without `region_try_with_handler`, this is enforced per block: any block
+    // with a throw edge at all is refused. That also refuses an edge with both
+    // ends inside the region, which crosses no boundary. With the flag, the
+    // question is asked of the grown region instead (see `throw_edge_crosses`).
+    if (!try_with_handler) {
+      auto is_throw = [](const cfg::Edge* e) {
+        return e->type() == cfg::EDGE_THROW;
+      };
+      if (std::any_of(b->preds().begin(), b->preds().end(), is_throw) ||
+          std::any_of(b->succs().begin(), b->succs().end(), is_throw)) {
+        return BlockRefusal::ThrowEdge;
+      }
     }
     if (is_monitor_excluded(rb)) {
       return BlockRefusal::Monitor;
@@ -576,6 +593,15 @@ std::vector<Closure> RegionStrategy::discover(
     const auto* reduced_block = seed.node;
     auto* entry_block = seed.entry;
     const auto code_units = reduced_block->code_size;
+    // A catch handler is entered only by throw edges, which the call block's
+    // `goto` cannot replace. With `region_try_with_handler` it is admitted as
+    // an interior block, and growth would refuse it as an entry anyway; it is
+    // refused here under its own reason.
+    if (entry_block->starts_with_move_exception()) {
+      refuse(entry_block, CandidateFate::Discovery_ResultReadingHead,
+             BlockRefusal::ResultReadingHead, code_units);
+      continue;
+    }
     if (auto reason = units.admission(entry_block)) {
       const auto fate = seed_refusal_fate(*reason);
       always_assert_log(fate.has_value(), "seed %zu in %s is no candidate",
@@ -616,15 +642,16 @@ std::vector<Closure> RegionStrategy::discover(
     // the blocks only the larger region takes can cost more than those blocks
     // save. Selection keeps the one that saves more.
     if (m_config.region_multiple_exits) {
-      auto grown = grow_maximal_region(entry_block, units);
-      std::optional<MultiExitRefusal> refused;
-      if (auto targets = select_multi_exit(
-              grown, *liveness, m_config.max_region_exits, &refused)) {
-        add_closure(grown.members, MultiExit{.targets = std::move(*targets)},
-                    {});
-        m_stats.region_multi_exit_candidates++;
-      } else if (refused) {
-        m_stats.record_multi_exit_refusal(*refused);
+      if (auto grown = grow_maximal_region(entry_block, units)) {
+        std::optional<MultiExitRefusal> refused;
+        if (auto targets = select_multi_exit(
+                *grown, *liveness, m_config.max_region_exits, &refused)) {
+          add_closure(grown->members, MultiExit{.targets = std::move(*targets)},
+                      {});
+          m_stats.region_multi_exit_candidates++;
+        } else if (refused) {
+          m_stats.record_multi_exit_refusal(*refused);
+        }
       }
     }
     GrowthRefusal why{};

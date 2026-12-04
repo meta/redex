@@ -158,6 +158,21 @@ struct Config {
   // not taken. At least 2 while `region_multiple_exits` is on.
   uint32_t max_region_exits{3};
 
+  // Let a region take cold code under a `try` together with the handler it
+  // throws to.
+  //
+  // Without this flag a region may take no block with a throw edge, in or out.
+  // Only a throw edge that crosses the region boundary is unsafe: a throw out
+  // of the split would leave the host's handler reading pre-region values,
+  // since the region's register writes happened in the split's frame. A throw
+  // edge with both ends inside the region stays inside the split.
+  //
+  // With this flag, that per-block refusal is replaced by a check of the
+  // grown region (`throw_edge_crosses`). A region with several exits applies
+  // it in the shrink that enforces single entry; a region with one exit that a
+  // throw edge crosses is refused.
+  bool region_try_with_handler{true};
+
   // Let a region take a cold loop.
   //
   // `ReducedControlFlowGraph` collapses each loop (strongly connected

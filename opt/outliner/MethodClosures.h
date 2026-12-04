@@ -50,6 +50,7 @@ enum class CandidateFate : uint8_t {
   Discovery_SecondEntry, // a member is entered from outside the region
   // The continuation lies inside a loop the region would take whole.
   Discovery_RejoinInsideUnit,
+  Discovery_ThrowEscapes, // a throw edge crosses the region's boundary
   Discovery_TooManyLiveOuts, // returns more values than a split can return
   // Scoring.
   // The host is not compiled, and a region saves only compiled code.
@@ -113,6 +114,7 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Discovery_SecondEntry, "discovery_second_entry"},
         {CandidateFate::Discovery_RejoinInsideUnit,
          "discovery_rejoin_inside_unit"},
+        {CandidateFate::Discovery_ThrowEscapes, "discovery_throw_escapes"},
         {CandidateFate::Discovery_TooManyLiveOuts,
          "discovery_too_many_live_outs"},
         {CandidateFate::Scoring_HostUncompiled, "scoring_host_uncompiled"},
@@ -504,7 +506,7 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 // multi-exit region and its single-exit regions all compete in selection.
 // Eligibility includes these checks:
 // - a loop joins a region only whole, and only with `region_cyclic` on;
-// - no throw edge crosses the boundary of a region block;
+// - no throw edge crosses the region's boundary;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.
 class RegionStrategy : public ClosureDiscoveryStrategy {

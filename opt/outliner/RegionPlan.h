@@ -152,9 +152,9 @@ UnorderedMap<cfg::BlockId, cfg::Block*> fan_continuations(
     const std::vector<const Closure*>& members,
     const std::function<cfg::Block*(const Closure&)>& exit_of);
 
-// The distinct blocks the call blocks of a region split of `members` jump back
-// to, in block-id order: for each head, where control leaves the members
-// (`fan_continuations`).
+// The distinct blocks the call blocks of a region split of `members` jump to,
+// in block-id order: every exit of a multi-exit region, else for each head,
+// where control leaves the members (`fan_continuations`).
 std::vector<cfg::Block*> region_continuations(
     const std::vector<const Closure*>& members);
 
@@ -167,7 +167,11 @@ struct PerCaseExits {
   // Case head -> that case's continuation.
   UnorderedMap<cfg::BlockId, cfg::Block*> by_head;
 };
-using LiveExits = std::variant<SharedExit, PerCaseExits>;
+struct MultiExits {
+  // Id-sorted; the selector value of an exit is its index.
+  std::vector<cfg::Block*> targets;
+};
+using LiveExits = std::variant<SharedExit, PerCaseExits, MultiExits>;
 
 // The continuations of `plan` for its `members` in the current CFG, or nullopt
 // when the CFG no longer has the shape the plan was costed for: an earlier

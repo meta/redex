@@ -6,10 +6,13 @@
  */
 
 /*
- * MethodClosures discovers the splittable closures of a method: suffix
- * closures (the reachable set running to a return) and cold regions (SESE
- * hammocks embedded in hot methods). It builds the reduced CFG and runs the
- * dominator / post-dominator analysis that region detection relies on.
+ * MethodClosures discovers the splittable closures of a method: suffix closures
+ * (the reachable set running to a return) and cold regions (single-entry
+ * regions embedded in hot methods). A cold region either returns to the host at
+ * one continuation or, when it has several exits, returns the index of the exit
+ * it left by (its selector) for the host to dispatch on. MethodClosures builds
+ * the reduced CFG and runs the dominator / post-dominator analysis that region
+ * detection relies on.
  */
 #include "MethodClosures.h"
 
@@ -136,6 +139,31 @@ void split_blocks(DexMethod* method,
       count = 1;
     }
   }
+}
+
+// The cfg blocks that jump into the node `rb` from outside it.
+UnorderedSet<cfg::Block*> closure_srcs(const ReducedBlock* rb) {
+  UnorderedSet<cfg::Block*> srcs;
+  auto expanded_preds = rb->expand_preds();
+  for (const auto* e : UnorderedIterable(expanded_preds)) {
+    if (e->src() != nullptr) {
+      srcs.insert(e->src());
+    }
+  }
+  return srcs;
+}
+
+// The reduced-CFG nodes that hold the blocks in `blocks`, each node once. A
+// region holds only blocks that are reduced-CFG nodes on their own, so each
+// member maps to exactly one node.
+UnorderedSet<const ReducedBlock*> nodes_of(
+    const ReducedControlFlowGraph& rcfg,
+    const UnorderedSet<cfg::Block*>& blocks) {
+  UnorderedSet<const ReducedBlock*> res;
+  for (auto* b : UnorderedIterable(blocks)) {
+    res.insert(rcfg.get_reduced_block(b));
+  }
+  return res;
 }
 
 } // namespace
@@ -433,9 +461,11 @@ std::vector<Closure> RegionStrategy::discover(
     }
     // A block that ends in a return is a suffix, not a region. A block that
     // ends in an `if` or a `switch` may join a region: emission copies the
-    // branch with all its edges, and growth follows every successor that is not
-    // the continuation, so each arm or case target goes through this check
-    // itself and either joins the region or the candidate is dropped.
+    // branch with all its edges. Growth reaches every arm or case target and
+    // puts each through this check. When the check refuses a target, control
+    // would leave a single-exit candidate there before its continuation, so
+    // that candidate is refused (`grow_to_rejoin`); a region with several
+    // exits takes the target as one of its exits (`select_multi_exit`).
     if (b->branchingness() == opcode::BRANCH_RETURN) {
       return BlockRefusal::Return;
     }
@@ -521,53 +551,68 @@ std::vector<Closure> RegionStrategy::discover(
       refuse(entry_block, *fate, reason, code_units);
       continue;
     }
+    // How many closures this head gave. The head counted as one candidate
+    // above; every further closure is a candidate of its own.
+    size_t seed_closures = 0;
+    auto add_closure = [&](const UnorderedSet<cfg::Block*>& members,
+                           RegionExits exits, std::vector<reg_t> live_outs) {
+      if (seed_closures++ > 0) {
+        m_stats.region_fates.candidates++;
+      }
+      // `RegionMembers` keeps the blocks in id order, so consumers iterate
+      // deterministically without re-sorting.
+      RegionMembers ordered(unordered_to_ordered(members, block_id_less));
+      auto components = nodes_of(rcfg, members);
+      closures.push_back(Closure{
+          .reduced_block = reduced_block,
+          .reduced_components = std::move(components),
+          .srcs = closure_srcs(reduced_block),
+          .target = entry_block,
+          .region =
+              RegionInfo{
+                  .exits = std::move(exits),
+                  .members = std::move(ordered),
+                  .live_outs = std::move(live_outs),
+              },
+      });
+    };
+    // With `region_multiple_exits` on, the region grown as far as it can go
+    // becomes a multi-exit region if it has several exits and
+    // `select_multi_exit` accepts it. The single-exit regions, which may move
+    // the continuation past a cold join and return the region's results, are
+    // candidates too: the exit index, the branch on it and the arguments of
+    // the blocks only the larger region takes can cost more than those blocks
+    // save. Selection keeps the one that saves more.
+    if (m_config.region_multiple_exits) {
+      auto grown = grow_maximal_region(entry_block, refusal);
+      std::optional<MultiExitRefusal> refused;
+      if (auto targets = select_multi_exit(
+              grown, *liveness, m_config.max_region_exits, &refused)) {
+        add_closure(grown.members, MultiExit{.targets = std::move(*targets)},
+                    {});
+        m_stats.region_multi_exit_candidates++;
+      } else if (refused) {
+        m_stats.record_multi_exit_refusal(*refused);
+      }
+    }
     GrowthRefusal why{};
     auto cuts = grow_to_rejoin(entry_block, *postdoms, refusal, liveness,
                                max_live_outs, &why);
     if (cuts.empty()) {
-      refuse(entry_block, why.fate, why.reason, code_units);
+      if (seed_closures == 0) {
+        refuse(entry_block, why.fate, why.reason, code_units);
+      }
       continue;
     }
     // Whether a region can return its values is known only once evaluation
-    // types them, and a nearer region can save more than a farther one, for one
-    // because an array costs more than a direct return. So every end that
-    // qualifies gives a region, and they compete: when evaluation refuses a
-    // farther region, a nearer one still splits, and selection keeps the one
-    // that saves more. The head counted as one candidate above; each further
-    // region is a candidate of its own.
-    m_stats.region_fates.candidates += cuts.size() - 1;
-    UnorderedSet<cfg::Block*> srcs;
-    for (const auto* pe : UnorderedIterable(reduced_block->preds)) {
-      for (const auto* e : UnorderedIterable(pe->edges)) {
-        if (e->src() != nullptr) {
-          srcs.insert(e->src());
-        }
-      }
-    }
+    // types them, and a nearer region can save more than a farther one, for
+    // one because an array costs more than a direct return. So every
+    // continuation that qualifies gives a region, and they compete: when
+    // evaluation refuses a farther region, a nearer one still splits, and
+    // selection keeps the one that saves more.
     for (auto& region_cut : cuts) {
-      // Build the Closure with RegionInfo. `RegionMembers` keeps the blocks in
-      // id order, so consumers iterate deterministically without re-sorting.
-      RegionMembers members(
-          unordered_to_ordered(region_cut.members, block_id_less));
-      // `reduced_components`: the reduced block of every member. A region
-      // holds only blocks that are reduced-CFG nodes on their own, so each
-      // member maps to exactly one reduced block.
-      UnorderedSet<const ReducedBlock*> components;
-      for (auto* b : members.blocks()) {
-        components.insert(rcfg.get_reduced_block(b));
-      }
-      closures.push_back(Closure{
-          .reduced_block = reduced_block,
-          .reduced_components = std::move(components),
-          .srcs = srcs,
-          .target = entry_block,
-          .region =
-              RegionInfo{
-                  .exits = SingleExit{.rejoin = region_cut.rejoin},
-                  .members = std::move(members),
-                  .live_outs = std::move(region_cut.live_outs),
-              },
-      });
+      add_closure(region_cut.members, SingleExit{.rejoin = region_cut.rejoin},
+                  std::move(region_cut.live_outs));
     }
   }
   return closures;

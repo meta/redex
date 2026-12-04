@@ -168,10 +168,11 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
          ++it) {
       const auto* splittable_closure = *it;
       auto* method = splittable_closure->method_closures->method;
-      // The blocks the region hands control back to, in the live CFG: an
-      // earlier split in the same method may have redirected the out-edges
-      // discovery saw. A region whose live exits no longer have the shape its
-      // plan was costed for is not emitted, rather than wired to a stale block.
+      // The region's continuations, read from the current CFG: an earlier
+      // split in the same method may have redirected the out-edges discovery
+      // saw. A region whose continuations no longer have the shape its plan
+      // was costed for, such as a multi-exit region that gained an exit, is
+      // not emitted, rather than wired to a stale block.
       std::optional<RegionEmission> region;
       if (splittable_closure->is_region()) {
         auto live_exits = resolve_live_exits(*splittable_closure->region_plan,
@@ -309,6 +310,10 @@ ConcurrentSet<DexMethod*> split_splittable_closures(
       stats->region_emitted_predicted_dex_added += terms.dex_added;
       stats->region_emitted_dup_code_units +=
           splittable_closure->duplicated_dex_code_units;
+      if (std::holds_alternative<ReturnSelector>(
+              splittable_closure->region_plan->ret())) {
+        stats->region_multi_exit_emitted++;
+      }
     }
     insert_unordered_iterable(concurrent_affected_methods, affected_methods);
   };
@@ -795,21 +800,29 @@ ArrayAccess array_access(const DexType* element) {
   return {OPCODE_APUT, OPCODE_AGET, IOPCODE_MOVE_RESULT_PSEUDO};
 }
 
-// What a region split's return block returns: the plan's shape, or a typed
-// dummy for an edge of a switch group's dispatcher that never executes.
-enum class ReturnKind : uint8_t { Live, Dummy };
+// What a region split's return block returns: the plan's shape, the index of
+// one exit of a multi-exit region, or a typed dummy for the default edge of a
+// switch group's copied switch, which never executes.
+enum class ReturnKind : uint8_t { Live, Selector, Dummy };
 
-// A fresh return block of kind `kind` in the split: for live returns, it stands
-// in for the region exits that leave one block. `pos_from` supplies the
+// A return block's kind, and for `Selector` the index of its exit.
+struct ReturnSite {
+  ReturnKind kind;
+  int32_t selector{0};
+};
+
+// A fresh return block in the split for `site`: for a live or selector return,
+// it stands in for the region exits that leave one block for one continuation.
+// `pos_from` supplies the
 // return's line attribution (see `exit_position`) and `sb_donor` its
 // SourceBlock, which is recorded in `pending_source_blocks` and applied once
-// the split method exists. For live exits both are the block they leave, which
-// keeps position and hotness together, the way `split_blocks` in
-// `MethodClosures` does.
+// the split method exists. For exits of the region, live or selector, both
+// are the block they leave, which keeps position and hotness together, the way
+// `split_blocks` in `MethodClosures` does.
 cfg::Block* emit_return_block(
     cfg::ControlFlowGraph& split_cfg,
     const RegionPlan& plan,
-    ReturnKind kind,
+    ReturnSite site,
     cfg::Block* pos_from,
     cfg::Block* sb_donor,
     std::vector<std::pair<cfg::Block*, cfg::Block*>>& pending_source_blocks) {
@@ -820,7 +833,17 @@ cfg::Block* emit_return_block(
   }
   pending_source_blocks.emplace_back(rb, sb_donor);
   const auto& ret = plan.ret();
-  if (kind == ReturnKind::Dummy && std::holds_alternative<ReturnDirect>(ret)) {
+  if (site.kind == ReturnKind::Selector) {
+    always_assert(std::holds_alternative<ReturnSelector>(ret));
+    reg_t tmp = split_cfg.allocate_temp();
+    rb->push_back((new IRInstruction(OPCODE_CONST))
+                      ->set_dest(tmp)
+                      ->set_literal(site.selector));
+    rb->push_back((new IRInstruction(OPCODE_RETURN))->set_src(0, tmp));
+    return rb;
+  }
+  if (site.kind == ReturnKind::Dummy &&
+      std::holds_alternative<ReturnDirect>(ret)) {
     // The default edge of the split's copy of the switch, which never
     // executes: the host sends only grouped case keys into the call block, but
     // the copied switch must stay well-formed. The result register is defined
@@ -889,17 +912,25 @@ cfg::Block* emit_return_block(
   return rb;
 }
 
-// Stores the split's result back into the host after the call block's invoke:
-// nothing for void, the single value into its register, or each array element
-// into its result's register, cast back to its precise type where the plan says
-// so.
-void emit_unpack(cfg::ControlFlowGraph& cfg,
-                 cfg::Block* launchpad,
-                 const RegionPlan& plan,
-                 DexMethod* split) {
+// Stores the split's results into the host's registers after the call block's
+// invoke: nothing for void, the single value into its register, or each array
+// element into its result register, cast back to its precise type where the
+// plan says so. For a multi-exit region, moves the exit index into a fresh
+// register and returns that register; returns nullopt for every other plan.
+std::optional<reg_t> emit_unpack(cfg::ControlFlowGraph& cfg,
+                                 cfg::Block* launchpad,
+                                 const RegionPlan& plan,
+                                 DexMethod* split) {
   const auto& ret = plan.ret();
   if (std::holds_alternative<ReturnVoid>(ret)) {
-    return;
+    return std::nullopt;
+  }
+  if (std::holds_alternative<ReturnSelector>(ret)) {
+    reg_t sel = cfg.allocate_temp();
+    launchpad->push_back(
+        (new IRInstruction(opcode::move_result_for_invoke(split)))
+            ->set_dest(sel));
+    return sel;
   }
   if (const auto* ret_direct = std::get_if<ReturnDirect>(&ret)) {
     const auto* direct = &ret_direct->value;
@@ -911,7 +942,7 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
     launchpad->push_back(
         (new IRInstruction(opcode::move_result_for_invoke(split)))
             ->set_dest(direct->reg));
-    return;
+    return std::nullopt;
   }
   const auto& array = std::get<ReturnArray>(ret);
   const auto access = array_access(array.element);
@@ -952,6 +983,7 @@ void emit_unpack(cfg::ControlFlowGraph& cfg,
       emit_unbox(launchpad, loaded, dst, array.elements[j].value.type);
     }
   }
+  return std::nullopt;
 }
 
 // Type-checks a split as soon as it is built, while its CFG is built. A
@@ -991,17 +1023,19 @@ void assert_type_consistent(
 
 } // namespace
 
-// Builds the split method for a region candidate: a single region (one closure,
-// no dispatcher), or a switch group, cold cases of one switch that share the
-// continuation, dispatched by a copy of that switch.
+// Builds the split method for a region candidate: a single region (one
+// closure, no dispatcher) that either continues at one block or returns the
+// index of the exit it left by, or a switch group: cold cases of one switch,
+// dispatched in the split by a copy of that switch. A switch group's cases
+// continue at one shared block or each at its own.
 //
 // Both are built by deep_copy and trim. Cloning the WHOLE source method brings
 // DexPositions, SourceBlocks and try/catch markers across with their parent
 // chains remapped. The trim keeps only the union of the case blocks, plus the
-// dispatcher switch for a switch group. Every region-exit edge goes to a fresh
+// copied switch for a switch group. Every region-exit edge goes to a fresh
 // return block, and the fresh entry goes to the case body or bodies. After
-// trimming, no copied case block has any edge into the cloned continuation, so
-// nothing runs twice.
+// trimming, no copied case block has any edge into the cloned continuation,
+// so nothing runs twice.
 SplitMethod SplitMethod::create_region_split(
     const SplittableClosure& splittable_closure,
     DexType* target_type,
@@ -1052,11 +1086,28 @@ SplitMethod SplitMethod::create_region_split(
   // deterministic. `set_edge_target` keeps the edge's type and case key, so a
   // branch edge that stays in the region is untouched while an exiting one now
   // returns.
-  for (const auto& site : members.in(split_cfg).exit_sites()) {
-    auto* from = site.front()->src();
-    auto* rb = emit_return_block(split_cfg, plan, ReturnKind::Live, from, from,
+  // In a multi-exit region, each new block returns the index of the exit its
+  // edges leave by: the index of their target among the continuations
+  // (`region.exits`, read from the current CFG). The call block branches on
+  // that value.
+  UnorderedMap<cfg::BlockId, int32_t> exit_index;
+  const auto* multi = std::get_if<MultiExits>(&region.exits);
+  if (multi != nullptr) {
+    for (size_t i = 0; i < multi->targets.size(); i++) {
+      exit_index.emplace(multi->targets[i]->id(), static_cast<int32_t>(i));
+    }
+  }
+  for (const auto& edges : members.in(split_cfg).exit_sites()) {
+    ReturnSite site{.kind = ReturnKind::Live};
+    if (multi != nullptr) {
+      site =
+          ReturnSite{.kind = ReturnKind::Selector,
+                     .selector = exit_index.at(edges.front()->target()->id())};
+    }
+    auto* from = edges.front()->src();
+    auto* rb = emit_return_block(split_cfg, plan, site, from, from,
                                  pending_source_blocks);
-    for (auto* e : site) {
+    for (auto* e : edges) {
       split_cfg.set_edge_target(e, rb);
     }
   }
@@ -1087,9 +1138,9 @@ SplitMethod SplitMethod::create_region_split(
     if (dispatcher->ungrouped_default != nullptr) {
       split_cfg.set_edge_target(
           dispatcher->ungrouped_default,
-          emit_return_block(split_cfg, plan, ReturnKind::Dummy,
-                            dispatcher->block, switch_block,
-                            pending_source_blocks));
+          emit_return_block(
+              split_cfg, plan, ReturnSite{.kind = ReturnKind::Dummy},
+              dispatcher->block, switch_block, pending_source_blocks));
     }
     split_cfg.add_edge(split_entry_block, dispatcher->block, cfg::EDGE_GOTO);
   } else {
@@ -1106,6 +1157,11 @@ SplitMethod SplitMethod::create_region_split(
   // frees their edges, clears a dangling entry/exit, and re-parents dangling
   // positions.
   split_cfg.remove_blocks(to_remove);
+  // The host's exit block can be a region block: when a method's only exit is
+  // an uncaught `throw`, it is that throw block, and a region with several
+  // exits may take it in. The split's exits are its own, so whoever needs its
+  // exit block calculates it again.
+  split_cfg.reset_exit_block();
 
   auto* split_method = make_split_method(
       target_type, split_name, get_split_proto(splittable_closure, arg_types),
@@ -1287,12 +1343,38 @@ void SplitMethod::apply_code_changes() {
     }
   }
   if (m_region) {
-    // Region call block: store the split's result back, then hand control to
-    // the continuation so the original method continues its hot tail. The
-    // continuation comes from the live CFG.
-    emit_unpack(cfg, launchpad, *m_region->plan, m_new_method);
-    cfg.add_edge(launchpad, std::get<SharedExit>(m_region->exits).target,
-                 cfg::EDGE_GOTO);
+    // Region call block: store the split's results into the host's registers,
+    // then jump to the continuation(s) so the original method continues its
+    // hot tail.
+    auto sel = emit_unpack(cfg, launchpad, *m_region->plan, m_new_method);
+    if (const auto* multi = std::get_if<MultiExits>(&m_region->exits)) {
+      // Dispatch on the exit index: the split returns i when it leaves for
+      // exits[i], the i-th exit target in the current CFG. `create_branch`
+      // inserts the if/switch and wires the branch/goto edges.
+      always_assert(sel.has_value());
+      const auto& exits = multi->targets;
+      always_assert(exits.size() >= 2);
+      if (exits.size() == 2) {
+        // if-eqz sel: selector 0 -> exits[0] (true arm); else -> exits[1].
+        cfg.create_branch(launchpad,
+                          (new IRInstruction(OPCODE_IF_EQZ))->set_src(0, *sel),
+                          /*fls=*/exits[1], /*tru=*/exits[0]);
+      } else {
+        // switch on sel: case i -> exits[i] for i in [0, n-2]; the last
+        // selector value (n-1) falls through the default edge to exits[n-1].
+        std::vector<std::pair<int32_t, cfg::Block*>> cases;
+        cases.reserve(exits.size() - 1);
+        for (size_t ci = 0; ci + 1 < exits.size(); ci++) {
+          cases.emplace_back(static_cast<int32_t>(ci), exits[ci]);
+        }
+        cfg.create_branch(launchpad,
+                          (new IRInstruction(OPCODE_SWITCH))->set_src(0, *sel),
+                          /*goto_block=*/exits.back(), cases);
+      }
+    } else {
+      cfg.add_edge(launchpad, std::get<SharedExit>(m_region->exits).target,
+                   cfg::EDGE_GOTO);
+    }
   } else if (proto->is_void()) {
     launchpad->push_back(new IRInstruction(OPCODE_RETURN_VOID));
   } else {

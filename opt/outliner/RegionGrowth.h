@@ -19,8 +19,11 @@
 #include "MethodClosures.h"
 
 /*
- * Region growth. From a cold head, `grow_to_rejoin` takes every block control
- * reaches before it goes back to the host at a post-dominator of the head.
+ * Region growth. From a region's head, `grow_to_rejoin` takes every block that
+ * control reaches before it returns to the host at a post-dominator of the
+ * head, the region's continuation. `grow_maximal_region` takes every block the
+ * head reaches that may be part of a region, and `select_multi_exit` decides
+ * whether that is a region with several exits.
  */
 namespace method_splitting_impl {
 
@@ -51,6 +54,33 @@ struct GrowthRefusal {
   std::optional<BlockRefusal> reason;
 };
 
+// Every block reachable from `entry` through blocks that may be part of a
+// region.
+struct GrownRegion {
+  cfg::Block* entry;
+  UnorderedSet<cfg::Block*> members;
+  // Every block outside `members` that a member branches or falls to, in id
+  // order.
+  std::vector<cfg::Block*> exits;
+};
+
+// Grows a region from `entry`, which is already admitted as a head. Every block
+// it reaches that passes `refusal` joins the region; every block that does not
+// is an exit.
+GrownRegion grow_maximal_region(cfg::Block* entry,
+                                const BlockRefusalCheck& refusal);
+
+// The continuations of a region with several exits, for a selector-return
+// split: nullopt unless the grown region has 2..`max_exits` exits, is entered
+// only at its entry, has only legal boundaries as exits, and defines no value
+// live at any of them, since the selector is the split's only result. Sets
+// `*why` when it refuses a grown region with two or more exits.
+std::optional<std::vector<cfg::Block*>> select_multi_exit(
+    const GrownRegion& grown,
+    LivenessFixpointIterator& liveness,
+    size_t max_exits,
+    std::optional<MultiExitRefusal>* why);
+
 struct SingleExitRegion {
   cfg::Block* rejoin;
   UnorderedSet<cfg::Block*> members;
@@ -78,11 +108,5 @@ std::vector<SingleExitRegion> grow_to_rejoin(
     Lazy<LivenessFixpointIterator>& liveness,
     size_t max_live_outs,
     GrowthRefusal* why);
-
-// The registers a member of `members` writes that are live at `rejoin`, in
-// register order.
-std::vector<reg_t> live_outs_at(const UnorderedSet<cfg::Block*>& members,
-                                cfg::Block* rejoin,
-                                LivenessFixpointIterator& liveness);
 
 } // namespace method_splitting_impl

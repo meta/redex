@@ -146,6 +146,17 @@ struct Config {
   // results is refused. Within the cap, the net saving decides whether a
   // region pays. Must be at least 2 while any array return is enabled.
   uint32_t max_region_outputs{6};
+  // Lets discovery also take a cold region that leaves for two or more
+  // different continuation blocks, which a single-exit region cannot express.
+  // The split returns the index of the exit it left by, and the call block
+  // branches on it (an `if` for two exits, a `switch` for more) to that
+  // continuation. Only a region that defines no value live at any exit
+  // qualifies. A head whose grown region has one exit takes the single-exit
+  // path.
+  bool region_multiple_exits{true};
+  // The most continuations a multi-exit region may have; a region with more is
+  // not taken. At least 2 while `region_multiple_exits` is on.
+  uint32_t max_region_exits{3};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.
@@ -266,6 +277,10 @@ inline void Config::validate() const {
                         !is_any_array_tier_enabled(*this),
                     "an array return needs max_region_outputs >= 2, got %u",
                     max_region_outputs);
+  always_assert_log(!region_multiple_exits || max_region_exits >= 2,
+                    "region_multiple_exits needs max_region_exits >= 2, "
+                    "got %u",
+                    max_region_exits);
 }
 
 } // namespace method_splitting_impl

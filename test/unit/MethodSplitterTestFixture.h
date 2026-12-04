@@ -195,6 +195,9 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_multi_wide_array",
      &method_splitting_impl::Config::region_multi_wide_array,
      {}},
+    {"region_multiple_exits",
+     &method_splitting_impl::Config::region_multiple_exits,
+     {}},
 });
 
 // The flags of every array return: without them a region returns at most one
@@ -328,6 +331,9 @@ size_t countFieldRefsIn(const SplitResult& res,
 // pass pipeline may have torn the cfg down, and iterating `code->cfg()` then
 // silently visits nothing.
 size_t countOpcode(DexMethod* m, IROpcode op);
+
+// Whether `m` has an instruction with opcode `op`.
+bool hasOpcode(DexMethod* m, IROpcode op);
 
 // Empty when `m` type-checks; the checker's complaint otherwise. Simplified
 // first: a split is a re-rooted deep copy whose unreachable leftovers never

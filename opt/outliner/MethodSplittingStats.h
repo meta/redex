@@ -181,6 +181,12 @@ struct StatsSnapshot {
   int64_t region_emitted_predicted_saved;
   int64_t region_emitted_predicted_added_ccuc;
   int64_t region_emitted_predicted_dex_added;
+  size_t region_multi_exit_candidates;
+  size_t region_multi_exit_emitted;
+  size_t region_multi_exit_refused_too_many_exits;
+  size_t region_multi_exit_refused_second_entry;
+  size_t region_multi_exit_refused_illegal_exit;
+  size_t region_multi_exit_refused_live_out;
 };
 
 struct Stats {
@@ -218,6 +224,34 @@ struct Stats {
   AtomicStatCounter<int64_t> region_emitted_predicted_saved{0};
   AtomicStatCounter<int64_t> region_emitted_predicted_added_ccuc{0};
   AtomicStatCounter<int64_t> region_emitted_predicted_dex_added{0};
+  // Multi-exit regions: those discovery formed, each a candidate beside the
+  // single-exit region of the same head, and those emitted.
+  AtomicStatCounter<size_t> region_multi_exit_candidates{0};
+  AtomicStatCounter<size_t> region_multi_exit_emitted{0};
+  // Grown regions with two or more exits that are no multi-exit candidate, by
+  // why `select_multi_exit` refused them.
+  AtomicStatCounter<size_t> region_multi_exit_refused_too_many_exits{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_second_entry{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_illegal_exit{0};
+  AtomicStatCounter<size_t> region_multi_exit_refused_live_out{0};
+
+  void record_multi_exit_refusal(MultiExitRefusal why) {
+    switch (why) {
+    case MultiExitRefusal::TooManyExits:
+      region_multi_exit_refused_too_many_exits++;
+      return;
+    case MultiExitRefusal::SecondEntry:
+      region_multi_exit_refused_second_entry++;
+      return;
+    case MultiExitRefusal::IllegalExit:
+      region_multi_exit_refused_illegal_exit++;
+      return;
+    case MultiExitRefusal::LiveOut:
+      region_multi_exit_refused_live_out++;
+      return;
+    }
+    not_reached();
+  }
 
   // Test-only sink; null in production. A record for every candidate.
   EvaluationLog* evaluations{nullptr};
@@ -281,6 +315,16 @@ struct Stats {
             region_emitted_predicted_added_ccuc.load(),
         .region_emitted_predicted_dex_added =
             region_emitted_predicted_dex_added.load(),
+        .region_multi_exit_candidates = region_multi_exit_candidates.load(),
+        .region_multi_exit_emitted = region_multi_exit_emitted.load(),
+        .region_multi_exit_refused_too_many_exits =
+            region_multi_exit_refused_too_many_exits.load(),
+        .region_multi_exit_refused_second_entry =
+            region_multi_exit_refused_second_entry.load(),
+        .region_multi_exit_refused_illegal_exit =
+            region_multi_exit_refused_illegal_exit.load(),
+        .region_multi_exit_refused_live_out =
+            region_multi_exit_refused_live_out.load(),
     };
   }
 };

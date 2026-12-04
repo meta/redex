@@ -113,6 +113,13 @@ UnorderedMap<cfg::BlockId, cfg::Block*> fan_continuations(
 
 std::vector<cfg::Block*> region_continuations(
     const std::vector<const Closure*>& members) {
+  const auto& front = *members.front()->region;
+  if (front.is_multi_exit()) {
+    // A multi-exit region is never part of a switch group. Its call block
+    // branches to each of its continuations.
+    always_assert(members.size() == 1);
+    return front.continuations();
+  }
   const auto by_head = fan_continuations(
       members, [](const Closure& c) { return c.region->rejoin_block(); });
   UnorderedSet<cfg::Block*> blocks;
@@ -341,6 +348,19 @@ std::optional<ReturnShape> plan_region_return(
 std::optional<LiveExits> resolve_live_exits(
     const RegionPlan& plan, const std::vector<const Closure*>& members) {
   always_assert(!members.empty());
+  if (std::holds_alternative<ExitMultiExit>(plan.exit())) {
+    const auto& front = *members.front();
+    auto exits = current_exit_targets(front);
+    // The plan was costed for `n` exits, with one selector value and one
+    // dispatch arm each; a different count no longer matches that cost.
+    if (exits.size() != std::get<ExitMultiExit>(plan.exit()).n) {
+      return std::nullopt;
+    }
+    for (const auto* t : exits) {
+      assert_region_boundary(t);
+    }
+    return MultiExits{std::move(exits)};
+  }
   // Each member still leaves only to its continuation. Selection keeps no
   // candidate whose entry lies among a kept candidate's blocks, nor one whose
   // blocks hold the entry of a kept candidate ranked by net saving, and it

@@ -354,6 +354,67 @@ TEST_F(RegionPlanTest, MakeReturnsTheSelectorOfAMultiExitRegion) {
                RedexException);
 }
 
+// The plan of a region with several exits is costed for those exits, with an
+// exit index and a dispatch arm each. Once an earlier split in the same method
+// routes an edge between two of its blocks through a new host block, the region
+// has one exit more, and the plan no longer matches it.
+TEST_F(RegionPlanTest, LiveExitsOfAMultiExitRegionMatchItsPlan) {
+  auto code = assembler::ircode_from_string(R"((
+    (load-param v0)
+    (if-eqz v0 :head)
+    (return-void)
+    (:head)
+    (const v1 1)
+    (if-nez v0 :x1)
+    (const v1 2)
+    (goto :x0)
+    (:x0)
+    (const v1 3)
+    (return-void)
+    (:x1)
+    (const v1 4)
+    (return-void)
+  ))");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  // The block whose first instruction is `const v1 <literal>`.
+  auto block_of = [&](int64_t literal) -> cfg::Block* {
+    for (auto* b : cfg.blocks()) {
+      auto first = b->get_first_insn();
+      if (first != b->end() && first->insn->opcode() == OPCODE_CONST &&
+          first->insn->get_literal() == literal) {
+        return b;
+      }
+    }
+    return nullptr;
+  };
+  auto* head = block_of(1);
+  auto* mid = block_of(2);
+  auto* x0 = block_of(3);
+  auto* x1 = block_of(4);
+  ASSERT_TRUE(head && mid && x0 && x1);
+  auto member = region_closure(head, nullptr, {}, {x0, x1});
+  member.region->members =
+      msi::RegionMembers(std::vector<cfg::Block*>{head, mid});
+  auto plan = msi::RegionPlan::make({&member}, msi::ReturnVoid{}, nullptr);
+  auto live = msi::resolve_live_exits(plan, {&member});
+  ASSERT_TRUE(live.has_value());
+  EXPECT_EQ(std::get<msi::MultiExits>(*live).targets,
+            (std::vector<cfg::Block*>{x0, x1}));
+
+  cfg::Edge* inner = nullptr;
+  for (auto* e : head->succs()) {
+    if (e->target() == mid) {
+      inner = e;
+    }
+  }
+  ASSERT_NE(inner, nullptr);
+  auto* trampoline = cfg.create_block();
+  cfg.add_edge(trampoline, mid, cfg::EDGE_GOTO);
+  cfg.set_edge_target(inner, trampoline);
+  EXPECT_FALSE(msi::resolve_live_exits(plan, {&member}).has_value());
+}
+
 TEST_F(RegionPlanTest, CollectRefsChargesOnlyTheRefsTheSplitEmits) {
   SwitchFixture f;
   auto member = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));

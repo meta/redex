@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "DeterministicContainers.h"
@@ -45,6 +46,15 @@ class DexState {
   // Counts a new split method and the members of `extra` not yet in the dex.
   void insert_method_refs(const UnorderedSet<DexMethodRef*>& extra);
 
+  // Whether the dex can take one more method-ref. Every split adds its own, so
+  // once this is false every later split is refused. A split refused only for
+  // the other refs it adds leaves room for one that adds fewer.
+  bool can_insert_method_ref() const;
+
+  // Records that a split was refused for this dex. Returns whether it is the
+  // dex's first refusal across all iterations.
+  bool record_refusal() { return !std::exchange(m_refused_split, true); }
+
  private:
   // How many of `extra` the dex does not reference yet.
   size_t count_new_method_refs(const UnorderedSet<DexMethodRef*>& extra) const;
@@ -54,6 +64,7 @@ class DexState {
   // and `xxxValue` of boxed array elements, are deduped against them.
   UnorderedSet<DexMethodRef*> m_method_refs;
   MethodRefRoom m_method_ref_room;
+  bool m_refused_split{false};
 };
 
 // Charges `dex_state` for a new split method and returns true, or returns

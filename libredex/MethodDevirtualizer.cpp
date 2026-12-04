@@ -190,7 +190,10 @@ void MethodDevirtualizer::verify_and_split(
     UnorderedSet<DexMethod*>& using_this,
     UnorderedSet<DexMethod*>& not_using_this) {
   for (auto* const m : candidates) {
-    if (!m_config.ignore_keep && !can_rename(m)) {
+    // Making a method static needs the same permission as changing its
+    // signature: reflection may find it by its parameter types and call it as
+    // an instance method.
+    if (!m_config.ignore_keep && !method::can_change_signature(m)) {
       TRACE(VIRT, 2, "failed to devirt method %s: keep", SHOW(m));
       continue;
     }

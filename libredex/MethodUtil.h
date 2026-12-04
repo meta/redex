@@ -78,7 +78,8 @@ bool may_be_invoke_target(const DexMethod* method);
  * find it by its parameter types and call it with arguments. ProGuard leaves
  * such a method's proto alone unless the rule adds `allowoptimization`, which
  * Redex does not implement. Whether its references, overrides and colliding
- * signatures allow the change is up to the caller.
+ * signatures allow the change is up to the caller. Making an instance method
+ * static needs this too: reflection may call it as an instance method.
  */
 bool can_change_signature(const DexMethod* method);
 

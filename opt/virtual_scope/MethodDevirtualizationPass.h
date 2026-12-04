@@ -20,8 +20,9 @@ class MethodDevirtualizationPass : public Pass {
            "default only methods that never read `this` are converted, "
            "dropping the receiver argument, so converted calls no longer "
            "check the receiver for null; methods named by method handles, "
-           "annotated with one of `no_devirtualize_annos`, or not renamable "
-           "(unless `ignore_keep` is set) are skipped.";
+           "annotated with one of `no_devirtualize_annos`, or that keep rules "
+           "forbid deleting or renaming (unless `ignore_keep` is set) are "
+           "skipped.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()
@@ -64,10 +65,10 @@ class MethodDevirtualizationPass : public Pass {
          "explicit first parameter, turning their `invoke-direct` calls "
          "into `invoke-static`.");
     bind("ignore_keep", false, m_ignore_keep,
-         "Also converts methods that cannot be renamed, such as those "
-         "protected by keep rules; by default they are skipped. They still "
-         "become static, which breaks reflective or external callers that "
-         "expect an instance method.");
+         "Also converts methods that keep rules forbid deleting or "
+         "renaming; by default they are skipped. They still become static, "
+         "which breaks reflective or external callers that expect an "
+         "instance method.");
   }
 
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;

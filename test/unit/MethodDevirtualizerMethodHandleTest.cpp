@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,11 @@
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "MethodDevirtualizer.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "Walkers.h"
 
@@ -35,7 +41,7 @@ DexClass* make_class(const std::string& name,
 
 // `LFoo;` has the final methods `m` and `n` and the private method `p`, which
 // do not use `this`, and the final method `self`, which returns it. Only the
-// handles in each test call them.
+// handles and keep rules in each test refer to them.
 class MethodDevirtualizerMethodHandleTest : public RedexTest {
  protected:
   void SetUp() override {
@@ -58,15 +64,29 @@ class MethodDevirtualizerMethodHandleTest : public RedexTest {
         {"(method (public static) \"LUser;.use:()V\" " + code + ")"});
   }
 
+  // Applies the ProGuard keep rules `rules` to the classes.
+  void apply_keep_rules(const std::string& rules) {
+    Scope scope{m_foo, m_sub, m_user};
+    const ProguardMap pg_map;
+    apply_deobfuscated_names({scope}, pg_map);
+    keep_rules::ProguardConfiguration pg_config;
+    std::istringstream rules_stream(rules);
+    keep_rules::proguard_parser::parse(rules_stream, &pg_config);
+    ASSERT_TRUE(pg_config.ok);
+    keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                       pg_config,
+                                       /* keep_all_annotation_classes */ false);
+  }
+
   // Runs the devirtualizer with every kind of staticization enabled.
-  void devirtualize() {
+  void devirtualize(bool ignore_keep = false) {
     Scope scope{m_foo, m_sub, m_user};
     walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
     UnorderedSet<DexType*> do_not_devirt_anno;
     MethodDevirtualizer devirtualizer(
         /* vmethods_not_using_this */ true, /* vmethods_using_this */ true,
         /* dmethods_not_using_this */ true, /* dmethods_using_this */ true,
-        /* ignore_keep */ false, do_not_devirt_anno);
+        ignore_keep, do_not_devirt_anno);
     devirtualizer.devirtualize_methods(scope);
   }
 
@@ -129,4 +149,44 @@ TEST_F(MethodDevirtualizerMethodHandleTest, keepsPrivateMethodThatHandleCalls) {
   devirtualize();
   EXPECT_FALSE(is_static_method("p"));
   EXPECT_TRUE(is_static_method("n"));
+}
+
+// `ignore_keep` lets the devirtualizer ignore keep rules, not method handles.
+TEST_F(MethodDevirtualizerMethodHandleTest,
+       keepsVirtualMethodThatHandleCallsWhenIgnoringKeepRules) {
+  make_user(R"((
+    (const-method-handle invoke-instance "LFoo;.m:()V")
+    (move-result-pseudo-object v0)
+    (return-void)
+  ))");
+  devirtualize(/* ignore_keep */ true);
+  EXPECT_FALSE(is_static_method("m"));
+  EXPECT_TRUE(is_static_method("n"));
+}
+
+// `-keep,allowobfuscation` lets `self` and `n` be renamed but keeps them, so
+// reflection may still find them without their names, by their parameter
+// types (for example `getDeclaredMethods()` filtered on
+// `getParameterTypes()`), and call them on a receiver. Making `self` static
+// would add the receiver to its parameters, and making `n` static would turn
+// it from an instance method into a static one. `m`, which no rule keeps,
+// becomes static.
+TEST_F(MethodDevirtualizerMethodHandleTest,
+       keepsKeptObfuscatableMethodsInstanceMethods) {
+  make_user("((return-void))");
+  apply_keep_rules(
+      "-keep,allowobfuscation class Foo { *** self(); void n(); }");
+  for (const auto* descriptor : {"LFoo;.self:()LFoo;", "LFoo;.n:()V"}) {
+    auto* method = DexMethod::get_method(descriptor);
+    ASSERT_NE(method, nullptr) << descriptor;
+    ASSERT_TRUE(root(method->as_def())) << descriptor;
+    ASSERT_TRUE(can_rename(method->as_def())) << descriptor;
+  }
+  devirtualize();
+  EXPECT_FALSE(is_static_method("self"));
+  EXPECT_FALSE(is_static_method("n"));
+  auto* self = DexMethod::get_method("LFoo;.self:()LFoo;");
+  ASSERT_NE(self, nullptr);
+  EXPECT_NE(self->as_def(), nullptr);
+  EXPECT_TRUE(is_static_method("m"));
 }

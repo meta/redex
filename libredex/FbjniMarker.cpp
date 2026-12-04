@@ -15,7 +15,9 @@
 #include "Show.h"
 #include "TypeUtil.h"
 
+#include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <json/reader.h>
 #include <json/value.h>
 
@@ -30,6 +32,15 @@ static void mark_class_reachable_by_native(const DexType* dtype) {
                     show(dtype).c_str());
 
   mark_member_reachable_by_native(dclass);
+}
+
+static std::string show_sorted(std::vector<const DexType*> dtypes) {
+  std::sort(dtypes.begin(), dtypes.end(), compare_dextypes);
+  std::string names;
+  for (const auto* dtype : dtypes) {
+    names += (names.empty() ? "" : ", ") + show(dtype);
+  }
+  return names;
 }
 
 DexType* FbjniMarker::process_class_path(const std::string& class_path) {
@@ -147,21 +158,25 @@ std::string FbjniMarker::to_internal_type(std::string_view str) {
     return array_name + internal_name;
   } else {
     // not primitive, try fully-qualify name first
-    for (auto* dtype : types) {
-      if (dtype->str() == type_str) {
-        return array_name + type_str;
-      }
+    if (unordered_any_of(types, [&](const DexType* dtype) {
+          return dtype->str() == type_str;
+        })) {
+      return array_name + type_str;
     }
 
-    // try to match simple name (more common)
-    for (auto* dtype : types) {
-      if (type::get_simple_name(dtype) == type_str) {
-        return array_name + dtype->str();
-      }
-    }
-
+    // try to match simple name (more common). Like a Java compiler, reject a
+    // simple name that two listed types share instead of picking one.
+    std::vector<const DexType*> matches;
+    unordered_copy_if(types, std::back_inserter(matches),
+                      [&](const DexType* dtype) {
+                        return type::get_simple_name(dtype) == type_str;
+                      });
     // error: No matching type
-    not_reached_log("Cannot resolve type %s", SHOW(str));
+    always_assert_log(!matches.empty(), "Cannot resolve type %s", SHOW(str));
+    always_assert_log(matches.size() == 1,
+                      "Type %s is ambiguous: it is the simple name of %s",
+                      SHOW(str), show_sorted(matches).c_str());
+    return array_name + matches.front()->str();
   }
 }
 

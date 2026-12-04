@@ -8,9 +8,9 @@
 #pragma once
 
 #include <string>
-#include <unordered_set>
 #include <vector>
 
+#include "DeterministicContainers.h"
 #include "DexClass.h"
 
 class FbjniMarker {
@@ -21,9 +21,13 @@ class FbjniMarker {
   DexType* process_exception(const std::string& class_path);
 
  private:
+  // Converts a Java type name from a declaration to a type descriptor. A
+  // non-primitive type must be named by the simple name of exactly one of the
+  // `types` listed before the declaration; anything else aborts.
   std::string to_internal_type(std::string_view str);
 
-  std::unordered_set<DexType*> types;
+  // The types listed so far, as `class_path` or in `exceptions`.
+  UnorderedSet<DexType*> types;
 };
 
 // Each entry of an fbjni JSON config declares what native code reaches through

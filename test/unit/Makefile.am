@@ -498,6 +498,7 @@ extract_native_test_SOURCES = ExtractNativeTest.cpp
 fast_reg_alloc_test_SOURCES = FastRegAllocTest.cpp
 
 fbjni_marker_test_SOURCES = FbjniMarkerTest.cpp
+fbjni_marker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 EXTRA_fbjni_marker_test_DEPENDENCIES = fbjni_marker_test.env
 $(eval $(call make_env,fbjni_marker_test,test_fbjni_json=$(srcdir)/example_fbjni.json))
 

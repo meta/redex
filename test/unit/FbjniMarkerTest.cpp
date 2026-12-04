@@ -7,7 +7,7 @@
 
 #include <algorithm>
 #include <fstream>
-
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "ConfigFiles.h"
@@ -16,6 +16,7 @@
 #include "FbjniMarker.h"
 #include "IRAssembler.h"
 #include "PassManager.h"
+#include "RedexException.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "RemoveUnreachable.h"
@@ -290,4 +291,44 @@ TEST_F(FbjniMarkerTest, ListedEntitiesSurviveRemoveUnreachable) {
 
 TEST_F(FbjniMarkerTest, ListedEntitiesSurviveRelaxedRemoveUnreachable) {
   check_listed_entities_survive(/* relaxed_keep_class_members */ true);
+}
+
+// `com.a.Callback` and `com.b.Callback` are both listed, so the simple name
+// `Callback` in a declaration does not say which of them it means.
+TEST_F(FbjniMarkerTest, AmbiguousSimpleNameIsRejected) {
+  FbjniMarker marker;
+
+  auto* obj = DexType::make_type("Ljava/lang/Object;");
+  ClassCreator cc_obj(obj);
+  cc_obj.create();
+
+  auto* a_callback = DexType::make_type("Lcom/a/Callback;");
+  ClassCreator cc_a(a_callback);
+  cc_a.set_super(obj);
+  cc_a.create();
+
+  auto* b_callback = DexType::make_type("Lcom/b/Callback;");
+  ClassCreator cc_b(b_callback);
+  cc_b.set_super(obj);
+  cc_b.create();
+
+  auto* host = DexType::make_type("LHost;");
+  ClassCreator cc_host(host);
+  cc_host.set_super(obj);
+  cc_host.add_method(
+      DexMethod::make_method("LHost;.onEvent:(Lcom/a/Callback;)V")
+          ->make_concrete(ACC_PUBLIC, true));
+  cc_host.add_method(
+      DexMethod::make_method("LHost;.onEvent:(Lcom/b/Callback;)V")
+          ->make_concrete(ACC_PUBLIC, true));
+  cc_host.create();
+
+  marker.process_class_path("com.a.Callback");
+  marker.process_class_path("com.b.Callback");
+  marker.process_class_path("Host");
+
+  EXPECT_THAT([&] { marker.process_method(host, "void onEvent(Callback c)"); },
+              ::testing::ThrowsMessage<RedexException>(::testing::HasSubstr(
+                  "Type Callback is ambiguous: it is the simple name of "
+                  "Lcom/a/Callback;, Lcom/b/Callback;")));
 }

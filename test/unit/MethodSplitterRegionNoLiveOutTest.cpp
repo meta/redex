@@ -831,31 +831,6 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DiscoveryRejectsNoRejoin) {
   EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_NoRejoin), 1u);
 }
 
-TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_DiscoveryRejectsCycle) {
-  // Two cold blocks that loop: their node of the reduced CFG holds both.
-  const char* code = R"(
-    (
-      (load-param v0)
-      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
-      (if-eqz v0 :rejoin)
-      (:loop)
-      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
-      (sput v0 "LFoo;.a:I")
-      (goto :next)
-      (:next)
-      (.src_block "LFoo;.bar:(I)V" 2 (0.0 0.0))
-      (sput v0 "LFoo;.b:I")
-      (if-eqz v0 :loop)
-      (:rejoin)
-      (.src_block "LFoo;.bar:(I)V" 3 (1.0 1.0))
-      (add-int v0 v0 v0)
-      (return-void)
-    ))";
-  msi::Stats stats;
-  EXPECT_TRUE(discoverRegions("(I)V", code, stats).empty());
-  EXPECT_EQ(fateCount(stats, msi::CandidateFate::Discovery_Cycle), 1u);
-}
-
 // A constructor's put to a final field of its own class must stay in the
 // constructor. The control writes a field that is not final and is admitted,
 // which shows the fixture is otherwise a region.
@@ -3037,13 +3012,13 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
 }
 
 // =================================================================
-// Regions with a back edge among their blocks
+// Regions that contain a loop back edge
 //
-// A self-looping cold block is a `ReducedBlock` of its own, because the WTO
-// successor function in `ReducedControlFlowGraph` drops self-edges. It
-// therefore passes the rule that a region block be a node on its own, which
-// refuses only cycles of several blocks. This fixture pins the two things that
-// must hold when one is emitted.
+// A cold block that loops to itself is a `ReducedBlock` of its own, because
+// the successor function the WTO uses in `ReducedControlFlowGraph` drops
+// self-edges. A region may therefore take it even with `region_cyclic` off,
+// which refuses only loops of several blocks. These tests check the two
+// things that must hold when such a region is emitted.
 // =================================================================
 
 namespace {

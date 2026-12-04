@@ -148,6 +148,10 @@ void MethodSplittingPass::bind_config() {
   bind("max_region_exits", m_config.max_region_exits, m_config.max_region_exits,
        "The most continuations a multi-exit region may have. At least 2 while "
        "region_multiple_exits is on.");
+  bind("region_cyclic", m_config.region_cyclic, m_config.region_cyclic,
+       "Let a region take a cold loop, whole, when every block of the loop may "
+       "be part of a region. A loop with more than one entry is never a seed, "
+       "but a region entered elsewhere may take it whole.");
   bind(
       "min_suffix_sub_floor_split_size",
       m_config.min_suffix_sub_floor_split_size,

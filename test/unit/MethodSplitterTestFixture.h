@@ -212,6 +212,7 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_multiple_exits",
      &method_splitting_impl::Config::region_multiple_exits,
      {}},
+    {"region_cyclic", &method_splitting_impl::Config::region_cyclic, {}},
 });
 
 // The flags of every array return: without them a region returns at most one

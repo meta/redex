@@ -94,6 +94,16 @@ std::vector<std::vector<reg_t>> live_outs_at(
 
 } // namespace
 
+std::vector<cfg::Block*> blocks_in_id_order(const ReducedBlock* rb) {
+  auto blocks = unordered_to_ordered(rb->blocks, block_id_less);
+  std::vector<cfg::Block*> out;
+  out.reserve(blocks.size());
+  for (const auto* b : blocks) {
+    out.push_back(const_cast<cfg::Block*>(b));
+  }
+  return out;
+}
+
 bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
                       const cfg::Block* entry) {
   return unordered_all_of(members, [&](cfg::Block* b) {
@@ -109,25 +119,99 @@ bool has_single_entry(const UnorderedSet<cfg::Block*>& members,
   });
 }
 
-GrownRegion grow_maximal_region(cfg::Block* entry,
-                                const BlockRefusalCheck& refusal) {
-  UnorderedSet<cfg::Block*> members{entry};
+cfg::Block* scc_entry_block(const ReducedBlock* rb, bool* multi_entry) {
+  *multi_entry = false;
+  cfg::Block* entry = nullptr;
+  for (const auto* b : UnorderedIterable(rb->blocks)) {
+    auto* blk = const_cast<cfg::Block*>(b);
+    for (const auto* e : blk->preds()) {
+      if (rb->blocks.contains(e->src())) {
+        continue;
+      }
+      if (entry != nullptr && entry != blk) {
+        *multi_entry = true;
+        return nullptr;
+      }
+      entry = blk;
+    }
+  }
+  return entry;
+}
+
+RegionUnits::RegionUnits(const ReducedControlFlowGraph& rcfg,
+                         const Config& config,
+                         BlockAdmission admit_block)
+    : m_rcfg(rcfg),
+      m_cyclic(config.region_cyclic),
+      m_admit_block(std::move(admit_block)) {}
+
+std::optional<BlockRefusal> RegionUnits::node_admission(
+    const ReducedBlock* rb) const {
+  if (!m_cyclic && rb->blocks.size() != 1) {
+    return BlockRefusal::Cycle;
+  }
+  // The singleton case is the overwhelmingly common one -- answer it without
+  // building a vector.
+  if (rb->blocks.size() == 1) {
+    auto* blk = const_cast<cfg::Block*>(*unordered_any(rb->blocks));
+    return m_admit_block(rb, blk);
+  }
+  auto it = m_loop_admissions.find(rb);
+  if (it != m_loop_admissions.end()) {
+    return it->second;
+  }
+  std::optional<BlockRefusal> admission;
+  for (auto* blk : blocks_in_id_order(rb)) {
+    admission = m_admit_block(rb, blk);
+    if (admission) {
+      break;
+    }
+  }
+  m_loop_admissions.emplace(rb, admission);
+  return admission;
+}
+
+std::vector<cfg::Block*> RegionUnits::unit_of(cfg::Block* b) const {
+  const auto* rb = m_rcfg.get_reduced_block(b);
+  if (rb->blocks.size() == 1) {
+    return {b};
+  }
+  return blocks_in_id_order(rb);
+}
+
+std::optional<BlockRefusal> RegionUnits::admission(cfg::Block* b) const {
+  return node_admission(m_rcfg.get_reduced_block(b));
+}
+
+GrownRegion grow_maximal_region(cfg::Block* entry, const RegionUnits& units) {
+  UnorderedSet<cfg::Block*> members;
   UnorderedSet<cfg::Block*> exits;
-  std::deque<cfg::Block*> work{entry};
+  std::deque<cfg::Block*> work;
+  // A unit enters the region whole, its blocks in id order, so the worklist
+  // order does not depend on hashing.
+  auto absorb = [&](cfg::Block* b) {
+    for (auto* blk : units.unit_of(b)) {
+      if (!members.insert(blk).second) {
+        continue;
+      }
+      for (const auto* e : blk->succs()) {
+        if (!members.contains(e->target())) {
+          work.push_back(e->target());
+        }
+      }
+    }
+  };
+  absorb(entry);
   while (!work.empty()) {
     auto* b = work.front();
     work.pop_front();
-    for (const auto* e : b->succs()) {
-      auto* next = e->target();
-      if (members.contains(next) || exits.contains(next)) {
-        continue;
-      }
-      if (refusal(next).has_value()) {
-        exits.insert(next);
-        continue;
-      }
-      members.insert(next);
-      work.push_back(next);
+    if (members.contains(b) || exits.contains(b)) {
+      continue;
+    }
+    if (units.admission(b).has_value()) {
+      exits.insert(b);
+    } else {
+      absorb(b);
     }
   }
   return GrownRegion{.entry = entry,
@@ -180,31 +264,55 @@ std::optional<std::vector<cfg::Block*>> select_multi_exit(
 
 namespace {
 
-// The blocks reachable from `seed` without passing `rejoin`, if they form a
-// region that ends there: each passes `refusal`, and only `seed` is entered
-// from outside them.
-std::optional<UnorderedSet<cfg::Block*>> walk_to(
-    cfg::Block* seed,
-    cfg::Block* rejoin,
-    const BlockRefusalCheck& refusal,
-    GrowthRefusal* why) {
-  UnorderedSet<cfg::Block*> members{seed};
-  std::deque<cfg::Block*> work{seed};
+// The units reachable from `seed` without passing `rejoin`, if they form a
+// region that ends there: `units` admits each, none holds `rejoin`, and only
+// `seed` is entered from outside them.
+std::optional<UnorderedSet<cfg::Block*>> walk_to(cfg::Block* seed,
+                                                 cfg::Block* rejoin,
+                                                 const RegionUnits& units,
+                                                 GrowthRefusal* why) {
+  UnorderedSet<cfg::Block*> members;
+  std::deque<cfg::Block*> work;
+  // A unit enters the region whole. A unit that holds the continuation cannot
+  // enter: the region would end inside it.
+  auto absorb = [&](cfg::Block* b) {
+    auto unit = units.unit_of(b);
+    if (std::find(unit.begin(), unit.end(), rejoin) != unit.end()) {
+      return false;
+    }
+    for (auto* blk : unit) {
+      if (!members.insert(blk).second) {
+        continue;
+      }
+      for (const auto* e : blk->succs()) {
+        if (e->target() != rejoin && !members.contains(e->target())) {
+          work.push_back(e->target());
+        }
+      }
+    }
+    return true;
+  };
+  // No candidate continuation lies in the head's own node. The nearest is
+  // outside it by construction (`nearest_postdom_outside`), and every farther
+  // one post-dominates the nearest. A farther one inside the head's loop
+  // would lie on a cycle through the nearest one, which would put the nearest
+  // one in that loop too.
+  const bool seed_absorbed = absorb(seed);
+  redex_assert(seed_absorbed);
   while (!work.empty()) {
     auto* b = work.front();
     work.pop_front();
-    for (const auto* e : b->succs()) {
-      auto* next = e->target();
-      if (next == rejoin || members.contains(next)) {
-        continue;
-      }
-      // Before the continuation, the region reaches a block it may not take.
-      if (auto reason = refusal(next)) {
-        *why = {CandidateFate::Discovery_LeavesBeforeRejoin, reason};
-        return std::nullopt;
-      }
-      members.insert(next);
-      work.push_back(next);
+    if (members.contains(b)) {
+      continue;
+    }
+    // The region reaches a block it may not take before it reaches `rejoin`.
+    if (auto reason = units.admission(b)) {
+      *why = {CandidateFate::Discovery_LeavesBeforeRejoin, reason};
+      return std::nullopt;
+    }
+    if (!absorb(b)) {
+      *why = {CandidateFate::Discovery_RejoinInsideUnit, std::nullopt};
+      return std::nullopt;
     }
   }
   // A member with a predecessor outside the region, such as one that a loop
@@ -216,43 +324,82 @@ std::optional<UnorderedSet<cfg::Block*>> walk_to(
   return members;
 }
 
-// The immediate post-dominator of `b`, or null when it has none that is a
-// distinct block control may land on.
-cfg::Block* legal_ipdom(const PostDominators& postdoms, cfg::Block* b) {
-  auto* ipdom = postdoms.has_idom(b)
-                    ? const_cast<cfg::Block*>(postdoms.get_idom(b))
-                    : nullptr;
-  if (ipdom == nullptr || ipdom == b || !is_legal_boundary(b->cfg(), ipdom)) {
-    return nullptr;
+// Whether a region may end in front of `b`, where `b` is the nearest
+// post-dominator of some block X outside `b`'s node: the answer of
+// `is_legal_boundary`, plus a debug check that `b` does not lie in the middle
+// of a loop. A loop the region takes is whole inside it, and the walk refuses
+// an end inside a unit it takes (`Discovery_RejoinInsideUnit`). If a loop the
+// region does not take has one entry, every path from X reaches `b` through
+// that entry, so the nearest post-dominator `b` is the entry itself.
+bool is_legal_cut(const RegionUnits& units, const cfg::Block* b) {
+  auto* blk = const_cast<cfg::Block*>(b);
+  if (!is_legal_boundary(blk->cfg(), blk)) {
+    return false;
   }
-  return ipdom;
+  // `get_reduced_block` aborts on a block it does not know, so `rb` is never
+  // null.
+  const auto* rb = units.rcfg().get_reduced_block(blk);
+  if (rb->blocks.size() != 1) {
+    bool multi_entry = false;
+    auto* entry = scc_entry_block(rb, &multi_entry);
+    redex_assert(multi_entry || entry == blk);
+  }
+  return true;
+}
+
+// The nearest strict post-dominator of `from` that lies outside the unit
+// `from` belongs to, the node of the reduced CFG that holds it. nullptr when
+// the post-dominator chain ends before reaching one: at a block without a
+// post-dominator, or at a block that is its own post-dominator.
+cfg::Block* nearest_postdom_outside(const RegionUnits& units,
+                                    const PostDominators& postdoms,
+                                    cfg::Block* from) {
+  const auto* node = units.rcfg().get_reduced_block(from);
+  cfg::Block* b = from;
+  do {
+    if (!postdoms.has_idom(b)) {
+      return nullptr;
+    }
+    auto* next = const_cast<cfg::Block*>(postdoms.get_idom(b));
+    if (next == nullptr || next == b) {
+      return nullptr;
+    }
+    b = next;
+  } while (node->blocks.contains(b));
+  return b;
 }
 
 } // namespace
 
 std::vector<SingleExitRegion> grow_to_rejoin(
     cfg::Block* seed,
+    const RegionUnits& units,
     const PostDominators& postdoms,
-    const BlockRefusalCheck& refusal,
     Lazy<LivenessFixpointIterator>& liveness,
     size_t max_live_outs,
     GrowthRefusal* why) {
-  // A block that cannot reach the exit has no post-dominator. The exit itself
+  // A head that is a whole node continues at the nearest post-dominator outside
+  // the node. For a cyclic head the immediate post-dominator is usually a block
+  // of the SCC itself: in a two-block loop, the loop header's post-dominator is
+  // the latch. Ending the region there would end it in the middle of the cycle
+  // it must contain whole. A block that cannot reach the exit has no
+  // post-dominator. The exit itself
   // has none either: when a method has one exit block, such as a `throw` that
   // every path ends in, that block is the root of the post-dominator tree and
   // its own immediate post-dominator.
-  auto* ipdom = legal_ipdom(postdoms, seed);
-  if (ipdom == nullptr) {
+  auto* nearest = nearest_postdom_outside(units, postdoms, seed);
+  if (nearest == nullptr || !is_legal_boundary(seed->cfg(), nearest)) {
     *why = {CandidateFate::Discovery_NoRejoin, std::nullopt};
     return {};
   }
   // Where the region may end. Start at the first block that every path from the
   // head reaches. While that block may join a region too, the next such block
-  // is also a possible end.
-  std::vector<cfg::Block*> rejoins{ipdom};
-  for (cfg::Block* cur = ipdom; !refusal(cur).has_value();) {
-    auto* next = legal_ipdom(postdoms, cur);
-    if (next == nullptr) {
+  // is also a possible end. A step skips the rest of a loop node, since a
+  // region may not end inside it.
+  std::vector<cfg::Block*> rejoins{nearest};
+  for (cfg::Block* cur = nearest; !units.admission(cur).has_value();) {
+    auto* next = nearest_postdom_outside(units, postdoms, cur);
+    if (next == nullptr || !is_legal_cut(units, next)) {
       break;
     }
     // A post-dominator of the head is never the head itself.
@@ -261,13 +408,14 @@ std::vector<SingleExitRegion> grow_to_rejoin(
     cur = next;
   }
   // Every end that works gives a region, farthest first. An end works when the
-  // region leaves only through it, the region has no second entry, and the
-  // region returns at most `max_live_outs` values.
+  // region leaves only through it, the end does not lie inside a loop the
+  // region takes, the region has no second entry, and the region returns at
+  // most `max_live_outs` values.
   std::vector<SingleExitRegion> regions;
   GrowthRefusal refused{};
   for (size_t idx = rejoins.size(); idx-- > 0;) {
     auto* rejoin = rejoins[idx];
-    auto members = walk_to(seed, rejoin, refusal, &refused);
+    auto members = walk_to(seed, rejoin, units, &refused);
     if (!members) {
       continue;
     }

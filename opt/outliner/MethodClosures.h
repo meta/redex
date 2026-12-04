@@ -35,18 +35,21 @@ struct Stats; // MethodSplittingStats.h
 // candidate is one the overhead-ratio sweep scored. `Emitted` is the only
 // outcome that is not a drop.
 enum class CandidateFate : uint8_t {
-  // Region discovery, at the head's own node.
-  Discovery_Cycle, // the region would hold a cycle
+  // Region discovery, at the head's own unit.
+  Discovery_IrreducibleCycle, // a cycle entered at more than one block
+  Discovery_Cycle, // the region would hold a cycle; `region_cyclic` is off
   Discovery_Return, // ends in a return
   Discovery_ResultReadingHead, // starts with `move-result*`/`move-exception`
   Discovery_ThrowEdge, // a block with a throw edge
   Discovery_Monitor, // entered with a monitor held, or holds a monitor op
   Discovery_FinalFieldPut,
-  // Region discovery, at the continuation where the host resumes.
-  Discovery_NoRejoin, // no legal post-dominator for the host to resume at
-  // Before the continuation, the region reaches a block it may not take.
+  // Region discovery, ending a single-exit region at its continuation.
+  Discovery_NoRejoin, // no post-dominator of the head is a legal boundary
+  // Before its continuation, the region reaches a block it may not take.
   Discovery_LeavesBeforeRejoin,
   Discovery_SecondEntry, // a member is entered from outside the region
+  // The continuation lies inside a loop the region would take whole.
+  Discovery_RejoinInsideUnit,
   Discovery_TooManyLiveOuts, // returns more values than a split can return
   // Scoring.
   // The host is not compiled, and a region saves only compiled code.
@@ -95,6 +98,8 @@ struct CandidateFateName {
 };
 inline constexpr std::array<CandidateFateName, kCandidateFateCount>
     kCandidateFateNames{{
+        {CandidateFate::Discovery_IrreducibleCycle,
+         "discovery_irreducible_cycle"},
         {CandidateFate::Discovery_Cycle, "discovery_cycle"},
         {CandidateFate::Discovery_Return, "discovery_return"},
         {CandidateFate::Discovery_ResultReadingHead,
@@ -106,6 +111,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
         {CandidateFate::Discovery_LeavesBeforeRejoin,
          "discovery_leaves_before_rejoin"},
         {CandidateFate::Discovery_SecondEntry, "discovery_second_entry"},
+        {CandidateFate::Discovery_RejoinInsideUnit,
+         "discovery_rejoin_inside_unit"},
         {CandidateFate::Discovery_TooManyLiveOuts,
          "discovery_too_many_live_outs"},
         {CandidateFate::Scoring_HostUncompiled, "scoring_host_uncompiled"},
@@ -182,7 +189,7 @@ static_assert(
 // Why a block may not be part of a region. Region discovery's per-block check
 // returns it, or nullopt for a block that may be.
 enum class BlockRefusal : uint8_t {
-  Cycle, // its node holds other blocks too: it is part of a loop
+  Cycle, // a cycle while `region_cyclic` is off
   Hot, // a hot block, which stays in the host
   GhostExit, // the synthetic exit, which holds no code
   Return, // ends in a return
@@ -234,10 +241,10 @@ enum class MultiExitRefusal : uint8_t {
   LiveOut, // a value the region defines is live at an exit
 };
 
-// The outcome recorded for a region head whose own block is refused for
-// `refusal`. A hot block and the ghost exit are never region heads, so neither
-// has such an outcome. A region whose control leaves at one of them before the
-// continuation is refused as `Discovery_LeavesBeforeRejoin`.
+// The outcome of a region head whose own block or loop is refused for
+// `refusal`. A hot block and the synthetic exit block are never heads, so
+// neither has an outcome here. A region whose control reaches one of them
+// before its continuation is refused as `Discovery_LeavesBeforeRejoin`.
 constexpr std::optional<CandidateFate> seed_refusal_fate(BlockRefusal refusal) {
   switch (refusal) {
   case BlockRefusal::Cycle:
@@ -486,17 +493,17 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 };
 
 // Discovers cold regions. A region grows from a cold head block and is entered
-// only at the head. A single-exit region ends where control from the head comes
-// back to the host and returns at most `max_marshalable_live_outs` values. A
-// head may have several possible continuations (`grow_to_rejoin`, farthest
-// first), and each gives a region. A multi-exit region instead leaves for two
-// or more continuations and returns the index of the one it left by, which the
-// call block dispatches on. No value the region defines may be live at any of
-// them. The continuation and every exit are blocks that control may land on.
-// Returns one `Closure` per region. A head can give several: its multi-exit
-// region and its single-exit regions all compete in selection. Eligibility
+// only at the head. A single-exit region ends at the block where control from
+// the head continues, and returns at most `max_marshalable_live_outs` values. A
+// head may end at several continuations (`grow_to_rejoin`, farthest first), and
+// each gives a region. A multi-exit region instead leaves for two or more
+// continuations and returns the index of the one it left by, which the call
+// block dispatches on. No value the region defines may be live at any of them.
+// Every continuation is a block that control may land on. Returns one
+// `Closure` per region. A head can give several: its multi-exit region and its
+// single-exit regions all compete in selection. Eligibility
 // includes these checks:
-// - each region block is a node of the reduced CFG on its own;
+// - a loop joins a region only whole, and only with `region_cyclic` on;
 // - no throw edge crosses the boundary of a region block;
 // - each region block is entered with no monitor held;
 // - no region block is in the final-field-put exclusion set.

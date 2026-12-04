@@ -158,6 +158,25 @@ struct Config {
   // not taken. At least 2 while `region_multiple_exits` is on.
   uint32_t max_region_exits{3};
 
+  // Let a region take a cold loop.
+  //
+  // `ReducedControlFlowGraph` collapses each loop (strongly connected
+  // component) into one node. Without this flag a region may take only nodes of
+  // exactly one cfg block, so every cold loop of two or more blocks is refused
+  // before anything else is considered. (A self-loop is a single block and
+  // splits without this flag.)
+  //
+  // Taking only part of a loop would cut its cycle, so under this flag a region
+  // takes a node whole or not at all: it takes the node only if it may take
+  // every block in it, and its continuation then lies past the node. For a
+  // single-block node this changes nothing.
+  //
+  // A loop entered at more than one block (an irreducible cycle) is never a
+  // region's head: there is no single block for the split to start at. A region
+  // entered elsewhere may still take such a loop whole, since none of its
+  // entries is then a way into the region.
+  bool region_cyclic{true};
+
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.
   uint64_t min_suffix_sub_floor_split_size{80};

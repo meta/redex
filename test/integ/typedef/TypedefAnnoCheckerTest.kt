@@ -499,3 +499,10 @@ fun takesKtStringDef(@KtStringDef str: String): String = str
 fun testValidKtStringDefArg(): String = takesKtStringDef(KtStringDef.ONE)
 
 fun testInvalidKtStringDefArg(): String = takesKtStringDef("three")
+
+fun takesTestStringDef(@TestStringDef str: String): String = str
+
+fun testParamWithConflictingTypedefs(str: String) {
+  takesKtStringDef(str)
+  takesTestStringDef(str)
+}

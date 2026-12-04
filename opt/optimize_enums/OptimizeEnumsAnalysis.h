@@ -7,10 +7,61 @@
 
 #pragma once
 
+#include <optional>
+#include <vector>
+
+#include "ControlFlow.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 
 namespace optimize_enums {
+
+/**
+ * The call through which an enum constructor initializes its instance: its
+ * only call to `Enum.<init>(String, int)` or to another constructor of its
+ * class, made on the constructor's own `this`.
+ */
+struct CtorDelegation {
+  const DexMethod* ctor;
+  IRInstruction* call;
+  // `Enum.<init>` or a constructor of the same class.
+  const DexMethod* delegate;
+  // The parameter of `ctor` that is the only definition of each source of
+  // `call`, through any moves, if there is one.
+  std::vector<std::optional<ParamIndex>> src_params;
+};
+
+enum class CtorAnalysisResult {
+  Success,
+  CtorNoCode,
+  NonUniqueDelegate,
+  DelegationCycle,
+};
+
+struct EnumCtors {
+  CtorAnalysisResult result{CtorAnalysisResult::Success};
+  // On success, the delegation of every constructor, each delegate before
+  // the constructors that delegate to it.
+  std::vector<CtorDelegation> ordered;
+};
+
+/**
+ * Find how the constructors of `cls` delegate, and order them so that each
+ * delegate comes first. Fails when a constructor has no code, does not make
+ * exactly one call to `Enum.<init>` or to another constructor of its class,
+ * makes that call on an instance other than its own `this` (which only
+ * hand-written bytecode does), or when constructors delegate to each other in
+ * a cycle, which javac and kotlinc reject as a recursive constructor
+ * invocation.
+ */
+EnumCtors analyze_enum_ctors(const DexClass* cls);
+
+/**
+ * Which parameter of each constructor, and of `Enum.<init>`, receives the
+ * ordinal, if it is found for every constructor of `ctors`.
+ */
+std::optional<UnorderedMap<const DexMethod*, uint32_t>> find_ordinal_params(
+    const EnumCtors& ctors);
 
 namespace impl {
 

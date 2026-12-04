@@ -12,8 +12,12 @@
 #include "Debug.h"
 #include "EnumClinitAnalysis.h"
 #include "IRCode.h"
+#include "LiveRange.h"
+#include "MatchFlow.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
+
+#include <sparta/WeakTopologicalOrdering.h>
 
 using namespace sparta;
 
@@ -168,8 +172,8 @@ OptimizeEnumsAnalysis::OptimizeEnumsAnalysis(
   auto& clinit_cfg = clinit->get_code()->cfg();
 
   clinit_cfg.calculate_exit_block();
-  m_analyzer = std::make_unique<impl::Analyzer>(
-      clinit_cfg, ctor_to_arg_ordinal, enum_cls);
+  m_analyzer = std::make_unique<impl::Analyzer>(clinit_cfg, ctor_to_arg_ordinal,
+                                                enum_cls);
 }
 
 /**
@@ -213,6 +217,117 @@ bool OptimizeEnumsAnalysis::collect_ordinals(
 
 bool OptimizeEnumsAnalysis::had_unknown_ordinal_arg() const {
   return m_analyzer->had_unknown_ordinal_arg();
+}
+
+EnumCtors analyze_enum_ctors(const DexClass* cls) {
+  const auto* java_enum_ctor = method::java_lang_Enum_ctor();
+  EnumCtors result;
+  std::vector<CtorDelegation> delegations;
+  UnorderedMap<const DexMethod*, size_t> ctor_to_delegation;
+  { // The call might be to `Enum.<init>(String;I)` or to a different
+    // constructor of the same class. A direct search looks only in the class
+    // the call names, so a call it resolves names that very definition, and
+    // the delegate of every call found is one of these two.
+    mf::flow_t f;
+    auto inv = f.insn(m::invoke_direct_(m::has_method(m::resolve_method(
+        MethodSearch::Direct,
+        m::equals(java_enum_ctor) ||
+            m::is_constructor<DexMethod>() &&
+                m::member_of<DexMethod>(m::equals(cls->get_type()))))));
+
+    for (const auto& ctor : cls->get_ctors()) {
+      auto* code = ctor->get_code();
+      if (code == nullptr) {
+        result.result = CtorAnalysisResult::CtorNoCode;
+        return result;
+      }
+      auto& cfg = code->cfg();
+      auto res = f.find(cfg, inv);
+      auto* call = res.matching(inv).unique();
+      if (call == nullptr) {
+        result.result = CtorAnalysisResult::NonUniqueDelegate;
+        return result;
+      }
+      const auto param_indices = get_load_param_map(cfg);
+      const auto use_defs =
+          live_range::MoveAwareChains(cfg).get_use_def_chains();
+      CtorDelegation delegation{ctor, call, call->get_method()->as_def(), {}};
+      for (src_index_t src = 0; src < call->srcs_size(); ++src) {
+        const auto* def = live_range::get_single_def(use_defs, call, src);
+        auto it =
+            def == nullptr ? param_indices.end() : param_indices.find(def);
+        delegation.src_params.push_back(it == param_indices.end()
+                                            ? std::nullopt
+                                            : std::optional(it->second));
+      }
+      // A call on any other instance, such as a fresh one, does not initialize
+      // the instance under construction.
+      if (delegation.src_params.empty() || delegation.src_params[0] != 0) {
+        result.result = CtorAnalysisResult::NonUniqueDelegate;
+        return result;
+      }
+      ctor_to_delegation.emplace(ctor, delegations.size());
+      delegations.push_back(std::move(delegation));
+    }
+  }
+
+  // Order the delegations in a weak topological order of the graph whose
+  // edges go from each delegate to the constructors delegating to it. A root
+  // (null) leads to `Enum.<init>` and to every constructor, so that the order
+  // reaches each of them. A strongly connected component is a cycle of
+  // constructors that delegate to each other, which only hand-written
+  // bytecode has.
+  std::vector<const DexMethod*> roots{java_enum_ctor};
+  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>> delegators;
+  for (const auto& d : delegations) {
+    always_assert_log(d.delegate == java_enum_ctor ||
+                          ctor_to_delegation.count(d.delegate) != 0,
+                      "Delegate %s of %s is neither Enum.<init> nor a "
+                      "constructor of its class",
+                      SHOW(d.delegate), SHOW(d.ctor));
+    roots.push_back(d.ctor);
+    delegators[d.delegate].push_back(d.ctor);
+  }
+  sparta::WeakTopologicalOrdering<const DexMethod*> wto(
+      nullptr, [&](const DexMethod* const& method) {
+        if (method == nullptr) {
+          return roots;
+        }
+        auto it = delegators.find(method);
+        return it == delegators.end() ? std::vector<const DexMethod*>()
+                                      : it->second;
+      });
+  for (const auto& component : wto) {
+    if (component.is_scc()) {
+      result.result = CtorAnalysisResult::DelegationCycle;
+      result.ordered.clear();
+      return result;
+    }
+    auto it = ctor_to_delegation.find(component.head_node());
+    if (it != ctor_to_delegation.end()) {
+      result.ordered.push_back(std::move(delegations.at(it->second)));
+    }
+  }
+  return result;
+}
+
+std::optional<UnorderedMap<const DexMethod*, uint32_t>> find_ordinal_params(
+    const EnumCtors& ctors) {
+  always_assert(ctors.result == CtorAnalysisResult::Success);
+  UnorderedMap<const DexMethod*, uint32_t> ctor_to_arg_ordinal;
+  // Ordinal represents the third argument.
+  // details: https://developer.android.com/reference/java/lang/Enum.html
+  ctor_to_arg_ordinal[method::java_lang_Enum_ctor()] = 2;
+  for (const auto& d : ctors.ordered) {
+    const auto delegate_ordinal = ctor_to_arg_ordinal.at(d.delegate);
+    if (delegate_ordinal >= d.src_params.size() ||
+        !d.src_params[delegate_ordinal]) {
+      // No unique parameter flows into the ordinal argument.
+      return std::nullopt;
+    }
+    ctor_to_arg_ordinal[d.ctor] = *d.src_params[delegate_ordinal];
+  }
+  return ctor_to_arg_ordinal;
 }
 
 } // namespace optimize_enums

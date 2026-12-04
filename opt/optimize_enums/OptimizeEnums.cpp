@@ -13,8 +13,6 @@
 #include <set>
 #include <sstream>
 
-#include <sparta/WeakTopologicalOrdering.h>
-
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Debug.h"
@@ -82,152 +80,6 @@ constexpr const char* METRIC_NUM_CANDIDATE_GENERATED_METHODS =
     "num_candidate_generated_enum_methods";
 constexpr const char* METRIC_NUM_REMOVED_GENERATED_METHODS =
     "num_removed_generated_enum_methods";
-
-/**
- * Simple analysis to determine which of the enums ctor argument
- * is passed for the ordinal.
- *
- * Background: The ordinal for each enum instance is set through the
- *             super class's constructor.
- *
- * Here we determine for each constructor, which of the arguments is used
- * to set the ordinal.
- */
-enum class CtorAnalysisResult {
-  Success,
-  CtorNoCode,
-  NonUniqueDelegate,
-  NoUniqueOrdinalParam,
-  DelegationCycle,
-};
-
-CtorAnalysisResult analyze_enum_ctors(
-    const DexClass* cls,
-    const DexMethod* java_enum_ctor,
-    UnorderedMap<const DexMethod*, uint32_t>& ctor_to_arg_ordinal) {
-
-  struct DelegatingCall {
-    DexMethod* ctor;
-    cfg::ControlFlowGraph& cfg;
-    IRInstruction* invoke;
-    const DexMethod* delegate;
-
-    DelegatingCall(DexMethod* ctor,
-                   cfg::ControlFlowGraph& cfg,
-                   IRInstruction* invoke)
-        : ctor{ctor},
-          cfg{cfg},
-          invoke{invoke},
-          delegate{invoke->get_method()->as_def()} {}
-  };
-
-  std::vector<DelegatingCall> delegating_calls;
-  UnorderedMap<const DexMethod*, size_t> ctor_to_delegating_call;
-  { // Find delegate constructor calls and collect them to be processed.  The
-    // call might be to `Enum.<init>(String;I)` or to a difference constructor
-    // of the same class. A direct search looks only in the class the call
-    // names, so a call it resolves names that very definition, and the
-    // delegate of every call found is one of these two.
-    mf::flow_t f;
-    auto inv = f.insn(m::invoke_direct_(m::has_method(m::resolve_method(
-        MethodSearch::Direct,
-        m::equals(java_enum_ctor) ||
-            m::is_constructor<DexMethod>() &&
-                m::member_of<DexMethod>(m::equals(cls->get_type()))))));
-
-    for (const auto& ctor : cls->get_ctors()) {
-      auto* code = ctor->get_code();
-      if (code == nullptr) {
-        return CtorAnalysisResult::CtorNoCode;
-      }
-
-      auto res = f.find(code->cfg(), inv);
-      if (auto* inv_insn = res.matching(inv).unique()) {
-        ctor_to_delegating_call.emplace(ctor, delegating_calls.size());
-        delegating_calls.emplace_back(ctor, code->cfg(), inv_insn);
-      } else {
-        return CtorAnalysisResult::NonUniqueDelegate;
-      }
-    }
-  }
-
-  // Ordinal represents the third argument.
-  // details: https://developer.android.com/reference/java/lang/Enum.html
-  ctor_to_arg_ordinal[java_enum_ctor] = 2;
-
-  // A constructor's ordinal param is found from its delegate's, so analyze the
-  // calls in a weak topological order of the graph whose edges go from each
-  // delegate to the constructors delegating to it. A root (null) leads to
-  // `Enum.<init>` and to every constructor, so that the order reaches each of
-  // them. A strongly connected component is a cycle of constructors that
-  // delegate to each other. javac and kotlinc reject such a recursive
-  // constructor invocation, so only hand-written bytecode has it; the enum is
-  // then left unanalyzed.
-  std::vector<const DexMethod*> roots{java_enum_ctor};
-  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>> delegators;
-  for (const auto& dc : delegating_calls) {
-    always_assert_log(dc.delegate == java_enum_ctor ||
-                          ctor_to_delegating_call.count(dc.delegate) != 0,
-                      "Delegate %s of %s is neither Enum.<init> nor a "
-                      "constructor of its class",
-                      SHOW(dc.delegate), SHOW(dc.ctor));
-    roots.push_back(dc.ctor);
-    delegators[dc.delegate].push_back(dc.ctor);
-  }
-  sparta::WeakTopologicalOrdering<const DexMethod*> wto(
-      nullptr, [&](const DexMethod* const& method) {
-        if (method == nullptr) {
-          return roots;
-        }
-        auto it = delegators.find(method);
-        return it == delegators.end() ? std::vector<const DexMethod*>()
-                                      : it->second;
-      });
-  std::vector<const DelegatingCall*> ordered_calls;
-  for (const auto& component : wto) {
-    if (component.is_scc()) {
-      return CtorAnalysisResult::DelegationCycle;
-    }
-    auto it = ctor_to_delegating_call.find(component.head_node());
-    if (it != ctor_to_delegating_call.end()) {
-      ordered_calls.push_back(&delegating_calls.at(it->second));
-    }
-  }
-
-  for (const auto* ordered_call : ordered_calls) {
-    const auto& dc = *ordered_call;
-    uint32_t delegate_ordinal = ctor_to_arg_ordinal.at(dc.delegate);
-
-    // Track which param in dc.ctor flows into the ordinal arg of the delegate.
-    mf::flow_t f;
-    auto param = f.insn(m::load_param_());
-    auto invoke_delegate =
-        f.insn(m::equals(dc.invoke))
-            .src(delegate_ordinal, param, mf::unique | mf::alias);
-
-    auto res = f.find(dc.cfg, invoke_delegate);
-
-    auto* load_ordinal = res.matching(param).unique();
-    if (load_ordinal == nullptr) {
-      // Couldn't find a unique parameter flowing into the ordinal argument.
-      return CtorAnalysisResult::NoUniqueOrdinalParam;
-    }
-
-    // Figure out which param is being loaded.
-    uint32_t ctor_ordinal = 0;
-    auto ii = InstructionIterable(dc.cfg.get_param_instructions());
-    for (auto it = ii.begin(), end = ii.end();; ++it, ++ctor_ordinal) {
-      always_assert(it != end && "Unable to locate load_ordinal");
-      if (it->insn == load_ordinal) {
-        break;
-      }
-    }
-
-    ctor_to_arg_ordinal[dc.ctor] = ctor_ordinal;
-  }
-
-  return CtorAnalysisResult::Success;
-}
 
 /**
  * Discover the mapping from enums to cases in lookup tables defined on
@@ -345,24 +197,11 @@ void collect_generated_switch_cases(
   }
 }
 
-/**
- * Get `java.lang.Enum`'s ctor.
- * Details: https://developer.android.com/reference/java/lang/Enum.html
- */
-DexMethod* get_java_enum_ctor() {
-  DexType* java_enum_type = type::java_lang_Enum();
-  DexClass* java_enum_cls = type_class(java_enum_type);
-  const std::vector<DexMethod*>& java_enum_ctors = java_enum_cls->get_ctors();
-
-  return only(java_enum_ctors);
-}
-
 class OptimizeEnums {
  public:
   OptimizeEnums(DexStoresVector& stores, ConfigFiles& conf)
       : m_stores(stores), m_pg_map(conf.get_proguard_map()) {
     m_scope = build_class_scope(stores);
-    m_java_enum_ctor = get_java_enum_ctor();
 
     // Collect number of all enum classes.
     std::atomic<size_t> cnt{0};
@@ -876,8 +715,8 @@ class OptimizeEnums {
       return;
     }
 
-    UnorderedMap<const DexMethod*, uint32_t> ctor_to_arg_ordinal;
-    switch (analyze_enum_ctors(cls, m_java_enum_ctor, ctor_to_arg_ordinal)) {
+    const auto ctors = optimize_enums::analyze_enum_ctors(cls);
+    switch (ctors.result) {
     case CtorAnalysisResult::Success:
       break;
     case CtorAnalysisResult::CtorNoCode:
@@ -886,15 +725,17 @@ class OptimizeEnums {
     case CtorAnalysisResult::NonUniqueDelegate:
       ++m_stats.num_ordinal_bail_non_unique_delegate;
       return;
-    case CtorAnalysisResult::NoUniqueOrdinalParam:
-      ++m_stats.num_ordinal_bail_no_unique_param;
-      return;
     case CtorAnalysisResult::DelegationCycle:
       ++m_stats.num_ordinal_bail_ctor_delegation_cycle;
       return;
     }
+    const auto ctor_to_arg_ordinal = optimize_enums::find_ordinal_params(ctors);
+    if (!ctor_to_arg_ordinal) {
+      ++m_stats.num_ordinal_bail_no_unique_param;
+      return;
+    }
 
-    optimize_enums::OptimizeEnumsAnalysis analysis(cls, ctor_to_arg_ordinal);
+    optimize_enums::OptimizeEnumsAnalysis analysis(cls, *ctor_to_arg_ordinal);
     if (analysis.collect_ordinals(enum_field_to_ordinal)) {
       ++m_stats.num_ordinal_collected;
     } else {
@@ -1047,7 +888,6 @@ class OptimizeEnums {
   Stats m_stats;
 
   ConcurrentSet<DexField*> m_lookup_tables_replaced;
-  const DexMethod* m_java_enum_ctor;
   const ProguardMap& m_pg_map;
 };
 

@@ -28,6 +28,7 @@
 #include "InlineEnumValues.h"
 #include "MethodOverrideGraph.h"
 #include "OptimizeEnums.h"
+#include "OptimizeEnumsAnalysis.h"
 #include "OptimizeEnumsUnsafeType.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -5424,6 +5425,82 @@ void build_outer(DexStore& store,
     m->get_code()->build_cfg();
   }
   store.add_classes({outer});
+}
+
+// `Outer` with a second constructor that calls the simple one on a fresh
+// instance instead of its own `this`, as only hand-written bytecode does:
+//
+//   private Outer(String name, int ordinal, int k) {
+//     Outer fresh = <new Outer>;
+//     fresh.<init>(name, k);
+//     throw null;
+//   }
+DexClass* build_outer_with_fresh_instance_ctor(DexStore& store) {
+  build_outer(store, "LOuter;.i:I", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2) "LOuter;.<init>:(Ljava/lang/String;I)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()I"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LOuter;.i:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  auto* fresh = assembler::method_from_string(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;II)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v4)
+       (invoke-direct (v4 v1 v3) "LOuter;.<init>:(Ljava/lang/String;I)V")
+       (const v5 0)
+       (throw v5)))
+  )");
+  outer->add_method(fresh);
+  fresh->get_code()->build_cfg();
+  return outer;
+}
+
+// The call on the fresh instance is not the constructor's delegation: it does
+// not initialize the instance under construction, and its ordinal argument,
+// `k`, is not the constructor's ordinal.
+TEST_F(OptimizeEnumsTest, ctorCallOnFreshInstanceIsNoDelegation) {
+  auto store = create_enum_store();
+  const auto* outer = build_outer_with_fresh_instance_ctor(store);
+  EXPECT_EQ(optimize_enums::analyze_enum_ctors(outer).result,
+            optimize_enums::CtorAnalysisResult::NonUniqueDelegate);
+}
+
+TEST_F(OptimizeEnumsTest, ctorCallOnFreshInstanceKeepsEnum) {
+  auto store = create_enum_store();
+  const auto* outer = build_outer_with_fresh_instance_ctor(store);
+  run_optimize_enums(std::move(store));
+  EXPECT_EQ(outer->get_super_class(), type::java_lang_Enum());
 }
 
 // `<clinit>` reads a field of a constant before it assigns the constant, as in

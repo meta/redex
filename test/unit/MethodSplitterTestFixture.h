@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "DexStore.h"
 #include "IROpcode.h"
@@ -163,10 +164,11 @@ method_splitting_impl::Config regionTestConfig();
 method_splitting_impl::Config withoutSuffixSplits(
     method_splitting_impl::Config c);
 
-// One region capability, as a test switches it. `name` is its bound option
-// name. `required` lists the capabilities that `Config::validate` requires on
-// while this one is on. `without` keeps every configuration it builds valid:
-// it also turns off every capability that requires a named one.
+// One region option, as a test switches it. `name` is its bound option name.
+// `required` lists the options that `Config::validate` requires on while this
+// one is on. `without` keeps every configuration it builds valid: it also turns
+// off every option that requires a named one. `only` keeps its configurations
+// valid by also turning on what a named one requires.
 struct Capability {
   std::string_view name;
   bool method_splitting_impl::Config::* flag;
@@ -234,6 +236,13 @@ static_assert(std::none_of(kMultiOutputTiers.begin(),
 // The entry of `kCapabilities` named `name`.
 const Capability& capability(std::string_view name);
 
+// `regionTestConfig()` with every region option off.
+method_splitting_impl::Config allCapabilitiesOff();
+
+// `allCapabilitiesOff()` with the named options (and what they require) on.
+method_splitting_impl::Config only(
+    std::initializer_list<std::string_view> names);
+
 // `regionTestConfig()` with the named options (and what requires them) off.
 method_splitting_impl::Config without(
     std::initializer_list<std::string_view> names);
@@ -242,6 +251,10 @@ method_splitting_impl::Config without(
 method_splitting_impl::Config without(
     std::span<const std::string_view> group,
     std::initializer_list<std::string_view> names = {});
+
+// The options `c` has on, for failure messages and for telling two
+// configurations apart.
+std::string describeCapabilities(const method_splitting_impl::Config& c);
 
 // One-call splitter invocation result; tests filter by `SplitKind`
 // enum rather than by name substring (avoids the `$hot$` vs
@@ -347,6 +360,12 @@ size_t countOpcode(DexMethod* m, IROpcode op);
 // Whether `m` has an instruction with opcode `op`.
 bool hasOpcode(DexMethod* m, IROpcode op);
 
+// `root` plus every method with code that it reaches through calls: a method
+// is in the set when a block reachable from the entry of `root`, or of another
+// method in the set, invokes it. A split missing from its host's set is dead
+// code.
+UnorderedSet<const DexMethod*> reachableMethods(DexMethod* root);
+
 // Empty when `m` type-checks; the checker's complaint otherwise. Simplified
 // first: a split is a re-rooted deep copy whose unreachable leftovers never
 // reach the dex. The checker uses PassManager's constructor rule
@@ -446,8 +465,8 @@ SplitResult runSplitterWithRefSlack(std::string_view sig,
                                     size_t type_ref_slack,
                                     size_t method_ref_slack);
 
-// The field markers a split can reach, sorted. This is the part of
-// `splitSignature` that discriminates WHERE a split landed.
+// The field markers a split can reach, in no particular order. This is the
+// part of `splitSignature` that discriminates WHERE a split landed.
 std::vector<std::string> reachableFieldNames(DexMethod* m);
 
 // The number of `return*` instructions in `m`, whose CFG is built.

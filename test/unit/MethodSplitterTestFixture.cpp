@@ -242,6 +242,14 @@ const Capability& capability(std::string_view name) {
 
 namespace {
 
+void switch_on(method_splitting_impl::Config& c, std::string_view name) {
+  const auto& cap = capability(name);
+  cap.set(c, true);
+  for (auto required : cap.required) {
+    switch_on(c, required);
+  }
+}
+
 void switch_off(method_splitting_impl::Config& c, std::string_view name) {
   capability(name).set(c, false);
   for (const auto& cap : kCapabilities) {
@@ -253,6 +261,23 @@ void switch_off(method_splitting_impl::Config& c, std::string_view name) {
 }
 
 } // namespace
+
+method_splitting_impl::Config allCapabilitiesOff() {
+  auto c = regionTestConfig();
+  for (const auto& cap : kCapabilities) {
+    cap.set(c, false);
+  }
+  return c;
+}
+
+method_splitting_impl::Config only(
+    std::initializer_list<std::string_view> names) {
+  auto c = allCapabilitiesOff();
+  for (auto name : names) {
+    switch_on(c, name);
+  }
+  return c;
+}
 
 method_splitting_impl::Config without(
     std::initializer_list<std::string_view> names) {
@@ -270,6 +295,17 @@ method_splitting_impl::Config without(
     switch_off(c, name);
   }
   return c;
+}
+
+std::string describeCapabilities(const method_splitting_impl::Config& c) {
+  std::ostringstream oss;
+  oss << "on:";
+  for (const auto& cap : kCapabilities) {
+    if (cap.is_on(c)) {
+      oss << " " << cap.name;
+    }
+  }
+  return oss.str();
 }
 
 DexClass* defineInStoreClass(std::string_view name, const DexType* super) {
@@ -465,6 +501,37 @@ size_t countOpcode(DexMethod* m, IROpcode op) {
 }
 
 bool hasOpcode(DexMethod* m, IROpcode op) { return countOpcode(m, op) > 0; }
+
+UnorderedSet<const DexMethod*> reachableMethods(DexMethod* root) {
+  UnorderedSet<const DexMethod*> reached{root};
+  std::vector<DexMethod*> methods{root};
+  while (!methods.empty()) {
+    auto& cfg = methods.back()->get_code()->cfg();
+    methods.pop_back();
+    UnorderedSet<cfg::Block*> seen{cfg.entry_block()};
+    std::vector<cfg::Block*> work{cfg.entry_block()};
+    while (!work.empty()) {
+      auto* b = work.back();
+      work.pop_back();
+      for (const auto& mie : ir_list::InstructionIterable(b)) {
+        if (!mie.insn->has_method()) {
+          continue;
+        }
+        auto* callee = mie.insn->get_method()->as_def();
+        if (callee != nullptr && callee->get_code() != nullptr &&
+            reached.insert(callee).second) {
+          methods.push_back(callee);
+        }
+      }
+      for (auto* e : b->succs()) {
+        if (seen.insert(e->target()).second) {
+          work.push_back(e->target());
+        }
+      }
+    }
+  }
+  return reached;
+}
 
 std::vector<SeedDisposition> seedDispositions(const SplitResult& res) {
   std::vector<SeedDisposition> out;

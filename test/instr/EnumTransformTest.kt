@@ -68,6 +68,29 @@ enum class BTitled : Titled {
   T1,
 }
 
+// Default arguments add a synthetic constructor that delegates to the primary
+// one; the enum is still optimized.
+// CHECK-LABEL: class: redex.DefaultArgs
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum class DefaultArgs(val code: Int, val label: String = "none", val flag: Boolean = false) {
+  FIRST(1),
+  SECOND(2, "two"),
+  THIRD(3, flag = true),
+}
+
+// A field holding an object stays optimized next to default arguments: the
+// synthetic constructor passes the boxed code on to the primary one.
+// CHECK-LABEL: class: redex.DefaultArgsWithObject
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum class DefaultArgsWithObject(val code: Int?, val weight: Int = 1) {
+  LIGHT(7),
+  HEAVY(null, 5),
+}
+
 // Enum w/ Int field is optimized.
 // CHECK-LABEL: class: redex.C
 // CHECK-NEXT: Access flags:
@@ -355,5 +378,23 @@ class EnumTransformTest {
   fun testK() {
     assertThat(Helper.Companion.useEnumK(K.K0)).isEqualTo("K")
     assertThat(Helper.Companion.useEnumK(K.K1)).isEqualTo("K")
+  }
+
+  @Test
+  fun testDefaultArgs() {
+    assertThat(DefaultArgs.FIRST.code).isEqualTo(1)
+    assertThat(DefaultArgs.FIRST.label).isEqualTo("none")
+    assertThat(DefaultArgs.FIRST.flag).isFalse()
+    assertThat(DefaultArgs.SECOND.label).isEqualTo("two")
+    assertThat(DefaultArgs.THIRD.label).isEqualTo("none")
+    assertThat(DefaultArgs.THIRD.flag).isTrue()
+  }
+
+  @Test
+  fun testDefaultArgsWithObject() {
+    assertThat(DefaultArgsWithObject.LIGHT.code).isEqualTo(7)
+    assertThat(DefaultArgsWithObject.LIGHT.weight).isEqualTo(1)
+    assertThat(DefaultArgsWithObject.HEAVY.code).isNull()
+    assertThat(DefaultArgsWithObject.HEAVY.weight).isEqualTo(5)
   }
 }

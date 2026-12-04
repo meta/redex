@@ -66,6 +66,9 @@ struct EnumAttributes {
   // primitive or String fields without a constant value per enum constant,
   // such as a computed value passed to the constructor.
   UnorderedSet<const DexFieldRef*> m_stored_fields;
+  // How many times the analysis of `<clinit>` analyzed the code of a
+  // constructor of the enum: once per constructor, arguments and heap.
+  size_t m_num_ctor_analyses{0};
 
   std::map<uint64_t, const DexString*> get_ordered_names() {
     std::map<uint64_t, const DexString*> names;

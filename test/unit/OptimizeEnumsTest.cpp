@@ -4604,14 +4604,21 @@ this hand-written Java-like code (javac and kotlinc reject recursive
 constructor invocation, so only hand-written bytecode has this shape):
 
 enum Cycle {
-  A;
+  A;  // or A(0) when clinit_enters_cycle
   Cycle() { super(); }
   Cycle(int i) { this(0L); }
   Cycle(long l) { this(0); }
 }
 */
-DexClass* create_ctor_cycle_enum(const std::string& name) {
+DexClass* create_ctor_cycle_enum(const std::string& name,
+                                 bool clinit_enters_cycle = false) {
   auto with_name = [&](std::string s_expr) {
+    boost::replace_all(
+        s_expr,
+        "CONSTRUCT_A",
+        clinit_enters_cycle
+            ? R"((invoke-direct (v2 v0 v1 v1) "LE;.<init>:(Ljava/lang/String;II)V"))"
+            : R"((invoke-direct (v2 v0 v1) "LE;.<init>:(Ljava/lang/String;I)V"))");
     boost::replace_all(s_expr, "LE;", name);
     return s_expr;
   };
@@ -4668,7 +4675,7 @@ DexClass* create_ctor_cycle_enum(const std::string& name) {
         (const v1 0)
         (new-instance "LE;")
         (move-result-pseudo-object v2)
-        (invoke-direct (v2 v0 v1) "LE;.<init>:(Ljava/lang/String;I)V")
+        CONSTRUCT_A
         (sput-object v2 "LE;.A:LE;")
         (const v3 1)
         (new-array v3 "[LE;")
@@ -7239,6 +7246,299 @@ TEST_F(OptimizeEnumsTest, storedFieldHoldsConstantCopiedBeforeItsAssignment) {
             type::java_lang_Object());
   EXPECT_THAT(outer_method_opcodes("<clinit>"),
               ::testing::Not(::testing::Contains(OPCODE_NEW_INSTANCE)));
+}
+
+// Like `enumUpcastByConstructorStoreStaysEnum`, through a delegating
+// constructor:
+//
+//   enum Outer {
+//     A(Bar.Y);
+//     final Object o;
+//     Outer(Object o) { this.o = o; }
+//     Outer(Bar b) { this((Object) b); }
+//   }
+TEST_F(OptimizeEnumsTest, enumUpcastByDelegatingConstructorStaysEnum) {
+  auto store = create_enum_store();
+  add_outer_enum(store,
+                 {outer_ctor_storing("Ljava/lang/Object;"), R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ILBar;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v1 v2 v3) "LOuter;.<init>:(Ljava/lang/String;ILjava/lang/Object;)V")
+       (return-void)))
+  )"},
+                 "LOuter;.<init>:(Ljava/lang/String;ILBar;)V");
+  auto options = pass_option("box_enums_with_delegating_ctors", true);
+  options["box_enums_with_object_fields"] = true;
+  run_optimize_enums(std::move(store), options);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
+// A delegating constructor that does not pass its name and ordinal parameters
+// on keeps the enum, like a simple constructor that does not. Here `<clinit>`
+// passes `Bar.Y` as argument 1, which the delegating constructor moves to the
+// `Object` parameter of the simple one:
+//
+//   enum Outer {
+//     A(Bar.Y, 0);
+//     final Object o;
+//     Outer(String name, int ordinal, Object o) {
+//       super(name, ordinal);
+//       this.o = o;
+//     }
+//     Outer(Object o, int ordinal) { this("A", ordinal, o); }
+//   }
+TEST_F(OptimizeEnumsTest, delegationWithoutNameParameterKeepsEnum) {
+  auto store = create_enum_store();
+  add_outer_enum(store, {outer_ctor_storing("Ljava/lang/Object;"), R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/Object;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (const-string "A")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v0 v3 v2 v1) "LOuter;.<init>:(Ljava/lang/String;ILjava/lang/Object;)V")
+       (return-void)))
+  )"},
+                 "LOuter;.<init>:(Ljava/lang/Object;I)V", "v3 v0 v2");
+  auto options = pass_option("box_enums_with_delegating_ctors", true);
+  options["box_enums_with_object_fields"] = true;
+  auto metrics = run_optimize_enums(std::move(store), options);
+  EXPECT_EQ(metrics["reason.ComplexCtor"], 1);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// Runs the pass over `cls` and the classes of create_enum_store(), and returns
+// how many enums it rejected for a complex constructor.
+int64_t run_and_count_complex_ctors(DexClass* cls) {
+  auto store = create_enum_store();
+  store.add_classes({cls});
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_delegating_ctors", true));
+  auto it = metrics.find("reason.ComplexCtor");
+  return it == metrics.end() ? 0 : it->second;
+}
+
+// A delegating constructor chain that repeats a constructor never reaches a
+// simple constructor, so the enum has a complex constructor and is not boxed.
+TEST_F(OptimizeEnumsTest, ctorDelegationCycleIsComplexCtor) {
+  auto* cycle = create_ctor_cycle_enum("LCtorCycleUnused;");
+  EXPECT_EQ(run_and_count_complex_ctors(cycle), 1);
+  EXPECT_EQ(cycle->get_super_class(), type::java_lang_Enum());
+}
+
+// Analyzing a <clinit> that constructs a constant through such a chain would
+// follow the cycle without end, so the enum must be rejected before that.
+TEST_F(OptimizeEnumsTest, ctorDelegationCycleEnteredByClinitIsComplexCtor) {
+  auto* cycle = create_ctor_cycle_enum("LCtorCycleEntered;",
+                                       /* clinit_enters_cycle */ true);
+  EXPECT_EQ(run_and_count_complex_ctors(cycle), 1);
+  EXPECT_EQ(cycle->get_super_class(), type::java_lang_Enum());
+}
+
+// A delegating constructor that loops forever after its call, which is legal
+// Java, never lets `<clinit>` finish; boxing would delete the constructor and
+// let it finish, so the enum has a complex constructor and is not boxed:
+//
+//   enum Looping {
+//     A;
+//     Looping(int unused) {}
+//     Looping() { this(0); while (true) {} }
+//   }
+TEST_F(OptimizeEnumsTest, loopingDelegatingCtorIsComplexCtor) {
+  ClassCreator cc(DexType::make_type("LLooping;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_field(DexField::make_field("LLooping;.A:LLooping;")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_ENUM));
+  cc.add_field(DexField::make_field("LLooping;.$VALUES:[LLooping;")
+                   ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL |
+                                   ACC_SYNTHETIC));
+  for (const char* method : {R"(
+    (method (private constructor) "LLooping;.<init>:(Ljava/lang/String;II)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (return-void)))
+  )",
+                             R"(
+    (method (private constructor) "LLooping;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (const v3 0)
+       (invoke-direct (v0 v1 v2 v3) "LLooping;.<init>:(Ljava/lang/String;II)V")
+       (:loop)
+       (goto :loop)))
+  )",
+                             R"(
+    (method (public static) "LLooping;.<clinit>:()V"
+      ((const-string "A")
+       (move-result-pseudo-object v0)
+       (const v1 0)
+       (new-instance "LLooping;")
+       (move-result-pseudo-object v2)
+       (invoke-direct (v2 v0 v1) "LLooping;.<init>:(Ljava/lang/String;I)V")
+       (sput-object v2 "LLooping;.A:LLooping;")
+       (const v3 1)
+       (new-array v3 "[LLooping;")
+       (move-result-pseudo-object v4)
+       (aput-object v2 v4 v1)
+       (sput-object v4 "LLooping;.$VALUES:[LLooping;")
+       (return-void)))
+  )"}) {
+    cc.add_method(assembler::method_from_string(method));
+  }
+  auto* looping = cc.create();
+  for (auto* m : looping->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  EXPECT_EQ(run_and_count_complex_ctors(looping), 1);
+  EXPECT_EQ(looping->get_super_class(), type::java_lang_Enum());
+}
+
+// An enum `type` with one constant whose constructors form a chain of `n`
+// delegations, each with a Kotlin-default-style branch before its call,
+// ending at the simple constructor `E(String, int)`:
+//
+//   E(String name, int ordinal, int x1, ..., int xk) {
+//     if (xk == 0) x(k-1) = 0;
+//     this(name, ordinal, x1, ..., x(k-1));
+//   }
+DexClass* make_delegation_chain_enum(const std::string& type, int n) {
+  ClassCreator cc(DexType::make_type(type));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_field(
+      DexField::make_field(type + ".A:" + type)
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  cc.add_field(DexField::make_field(type + ".$VALUES:[" + type)
+                   ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL |
+                                   ACC_SYNTHETIC));
+  auto ctor_ref = [&](int k) {
+    return "\"" + type + ".<init>:(Ljava/lang/String;I" + std::string(k, 'I') +
+           ")V\"";
+  };
+  cc.add_method(assembler::method_from_string("(method (private constructor) " +
+                                              ctor_ref(0) + R"(
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (return-void)))
+  )"));
+  for (int k = 1; k <= n; ++k) {
+    std::string body =
+        "((load-param-object v0) (load-param-object v1) (load-param v2)";
+    for (int i = 1; i <= k; ++i) {
+      body += " (load-param v" + std::to_string(2 + i) + ")";
+    }
+    if (k >= 2) {
+      body += " (if-eqz v" + std::to_string(2 + k) + " :skip) (const v" +
+              std::to_string(1 + k) + " 0) (:skip)";
+    }
+    body += " (invoke-direct (v0 v1 v2";
+    for (int i = 1; i <= k - 1; ++i) {
+      body += " v" + std::to_string(2 + i);
+    }
+    body += ") " + ctor_ref(k - 1) + ") (return-void))";
+    cc.add_method(assembler::method_from_string(
+        "(method (private constructor) " + ctor_ref(k) + " " + body + ")"));
+  }
+  std::string args = "v2 v0 v1";
+  for (int i = 0; i < n; ++i) {
+    args += " v1";
+  }
+  cc.add_method(assembler::method_from_string("(method (public static) \"" +
+                                              type + ".<clinit>:()V\"" + R"(
+      ((const-string "A")
+       (move-result-pseudo-object v0)
+       (const v1 0)
+       (new-instance ")" + type + R"(")
+       (move-result-pseudo-object v2)
+       (invoke-direct ()" + args + ") " + ctor_ref(n) +
+                                              R"()
+       (sput-object v2 ")" + type + ".A:" + type +
+                                              R"(")
+       (const v3 1)
+       (new-array v3 "[)" + type + R"(")
+       (move-result-pseudo-object v4)
+       (aput-object v2 v4 v1)
+       (sput-object v4 ")" + type + ".$VALUES:[" +
+                                              type + R"(")
+       (return-void)))
+  )"));
+  auto* cls = cc.create();
+  for (auto* m : cls->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  return cls;
+}
+
+// The analysis of `<clinit>` analyzes each constructor once per input, so a
+// chain of 32 delegations is boxed like a short one.
+TEST_F(OptimizeEnumsTest, longDelegationChainIsBoxed) {
+  auto store = create_enum_store();
+  auto* chain = make_delegation_chain_enum("LChain;", 32);
+  store.add_classes({chain});
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_delegating_ctors", true));
+  EXPECT_EQ(chain->get_super_class(), type::java_lang_Object());
+  EXPECT_EQ(metrics["reason.ComplexCtor"], 0);
+}
+
+// Without `box_enums_with_delegating_ctors`, an enum whose constructor
+// delegates, like the one Kotlin generates for default arguments, stays an
+// enum for that reason alone.
+TEST_F(OptimizeEnumsTest, enumWithDelegatingCtorStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  auto* chain = make_delegation_chain_enum("LChain;", 1);
+  store.add_classes({chain});
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_delegating_ctors", false));
+
+  EXPECT_EQ(chain->get_super_class(), type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexCtor"], 1);
+}
+
+// Only one constructor of a delegation chain calls `Enum.<init>`, so boxing
+// it, like an enum with Kotlin default arguments, does not need
+// `box_enums_with_several_ctors`.
+TEST_F(OptimizeEnumsTest, delegatingCtorNeedsNoSeveralCtorsOption) {
+  auto store = create_enum_store();
+  auto* chain = make_delegation_chain_enum("LChain;", 1);
+  store.add_classes({chain});
+  Json::Value options;
+  options["box_enums_with_several_ctors"] = false;
+  options["box_enums_with_delegating_ctors"] = true;
+  run_optimize_enums(std::move(store), options);
+
+  EXPECT_EQ(chain->get_super_class(), type::java_lang_Object());
+}
+
+// The analysis of `<clinit>` analyzes each of the n + 1 constructors of a
+// chain of `n` delegations once. It analyzes each call again after its
+// fixpoint, so without reusing their results it would analyze constructors
+// 2^(n+2) - 2 times.
+TEST_F(OptimizeEnumsTest, delegationChainCostGrowsLinearly) {
+  auto store = create_enum_store();
+  for (size_t n : {1, 2, 8}) {
+    auto* chain = make_delegation_chain_enum("LChain" + std::to_string(n) + ";",
+                                             static_cast<int>(n));
+    store.add_classes({chain});
+    EXPECT_EQ(analyze_clinit(chain, false).m_num_ctor_analyses, n + 1)
+        << "n = " << n;
+  }
 }
 
 // A switch-map class whose <clinit> fills a second table that it stores in no

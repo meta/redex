@@ -8,6 +8,7 @@
 #include "EnumClinitAnalysis.h"
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -104,6 +105,23 @@ struct EnumOrdinalAnalyzerState {
 
   // The instance fields of the enum whose <clinit> we are analyzing.
   UnorderedSet<DexField*> enum_instance_fields;
+
+  // The effect of a constructor of the enum, analyzed for the arguments and
+  // the heap at a call.
+  struct CtorSummary {
+    std::vector<ConstantValue> args;
+    ConstantHeap heap_before;
+    ConstantValue result;
+    ConstantHeap heap_after;
+  };
+  // The summaries of the constructors analyzed so far, shared by the
+  // analyzers of the constructors that this analysis follows. The analysis of
+  // a method analyzes each of its calls again after its fixpoint, so without
+  // them the k-th constructor down a chain of delegations would be analyzed
+  // 2^k times.
+  std::shared_ptr<UnorderedMap<const DexMethod*, std::vector<CtorSummary>>>
+      ctor_summaries{std::make_shared<
+          UnorderedMap<const DexMethod*, std::vector<CtorSummary>>>()};
 };
 
 class EnumOrdinalAnalyzer;
@@ -186,12 +204,36 @@ class EnumOrdinalAnalyzer
       return true;
     } else if (method::is_init(method) &&
                method->get_class() == state.clinit_class) {
+      // The analysis of a constructor depends only on its arguments and on the
+      // heap at the call.
+      std::vector<ConstantValue> args;
+      args.reserve(insn->srcs_size());
+      for (auto src : insn->srcs()) {
+        args.push_back(env->get(src));
+      }
+      const auto& summaries = (*state.ctor_summaries)[method];
+      for (const auto& summary : summaries) {
+        if (std::equal(
+                args.begin(), args.end(), summary.args.begin(),
+                summary.args.end(),
+                [](const auto& a, const auto& b) { return a.equals(b); }) &&
+            summary.heap_before.equals(env->get_heap())) {
+          env->set(RESULT_REGISTER, summary.result);
+          env->mutate_heap(
+              [&summary](ConstantHeap* heap) { *heap = summary.heap_after; });
+          return true;
+        }
+      }
+      auto heap_before = env->get_heap();
       // TODO(fengliu) : Analyze enums with an instance string field.
       cp::semantically_inline_method(
           method->get_code(),
           insn,
           CombinedAnalyzer(state, nullptr, nullptr, nullptr, nullptr, nullptr),
           env);
+      (*state.ctor_summaries)[method].push_back(
+          {std::move(args), std::move(heap_before), env->get(RESULT_REGISTER),
+           env->get_heap()});
       return true;
     }
     return false;
@@ -685,10 +727,10 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
     TRACE(ENUM, 2, "\t%s makes a method handle call", SHOW(cls));
     return EnumAttributes();
   }
+  EnumOrdinalAnalyzerState state(cls->get_type());
   auto fp_iter = std::make_unique<cp::intraprocedural::FixpointIterator>(
       cfg,
-      CombinedAnalyzer(cls->get_type(), nullptr, nullptr, nullptr, nullptr,
-                       nullptr));
+      CombinedAnalyzer(state, nullptr, nullptr, nullptr, nullptr, nullptr));
   fp_iter->run(ConstantEnvironment());
 
   // XXX we can't use collect_return_state below because it doesn't capture the
@@ -728,6 +770,9 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   auto* ordinal_field = get_ordinal_field();
   auto* enum_name_field = get_enum_name_field();
   EnumAttributes attributes;
+  attributes.m_num_ctor_analyses = unordered_accumulate(
+      *state.ctor_summaries, size_t{0},
+      [](size_t sum, const auto& entry) { return sum + entry.second.size(); });
   for (const auto& pair : return_env.get_field_environment().bindings()) {
     const auto* enum_sfield = pair.first;
     if (enum_sfield->get_class() != cls->get_type() ||

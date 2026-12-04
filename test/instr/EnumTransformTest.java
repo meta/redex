@@ -464,6 +464,65 @@ enum OVERLOADED_CTORS {
 
   OVERLOADED_CTORS() { this.value = 42; }
 }
+// A constructor that only passes constants to another one is fine.
+// CHECK: class: redex.DELEGATING_CTOR
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum DELEGATING_CTOR {
+  ONE(1),
+  TWO;
+
+  final int value;
+
+  DELEGATING_CTOR(int value) { this.value = value; }
+
+  DELEGATING_CTOR() { this(42); }
+}
+// A constructor that calls a method before it delegates may have side effects.
+// CHECK: class: redex.DELEGATING_CTOR_WITH_CALL
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum DELEGATING_CTOR_WITH_CALL {
+  ONE("1");
+
+  final int value;
+
+  DELEGATING_CTOR_WITH_CALL(int value) { this.value = value; }
+
+  DELEGATING_CTOR_WITH_CALL(String value) { this(Integer.parseInt(value)); }
+}
+// A constructor that passes null on to a stored field leaves that constant's
+// slot null.
+// CHECK: class: redex.DELEGATING_CTOR_NULL
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum DELEGATING_CTOR_NULL {
+  ONE(new String[] {"1"}),
+  NONE;
+
+  final @Nullable Object o;
+
+  DELEGATING_CTOR_NULL(@Nullable Object o) { this.o = o; }
+
+  DELEGATING_CTOR_NULL() { this(null); }
+}
+// A constructor that computes the value it passes on to a stored field, here a
+// string, would need its own store, so the enum is kept.
+// CHECK: class: redex.DELEGATING_CTOR_COMPUTED
+// CHECK-NEXT: Access flags:
+// CHECK-NEXT: Superclass: java.lang.Enum
+enum DELEGATING_CTOR_COMPUTED {
+  ONE(new String[] {"1"}),
+  DEFAULT;
+
+  final Object o;
+
+  DELEGATING_CTOR_COMPUTED(Object o) { this.o = o; }
+
+  DELEGATING_CTOR_COMPUTED() { this("default"); }
+}
 // CHECK: class: redex.CAST_CHECK_CAST
 // CHECK-NEXT: Access flags:
 // CHECK-NEXT: Superclass: java.lang.Enum
@@ -1022,5 +1081,16 @@ public class EnumTransformTest {
   public void overloaded_ctors() {
     assertThat(OVERLOADED_CTORS.ONE.value).isEqualTo(1);
     assertThat(OVERLOADED_CTORS.TWO.value).isEqualTo(42);
+  }
+
+  @Test
+  public void delegating_ctors() {
+    assertThat(DELEGATING_CTOR.ONE.value).isEqualTo(1);
+    assertThat(DELEGATING_CTOR.TWO.value).isEqualTo(42);
+    assertThat(DELEGATING_CTOR_WITH_CALL.ONE.value).isEqualTo(1);
+    assertThat((String[]) DELEGATING_CTOR_NULL.ONE.o).containsExactly("1");
+    assertThat(DELEGATING_CTOR_NULL.NONE.o).isNull();
+    assertThat((String[]) DELEGATING_CTOR_COMPUTED.ONE.o).containsExactly("1");
+    assertThat(DELEGATING_CTOR_COMPUTED.DEFAULT.o).isEqualTo("default");
   }
 }

@@ -29,6 +29,9 @@ struct CtorDelegation {
   // The parameter of `ctor` that is the only definition of each source of
   // `call`, through any moves, if there is one.
   std::vector<std::optional<ParamIndex>> src_params;
+  // The only definition of each source of `call`, through any moves, or null
+  // when several or none reach it.
+  std::vector<const IRInstruction*> src_defs;
 };
 
 enum class CtorAnalysisResult {

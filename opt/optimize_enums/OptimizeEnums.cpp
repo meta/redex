@@ -28,6 +28,7 @@
 #include "IRInstruction.h"
 #include "InlineEnumValues.h"
 #include "LiveRange.h"
+#include "LoopInfo.h"
 #include "MatchFlow.h"
 #include "OptimizeEnumsAnalysis.h"
 #include "OptimizeEnumsUnmap.h"
@@ -301,8 +302,10 @@ class OptimizeEnums {
 
     /**
      * An enum is safe if it is not external and its constructors are simple
-     * enum constructors, only one unless `box_enums_with_several_ctors`. Static
-     * fields, primitive or string instance fields, other instance fields with
+     * enum constructors or, with `box_enums_with_delegating_ctors`, delegate to
+     * one, and only one calls `Enum.<init>` unless
+     * `box_enums_with_several_ctors`. Static fields, primitive or string
+     * instance fields, other instance fields with
      * `box_enums_with_object_fields`, virtual methods and, with
      * `box_enums_with_interfaces`, interfaces are safe: the usage analysis
      * rejects an enum that code uses as one of its interfaces.
@@ -336,14 +339,16 @@ class OptimizeEnums {
         }
       }
 
-      const auto& ctors = cls->get_ctors();
-      if (!config.box_enums_with_several_ctors && ctors.size() > 1) {
+      const auto ctors = optimize_enums::analyze_enum_ctors(cls);
+      if (!config.box_enums_with_several_ctors &&
+          std::count_if(ctors.ordered.begin(), ctors.ordered.end(),
+                        [](const CtorDelegation& delegation) {
+                          return delegation.delegate ==
+                                 method::java_lang_Enum_ctor();
+                        }) > 1) {
         utypes.insert(UnsafeType::kMultipleCtors);
-      } else if (ctors.empty() ||
-                 !std::all_of(ctors.begin(), ctors.end(),
-                              [](const DexMethod* ctor) {
-                                return is_simple_enum_constructor(ctor);
-                              })) {
+      } else if (!all_ctors_reach_simple_ctor(
+                     ctors, config.box_enums_with_delegating_ctors)) {
         utypes.insert(UnsafeType::kComplexCtor);
       }
 
@@ -648,6 +653,83 @@ class OptimizeEnums {
   }
 
   /**
+   * Whether `delegation` only computes the arguments of its call to another
+   * constructor of its class from its parameters, without side effects or
+   * loops, and passes on the instance under construction and its own name and
+   * ordinal unchanged, like the synthetic constructor Kotlin generates for
+   * default arguments:
+   *
+   * SubEnum.<init>:(Ljava/lang/String;IZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+   * load-param * // multiple load parameter instructions
+   * and-int/lit v0, v_mask, 0x1
+   * if-eqz v0, :skip
+   * const v_flag, 0 // the default value
+   * :skip
+   * invoke-direct {v_this, ...} LSubEnum;.<init>:(Ljava/lang/String;IZ)V
+   * return-void
+   */
+  static bool is_plain_delegation(const CtorDelegation& delegation) {
+    const auto* ctor = delegation.ctor;
+    // Defensive: accepts what javac and kotlinc emit, a private constructor
+    // like a simple constructor's, or the synthetic constructor kotlinc
+    // generates for default arguments.
+    if (!is_private(ctor) && !is_synthetic(ctor)) {
+      return false;
+    }
+    // Defensive: javac and kotlinc pass the instance, name and ordinal on
+    // unchanged, though kotlinc may first move them to other registers.
+    for (src_index_t src = 0; src < 3; ++src) {
+      if (src >= delegation.src_params.size() ||
+          delegation.src_params[src] != src) {
+        return false;
+      }
+    }
+    const auto& cfg = ctor->get_code()->cfg();
+    // A delegation that may not finish would make boxing change whether
+    // <clinit> finishes.
+    if (loop_impl::LoopInfo(cfg).num_loops() != 0) {
+      return false;
+    }
+    // Every heap write can throw, so allowing only instructions that cannot
+    // throw also rules out side effects. A `const-string` throws only when the
+    // string cannot be allocated; simple constructors accept it too.
+    auto ii = cfg::ConstInstructionIterable(cfg);
+    return std::all_of(ii.begin(), ii.end(), [&](const MethodItemEntry& mie) {
+      const auto op = mie.insn->opcode();
+      return mie.insn == delegation.call || !opcode::can_throw(op) ||
+             op == OPCODE_CONST_STRING;
+    });
+  }
+
+  /**
+   * Returns true if the analysis of the enum's constructors succeeded and
+   * every one is simple or, when `follow_delegations`, reaches a simple one
+   * through plain delegations (see is_plain_delegation).
+   * Delegating constructors that call each other in a cycle, which only
+   * hand-written bytecode can contain, never reach a simple constructor.
+   */
+  static bool all_ctors_reach_simple_ctor(const EnumCtors& ctors,
+                                          bool follow_delegations) {
+    if (ctors.result != CtorAnalysisResult::Success || ctors.ordered.empty()) {
+      return false;
+    }
+    // Each delegate comes before the constructors delegating to it.
+    UnorderedSet<const DexMethod*> reaching;
+    for (const auto& delegation : ctors.ordered) {
+      const bool reaches = delegation.delegate == method::java_lang_Enum_ctor()
+                               ? is_simple_enum_constructor(delegation.ctor)
+                               : follow_delegations &&
+                                     reaching.contains(delegation.delegate) &&
+                                     is_plain_delegation(delegation);
+      if (!reaches) {
+        return false;
+      }
+      reaching.insert(delegation.ctor);
+    }
+    return true;
+  }
+
+  /**
    * We determine which classes are generated based on:
    * - classes that only have 1 dmethods: <clinit>
    * - no instance fields, nor virtual methods
@@ -935,6 +1017,12 @@ void OptimizeEnumsPass::bind_config() {
        "box_enums_with_computed_fields.");
   bind("box_enums_with_several_ctors", false, m_box_enums_with_several_ctors,
        "Box enums with more than one constructor that calls Enum.<init>.");
+  bind("box_enums_with_delegating_ctors", false,
+       m_box_enums_with_delegating_ctors,
+       "Box enums with constructors that delegate to another constructor of "
+       "their class without side effects, like the one Kotlin generates for "
+       "default arguments. An enum with several constructors that call "
+       "Enum.<init> also needs box_enums_with_several_ctors.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -960,6 +1048,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.box_enums_with_computed_fields = m_box_enums_with_computed_fields;
     config.box_enums_with_object_fields = m_box_enums_with_object_fields;
     config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
+    config.box_enums_with_delegating_ctors = m_box_enums_with_delegating_ctors;
     const auto min_sdk = mgr.get_redex_options().min_sdk;
     if (conf.get_android_sdk_api_file(min_sdk)) {
       config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);

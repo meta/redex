@@ -78,6 +78,13 @@ struct Config {
    */
   bool box_enums_with_several_ctors{false};
   /**
+   * Whether an enum with constructors that delegate to another constructor of
+   * their class without side effects, like the one Kotlin generates for
+   * default arguments, may be boxed. An enum with several constructors that
+   * call `Enum.<init>` also needs `box_enums_with_several_ctors`.
+   */
+  bool box_enums_with_delegating_ctors{false};
+  /**
    * The API of the minimum SDK, which decides whether a class may reference an
    * external type it does not reference yet (see RefChecker), or null when its
    * file is missing, which makes every external type unavailable.

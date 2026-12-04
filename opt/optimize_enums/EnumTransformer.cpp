@@ -23,6 +23,7 @@
 #include "LiveRange.h"
 #include "MethodUtil.h"
 #include "Mutators.h"
+#include "OptimizeEnumsAnalysis.h"
 #include "RedexContext.h"
 #include "RefChecker.h"
 #include "Resolver.h"
@@ -1924,7 +1925,11 @@ class EnumTransformer final {
 
   /**
    * Find, for each of the enum's stored fields and each constructor, the
-   * constructor argument it is set from (see collect_simple_ctor_args).
+   * constructor argument it is set from. A simple constructor sets it (see
+   * collect_simple_ctor_args); a constructor that delegates, like the one
+   * Kotlin generates for default arguments, passes it on to the constructor
+   * it calls, from one of its own arguments or as null. Return none when a
+   * stored value is computed rather than passed on.
    */
   [[nodiscard]] static std::optional<StoredFields> collect_stored_fields(
       const DexClass* enum_cls,
@@ -1945,13 +1950,40 @@ class EnumTransformer final {
     if (stored.fields.empty()) {
       return stored;
     }
-    // `is_safe_enum` admits only enums whose constructors are all simple.
-    for (const auto* ctor : enum_cls->get_ctors()) {
-      auto args = collect_simple_ctor_args(ctor, stored.fields);
-      if (!args) {
-        return std::nullopt;
+    const auto ctors = analyze_enum_ctors(enum_cls);
+    if (ctors.result != CtorAnalysisResult::Success) {
+      return std::nullopt;
+    }
+    for (const auto& delegation : ctors.ordered) {
+      std::vector<std::optional<src_index_t>> args;
+      if (delegation.delegate == method::java_lang_Enum_ctor()) {
+        auto simple_args =
+            collect_simple_ctor_args(delegation.ctor, stored.fields);
+        if (!simple_args) {
+          return std::nullopt;
+        }
+        args = std::move(*simple_args);
+      } else {
+        // The delegate comes first, so its arguments are known.
+        for (const auto& delegate_arg :
+             stored.ctor_args.at(delegation.delegate)) {
+          if (!delegate_arg) {
+            args.emplace_back(std::nullopt);
+            continue;
+          }
+          const auto& param = delegation.src_params.at(*delegate_arg);
+          const auto* def = delegation.src_defs.at(*delegate_arg);
+          // The instance itself (argument 0) disappears; it cannot be stored.
+          if (param && *param != 0) {
+            args.emplace_back(*param);
+          } else if (!param && def != nullptr && is_zero_literal(def)) {
+            args.emplace_back(std::nullopt);
+          } else {
+            return std::nullopt;
+          }
+        }
       }
-      stored.ctor_args.emplace(ctor, std::move(*args));
+      stored.ctor_args.emplace(delegation.ctor, std::move(args));
     }
     return stored;
   }

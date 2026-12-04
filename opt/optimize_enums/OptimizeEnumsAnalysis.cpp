@@ -251,11 +251,13 @@ EnumCtors analyze_enum_ctors(const DexClass* cls) {
       const auto param_indices = get_load_param_map(cfg);
       const auto use_defs =
           live_range::MoveAwareChains(cfg).get_use_def_chains();
-      CtorDelegation delegation{ctor, call, call->get_method()->as_def(), {}};
+      CtorDelegation delegation{
+          ctor, call, call->get_method()->as_def(), {}, {}};
       for (src_index_t src = 0; src < call->srcs_size(); ++src) {
         const auto* def = live_range::get_single_def(use_defs, call, src);
         auto it =
             def == nullptr ? param_indices.end() : param_indices.find(def);
+        delegation.src_defs.push_back(def);
         delegation.src_params.push_back(it == param_indices.end()
                                             ? std::nullopt
                                             : std::optional(it->second));

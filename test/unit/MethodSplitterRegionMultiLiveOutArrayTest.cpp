@@ -6,21 +6,25 @@
  */
 
 // Returning two or more values from a region in an `int[]` or `float[]`
-// (`region_multi_primitive_array`), and how such a region ranks against a
-// suffix taking the same cold code.
+// (`region_multi_primitive_array`) or in an `Object[]` of references
+// (`region_multi_object_array`), and how such a region ranks against a suffix
+// taking the same cold code.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "ControlFlow.h"
+#include "Creators.h"
 #include "DexClass.h"
 #include "IRInstruction.h"
 #include "IROpcode.h"
 #include "MethodSplitterTestFixture.h"
+#include "MethodSplittingConfig.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "SplitNetSaving.h"
@@ -36,6 +40,17 @@ namespace {
 // The rest of the method after the region. The host keeps it for the path that
 // skips the region, so a suffix taking the region's cold code has to copy it.
 std::string rest() { return mt::hotContinuation(3 * mt::kRealisticCodeUnits); }
+
+// The class of the reference results that the fixtures below return through an
+// `Object[]`. The call block casts each one back, and it may not cast to a
+// class Redex has no definition of (`type::can_name_type`). These tests load no
+// Android framework, so `java.lang.String` has no definition here; an app class
+// of the host's package does.
+constexpr const char* kValue = "LValue;";
+DexClass* valueClass() {
+  auto* cls = type_class(DexType::make_type(kValue));
+  return cls != nullptr ? cls : mt::defineInStoreClass(kValue);
+}
 
 // A hot prefix, a cold region and its continuation, with `n_lo` int results
 // v1..v<n_lo>. Each is defined in the hot prefix, so it also has a value on the
@@ -192,6 +207,253 @@ std::string narrowLiveOutFixture(std::string_view host_rtype) {
       << "  (add-int v0 v0 v2)\n"
       << rest() << "  (return-void)\n)\n";
   return oss.str();
+}
+
+// A hot-cold-hot method whose region has `n_lo` results of class `kValue`. Each
+// vN (1..n_lo) is read with `sget-object` on the hot prefix, so it is defined
+// on the path that bypasses the region. The cold region redefines it, and the
+// continuation stores it with `sput-object`.
+std::string objArrayFixture(size_t n_lo, size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto define_los = [&]() {
+    for (size_t i = 0; i < n_lo; i++) {
+      oss << "  (sget-object \"LFoo;.s:" << kValue << "\")\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  define_los();
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  define_los();
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (sput-object v" << (1 + i) << " \"LFoo;.f" << i << ":" << kValue
+        << "\")\n";
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The region has one `kValue` result and one int result: a mix of object and
+// primitive, which neither a primitive array nor an `Object[]` may carry.
+std::string objPrimMixedFixture(size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (sget-object \"LFoo;.s:" << kValue << "\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (const v2 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "") << "  (sget-object \"LFoo;.s:" << kValue
+      << "\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (add-int v2 v0 v0)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n"
+      << "  (sput-object v1 \"LFoo;.f0:" << kValue << "\")\n"
+      << "  (add-int v0 v0 v2)\n"
+      << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The region has `n_lo` reference results whose producers give bare
+// `java.lang.Object`: both the hot prefix and the cold region read them with
+// `aget-object` from an `Object[]`. With `subtype_demand` the continuation uses
+// them as String receivers; without it, it stores them as `Object`.
+std::string objBareObjectSupplyFixture(size_t n_lo,
+                                       bool subtype_demand,
+                                       size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto define_los = [&]() {
+    oss << "  (sget-object \"LFoo;.arr:[Ljava/lang/Object;\")\n"
+        << "  (move-result-pseudo-object v20)\n";
+    for (size_t i = 0; i < n_lo; i++) {
+      oss << "  (const v21 " << i << ")\n"
+          << "  (aget-object v20 v21)\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  define_los();
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  define_los();
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < n_lo; i++) {
+    if (subtype_demand) {
+      oss << "  (invoke-virtual (v" << (1 + i)
+          << ") \"Ljava/lang/String;.length:()I\")\n"
+          << "  (move-result v0)\n";
+    } else {
+      oss << "  (sput-object v" << (1 + i)
+          << " \"LFoo;.sink:Ljava/lang/Object;\")\n";
+    }
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The region's reference results are produced as `kValue`, and the
+// continuation only tests them with `if-eqz`. Those uses require no class, so
+// nothing refuses the region, and the call block casts each element back to
+// `kValue`.
+std::string objNoDemandConcreteSupplyFixture(size_t n_lo,
+                                             size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto define_los = [&]() {
+    for (size_t i = 0; i < n_lo; i++) {
+      oss << "  (sget-object \"LFoo;.s:" << kValue << "\")\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  define_los();
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  define_los();
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (if-eqz v" << (1 + i) << " :done)\n";
+  }
+  oss << "  (:done)\n" << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// `LIface;` and `LSubIface;` (which extends it) are interfaces; `LImpl;` is a
+// class that implements `LIface;`. All are in the store.
+struct InterfaceClasses {
+  DexClass* iface;
+  DexClass* sub_iface;
+  DexClass* impl;
+  std::vector<DexClass*> all() const { return {iface, sub_iface, impl}; }
+};
+InterfaceClasses makeInterfaceClasses() {
+  auto make_interface = [](std::string_view name, DexType* super_iface) {
+    ClassCreator cc(DexType::make_type(std::string(name)));
+    cc.set_super(type::java_lang_Object());
+    cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    if (super_iface != nullptr) {
+      cc.add_interface(super_iface);
+    }
+    return cc.create();
+  };
+  auto* iface = make_interface("LIface;", nullptr);
+  auto* sub_iface = make_interface("LSubIface;", iface->get_type());
+  ClassCreator impl_creator(DexType::make_type("LImpl;"));
+  impl_creator.set_super(type::java_lang_Object());
+  impl_creator.add_interface(iface->get_type());
+  return {iface, sub_iface, impl_creator.create()};
+}
+
+// The region has `n_lo` reference results read from static fields of type
+// `supply`, on the hot prefix and again in the cold region. After the region
+// each is used only as the receiver of the interface method `LIface;.m()`, or,
+// given a `sink_type`, only stored to a static field of that type.
+std::string interfaceDemandFixture(size_t n_lo,
+                                   std::string_view supply,
+                                   std::string_view sink_type = "",
+                                   size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto define_los = [&]() {
+    for (size_t i = 0; i < n_lo; i++) {
+      oss << "  (sget-object \"LFoo;.p" << i << ":" << supply << "\")\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  define_los();
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  define_los();
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < n_lo; i++) {
+    if (sink_type.empty()) {
+      oss << "  (invoke-interface (v" << (1 + i) << ") \"LIface;.m:()V\")\n";
+    } else {
+      oss << "  (sput-object v" << (1 + i) << " \"LFoo;.q" << i << ":"
+          << sink_type << "\")\n";
+    }
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The region has `n_lo` reference results read from static fields of type
+// `supply`, on the hot prefix and again in the cold region, and each is passed
+// after the region to the static method `take`.
+std::string takeDemandFixture(size_t n_lo,
+                              std::string_view supply,
+                              std::string_view take,
+                              size_t body_instrs = 60) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  auto define_los = [&]() {
+    for (size_t i = 0; i < n_lo; i++) {
+      oss << "  (sget-object \"LFoo;.p" << i << ":" << supply << "\")\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  define_los();
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "");
+  define_los();
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < n_lo; i++) {
+    oss << "  (invoke-static (v" << (1 + i) << ") \"" << take << "\")\n";
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// A class or interface `name`, of package `p1`, which the host in the default
+// package can name in a `check-cast` only when it is public.
+DexClass* makeP1Type(std::string_view name, bool interface, bool is_public) {
+  ClassCreator cc(DexType::make_type(std::string(name)));
+  cc.set_super(type::java_lang_Object());
+  cc.set_access(static_cast<DexAccessFlags>(
+      (is_public ? ACC_PUBLIC : 0) |
+      (interface ? (ACC_INTERFACE | ACC_ABSTRACT) : 0)));
+  return cc.create();
+}
+
+std::vector<const DexType*> launchpadCastTargets(DexMethod* m) {
+  std::vector<const DexType*> targets;
+  for (auto* b : m->get_code()->cfg().blocks()) {
+    bool is_launchpad = false;
+    for (auto& mie : *b) {
+      if (mie.type == MFLOW_OPCODE &&
+          mie.insn->opcode() == OPCODE_AGET_OBJECT) {
+        is_launchpad = true;
+        break;
+      }
+    }
+    if (!is_launchpad) {
+      continue;
+    }
+    for (auto& mie : *b) {
+      if (mie.type == MFLOW_OPCODE && mie.insn->opcode() == OPCODE_CHECK_CAST) {
+        targets.push_back(mie.insn->get_type());
+      }
+    }
+  }
+  return targets;
 }
 
 } // namespace
@@ -373,6 +635,531 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
   auto b = mt::runSplitter("(I)V", sameEntryTwoRegionFixture(), config);
   EXPECT_GT(a.region_splits.size() + a.suffix_splits.size(), 0u);
   EXPECT_EQ(mt::splitSignature(a), mt::splitSignature(b));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjRejectedWithoutObjectFlag) {
+  // The primitive-array flag alone does not admit reference results.
+  auto res = mt::runSplitter("(I)V", objArrayFixture(2),
+                             mt::without({"region_multi_object_array"}), "LFoo",
+                             {valueClass()});
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjAdmitsTwoObjectsReturnsObjectArray) {
+  auto res = mt::runSplitter("(I)V", objArrayFixture(2), mt::regionTestConfig(),
+                             "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, ObjSplitUsesAputObject) {
+  auto res = mt::runSplitter("(I)V", objArrayFixture(2), mt::regionTestConfig(),
+                             "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_NEW_ARRAY), 1u);
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_APUT_OBJECT), 2u);
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_RETURN_OBJECT), 1u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjLaunchpadAgetObjectAndCheckCasts) {
+  auto res = mt::runSplitter("(I)V", objArrayFixture(2), mt::regionTestConfig(),
+                             "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* main = res.main_method;
+  EXPECT_EQ(mt::countOpcode(main, OPCODE_MOVE_RESULT_OBJECT), 1u);
+  EXPECT_EQ(mt::countOpcode(main, OPCODE_AGET_OBJECT), 2u);
+  // One check-cast per result, to the exact class.
+  EXPECT_EQ(launchpadCastTargets(main),
+            (std::vector<const DexType*>{valueClass()->get_type(),
+                                         valueClass()->get_type()}));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, ObjThreeObjects) {
+  auto res = mt::runSplitter("(I)V", objArrayFixture(3), mt::regionTestConfig(),
+                             "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(mt::countOpcode(res.region_splits.front(), OPCODE_APUT_OBJECT), 3u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjMixedWithPrimitiveRejected) {
+  // An object and an int -> mixed category -> neither a primitive array nor
+  // an `Object[]` takes it.
+  auto both = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", objPrimMixedFixture(), both, "LFoo",
+                             {valueClass()});
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, ObjDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    return mt::runSplitter("(I)V", objArrayFixture(3), mt::regionTestConfig(),
+                           prefix, {valueClass()});
+  });
+  EXPECT_TRUE(ok);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjBroadObjectDemandSkipsNoOpCasts) {
+  auto res = mt::runSplitter(
+      "(I)V", objBareObjectSupplyFixture(2, /* subtype_demand */ false),
+      mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_GE(mt::countOpcode(res.main_method, OPCODE_AGET_OBJECT), 2u);
+  EXPECT_EQ(mt::countOpcode(res.main_method, OPCODE_CHECK_CAST), 0u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjNoDemandKeepsConcreteSupplyType) {
+  auto res = mt::runSplitter("(I)V", objNoDemandConcreteSupplyFixture(2),
+                             mt::regionTestConfig(), "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  EXPECT_EQ(launchpadCastTargets(res.main_method),
+            (std::vector<const DexType*>{valueClass()->get_type(),
+                                         valueClass()->get_type()}));
+}
+
+// When the code after the region uses a reference result as an interface, its
+// type is decided the same way with one result (the split's return type) and
+// with two (the call block's `check-cast` target): any producer type already
+// satisfies the interface and is kept, whether a class or an interface.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       InterfaceDemandKeepsTheSupplyType) {
+  // Any reference satisfies an interface use, so the result is returned as the
+  // type its producers give, with one result (the split's return type) and with
+  // two (the call block's `check-cast` target, none for `Object`).
+  auto classes = makeInterfaceClasses();
+  for (std::string_view supply :
+       {"LImpl;", "Ljava/lang/Object;", "LSubIface;"}) {
+    SCOPED_TRACE(std::string(supply));
+    const auto* supply_type = DexType::make_type(std::string(supply));
+    auto one = mt::runSplitter("(I)V", interfaceDemandFixture(1, supply),
+                               mt::regionTestConfig(), "LFoo", classes.all());
+    ASSERT_EQ(one.region_splits.size(), 1u) << mt::describeSelection(one);
+    EXPECT_EQ(one.region_splits.front()->get_proto()->get_rtype(), supply_type);
+    auto two = mt::runSplitter("(I)V", interfaceDemandFixture(2, supply),
+                               mt::regionTestConfig(), "LFoo", classes.all());
+    ASSERT_EQ(two.region_splits.size(), 1u) << mt::describeSelection(two);
+    const std::vector<const DexType*> expected_casts =
+        supply_type == type::java_lang_Object()
+            ? std::vector<const DexType*>{}
+            : std::vector<const DexType*>{supply_type, supply_type};
+    EXPECT_EQ(launchpadCastTargets(two.main_method), expected_casts);
+    for (const auto* res : {&one, &two}) {
+      EXPECT_EQ(mt::typeCheckFailure(res->region_splits.front()), "");
+      EXPECT_EQ(mt::typeCheckFailure(res->main_method), "");
+    }
+  }
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       InterfaceDemandChargesTheCastsTheLaunchpadEmits) {
+  // Two `LImpl;` results used as `LIface;` are cast back to `LImpl;`; two
+  // bare-`Object` ones are not cast at all. The fixtures differ only in the
+  // type of the fields the values come from, so the charged dex growth differs
+  // by exactly the two casts.
+  auto classes = makeInterfaceClasses();
+  auto impl = mt::runSplitter("(I)V", interfaceDemandFixture(2, "LImpl;"),
+                              mt::regionTestConfig(), "LFoo", classes.all());
+  auto object =
+      mt::runSplitter("(I)V", interfaceDemandFixture(2, "Ljava/lang/Object;"),
+                      mt::regionTestConfig(), "LFoo", classes.all());
+  ASSERT_EQ(impl.region_splits.size(), 1u);
+  ASSERT_EQ(object.region_splits.size(), 1u);
+  ASSERT_EQ(mt::countOpcode(impl.main_method, OPCODE_CHECK_CAST), 2u);
+  ASSERT_EQ(mt::countOpcode(object.main_method, OPCODE_CHECK_CAST), 0u);
+  const auto impl_terms = mt::firstNetSaving(impl);
+  const auto object_terms = mt::firstNetSaving(object);
+  ASSERT_TRUE(impl_terms && object_terms);
+  EXPECT_EQ(
+      impl_terms->dex_added - object_terms->dex_added,
+      2 * static_cast<int64_t>(msi::opcode_code_units(OPCODE_CHECK_CAST)));
+}
+
+// An element's cast target is bounded by how the code after the region uses the
+// region's own values, not by what the bypass arm writes and uses. `LB;` and
+// `LC;` are siblings under `LA;`. The bypass writes `v1` as an `LC;` and calls
+// it as one; the region writes `v1` from an `sget-object` of type `LA;`, which
+// may hold an `LC;` but need not, and the code after the region uses it as an
+// `LA;`. Bounding the element by the bypass arm's `LC;` use would refuse the
+// region, and casting it to `LC;` would be unjustified.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       ObjCastTargetSeededFromRegionDefsNotSiblings) {
+  auto* a = mt::defineInStoreClass("LA;");
+  auto* b = mt::defineInStoreClass("LB;", a->get_type());
+  auto* c = mt::defineInStoreClass("LC;", a->get_type());
+  auto* value = valueClass();
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (const v3 0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :bypass)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "", "v3") << "  (sget-object \"LFoo;.a:LA;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (sget-object \"LFoo;.s:" << kValue << "\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (goto :rejoin)\n"
+      << "  (:bypass)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n"
+      << "  (sget-object \"LFoo;.c:LC;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (invoke-virtual (v1) \"LC;.m:()V\")\n"
+      << "  (sget-object \"LFoo;.t:" << kValue << "\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (1.0 1.0))\n"
+      << "  (invoke-virtual (v1) \"LA;.m:()V\")\n"
+      << "  (invoke-virtual (v2) \"" << kValue << ".length:()I\")\n"
+      << rest() << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig(), "LFoo",
+                             {a, b, c, value});
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  EXPECT_EQ(launchpadCastTargets(res.main_method),
+            (std::vector<const DexType*>{a->get_type(), value->get_type()}));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       SupplyTheHostCannotNameIsNotCastTo) {
+  // A `check-cast` to a class the host cannot access throws IllegalAccessError.
+  // Two results of a package-private class from another package, used as an
+  // interface that class implements, would each need such a cast, so the region
+  // is refused. A single result is returned as that class with no cast, and a
+  // public class is cast to as usual.
+  auto* iface = makeP1Type("Lp1/Iface;", /* interface */ true, true);
+  for (bool is_public : {false, true}) {
+    SCOPED_TRACE(is_public ? "public" : "package-private");
+    const std::string tag = is_public ? "Public" : "Private";
+    ClassCreator impl(DexType::make_type("Lp1/" + tag + "Impl;"));
+    impl.set_super(type::java_lang_Object());
+    impl.set_access(is_public ? ACC_PUBLIC : static_cast<DexAccessFlags>(0));
+    impl.add_interface(iface->get_type());
+    auto* impl_cls = impl.create();
+    const std::vector<DexClass*> classes{iface, impl_cls};
+    const std::string supply = "Lp1/" + tag + "Impl;";
+    const std::string take = "Lp1/Util;.take:(Lp1/Iface;)V";
+    auto one = mt::runSplitter("(I)V", takeDemandFixture(1, supply, take),
+                               mt::regionTestConfig(), "LFoo", classes);
+    ASSERT_EQ(one.region_splits.size(), 1u) << mt::describeSelection(one);
+    EXPECT_EQ(one.region_splits.front()->get_proto()->get_rtype(),
+              impl_cls->get_type());
+    auto two = mt::runSplitter("(I)V", takeDemandFixture(2, supply, take),
+                               mt::regionTestConfig(), "LFoo", classes);
+    if (is_public) {
+      ASSERT_EQ(two.region_splits.size(), 1u) << mt::describeSelection(two);
+      EXPECT_EQ(launchpadCastTargets(two.main_method),
+                (std::vector<const DexType*>{impl_cls->get_type(),
+                                             impl_cls->get_type()}));
+    } else {
+      EXPECT_EQ(two.region_splits.size(), 0u) << mt::describeSelection(two);
+      EXPECT_EQ(two.stats.region_fates
+                    [msi::CandidateFate::Evaluation_CastTargetInaccessible],
+                1u)
+          << mt::describeSelection(two);
+      EXPECT_EQ(
+          two.stats
+              .region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+          0u)
+          << mt::describeSelection(two);
+    }
+  }
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       SupplyOfAClassRedexCannotSeeIsNotCastTo) {
+  // Nothing shows that the host may name a class Redex has no definition of,
+  // so the call block does not cast to one (`type::can_name_type`).
+  auto* iface = makeP1Type("Lp1/UnseenIface;", /* interface */ true, true);
+  auto res = mt::runSplitter(
+      "(I)V",
+      takeDemandFixture(2, "Lp1/Unseen;", "Lp1/Util;.take:(Lp1/UnseenIface;)V"),
+      mt::regionTestConfig(), "LFoo", {iface});
+  EXPECT_EQ(res.region_splits.size(), 0u) << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats
+          .region_fates[msi::CandidateFate::Evaluation_CastTargetInaccessible],
+      1u)
+      << mt::describeSelection(res);
+}
+
+namespace {
+
+// Two cold arms one after the other. The first writes `k` registers with an
+// `LImplW;`, and the code after it uses them only as `use`. The second writes
+// them on one of its paths only, so it takes them as parameters typed as at
+// its entry, `LImplW;`, and the code after it uses them as `use` too.
+std::string twoRegionsFixture(size_t k, std::string_view use) {
+  std::ostringstream oss;
+  auto define = [&](std::string_view field) {
+    for (size_t i = 0; i < k; i++) {
+      oss << "  (sget-object \"LFoo;." << field << i << ":LImplW;\")\n"
+          << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+    }
+  };
+  auto uses = [&]() {
+    for (size_t i = 0; i < k; i++) {
+      oss << "  "
+          << std::string(use).replace(use.find("%r"), 2,
+                                      "v" + std::to_string(1 + i))
+          << "\n";
+    }
+  };
+  oss << "(\n  (load-param v0)\n";
+  define("p");
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :first)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "coldA");
+  define("a");
+  oss << "  (:first)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  uses();
+  oss << mt::sputChain(30, "mid") << "  (if-eqz v0 :second)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(60, "coldB") << "  (if-eqz v0 :skip)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n";
+  define("b");
+  oss << "  (:skip)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (0.0 0.0))\n"
+      << "  (sput v0 \"LFoo;.skip:I\")\n"
+      << "  (:second)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 (1.0 1.0))\n";
+  uses();
+  oss << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+} // namespace
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       WriteBackNeverWidensPastTheSupply) {
+  // Both arms split in one round, each typed against the original method, so
+  // the second takes the registers as `LImplW;` parameters. If the first arm's
+  // results were returned as the interface or superclass that the code after it
+  // uses, the second arm's call block would pass a wider value than its
+  // parameters accept.
+  ClassCreator iface_creator(DexType::make_type("LIfaceW;"));
+  iface_creator.set_super(type::java_lang_Object());
+  iface_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* iface = iface_creator.create();
+  auto* base = mt::defineInStoreClass("LBaseW;");
+  ClassCreator impl_creator(DexType::make_type("LImplW;"));
+  impl_creator.set_super(base->get_type());
+  impl_creator.set_access(ACC_PUBLIC);
+  impl_creator.add_interface(iface->get_type());
+  const std::vector<DexClass*> classes{iface, base, impl_creator.create()};
+  for (std::string_view use : {"(invoke-interface (%r) \"LIfaceW;.m:()V\")",
+                               "(invoke-virtual (%r) \"LBaseW;.m:()V\")"}) {
+    for (size_t k : {1u, 2u}) {
+      SCOPED_TRACE(std::string(use) + " k=" + std::to_string(k));
+      auto res = mt::runSplitter("(I)V", twoRegionsFixture(k, use),
+                                 mt::regionTestConfig(), "LFoo", classes);
+      ASSERT_EQ(res.region_splits.size(), 2u) << mt::describeSelection(res);
+      EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+      for (auto* split : res.region_splits) {
+        EXPECT_EQ(mt::typeCheckFailure(split), "");
+      }
+    }
+  }
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       HandedInWriteBackNeverWidensPastTheValue) {
+  // The first arm reads v2 as an `LBaseW;` and copies it into v1. Two
+  // definitions of v2 reach it, both an `LImplW;`, so its parameter for v2 is
+  // the `LImplW;` the host holds rather than the `LBaseW;` its use needs.
+  // Returned as an `LBaseW;`, v1 would be wider than the `LImplW;` the second
+  // arm's parameter takes, so the call block casts each result back to
+  // `LImplW;`.
+  ClassCreator iface_creator(DexType::make_type("LIfaceH;"));
+  iface_creator.set_super(type::java_lang_Object());
+  iface_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* iface = iface_creator.create();
+  auto* base = mt::defineInStoreClass("LBaseW;");
+  ClassCreator impl_creator(DexType::make_type("LImplW;"));
+  impl_creator.set_super(base->get_type());
+  impl_creator.set_access(ACC_PUBLIC);
+  impl_creator.add_interface(iface->get_type());
+  auto* impl = impl_creator.create();
+  const std::vector<DexClass*> classes{iface, base, impl};
+  constexpr size_t k = 2;
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  for (size_t i = 0; i < 2 * k; i++) {
+    oss << "  (sget-object \"LFoo;.p" << i << ":LImplW;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+  }
+  // A hot redefinition, so two definitions of each argument register reach the
+  // first arm.
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :h)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 7 (1.0 1.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sget-object \"LFoo;.r" << i << ":LImplW;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + k + i) << ")\n";
+  }
+  oss << "  (:h)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 8 (1.0 1.0))\n"
+      << "  (if-eqz v0 :first)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "coldA");
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (invoke-virtual (v" << (1 + k + i) << ") \"LBaseW;.m:()V\")\n"
+        << "  (move-object v" << (1 + i) << " v" << (1 + k + i) << ")\n";
+  }
+  oss << "  (:first)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (invoke-interface (v" << (1 + i) << ") \"LIfaceH;.m:()V\")\n";
+  }
+  oss << mt::sputChain(30, "mid") << "  (if-eqz v0 :second)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (0.0 0.0))\n"
+      << mt::sputChain(60, "coldB") << "  (if-eqz v0 :skip)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (0.0 0.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sget-object \"LFoo;.b" << i << ":LImplW;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+  }
+  oss << "  (:skip)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 (0.0 0.0))\n"
+      << "  (sput v0 \"LFoo;.skip:I\")\n"
+      << "  (:second)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 (1.0 1.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (invoke-interface (v" << (1 + i) << ") \"LIfaceH;.m:()V\")\n";
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig(), "LFoo",
+                             classes);
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  for (auto* split : res.region_splits) {
+    EXPECT_EQ(mt::typeCheckFailure(split), "");
+  }
+  ASSERT_EQ(res.region_splits.size(), 2u) << mt::describeSelection(res);
+  // Each arm's call block casts its two elements back to `LImplW;`.
+  EXPECT_EQ(launchpadCastTargets(res.main_method),
+            std::vector<const DexType*>(4, impl->get_type()));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       InterfaceOriginalBoundsNothing) {
+  // v2 holds an `LIface;`. The arm stores it as an `Object`, so its parameter
+  // is `Object`, and copies it into v1; the code after the arm stores v1 as an
+  // `LIface;`. An interface type constrains a register no more than `Object`
+  // does, so the region splits, and its two results need no cast.
+  auto classes = makeInterfaceClasses();
+  constexpr size_t k = 2;
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n";
+  for (size_t i = 0; i < 2 * k; i++) {
+    oss << "  (sget-object \"LFoo;.p" << i << ":LIface;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+  }
+  oss << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :h)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 (1.0 1.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sget-object \"LFoo;.r" << i << ":LIface;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + k + i) << ")\n";
+  }
+  oss << "  (:h)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "");
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sput-object v" << (1 + k + i)
+        << " \"LFoo;.o:Ljava/lang/Object;\")\n"
+        << "  (move-object v" << (1 + i) << " v" << (1 + k + i) << ")\n";
+  }
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sput-object v" << (1 + i) << " \"LFoo;.sink:LIface;\")\n";
+  }
+  oss << rest() << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig(), "LFoo",
+                             classes.all());
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  EXPECT_EQ(launchpadCastTargets(res.main_method),
+            std::vector<const DexType*>{});
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
+}
+
+// The `describe(Item it, Text name)` shape: `name` is an argument of the
+// region, used there only as an `Object`, and replaced on one path, and `unit`
+// is replaced on every path. The code after the region needs both as `LText;`.
+// One definition of `name` reaches the region, so the split takes it as the
+// `LText;` the host holds, and the call block casts both results back to
+// `LText;`. (`LText;` stands in for `String`, whose ancestry this test
+// environment does not know.)
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       PassThroughLiveInDeclaredAtTheHostsTypeIsCastBack) {
+  const std::string sig = "(LItem;LText;)LText;";
+  const std::string sb = "LFoo;.bar:" + sig;
+  std::ostringstream oss;
+  oss << "(\n  (load-param-object v0)\n"
+      << "  (load-param-object v1)\n"
+      << "  (.src_block \"" << sb << "\" 0 (1.0 1.0))\n"
+      << "  (invoke-virtual (v0) \"LItem;.unit:()LText;\")\n"
+      << "  (move-result-object v2)\n"
+      << "  (invoke-virtual (v0) \"LItem;.rare:()Z\")\n"
+      << "  (move-result v3)\n"
+      << "  (if-eqz v3 :rejoin)\n"
+      << "  (.src_block \"" << sb << "\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "", "v3")
+      << "  (invoke-static (v1) \"LFoo;.log:(Ljava/lang/Object;)V\")\n"
+      << "  (invoke-virtual (v0) \"LItem;.renamed:()Z\")\n"
+      << "  (move-result v3)\n"
+      << "  (if-eqz v3 :keep)\n"
+      << "  (.src_block \"" << sb << "\" 3 (0.0 0.0))\n"
+      << "  (invoke-static (v0) \"LFoo;.lookupName:(LItem;)LText;\")\n"
+      << "  (move-result-object v1)\n"
+      << "  (:keep)\n"
+      << "  (.src_block \"" << sb
+      << "\" 4 (0.0 0.0))\n"
+      // Enough cold code after `:keep` that the region ending at the
+      // continuation saves more than the one ending at `:keep`, which returns
+      // `v1` alone.
+      << mt::sputChain(20, "", "v3")
+      << "  (invoke-static (v0) \"LFoo;.lookupUnit:(LItem;)LText;\")\n"
+      << "  (move-result-object v2)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"" << sb << "\" 2 (1.0 1.0))\n"
+      << "  (invoke-virtual (v1) \"LText;.trim:()LText;\")\n"
+      << "  (move-result-object v4)\n"
+      << "  (invoke-virtual (v4 v2) "
+         "\"LText;.concat:(LText;)LText;\")\n"
+      << "  (move-result-object v4)\n"
+      << "  (const v5 0)\n"
+      << mt::hotContinuation(3 * mt::kRealisticCodeUnits, "v5")
+      << "  (return-object v4)\n)\n";
+  auto* item = mt::defineInStoreClass("LItem;");
+  auto* text = mt::defineInStoreClass("LText;");
+  auto res = mt::runSplitter(sig, oss.str(), mt::regionTestConfig(), "LFoo",
+                             {item, text});
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  const auto* proto = res.region_splits.front()->get_proto();
+  EXPECT_EQ(proto->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  const auto* args = proto->get_args();
+  EXPECT_NE(std::find(args->begin(), args->end(), text->get_type()),
+            args->end())
+      << show(res.region_splits.front());
+  EXPECT_EQ(launchpadCastTargets(res.main_method),
+            (std::vector<const DexType*>{text->get_type(), text->get_type()}));
+  EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
+  EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
 }
 
 // The host's own type for an argument is a valid parameter type only if it is

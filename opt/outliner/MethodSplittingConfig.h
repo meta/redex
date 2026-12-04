@@ -116,6 +116,13 @@ struct Config {
   // of a switch group. The net saving charges the packing and unpacking, so a
   // region is taken only when the code it evicts pays for them.
   bool region_multi_primitive_array{true};
+  // Lets a region whose two or more results are all references return them
+  // in an `Object[]`. The call block loads each element back and casts it to
+  // its precise type, unless that type is `java.lang.Object`. The casts put
+  // code back into the compiled host, so `split_net_saving` charges a
+  // `check-cast` for each element the call block casts (see `Unpack`), and a
+  // region is taken only when its eviction pays for them.
+  bool region_multi_object_array{true};
   // The most values a region may return through an array. A region with more
   // results is refused. Within the cap, the net saving decides whether a
   // region pays. Must be at least 2 while any array return is enabled.
@@ -184,7 +191,8 @@ struct Config {
 };
 
 // The ways a region can return two or more values. Each packs the values into
-// one array.
+// one array and has its own flag. With every flag off, a region returns at most
+// one value.
 enum class ArrayTier : uint8_t { Primitive, Object };
 
 struct ArrayTierFlag {
@@ -196,6 +204,7 @@ struct ArrayTierFlag {
 // reads its flag through this table (`is_array_tier_enabled`).
 inline constexpr auto kArrayTierFlags = std::to_array<ArrayTierFlag>({
     {ArrayTier::Primitive, &Config::region_multi_primitive_array},
+    {ArrayTier::Object, &Config::region_multi_object_array},
 });
 
 inline bool is_array_tier_enabled(const Config& config, ArrayTier tier) {

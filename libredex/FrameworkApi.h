@@ -48,6 +48,10 @@ struct FrameworkAPI {
                  bool relax_access_flags_matching = false) const;
 };
 
+// The framework classes of one API level, read from a description in the
+// format documented in FrameworkApi.cpp. Any input that format does not allow
+// fails the load with an error naming the file (`<string>` for `from_string`)
+// and the line; a load never keeps part of a description.
 class AndroidSDK {
   AndroidSDK() = default;
 

@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "ControlFlow.h"
@@ -47,9 +48,11 @@ msi::NetSavingInput suffix_input() {
 }
 
 msi::NetSavingInput region_input(const msi::RegionPlan& plan,
-                                 size_t return_sites) {
+                                 size_t return_sites,
+                                 std::vector<size_t> selectors = {}) {
   return msi::NetSavingInput{
-      .split = msi::NetSavingInput::Region{.plan = plan},
+      .split = msi::NetSavingInput::Region{.plan = plan,
+                                           .selectors = std::move(selectors)},
       .dispatch = std::nullopt,
       .evicted = 100,
       .duplicated = 0,
@@ -349,6 +352,24 @@ TEST_F(SplitNetSavingTest, RegionPrimitiveArray) {
   expect_terms(split_net_saving(region_input(plan, 1), config, true), 100,
                3 + compiled_launchpad,
                3 + launchpad + 1 + metadata() + load_params(2) + 1 + split);
+}
+
+TEST_F(SplitNetSavingTest, RegionSelectorDispatchesOnTheExit) {
+  SwitchFixture f;
+  msi::Config config;
+  auto two = region_closure(f.case0, nullptr, {}, {f.dflt, f.case1});
+  auto plan2 = msi::RegionPlan::make({&two}, msi::ReturnVoid{}, nullptr);
+  // Two exits, one return block each: `move-result; if-eqz` (1 + 2) in the
+  // host, a `const` before each of the two returns in the split.
+  expect_terms(split_net_saving(region_input(plan2, 2, {0, 1}), config, true),
+               100, 3 + 1 + 2,
+               3 + 1 + 2 + 1 + metadata() + load_params(2) + 2 + 2);
+  auto three = region_closure(f.case0, nullptr, {}, {f.dflt, f.case1, f.sw});
+  auto plan3 = msi::RegionPlan::make({&three}, msi::ReturnVoid{}, nullptr);
+  // Three exits: a packed switch over exit indexes 0..1 (3 + 8).
+  expect_terms(
+      split_net_saving(region_input(plan3, 3, {0, 1, 2}), config, true), 100,
+      3 + 1 + 11, 3 + 1 + 11 + 1 + metadata() + load_params(2) + 3 + 3);
 }
 
 // An `Object[]` costs what a primitive array of the same size costs, plus a

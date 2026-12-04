@@ -336,6 +336,24 @@ TEST_F(RegionPlanTest,
   EXPECT_FALSE(msi::resolve_live_exits(plan, members).has_value());
 }
 
+TEST_F(RegionPlanTest, MakeReturnsTheSelectorOfAMultiExitRegion) {
+  SwitchFixture f;
+  auto member = region_closure(
+      f.case0, nullptr, {},
+      {SwitchFixture::rejoin_of(f.case0), SwitchFixture::rejoin_of(f.case1)});
+  auto plan = msi::RegionPlan::make({&member}, msi::ReturnVoid{}, nullptr);
+  EXPECT_TRUE(std::holds_alternative<msi::ReturnSelector>(plan.ret()));
+  EXPECT_TRUE(std::holds_alternative<msi::ExitMultiExit>(plan.exit()));
+  EXPECT_EQ(plan.split_rtype(), type::_int());
+  EXPECT_TRUE(plan.written_registers().empty());
+  // A region with several exits cannot return a value.
+  EXPECT_THROW(msi::RegionPlan::make(
+                   {&member},
+                   msi::ReturnDirect{.value = {.reg = 1, .type = type::_int()}},
+                   nullptr),
+               RedexException);
+}
+
 TEST_F(RegionPlanTest, CollectRefsChargesOnlyTheRefsTheSplitEmits) {
   SwitchFixture f;
   auto member = region_closure(f.case0, SwitchFixture::rejoin_of(f.case0));

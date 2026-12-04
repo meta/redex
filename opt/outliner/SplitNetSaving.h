@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <variant>
+#include <vector>
 
 #include "ControlFlow.h"
 #include "DeterministicContainers.h"
@@ -84,6 +85,9 @@ struct NetSavingInput {
   // `plan` says, one call block per distinct continuation for per-case exits.
   struct Region {
     const RegionPlan& plan;
+    // For a multi-exit plan, the exit index that each of the split's return
+    // blocks returns, one entry per block. Empty for any other plan.
+    std::vector<size_t> selectors;
   };
   std::variant<Suffix, Region> split;
   // The switch whose cases the split takes, for a split with several entries.

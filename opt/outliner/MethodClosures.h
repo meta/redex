@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "Debug.h"
@@ -303,12 +304,19 @@ class RegionMembers {
 struct SingleExit {
   cfg::Block* rejoin;
 };
+// A multi-exit region leaves through two or more continuation blocks, kept
+// here distinct and in block-id order. The split returns the index of the one
+// it left by, and the call block branches on that index to that continuation.
+struct MultiExit {
+  std::vector<cfg::Block*> targets;
+};
+using RegionExits = std::variant<SingleExit, MultiExit>;
 
 // Per-region metadata attached to a `Closure` when the closure was
 // produced by region discovery rather than suffix discovery.
 // Suffix closures have `closure.region == std::nullopt`.
 struct RegionInfo {
-  SingleExit exits;
+  RegionExits exits;
   RegionMembers members;
   // The region's results: the registers it writes whose values the host
   // reads after it, so the split must return them; in register order. (Its
@@ -317,9 +325,30 @@ struct RegionInfo {
   // returns them: k=0 returns void, k=1 returns the value directly, and k>=2
   // packs the values into an array. A wide value counts once and is named by
   // its low register.
+  //
+  // Always empty for a multi-exit region: its only result is the index of the
+  // exit it left by, so a region that defines a value live after it cannot be
+  // multi-exit.
   std::vector<reg_t> live_outs;
 
-  cfg::Block* rejoin_block() const { return exits.rejoin; }
+  bool is_multi_exit() const {
+    return std::holds_alternative<MultiExit>(exits);
+  }
+  // The continuation of a single-exit region.
+  cfg::Block* rejoin_block() const {
+    const auto* single = std::get_if<SingleExit>(&exits);
+    always_assert_log(single != nullptr,
+                      "rejoin_block() of a multi-exit region");
+    return single->rejoin;
+  }
+  // Every block that control can leave the region to: the one continuation of
+  // a single-exit region, or those of a multi-exit region in block-id order.
+  std::vector<cfg::Block*> continuations() const {
+    if (const auto* single = std::get_if<SingleExit>(&exits)) {
+      return {single->rejoin};
+    }
+    return std::get<MultiExit>(exits).targets;
+  }
 };
 
 // Whether control leaving a region may land on `b`. A block that starts with

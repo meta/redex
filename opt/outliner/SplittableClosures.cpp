@@ -865,6 +865,25 @@ size_t count_region_return_sites(const Closure& closure) {
   return closure.region->members.exit_sites().size();
 }
 
+// For a multi-exit region, the exit index that each of its split's return
+// blocks returns, in `exit_sites` order: the index of the block's continuation
+// among the region's exits. Empty for any other region.
+std::vector<size_t> region_return_selectors(const Closure& closure) {
+  const auto* multi = std::get_if<MultiExit>(&closure.region->exits);
+  if (multi == nullptr) {
+    return {};
+  }
+  UnorderedMap<cfg::BlockId, size_t> index;
+  for (size_t i = 0; i < multi->targets.size(); i++) {
+    index.emplace(multi->targets[i]->id(), i);
+  }
+  std::vector<size_t> selectors;
+  for (const auto& site : closure.region->members.exit_sites()) {
+    selectors.push_back(index.at(site.front()->target()->id()));
+  }
+  return selectors;
+}
+
 // What `split_net_saving` needs to know about `sc`, once `evaluate_candidate`
 // has resolved its arguments and built a region's plan.
 //
@@ -956,7 +975,11 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
   const auto split =
       sc.is_region()
           ? decltype(NetSavingInput::split){NetSavingInput::Region{
-                .plan = *sc.region_plan}}
+                .plan = *sc.region_plan,
+                .selectors = sc.switch_block != nullptr
+                                 ? std::vector<size_t>{}
+                                 : region_return_selectors(
+                                       sc.representative_region_closure())}}
           : decltype(NetSavingInput::split){NetSavingInput::Suffix{
                 .returns_value =
                     !type::is_void(method->get_proto()->get_rtype())}};

@@ -80,7 +80,10 @@ struct SwitchFixture {
 
 // A region closure of the single block `head`, whose continuation is `rejoin`.
 inline method_splitting_impl::Closure region_closure(
-    cfg::Block* head, cfg::Block* rejoin, std::vector<reg_t> live_outs = {}) {
+    cfg::Block* head,
+    cfg::Block* rejoin,
+    std::vector<reg_t> live_outs = {},
+    std::vector<cfg::Block*> exit_targets = {}) {
   return method_splitting_impl::Closure{
       .reduced_block = nullptr,
       .reduced_components = {},
@@ -88,7 +91,12 @@ inline method_splitting_impl::Closure region_closure(
       .target = head,
       .region =
           method_splitting_impl::RegionInfo{
-              .exits = method_splitting_impl::SingleExit{rejoin},
+              .exits = exit_targets.empty()
+                           ? method_splitting_impl::
+                                 RegionExits{method_splitting_impl::SingleExit{
+                                     rejoin}}
+                           : method_splitting_impl::MultiExit{std::move(
+                                 exit_targets)},
               .members = method_splitting_impl::RegionMembers(
                   std::vector<cfg::Block*>{head}),
               .live_outs = std::move(live_outs),

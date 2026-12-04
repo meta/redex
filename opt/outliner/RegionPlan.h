@@ -54,17 +54,27 @@ struct ReturnArray {
   const DexType* element;
   std::vector<ArrayElement> elements;
 };
-using ReturnShape = std::variant<ReturnVoid, ReturnDirect, ReturnArray>;
+// The index of the exit the region left by, among its `n` continuations; the
+// call block branches on it.
+struct ReturnSelector {
+  size_t n;
+};
+using ReturnShape =
+    std::variant<ReturnVoid, ReturnDirect, ReturnArray, ReturnSelector>;
 
-// Where the call block jumps back to: one continuation shared by every member,
-// or one per case of a switch group whose members continue at different blocks.
+// Where the call block sends control after the invoke: to one continuation
+// shared by every member, to one per case of a switch group whose members
+// continue at different blocks, or to one per exit of a multi-exit region.
 struct ExitShared {};
 struct ExitPerCase {
   // The distinct blocks the cases continue at. The host gets one call block
   // for each.
   size_t continuations;
 };
-using ExitPlan = std::variant<ExitShared, ExitPerCase>;
+struct ExitMultiExit {
+  size_t n;
+};
+using ExitPlan = std::variant<ExitShared, ExitPerCase, ExitMultiExit>;
 
 // The shape of one region split. It is decided once and read by the split's
 // net saving, its return blocks and proto, and its call block.
@@ -73,6 +83,8 @@ class RegionPlan {
   // `members` are the candidate's closures, one per region. `dispatch` is
   // null for a single region. For several, it partitions the cases of the
   // switch they take by the region head each case leads to.
+  // `ret` is what `plan_region_return` picked; a multi-exit region, which has
+  // no results, returns the index of the exit it left by instead.
   static RegionPlan make(const std::vector<const Closure*>& members,
                          ReturnShape ret,
                          const SwitchPartition* dispatch);

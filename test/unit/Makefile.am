@@ -156,6 +156,7 @@ check_PROGRAMS = \
     method_splitter_region_helpers_test \
     method_splitter_region_hardening_test \
     method_splitter_region_loop_test \
+    method_splitter_region_decomposition_test \
     method_splitter_suffix_net_gate_test \
     method_util_test \
     metrics_sink_test \
@@ -553,6 +554,10 @@ method_splitter_region_contained_construction_test_SOURCES = \
 method_splitter_region_loop_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionLoopTest.cpp
+
+method_splitter_region_decomposition_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionDecompositionTest.cpp
 
 method_splitter_region_hardening_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

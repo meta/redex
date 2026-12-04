@@ -551,6 +551,76 @@ TEST_F(MethodSplitterRegionLoopTest,
   EXPECT_EQ(countInRegionSplits(first, "fit_exit"), 0u);
 }
 
+// A cold loop with one block no region may take. The cold code before it must
+// still come out.
+//
+// No region takes the loop: taking it whole would take the offending block, and
+// taking the rest alone would leave the back edge as a second way in. This case
+// asks what happens to the cold code leading into the loop, which has nothing
+// to do with the offending block.
+TEST_F(MethodSplitterRegionLoopTest, ColdPrefixSurvivesAnInadmissibleLoop) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      // Cold prefix ahead of the loop, which a region may take.
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "prefix", "v0")
+      << "  (goto :loop)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << "  (const v3 0)\n"
+      << "  (monitor-enter v3)\n"
+      << "  (monitor-exit v3)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "loopa", "v0")
+      // Both edges of this `if` target `:loopb`; it is here only to end the
+      // block, so the loop body is two blocks rather than one. It is not a
+      // two-way branch inside the loop, and the case does not need one: what
+      // matters is that the loop holds the monitor ops.
+      << "  (if-eqz v0 :loopb)\n"
+      << "  (:loopb)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "loopb", "v0")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :loop)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin()
+      << "\n"
+      // The rest of the method: without it a suffix from the prefix takes the
+      // loop's cold code too and outranks the region.
+      << mt::hotContinuation(12 * mt::kOversizeCodeUnits) << "  (return-void)\n"
+      << ")\n";
+  auto cfg = mt::regionTestConfig();
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+
+  auto prefix = mt::dispositionOfSeedWith(res, "prefix");
+  ASSERT_TRUE(prefix.has_value())
+      << "the cold prefix was never considered as a seed"
+      << mt::describeSeeds(res);
+  EXPECT_TRUE(prefix->admitted())
+      << "an unsplittable block inside the loop cost the admissible cold code "
+         "leading up to it. The loop is correctly refused -- the cycle cannot "
+         "be cut -- but the prefix is a separate question."
+      << mt::describeSeeds(res)
+      << mt::describePlacement(res, {"prefix", "loopa", "loopb"});
+
+  const size_t prefix_in_split =
+      mt::countFieldRefsIn(res, "prefix", mt::Where::RegionSplits);
+  const size_t loop_in_split =
+      mt::countFieldRefsIn(res, "loopa", mt::Where::RegionSplits);
+  EXPECT_GT(prefix_in_split, 0u)
+      << "the prefix is not in any region split"
+      << mt::describePlacement(res, {"prefix", "loopa", "loopb"});
+  EXPECT_EQ(loop_in_split, 0u)
+      << "the inadmissible loop was pulled into a region split. Its member "
+         "holds monitor ops; the cycle must stay behind."
+      << mt::describePlacement(res, {"prefix", "loopa", "loopb"});
+}
+
 // An irreducible cold cycle after a cold block that branches into both of its
 // blocks. Entered at two blocks, it is one node, which growth takes whole: the
 // region is entered only at its head, so the cycle's two entries are both

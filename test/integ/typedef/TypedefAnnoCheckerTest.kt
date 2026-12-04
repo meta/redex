@@ -421,3 +421,9 @@ class TypedefAnnoCheckerKtTest {
     }
   }
 }
+
+fun takesKtStringDef(@KtStringDef str: String): String = str
+
+fun testValidKtStringDefArg(): String = takesKtStringDef(KtStringDef.ONE)
+
+fun testInvalidKtStringDefArg(): String = takesKtStringDef("three")

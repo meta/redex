@@ -1973,3 +1973,24 @@ TEST_F(TypedefAnnoCheckerTest, TestMethodsWithoutSinksPass) {
   EXPECT_GT(failing, 0u);
   EXPECT_GT(skipped, 0u);
 }
+
+TEST_F(TypedefAnnoCheckerTest, TestKotlinCompanionStringDef) {
+  auto scope = build_class_scope(stores);
+  build_cfg(scope);
+  auto method_override_graph = mog::build_graph(scope);
+  auto* valid = DexMethod::get_method(
+                    "Lcom/facebook/redextest/"
+                    "TypedefAnnoCheckerTestKt;.testValidKtStringDefArg:()"
+                    "Ljava/lang/String;")
+                    ->as_def();
+  auto* invalid = DexMethod::get_method(
+                      "Lcom/facebook/redextest/"
+                      "TypedefAnnoCheckerTestKt;.testInvalidKtStringDefArg:()"
+                      "Ljava/lang/String;")
+                      ->as_def();
+
+  auto valid_checker = run_checker(scope, valid, *method_override_graph);
+  EXPECT_TRUE(valid_checker.complete()) << valid_checker.error();
+  auto invalid_checker = run_checker(scope, invalid, *method_override_graph);
+  EXPECT_FALSE(invalid_checker.complete());
+}

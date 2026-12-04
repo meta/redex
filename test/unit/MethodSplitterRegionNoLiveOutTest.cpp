@@ -358,12 +358,14 @@ std::string switchDiffRejoinColdJoinCfg(size_t n_cases, size_t body_instrs) {
       << "  (goto :end)\n";
   size_t id = 2;
   for (size_t i = 0; i < n_cases; ++i) {
+    const size_t case_id = id++;
+    const size_t join_id = id++;
     oss << "  (:case" << i << " " << i << ")\n"
-        << "  (.src_block \"LFoo;.bar:(I)V\" " << id++ << " (0.0 0.0))\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << case_id << " (0.0 0.0))\n"
         << mt::sputChain(body_instrs, "case" + std::to_string(i))
         << "  (goto :join" << i << ")\n"
         << "  (:join" << i << ")\n"
-        << "  (.src_block \"LFoo;.bar:(I)V\" " << id++ << " (0.0 0.0))\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" " << join_id << " (0.0 0.0))\n"
         << mt::sputChain(body_instrs, "join" + std::to_string(i))
         << "  (goto :rejoin" << i << ")\n";
   }

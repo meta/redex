@@ -43,6 +43,7 @@ class OptimizeEnumsPass : public Pass {
   bool m_support_kt_19_enum_entries;
   bool m_inline_enum_values;
   bool m_box_enums_with_interfaces;
+  bool m_box_enums_with_computed_fields;
   std::vector<const DexType*> m_enum_to_integer_allowlist;
 };
 

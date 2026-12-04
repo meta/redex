@@ -24,7 +24,7 @@ enum EnumSafe {
 
 /**
  * Some corner cases where sparta might not be able to figure out the constants.
- * Move these cases to EnumSafe if we are able to handle them.
+ * OptimizeEnums keeps the values of such instance fields in arrays.
  */
 enum EnumUnsafe1 {
   A("First"),
@@ -37,6 +37,9 @@ enum EnumUnsafe1 {
   }
 }
 
+// `Character.toChars` and `new String(char[])` are library calls the analysis
+// does not trust to run no app code, and they run while A is unassigned, so
+// this enum is kept.
 enum EnumUnsafe2 {
   A(new String(Character.toChars(0x1F3AE)));
 

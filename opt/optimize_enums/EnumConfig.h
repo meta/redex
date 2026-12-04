@@ -58,6 +58,12 @@ struct Config {
    */
   bool box_enums_with_interfaces{false};
   /**
+   * Whether an enum whose primitive or String instance field gets a value that
+   * the analysis of `<clinit>` cannot tell, like a computed one, may be boxed.
+   * The values of such a field are kept in an array.
+   */
+  bool box_enums_with_computed_fields{false};
+  /**
    * The stores, which decide whether a class may reference a type of another
    * store (see XStoreRefs), or null to allow references between any of them.
    */

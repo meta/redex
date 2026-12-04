@@ -437,6 +437,7 @@ optimize_enums::EnumAttributes analyze_clinit(const DexClass* cls,
   auto override_graph = method_override_graph::build_graph(scope);
   optimize_enums::ConstantReadSummaries reads(*override_graph);
   return optimize_enums::analyze_enum_clinit(cls, support_kt_19_enum_entries,
+                                             /* box_computed_fields */ true,
                                              &reads);
 }
 
@@ -5627,6 +5628,702 @@ INSTANTIATE_TEST_SUITE_P(
     [](const auto& info) { return info.param.name; });
 
 #undef BAR_Y_TO_V0
+
+// The static fields of `LOuter;` by type, which the pass may have renamed.
+std::vector<std::string> outer_sfield_types() {
+  std::vector<std::string> types;
+  for (auto* field : type_class(DexType::get_type("LOuter;"))->get_sfields()) {
+    types.push_back(show(field->get_type()));
+  }
+  return types;
+}
+
+// Adds `LHelper;` with a method `compute`, whose result the analysis of
+// `<clinit>` cannot tell, returning `rtype`.
+void add_helper(DexStore& store,
+                const std::string& rtype,
+                const std::string& body) {
+  ClassCreator hc(DexType::make_type("LHelper;"));
+  hc.set_super(type::java_lang_Object());
+  hc.set_access(ACC_PUBLIC);
+  hc.add_method(assembler::method_from_string(
+      "(method (public static) \"LHelper;.compute:()" + rtype + "\" (" + body +
+      "))"));
+  auto* helper = hc.create();
+  for (auto* m : helper->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({helper});
+}
+
+// A field of a wide primitive type is kept in an array of that type, written
+// and read with the wide opcodes.
+//
+//   enum Outer {
+//     A(Helper.compute());
+//     final double d;
+//     Outer(double d) { this.d = d; }
+//     static double read() { return A.d; }
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldOfWidePrimitiveType) {
+  auto store = create_enum_store();
+  add_helper(store, "D", "(const-wide v0 1) (return-wide v0)");
+  build_outer(store, "LOuter;.d:D", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ID)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-wide v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-wide v3 v0 "LOuter;.d:D")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()D")
+       (move-result-wide v6)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v6) "LOuter;.<init>:(Ljava/lang/String;ID)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()D"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-wide v0 "LOuter;.d:D")
+       (move-result-pseudo-wide v0)
+       (return-wide v0)))
+  )");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(), ::testing::ElementsAre("[D"));
+  EXPECT_THAT(outer_method_opcodes("<clinit>"),
+              ::testing::Contains(OPCODE_APUT_WIDE));
+  EXPECT_THAT(outer_method_opcodes("redex$OE$get_d"),
+              ::testing::Contains(OPCODE_AGET_WIDE));
+}
+
+// The literal slots of the array stores in `<clinit>` of `LOuter;`.
+std::vector<int64_t> stored_slots() {
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  cfg::ScopedCFG cfg(outer->get_clinit()->get_code());
+  UnorderedMap<reg_t, int64_t> literals;
+  std::vector<int64_t> slots;
+  for (const auto& mie : cfg::InstructionIterable(*cfg)) {
+    if (mie.insn->opcode() == OPCODE_CONST) {
+      literals[mie.insn->dest()] = mie.insn->get_literal();
+    } else if (opcode::is_an_aput(mie.insn->opcode())) {
+      auto it = literals.find(mie.insn->src(2));
+      slots.push_back(it == literals.end() ? -1 : it->second);
+    }
+  }
+  return slots;
+}
+
+// The stored values of `i` are indexed by the ordinal of the constant each
+// constructor call constructs, here 1 for `B` and then 0 for `A`, not by any
+// argument of the call or the order of the calls:
+//
+//   enum Outer {
+//     B("B", 7, 1, Helper.compute()),  // constructed first
+//     A("A", 7, 0, Helper.compute());
+//     final int i;
+//     Outer(String name, int unused, int ordinal, int i) {
+//       super(name, ordinal);
+//       this.i = i;
+//     }
+//     static int read() { return A.i; }
+//   }
+TEST_F(OptimizeEnumsTest, storedPrimitiveFieldSlotIsTheConstantsOrdinal) {
+  auto store = create_enum_store();
+  add_helper(store, "I", "(const v0 3) (return v0)");
+  build_outer(store, "LOuter;.i:I", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;III)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (load-param v4)
+       (invoke-direct (v0 v1 v3) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput v4 v0 "LOuter;.i:I")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()I")
+       (move-result v6)
+       (const v5 7)
+       (const-string "B")
+       (move-result-pseudo-object v8)
+       (const v9 1)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v10)
+       (invoke-direct (v10 v8 v5 v9 v6) "LOuter;.<init>:(Ljava/lang/String;III)V")
+       (sput-object v10 "LOuter;.B:LOuter;")
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v5 v2 v6) "LOuter;.<init>:(Ljava/lang/String;III)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 2)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (aput-object v10 v4 v9)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()I"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LOuter;.i:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  type_class(DexType::get_type("LOuter;"))
+      ->add_field(
+          DexField::make_field("LOuter;.B:LOuter;")
+              ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_EQ(stored_slots(), (std::vector<int64_t>{1, 0}));
+}
+
+constexpr const char* OUTER_CTOR_STORING_INT = R"(
+  (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;II)V"
+    ((load-param-object v0)
+     (load-param-object v1)
+     (load-param v2)
+     (load-param v3)
+     (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+     (iput v3 v0 "LOuter;.i:I")
+     (return-void)))
+)";
+
+constexpr const char* OUTER_READ_INT = R"(
+  (method (public static) "LOuter;.read:()I"
+    ((sget-object "LOuter;.A:LOuter;")
+     (move-result-pseudo-object v0)
+     (iget v0 "LOuter;.i:I")
+     (move-result-pseudo v0)
+     (return v0)))
+)";
+
+// `<clinit>` of an `LOuter;` built by `build_outer_computing` that constructs
+// `A` with the result of `LHelper;.compute()`, which it puts in `v0`.
+constexpr const char* OUTER_CLINIT_COMPUTING = R"(
+  (method (public static) "LOuter;.<clinit>:()V"
+    ((invoke-static () "LHelper;.compute:()I")
+     (move-result v0)
+     (const-string "A")
+     (move-result-pseudo-object v1)
+     (const v2 0)
+     (new-instance "LOuter;")
+     (move-result-pseudo-object v3)
+     (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+     (sput-object v3 "LOuter;.A:LOuter;")
+     (const v4 1)
+     (new-array v4 "[LOuter;")
+     (move-result-pseudo-object v4)
+     (aput-object v3 v4 v2)
+     (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+     (return-void)))
+)";
+
+// Adds `LOuter;`, an enum like this Java code, with the `<clinit>` `clinit`:
+//
+//   enum Outer {
+//     A(Helper.compute());
+//     final int i;
+//     Outer(int i) { this.i = i; }
+//     static int read() { return A.i; }
+//   }
+void build_outer_computing(DexStore& store,
+                           const std::string& clinit = OUTER_CLINIT_COMPUTING) {
+  add_helper(store, "I", "(const v0 3) (return v0)");
+  build_outer(store, "LOuter;.i:I", OUTER_CTOR_STORING_INT, clinit,
+              OUTER_READ_INT);
+}
+
+// Without `box_enums_with_computed_fields`, an enum whose int field gets a
+// value that the analysis of `<clinit>` cannot tell stays an enum.
+TEST_F(OptimizeEnumsTest, enumWithComputedFieldStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  build_outer_computing(store);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", false));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// The arrays are allocated before the first instruction `<clinit>` runs, which
+// is the first instruction of the entry block and not the first one in block
+// order: blocks are not iterated in the order they run.
+TEST_F(OptimizeEnumsTest, storedFieldsAllocateArraysInTheEntryBlock) {
+  auto store = create_enum_store();
+  build_outer_computing(store);
+  // Put a block that runs first in front of the one the constants are built
+  // in. It is created last, so it is also the last in block order.
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  outer->add_field(DexField::make_field("LOuter;.n:I")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  auto& clinit_cfg = outer->get_clinit()->get_code()->cfg();
+  auto* body = clinit_cfg.entry_block();
+  auto* preamble = clinit_cfg.create_block();
+  auto* zero = new IRInstruction(OPCODE_CONST);
+  zero->set_dest(8)->set_literal(0);
+  auto* write = new IRInstruction(OPCODE_SPUT);
+  write->set_field(DexField::get_field("LOuter;.n:I"))->set_src(0, 8);
+  preamble->push_back(zero);
+  preamble->push_back(write);
+  clinit_cfg.add_edge(preamble, body, cfg::EDGE_GOTO);
+  clinit_cfg.set_entry_block(preamble);
+  ASSERT_LT(body->id(), preamble->id());
+
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
+  // The array holding the values of `i` exists before the write the entry
+  // block runs first.
+  auto* code = outer->get_clinit()->get_code();
+  ASSERT_FALSE(code->cfg_built());
+  std::vector<IROpcode> opcodes;
+  for (const auto& mie : InstructionIterable(*code)) {
+    opcodes.push_back(mie.insn->opcode());
+  }
+  auto new_array = std::find(opcodes.begin(), opcodes.end(), OPCODE_NEW_ARRAY);
+  auto write_n = std::find(opcodes.begin(), opcodes.end(), OPCODE_SPUT);
+  ASSERT_NE(new_array, opcodes.end());
+  ASSERT_NE(write_n, opcodes.end());
+  EXPECT_LT(new_array, write_n);
+}
+
+// `<clinit>` starts with a call inside a try region whose handler goes on to
+// construct the constants. The arrays are allocated before the try region, so
+// the handler cannot reach a store without them.
+TEST_F(OptimizeEnumsTest, storedFieldArraysAreAllocatedBeforeTryRegions) {
+  auto store = create_enum_store();
+  ClassCreator mc(DexType::make_type("LMaker;"));
+  mc.set_super(type::java_lang_Object());
+  mc.set_access(ACC_PUBLIC);
+  mc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LMaker;.prepare:()V"
+      ((return-void)))
+  )"));
+  auto* maker = mc.create();
+  for (auto* m : maker->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({maker});
+  build_outer_computing(store, R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((.try_start t)
+       (invoke-static () "LMaker;.prepare:()V")
+       (.try_end t)
+       (:construct)
+       (invoke-static () "LHelper;.compute:()I")
+       (move-result v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)
+       (.catch (t))
+       (goto :construct)))
+  )");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
+  auto* code = outer->get_clinit()->get_code();
+  ASSERT_FALSE(code->cfg_built());
+  bool allocated = false;
+  bool allocated_before_try = false;
+  for (const auto& mie : *code) {
+    if (mie.type == MFLOW_OPCODE && mie.insn->opcode() == OPCODE_NEW_ARRAY &&
+        mie.insn->get_type() == DexType::get_type("[I")) {
+      allocated = true;
+    }
+    if (mie.type == MFLOW_TRY && mie.tentry->type == TRY_START) {
+      allocated_before_try = allocated;
+      break;
+    }
+  }
+  EXPECT_TRUE(allocated_before_try);
+}
+
+// A second constructor call on the same allocation, on a path that throws,
+// passes another ordinal, but it constructs the same constant, so it writes
+// that constant's slot too. This is synthetic bytecode.
+TEST_F(OptimizeEnumsTest, storedFieldAllocationConstructedTwiceUsesItsSlot) {
+  auto store = create_enum_store();
+  ClassCreator mc(DexType::make_type("LMaker;"));
+  mc.set_super(type::java_lang_Object());
+  mc.set_access(ACC_PUBLIC);
+  mc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LMaker;.flag:()Z"
+      ((const v0 0)
+       (return v0)))
+  )"));
+  auto* maker = mc.create();
+  for (auto* m : maker->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({maker});
+  build_outer_computing(store, R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()I")
+       (move-result v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-static () "LMaker;.flag:()Z")
+       (move-result v6)
+       (if-nez v6 :bad)
+       (const v2 0)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)
+       (:bad)
+       (const v7 1)
+       (invoke-direct (v3 v1 v7 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (const v9 0)
+       (throw v9)))
+  )");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_EQ(stored_slots(), (std::vector<int64_t>{0, 0}));
+}
+
+// The array field gets a name that no field of `Outer` has, even when the
+// class already declares one by that name and type.
+TEST_F(OptimizeEnumsTest, storedFieldArrayAvoidsExistingFieldName) {
+  auto store = create_enum_store();
+  build_outer_computing(store);
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  auto* existing = DexField::make_field("LOuter;.redex$OE$i:[I")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  outer->add_field(existing);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
+  EXPECT_EQ(existing->get_access(), ACC_PUBLIC | ACC_STATIC);
+  std::vector<std::string> names;
+  for (auto* field : outer->get_sfields()) {
+    names.push_back(field->str_copy());
+  }
+  EXPECT_THAT(names,
+              ::testing::UnorderedElementsAre("redex$OE$i", "redex$OE$ir$0"));
+}
+
+// A constructor that sets a field twice has no single argument whose value the
+// field holds, so the enum is kept:
+//
+//   enum Outer {
+//     A(Helper.compute(), Helper.compute());
+//     final int i;
+//     Outer(int a, int b) { this.i = a; this.i = b; }
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldSetTwiceKeepsEnum) {
+  auto store = create_enum_store();
+  add_helper(store, "I", "(const v0 3) (return v0)");
+  build_outer(store, "LOuter;.i:I", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;III)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (load-param v4)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput v3 v0 "LOuter;.i:I")
+       (iput v4 v0 "LOuter;.i:I")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()I")
+       (move-result v0)
+       (invoke-static () "LHelper;.compute:()I")
+       (move-result v5)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0 v5) "LOuter;.<init>:(Ljava/lang/String;III)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              OUTER_READ_INT);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// Adds the class `type`, a subclass of `super`, with the static int fields
+// `fields` and the static initializer `clinit`.
+void add_class_with_clinit(DexStore& store,
+                           const std::string& type,
+                           const DexType* super,
+                           const std::vector<std::string>& fields,
+                           const std::string& clinit) {
+  ClassCreator cc(DexType::make_type(type));
+  cc.set_super(const_cast<DexType*>(super));
+  cc.set_access(ACC_PUBLIC);
+  for (const auto& name : fields) {
+    cc.add_field(DexField::make_field(type + "." + name + ":I")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  }
+  cc.add_method(assembler::method_from_string(clinit));
+  auto* cls = cc.create();
+  for (auto* m : cls->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({cls});
+}
+
+// `<clinit>` of an `LOuter;` built by `build_outer_computing` that constructs
+// `A` with `H.value`.
+constexpr const char* OUTER_CLINIT_READING_H = R"(
+  (method (public static) "LOuter;.<clinit>:()V"
+    ((sget "LH;.value:I")
+     (move-result-pseudo v0)
+     (const-string "A")
+     (move-result-pseudo-object v1)
+     (const v2 0)
+     (new-instance "LOuter;")
+     (move-result-pseudo-object v3)
+     (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+     (sput-object v3 "LOuter;.A:LOuter;")
+     (const v4 1)
+     (new-array v4 "[LOuter;")
+     (move-result-pseudo-object v4)
+     (aput-object v3 v4 v2)
+     (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+     (return-void)))
+)";
+
+// The static initializer of `type` that sets `value` to `Helper.compute()` and
+// `snapshot` to `Outer.A.i`.
+std::string clinit_reading_outer_a(const std::string& type) {
+  return "(method (public static) \"" + type + ".<clinit>:()V\"" + R"(
+    ((invoke-static () "LHelper;.compute:()I")
+     (move-result v0)
+     (sput v0 ")" +
+         type + R"(.value:I")
+     (sget-object "LOuter;.A:LOuter;")
+     (move-result-pseudo-object v1)
+     (iget v1 "LOuter;.i:I")
+     (move-result-pseudo v2)
+     (sput v2 ")" +
+         type + R"(.snapshot:I")
+     (return-void))))";
+}
+
+// `Outer`'s constructor argument reads `H.value`, and `H`'s static initializer
+// reads `Outer.A.i`:
+//
+//   class H {
+//     static int value = Helper.compute();
+//     static int snapshot = Outer.A.i;
+//   }
+//   enum Outer { A(H.value); ... }
+//
+// Initializing `Outer` first runs `H`'s initializer before `A` is assigned,
+// so `Outer.A.i` throws; initializing `H` first ends with `snapshot == A.i`.
+// Once boxed, `A` is never null and the read would see `A`'s slot before it
+// is written, so `snapshot` would end as 0, a state neither order produces.
+TEST_F(OptimizeEnumsTest, storedFieldReadByTriggeredInitializerKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_computing(store, OUTER_CLINIT_READING_H);
+  add_class_with_clinit(store, "LH;", type::java_lang_Object(),
+                        {"value", "snapshot"}, clinit_reading_outer_a("LH;"));
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// Builds `Outer` and `H` as above, but the read of `Outer.A.i` is in the
+// static initializer of `G`: `H`'s superclass, whose initializer runs before
+// `H`'s own, or a class whose initializer `H`'s triggers in turn.
+void build_outer_with_reader_g(DexStore& store, bool g_is_superclass) {
+  build_outer_computing(store, OUTER_CLINIT_READING_H);
+  add_class_with_clinit(store, "LG;", type::java_lang_Object(),
+                        {"value", "snapshot"}, clinit_reading_outer_a("LG;"));
+  add_class_with_clinit(store, "LH;",
+                        g_is_superclass ? DexType::get_type("LG;")
+                                        : type::java_lang_Object(),
+                        {"value"},
+                        g_is_superclass ? R"(
+        (method (public static) "LH;.<clinit>:()V"
+          ((const v0 8)
+           (sput v0 "LH;.value:I")
+           (return-void)))
+      )"
+                                        : R"(
+        (method (public static) "LH;.<clinit>:()V"
+          ((sget "LG;.value:I")
+           (move-result-pseudo v0)
+           (sput v0 "LH;.value:I")
+           (return-void)))
+      )");
+}
+
+TEST_F(OptimizeEnumsTest, storedFieldReadBySuperclassInitializerKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_with_reader_g(store, /* g_is_superclass */ true);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+TEST_F(OptimizeEnumsTest,
+       storedFieldReadByTransitivelyTriggeredInitializerKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_with_reader_g(store, /* g_is_superclass */ false);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// `H`'s initializer reads `Outer.A.i` as above, but `<clinit>` triggers it
+// only after assigning `A`, whose slot is written by then:
+//
+//   enum Outer {
+//     A(Helper.compute());
+//     static int n = H.value;
+//     ...
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldReadByInitializerTriggeredLaterIsBoxed) {
+  auto store = create_enum_store();
+  build_outer_computing(store, R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()I")
+       (move-result v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (sget "LH;.value:I")
+       (move-result-pseudo v5)
+       (sput v5 "LOuter;.n:I")
+       (return-void)))
+  )");
+  type_class(DexType::get_type("LOuter;"))
+      ->add_field(DexField::make_field("LOuter;.n:I")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  add_class_with_clinit(store, "LH;", type::java_lang_Object(),
+                        {"value", "snapshot"}, clinit_reading_outer_a("LH;"));
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
+// `<clinit>` computes `A`'s value with a static method of `Outer` itself.
+// Calling it would trigger `Outer`'s static initializer, which is already
+// running, so it runs nothing:
+//
+//   enum Outer {
+//     A(Outer.compute());
+//     static int compute() { return 3; }
+//     ...
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldComputedByOwnStaticMethodIsBoxed) {
+  auto store = create_enum_store();
+  build_outer_computing(store, R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LOuter;.compute:()I")
+       (move-result v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  auto* compute = assembler::method_from_string(R"(
+    (method (public static) "LOuter;.compute:()I"
+      ((const v0 3)
+       (return v0)))
+  )");
+  outer->add_method(compute);
+  compute->get_code()->build_cfg();
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
+}
 
 // A switch-map class whose <clinit> fills a second table that it stores in no
 // field, as after RemoveUnusedFieldsPass removed the field of a table nothing

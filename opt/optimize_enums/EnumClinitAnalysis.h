@@ -61,6 +61,10 @@ struct EnumAttributes {
   // The field of the constant that each `new-instance` in `<clinit>` creates.
   // Valid while `<clinit>` is unchanged.
   UnorderedMap<const IRInstruction*, const DexFieldRef*> m_constant_allocations;
+  // Primitive or String instance fields without a constant value per enum
+  // constant, such as a computed value passed to the constructor. Their values
+  // must be kept somewhere else once the instances are gone.
+  UnorderedSet<const DexFieldRef*> m_stored_fields;
 
   std::map<uint64_t, const DexString*> get_ordered_names() {
     std::map<uint64_t, const DexString*> names;
@@ -83,7 +87,9 @@ struct EnumAttributes {
  * code Redex cannot see, since that code may read any constant. The analysis
  * is flow-insensitive: a method counts as reading every constant it reads on
  * any path. It does not follow the static initializers that the code may
- * trigger.
+ * trigger. It records, apart from the summary, the classes whose static
+ * initializers the method or the code it calls may trigger, which
+ * `initializer_may_read` follows.
  *
  * It trusts a few methods to run no app code, so it does not follow them: the
  * library methods Redex treats as pure (`get_pure_methods`), Kotlin's
@@ -107,15 +113,27 @@ class ConstantReadSummaries {
                      const UnorderedSet<const DexField*>& constants);
 
   /**
+   * Whether a static initializer that `insn`, or the code a call runs, may
+   * trigger may read one of `constants`, following the static initializers
+   * that those trigger in turn. `initializing` is the class whose static
+   * initializer runs `insn`: triggering it again runs nothing.
+   */
+  bool initializer_may_read(const IRInstruction* insn,
+                            const DexType* initializing,
+                            const UnorderedSet<const DexField*>& constants);
+
+  /**
    * The summary of `method`, computing it if needed.
    */
   const Summary& of(const DexMethod* method);
 
  private:
-  // What a method's own instructions read, and the methods it calls.
+  // What a method's own instructions read, the methods it calls, and the
+  // classes whose static initializers its own instructions may trigger.
   struct Body {
     Summary own;
     std::vector<const DexMethod*> callees;
+    UnorderedSet<const DexType*> triggered;
   };
 
   Body scan(const DexMethod* method);
@@ -128,14 +146,21 @@ class ConstantReadSummaries {
   const method_override_graph::Graph& m_override_graph;
   const UnorderedSet<DexMethodRef*> m_runs_no_app_code;
   InsertOnlyConcurrentMap<const DexMethod*, Summary> m_summaries;
+  // The classes whose static initializers each method with a known summary,
+  // or the code it calls, may trigger. Stored before the method's summary.
+  InsertOnlyConcurrentMap<const DexMethod*, UnorderedSet<const DexType*>>
+      m_triggered;
 };
 
 /**
  * Returns an EnumInstanceFieldMap and an EnumConstantsMap if success,
- * otherwise, return empty maps.
+ * otherwise, return empty maps. A primitive or String instance field without a
+ * constant value per enum constant is a stored field with
+ * `box_computed_fields`, and fails the analysis without it.
  */
 EnumAttributes analyze_enum_clinit(const DexClass* cls,
                                    bool support_kt_19_enum_entries,
+                                   bool box_computed_fields,
                                    ConstantReadSummaries* reads);
 
 } // namespace optimize_enums

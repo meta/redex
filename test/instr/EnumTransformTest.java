@@ -293,6 +293,43 @@ enum LABELED_SHAPE implements ShapeDefaults {
   CIRCLE;
   static Object label() { return LABELED_SHAPE.DEFAULT_LABEL; }
 }
+// Primitive and String instance fields without a constant value per constant
+// are kept in arrays indexed by ordinal.
+// CHECK: class: redex.COMPUTED_FIELDS
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$computed:float[]
+// POSTCHECK-DAG: (PRIVATE, STATIC, FINAL) redex$OE$label:java.lang.String[]
+enum COMPUTED_FIELDS {
+  FIRST((float) Math.sqrt(2.0), "first"),
+  SECOND(1.5f, FIRST.label);
+
+  final float computed;
+  final String label;
+
+  COMPUTED_FIELDS(float computed, String label) {
+    this.computed = computed;
+    this.label = label;
+  }
+}
+// The constructor argument of REREAD_COMPUTED_FIELD.A reads
+// ComputedFieldReader.value, whose initializer reads A.x back. Initializing the
+// enum first throws, as the reader sees the null A; initializing the reader
+// first ends with snapshot == A.x == 8.
+class ComputedFieldReader {
+  static int value = Integer.parseInt("8");
+  static int snapshot = REREAD_COMPUTED_FIELD.A.x;
+}
+enum REREAD_COMPUTED_FIELD {
+  A(ComputedFieldReader.value);
+
+  final int x;
+
+  REREAD_COMPUTED_FIELD(int x) { this.x = x; }
+
+  static int read() { return A.x; }
+}
 // CHECK: class: redex.CAST_CHECK_CAST
 // CHECK-NEXT: Access flags:
 // CHECK-NEXT: Superclass: java.lang.Enum
@@ -773,6 +810,32 @@ public class EnumTransformTest {
     assertThat(INHERITED_METHOD_CALL.declaringClass(INHERITED_METHOD_CALL.ONE)
                    .isEnum())
         .isTrue();
+  }
+
+  @Test
+  public void computed_fields() {
+    assertThat(COMPUTED_FIELDS.FIRST.computed).isEqualTo((float) Math.sqrt(2.0));
+    assertThat(COMPUTED_FIELDS.SECOND.computed).isEqualTo(1.5f);
+    assertThat(COMPUTED_FIELDS.FIRST.label).isEqualTo("first");
+    assertThat(COMPUTED_FIELDS.SECOND.label).isEqualTo("first");
+  }
+
+  // Reading the enum first runs its initializer, which triggers the reader's.
+  // That one reads A before <clinit> assigns it and throws on the null A, as in
+  // the original program. Were the enum boxed, the reader would see the boxed A
+  // and read 0 from its unwritten array slot. If the reader's initializer ran
+  // first instead, the snapshot would be the value the field holds.
+  @Test
+  public void computed_field_read_back_by_triggered_initializer() {
+    int x;
+    try {
+      x = REREAD_COMPUTED_FIELD.read();
+    } catch (ExceptionInInitializerError e) {
+      assertThat(e.getCause()).isInstanceOf(NullPointerException.class);
+      return;
+    }
+    assertThat(x).isEqualTo(ComputedFieldReader.value);
+    assertThat(ComputedFieldReader.snapshot).isEqualTo(x);
   }
 
   @Test

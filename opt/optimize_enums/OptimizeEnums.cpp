@@ -1079,6 +1079,11 @@ void OptimizeEnumsPass::bind_config() {
   bind("box_enums_with_interfaces", false, m_box_enums_with_interfaces,
        "Box enums that implement interfaces; an enum that code uses as one of "
        "its interfaces stays an enum.");
+  bind("box_enums_with_computed_fields", false,
+       m_box_enums_with_computed_fields,
+       "Box enums whose primitive or String instance fields get values that "
+       "the analysis of the class initializer cannot tell, like computed "
+       "ones; their values are kept in arrays.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1101,6 +1106,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.skip_sanity_check = m_skip_sanity_check;
     config.support_kt_19_enum_entries = m_support_kt_19_enum_entries;
     config.box_enums_with_interfaces = m_box_enums_with_interfaces;
+    config.box_enums_with_computed_fields = m_box_enums_with_computed_fields;
     const XStoreRefs xstores(stores, conf.normal_primary_dex());
     config.xstores = &xstores;
     config.breaking_reference_equality_allowlist.insert(

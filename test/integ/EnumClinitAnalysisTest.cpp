@@ -37,6 +37,7 @@ optimize_enums::EnumAttributes analyze_clinit(const DexClass* cls,
   auto override_graph = method_override_graph::build_graph(scope);
   optimize_enums::ConstantReadSummaries reads(*override_graph);
   return optimize_enums::analyze_enum_clinit(cls, support_kt_19_enum_entries,
+                                             /* box_computed_fields */ true,
                                              &reads);
 }
 
@@ -89,10 +90,21 @@ TEST_F(EnumClinitAnalysisTest, OrdinalAnalysis) {
   EXPECT_EQ(ifield_map[ifield][0].primitive_value, 1);
   EXPECT_EQ(ifield_map[ifield][1].primitive_value, 1);
 
+  // The constants are found, but `name` has no constant value for every
+  // constant, so it is a stored field.
+  enum_cls =
+      type_class(DexType::get_type("Lcom/facebook/redextest/EnumUnsafe1;"));
+  for (auto* m : enum_cls->get_dmethods()) {
+    m->get_code()->build_cfg();
+  }
+  attributes = analyze_clinit(enum_cls, false);
+  EXPECT_FALSE(attributes.m_constants_map.empty());
+  EXPECT_TRUE(attributes.m_field_map.empty());
+  EXPECT_EQ(attributes.m_stored_fields.size(), 1);
+
   // These enums should not be optimized.
   for (const char* enum_name :
-       {"Lcom/facebook/redextest/EnumUnsafe1;",
-        "Lcom/facebook/redextest/EnumUnsafe2;",
+       {"Lcom/facebook/redextest/EnumUnsafe2;",
         "Lcom/facebook/redextest/EnumCalleeReadsLaterConstant;",
         "Lcom/facebook/redextest/EnumConstructorReadsLaterConstant;"}) {
     enum_cls = type_class(DexType::get_type(enum_name));

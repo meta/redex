@@ -1994,3 +1994,23 @@ TEST_F(TypedefAnnoCheckerTest, TestKotlinCompanionStringDef) {
   auto invalid_checker = run_checker(scope, invalid, *method_override_graph);
   EXPECT_FALSE(invalid_checker.complete());
 }
+
+TEST_F(TypedefAnnoCheckerTest, TestPatcherSkipsParamWithConflictingTypedefs) {
+  auto scope = build_class_scope(stores);
+  build_cfg(scope);
+  auto method_override_graph = mog::build_graph(scope);
+  auto* method =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/"
+          "TypedefAnnoCheckerTestKt;.testParamWithConflictingTypedefs:("
+          "Ljava/lang/String;)V")
+          ->as_def();
+
+  run_patcher(scope, *method_override_graph);
+  auto config = get_config();
+  EXPECT_FALSE(typedef_anno::has_typedef_annos(
+      method->get_param_anno(), {config.str_typedef, config.int_typedef}));
+
+  auto checker = run_checker(scope, method, *method_override_graph);
+  EXPECT_FALSE(checker.complete());
+}

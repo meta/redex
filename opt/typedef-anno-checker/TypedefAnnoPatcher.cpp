@@ -388,17 +388,23 @@ void PatchingCandidates::apply_patching(Stats& class_stats) {
   for (auto* field :
        unordered_to_ordered_keys(m_field_candidates, compare_dexfields)) {
     const auto* anno = m_field_candidates.at(field);
-    add_annotation_impl(field, anno, class_stats);
+    if (anno != nullptr) {
+      add_annotation_impl(field, anno, class_stats);
+    }
   }
   for (auto* method :
        unordered_to_ordered_keys(m_method_candidates, compare_dexmethods)) {
     const auto* anno = m_method_candidates.at(method);
-    add_annotation_impl(method, anno, class_stats);
+    if (anno != nullptr) {
+      add_annotation_impl(method, anno, class_stats);
+    }
   }
   for (auto& pc :
        unordered_to_ordered_keys(m_param_candidates, compare_param_candidate)) {
     const auto* anno = m_param_candidates.at(pc);
-    add_param_annotation(pc.method, anno, pc.index, class_stats);
+    if (anno != nullptr) {
+      add_param_annotation(pc.method, anno, pc.index, class_stats);
+    }
   }
 }
 

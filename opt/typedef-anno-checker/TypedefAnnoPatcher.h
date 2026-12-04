@@ -67,16 +67,15 @@ class PatchingCandidates {
 
  public:
   void add_field_candidate(DexField* field, const TypedefAnnoType* anno) {
-    m_field_candidates.get_or_emplace_and_assert_equal(field, anno);
+    add_candidate(m_field_candidates, field, anno);
   }
   void add_method_candidate(DexMethod* method, const TypedefAnnoType* anno) {
-    m_method_candidates.get_or_emplace_and_assert_equal(method, anno);
+    add_candidate(m_method_candidates, method, anno);
   }
   void add_param_candidate(DexMethod* method,
                            const TypedefAnnoType* anno,
                            src_index_t index) {
-    m_param_candidates.get_or_emplace_and_assert_equal(
-        ParamCandidate(method, index), anno);
+    add_candidate(m_param_candidates, ParamCandidate(method, index), anno);
   }
   size_t candidates_size() const {
     return m_field_candidates.size() + m_method_candidates.size() +
@@ -85,12 +84,29 @@ class PatchingCandidates {
   void apply_patching(Stats& class_stats);
 
  private:
-  InsertOnlyConcurrentMap<DexField*, const TypedefAnnoType*> m_field_candidates;
-  InsertOnlyConcurrentMap<DexMethod*, const TypedefAnnoType*>
-      m_method_candidates;
-  InsertOnlyConcurrentMap<ParamCandidate,
-                          const TypedefAnnoType*,
-                          boost::hash<ParamCandidate>>
+  // A member inferred to carry two different typedefs gets neither: its value
+  // reaches sinks of both typedefs, so the checker reports it at those sinks.
+  // nullptr marks such a member.
+  template <typename Map, typename Key>
+  static void add_candidate(Map& candidates,
+                            Key key,
+                            const TypedefAnnoType* anno) {
+    candidates.update(
+        std::move(key),
+        [anno](const auto&, const TypedefAnnoType*& stored, bool exists) {
+          if (!exists) {
+            stored = anno;
+          } else if (stored != anno) {
+            stored = nullptr;
+          }
+        });
+  }
+
+  ConcurrentMap<DexField*, const TypedefAnnoType*> m_field_candidates;
+  ConcurrentMap<DexMethod*, const TypedefAnnoType*> m_method_candidates;
+  ConcurrentMap<ParamCandidate,
+                const TypedefAnnoType*,
+                boost::hash<ParamCandidate>>
       m_param_candidates;
 };
 

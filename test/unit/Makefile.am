@@ -152,6 +152,7 @@ check_PROGRAMS = \
     method_splitter_region_supply_set_test \
     method_splitter_region_multi_live_out_array_test \
     method_splitter_region_multi_exit_test \
+    method_splitter_region_contained_construction_test \
     method_splitter_suffix_net_gate_test \
     method_util_test \
     metrics_sink_test \
@@ -541,6 +542,10 @@ method_splitter_region_multi_live_out_array_test_SOURCES = \
 method_splitter_region_multi_exit_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionMultiExitTest.cpp
+
+method_splitter_region_contained_construction_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionContainedConstructionTest.cpp
 
 method_splitter_region_supply_set_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

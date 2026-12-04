@@ -53,13 +53,14 @@ std::pair<DexClass*, DexMethod*> make_test_class(
   cc.set_super(type::java_lang_Object());
   auto code = assembler::ircode_from_string(std::string(code_str));
   redex_assert(code != nullptr);
-  auto* m =
-      DexMethod::make_method(name + "." + std::string(method_name) + ":" +
-                             std::string(sig))
-          ->make_concrete(method_name == "<init>" ? ACC_PUBLIC | ACC_CONSTRUCTOR
-                                                  : ACC_PUBLIC | ACC_STATIC,
-                          std::move(code),
-                          /* is_virtual */ false);
+  auto* m = DexMethod::make_method(name + "." + std::string(method_name) + ":" +
+                                   std::string(sig))
+                ->make_concrete(
+                    method_name == "<clinit>" ? ACC_STATIC | ACC_CONSTRUCTOR
+                    : method_name == "<init>" ? ACC_PUBLIC | ACC_CONSTRUCTOR
+                                              : ACC_PUBLIC | ACC_STATIC,
+                    std::move(code),
+                    /* is_virtual */ false);
   m->set_deobfuscated_name(show(m));
   m->get_code()->build_cfg();
   cc.add_method(m);
@@ -431,6 +432,32 @@ SplitResult run_splitter(
 }
 
 } // namespace
+
+SplitResult runSplitterOnClassInitializer(
+    std::string_view code_sexpr, const method_splitting_impl::Config& cfg) {
+  // Every `sput` to a field of `LFinal;` is pointed at a final static field of
+  // the same name declared on the class being initialized.
+  auto finalize = [](DexMethod* m) {
+    auto* cls = type_class(m->get_class());
+    for (auto& mie : cfg::InstructionIterable(m->get_code()->cfg())) {
+      auto* insn = mie.insn;
+      if (!opcode::is_an_sput(insn->opcode()) ||
+          insn->get_field()->get_class()->str() != "LFinal;") {
+        continue;
+      }
+      auto* ref = DexField::make_field(m->get_class(),
+                                       insn->get_field()->get_name(),
+                                       insn->get_field()->get_type());
+      if (ref->as_def() == nullptr) {
+        auto* f = ref->make_concrete(ACC_STATIC | ACC_FINAL);
+        cls->add_field(f);
+      }
+      insn->set_field(ref);
+    }
+  };
+  return run_splitter("()V", code_sexpr, cfg, "LInit", {}, finalize,
+                      /*host_compiled=*/true, "<clinit>");
+}
 
 SplitResult runSplitter(std::string_view sig,
                         std::string_view code_sexpr,

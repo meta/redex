@@ -87,6 +87,7 @@ inline method_splitting_impl::Closure region_closure(
   return method_splitting_impl::Closure{
       .reduced_block = nullptr,
       .reduced_components = {},
+      .cfg_blocks = {head},
       .srcs = {},
       .target = head,
       .region =

@@ -76,9 +76,9 @@ cfg::Block* scc_entry_block(const ReducedBlock* rb, bool* multi_entry);
  */
 class RegionUnits {
  public:
-  // nullopt when `b` of node `rb` may join a region, else why not.
-  using BlockAdmission = std::function<std::optional<BlockRefusal>(
-      const ReducedBlock* rb, cfg::Block* b)>;
+  // nullopt when `b` may join a region, else why not.
+  using BlockAdmission =
+      std::function<std::optional<BlockRefusal>(cfg::Block* b)>;
 
   RegionUnits(const ReducedControlFlowGraph& rcfg,
               const Config& config,

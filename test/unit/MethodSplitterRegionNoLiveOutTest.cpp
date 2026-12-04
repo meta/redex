@@ -1054,6 +1054,30 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TooManyLiveInsRefused) {
       << mt::describeSelection(res);
 }
 
+// A class initializer's put to one of its own final static fields must stay in
+// the initializer, so a cold block holding one cannot be a region's head.
+TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_FinalFieldPutSeedRefused) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (sget \"LFoo;.n:I\")\n"
+      << "  (move-result-pseudo v0)\n"
+      << "  (.src_block \"LInit;.<clinit>:()V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LInit;.<clinit>:()V\" 1 " << mt::kColdWeights << ")\n"
+      << "  (sput v0 \"LFinal;.ff:I\")\n"
+      << mt::sputChain(20, "cold") << "  (:rejoin)\n"
+      << "  (.src_block \"LInit;.<clinit>:()V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (sput v0 \"LFoo;.rj:I\")\n"
+      << "  (return-void)\n)\n";
+  auto res =
+      mt::runSplitterOnClassInitializer(oss.str(), mt::regionTestConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u);
+  auto seed = mt::dispositionOfSeedWith(res, "cold");
+  ASSERT_TRUE(seed.has_value()) << mt::describeSeeds(res);
+  EXPECT_EQ(seed->refused, msi::CandidateFate::Discovery_FinalFieldPut)
+      << mt::describeSeeds(res);
+}
+
 // =================================================================
 // Emission
 // =================================================================

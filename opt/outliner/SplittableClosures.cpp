@@ -66,7 +66,14 @@ struct ScoredClosure {
   // The heads of `closures` (`collect_head_ids`). A split that takes several
   // cases of `switch_block` takes the switch's edges into these heads.
   UnorderedSet<cfg::BlockId> grouped_heads;
+  // The reduced nodes of all `closures`, a coarse view used only for
+  // reduced-graph walks and suffix tie-breaks. Ask membership of `cfg_blocks`.
   UnorderedSet<const ReducedBlock*> reduced_components;
+  // The candidate's membership: the union of its closures' `cfg_blocks`. Its
+  // code units (`covered_code_units`), the typing of its arguments and
+  // results, the register-class scan, a switch group's duplicated code and
+  // the phase-2 overlap checks are all computed over it.
+  UnorderedSet<cfg::Block*> cfg_blocks;
   size_t split_size{};
   size_t remaining_size{};
   // The code units of the closures' blocks. The split copies these blocks, and
@@ -118,6 +125,10 @@ struct ScoredClosure {
   SelectionRank rank{};
 
   bool is_region() const { return kind == SplitKind::Region; }
+
+  bool contains(const cfg::Block* b) const {
+    return cfg_blocks.contains(const_cast<cfg::Block*>(b));
+  }
 
   const Closure& representative_region_closure() const {
     always_assert(is_region());
@@ -207,6 +218,13 @@ UnorderedSet<cfg::Block*> reachable_blocks(
     }
   }
   return reached;
+}
+
+// The code units of `blocks`.
+size_t code_units_of(const UnorderedSet<cfg::Block*>& blocks) {
+  return unordered_accumulate(blocks, size_t{0}, [](size_t acc, const auto* b) {
+    return acc + b->estimate_code_units();
+  });
 }
 
 bool is_large(const Config& config,
@@ -313,18 +331,43 @@ void size_eviction(const UnorderedSet<cfg::Block*>& remaining_cfg_blocks,
   // A block of the split that the host still reaches exists in both methods;
   // every other block leaves the host.
   size_t duplicated_size = 0;
-  for (const auto* rb : UnorderedIterable(sc->reduced_components)) {
-    for (const auto* b : UnorderedIterable(rb->blocks)) {
-      const auto units = b->estimate_code_units();
-      if (remaining_cfg_blocks.contains(const_cast<cfg::Block*>(b))) {
-        duplicated_size += units;
-        sc->duplicated_dex_code_units += dex_code_units(b);
-      } else if (is_hot(b)) {
-        sc->evicted_hot_size += units;
-      }
+  for (auto* b : UnorderedIterable(sc->cfg_blocks)) {
+    const auto units = b->estimate_code_units();
+    if (remaining_cfg_blocks.contains(b)) {
+      duplicated_size += units;
+      sc->duplicated_dex_code_units += dex_code_units(b);
+    } else if (is_hot(b)) {
+      sc->evicted_hot_size += units;
     }
   }
   sc->evicted_size = sc->covered_code_units - duplicated_size;
+}
+
+// How hot a region split of `closures` is. The predecessors of the target from
+// outside the membership (`srcs`) decide, each judged by its reduced node's
+// hotness. For a closure that is a union of whole nodes, as every region is,
+// these are exactly the nodes feeding its head node, the nodes the suffix
+// version (`classify_hot_split_kind`) reads.
+//
+// A region's own hotness is that of its own blocks. For a region that is a
+// union of whole nodes, that equals the hotness of its nodes.
+HotSplitKind classify_region_hot_split_kind(
+    const ReducedControlFlowGraph& rcfg,
+    const std::vector<const Closure*>& closures) {
+  bool any_src_hot{false};
+  bool any_target_hot{false};
+  for (const auto* c : closures) {
+    always_assert(c->region.has_value());
+    for (auto* src : UnorderedIterable(c->srcs)) {
+      any_src_hot |= rcfg.get_reduced_block(src)->is_hot;
+    }
+    for (auto* b : c->region->members.blocks()) {
+      any_target_hot |= is_hot(b);
+    }
+  }
+  return !any_src_hot     ? HotSplitKind::Cold
+         : any_target_hot ? HotSplitKind::Hot
+                          : HotSplitKind::HotCold;
 }
 
 // The size floor `score()` refused a candidate at.
@@ -355,20 +398,28 @@ std::optional<ScoredClosure> score(const Config& config,
       .closures = closures,
       .grouped_heads = collect_head_ids(closures),
       .reduced_components = {},
+      .cfg_blocks = {},
       .args = {},
       .kind = is_region ? SplitKind::Region : SplitKind::Suffix,
   };
   for (const auto* c : closures) {
     insert_unordered_iterable(sc.reduced_components, c->reduced_components);
+    insert_unordered_iterable(sc.cfg_blocks, c->cfg_blocks);
   }
-  auto reduced_components_code_size = code_size(sc.reduced_components);
-  sc.covered_code_units = reduced_components_code_size;
-  sc.split_size = config.cost_split_method + reduced_components_code_size;
+  // Count what actually MOVES: the membership's own blocks. For a suffix,
+  // which is a union of whole nodes, this equals
+  // `code_size(reduced_components)`. A node's size is exact only for a union
+  // of whole nodes.
+  const size_t covered_code_size = code_units_of(sc.cfg_blocks);
+  sc.covered_code_units = covered_code_size;
+  sc.split_size = config.cost_split_method + covered_code_size;
   if (closures.size() > 1) {
     sc.split_size += config.cost_split_switch +
                      config.cost_split_switch_case * closures.size();
   }
-  const auto kind = classify_hot_split_kind(closures);
+  const auto kind = is_region
+                        ? classify_region_hot_split_kind(*mcs.rcfg, closures)
+                        : classify_hot_split_kind(closures);
   sc.hot_split_kind = kind;
   // A net gate applies to the suffixes of its kind on a compiled host, the
   // only host whose evicted cold code leaves compiled code.
@@ -382,7 +433,7 @@ std::optional<ScoredClosure> score(const Config& config,
   if (!is_region && sc.split_size < floors.split) {
     return refuse(SizeFloor::Split);
   }
-  always_assert(reduced_components_code_size <= mcs.original_size);
+  always_assert(covered_code_size <= mcs.original_size);
   if (switch_block != nullptr) {
     sc.dispatch = partition_switch(switch_block, sc.grouped_heads);
   }
@@ -415,13 +466,10 @@ std::optional<ScoredClosure> score(const Config& config,
 
   const auto remaining_cfg_blocks =
       host_blocks_kept(mcs.method->get_code()->cfg(), sc);
-  size_t raw_remaining = 0;
-  for (const auto* b : UnorderedIterable(remaining_cfg_blocks)) {
-    raw_remaining += b->estimate_code_units();
-  }
+  const size_t raw_remaining = code_units_of(remaining_cfg_blocks);
   // `always_assert`, not `redex_assert`: what stays reachable must be part of
   // the input method, which this function does not establish, so the check
-  // must survive an opt build, like the one on `reduced_components_code_size`
+  // must survive an opt build, like the one on `covered_code_size`
   // above. Without it, a violation would wrap the subtraction below into a
   // huge `evicted_size`, which the net saving would count as saved.
   always_assert_log(raw_remaining <= mcs.original_size,
@@ -455,7 +503,7 @@ std::optional<ScoredClosure> score(const Config& config,
     sc.net_saving_use = NetSavingUse::RankOnly;
   }
   // `size_eviction` sizes from `covered_code_units`, which is this size.
-  always_assert(sc.covered_code_units == reduced_components_code_size);
+  always_assert(sc.covered_code_units == covered_code_size);
   size_eviction(remaining_cfg_blocks, &sc);
   if (is_region && sc.evicted_size < floors.split) {
     return refuse(SizeFloor::Split);
@@ -714,7 +762,7 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
           SplitKind::Region,
           [&] { return std::vector<cfg::BlockId>{c.target->id()}; },
           std::nullopt, CandidateFate::Scoring_HostUncompiled,
-          code_size(c.reduced_components), /* split */ nullptr,
+          code_units_of(c.cfg_blocks), /* split */ nullptr,
           /* reason */ std::nullopt, c.region->members.blocks().size());
       continue;
     }
@@ -731,7 +779,7 @@ std::vector<ScoredClosure> score_region_candidates(const Config& config,
         refused_at == SizeFloor::Split
             ? CandidateFate::Scoring_BelowSplitFloor
             : CandidateFate::Scoring_BelowRemainingFloor,
-        code_size(c.reduced_components), /* split */ nullptr,
+        code_units_of(c.cfg_blocks), /* split */ nullptr,
         /* reason */ std::nullopt, c.region->members.blocks().size());
   }
   if (!host_compiled) {
@@ -920,10 +968,6 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
     for (const auto* c : sc.closures) {
       heads.push_back(c->target);
     }
-    UnorderedSet<const cfg::Block*> blocks;
-    for (const auto* rb : UnorderedIterable(sc.reduced_components)) {
-      insert_unordered_iterable(blocks, rb->blocks);
-    }
     const auto selector = sc.switch_block->get_last_insn()->insn->src(0);
     // In the host, the edited switch keeps its edges into blocks the split
     // does not take. Each other edge is deleted or sent to the call block, and
@@ -1024,14 +1068,14 @@ NetSavingInput net_saving_input(const ScoredClosure& sc,
 // there, as in `reaching_defs::MoveAwareFixpointIterator`. An exception edge
 // carries every register that holds the value anywhere in its block.
 UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
-    const RegionMembers& members, reg_t reg) {
+    const UnorderedSet<cfg::Block*>& members, reg_t reg) {
   UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> at_entry;
   // The registers that hold the value where control enters the call block.
   UnorderedSet<reg_t> into_call;
   bool call_changed = true;
   std::vector<cfg::Block*> todo;
   auto flow = [&](cfg::Block* target, const UnorderedSet<reg_t>& regs) {
-    if (members.contains(target->id())) {
+    if (members.contains(target)) {
       for (auto r : UnorderedIterable(regs)) {
         call_changed |= into_call.insert(r).second;
       }
@@ -1051,9 +1095,9 @@ UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
       call_changed = false;
       auto out = into_call;
       out.insert(reg);
-      for (auto* b : members.blocks()) {
+      for (auto* b : UnorderedIterable(members)) {
         for (auto* e : b->succs()) {
-          if (!members.contains(e->target()->id())) {
+          if (!members.contains(e->target())) {
             flow(e->target(), out);
           }
         }
@@ -1081,6 +1125,16 @@ UnorderedMap<cfg::Block*, UnorderedSet<reg_t>> registers_holding_write_back(
     }
   }
   return at_entry;
+}
+
+// Whether `insn` is in the candidate whose cfg blocks are `blocks`. Block
+// membership is exact; a reduced node answers it only for a union of whole
+// nodes.
+bool in_blocks(const UnorderedMap<IRInstruction*, cfg::Block*>& insn_blocks,
+               const UnorderedSet<cfg::Block*>& blocks,
+               IRInstruction* insn) {
+  auto it = insn_blocks.find(insn);
+  return it != insn_blocks.end() && blocks.contains(it->second);
 }
 
 // Whether object register `reg` may hold, at `anchor`, a value whose
@@ -1126,7 +1180,7 @@ bool is_unsafe_uninitialized_object(
 std::vector<const DexType*> integral_write_back_type(
     OutlinerTypeAnalysis& ota,
     // The blocks that move into the split: the region's, or every case's.
-    const RegionMembers& members,
+    const UnorderedSet<cfg::Block*>& members,
     // The register the call block stores the result into.
     reg_t reg,
     // The region's producers whose values the result register may hold.
@@ -1172,8 +1226,8 @@ std::vector<const DexType*> integral_write_back_type(
   }
   reached.push_back(Reached{*at_rejoin, std::nullopt});
   const auto holding = registers_holding_write_back(members, reg);
-  for (auto* b : members.blocks().front()->cfg().blocks()) {
-    if (members.contains(b->id())) {
+  for (auto* b : (*unordered_any(members))->cfg().blocks()) {
+    if (members.contains(b)) {
       continue;
     }
     auto it = b->get_first_insn();
@@ -1674,16 +1728,13 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
 // Primitives need no ref check: every primitive type loads.
 const DexType* type_region_live_out(
     OutlinerTypeAnalysis& ota,
-    Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>>& insns,
+    Lazy<UnorderedMap<IRInstruction*, cfg::Block*>>& insn_blocks,
     const UninitializedObjectEnvironments& uninitialized_objects,
     const RefChecker* ref_checker,
     // The method being split, where the call block runs.
     const DexMethod* host,
-    const UnorderedSet<const ReducedBlock*>& reduced_components,
+    const UnorderedSet<cfg::Block*>& members,
     const RegionInfo& region,
-    // The blocks that move into the split: `region`'s, or every case's of a
-    // switch group, which shares `region`'s continuation and result.
-    const RegionMembers& members,
     reg_t lo_reg,
     // Whether the call block `check-cast`s a reference back to the type, as it
     // does for an element of an array return.
@@ -1701,10 +1752,8 @@ const DexType* type_region_live_out(
     return nullptr; // empty continuation: no anchor to type against
   }
   IRInstruction* exit_anchor = it->insn;
-  auto in_region = [&insns, &reduced_components](IRInstruction* insn) {
-    auto insn_it = insns->find(insn);
-    return insn_it != insns->end() &&
-           reduced_components.contains(insn_it->second);
+  auto in_region = [&insn_blocks, &members](IRInstruction* insn) {
+    return in_blocks(*insn_blocks, members, insn);
   };
   // The split method returns the values the region's own producers leave in
   // lo_reg at the continuation, and the values passed into it
@@ -1927,7 +1976,7 @@ struct CandidateEvalContext {
   Lazy<OutlinerTypeAnalysis>& ota;
   Lazy<LivenessFixpointIterator>& liveness_fp_iter;
   Lazy<UninitializedObjectEnvironments>& uninitialized_objects;
-  Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>>& insns;
+  Lazy<UnorderedMap<IRInstruction*, cfg::Block*>>& insn_blocks;
   Lazy<std::optional<reg_t>>& receiver;
   const RefChecker* ref_checker;
   const Config& config;
@@ -2020,7 +2069,7 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   std::sort(ordered_live_in.begin(), ordered_live_in.end());
 
   auto in_cover = [&ctx, &sc](IRInstruction* insn) {
-    return sc.reduced_components.count(ctx.insns->at(insn)) != 0u;
+    return in_blocks(*ctx.insn_blocks, sc.cfg_blocks, insn);
   };
   for (auto reg : ordered_live_in) {
     auto defs = ctx.ota->defs_at(first_insn, reg);
@@ -2120,10 +2169,10 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           return why;
         }
         const auto* lo_type = type_region_live_out(
-            *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-            ctx.method, sc.reduced_components, representative,
-            RegionMembers(sc.closures), lo_reg, /* object_cast_target */ false,
-            supply->at(lo_reg), &write_backs[lo_reg], &why);
+            *ctx.ota, ctx.insn_blocks, *ctx.uninitialized_objects,
+            ctx.ref_checker, ctx.method, sc.cfg_blocks, representative, lo_reg,
+            /* object_cast_target */ false, supply->at(lo_reg),
+            &write_backs[lo_reg], &why);
         if (lo_type == nullptr) {
           return why;
         }
@@ -2156,10 +2205,10 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           // the element back to `t`, so `t` must hold every value the region
           // can leave in the register.
           const auto* t = type_region_live_out(
-              *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
-              ctx.method, sc.reduced_components, representative,
-              representative.members, lo, /* object_cast_target */ true,
-              supply->at(lo), &write_backs[lo], &why);
+              *ctx.ota, ctx.insn_blocks, *ctx.uninitialized_objects,
+              ctx.ref_checker, ctx.method, sc.cfg_blocks, representative, lo,
+              /* object_cast_target */ true, supply->at(lo), &write_backs[lo],
+              &why);
           if (t == nullptr) {
             return why;
           }
@@ -2181,15 +2230,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
                                       sc.dispatch ? &*sc.dispatch : nullptr);
     // The call block stays in the host and writes each returned register, so
     // the live range of each write in the host must keep one register class.
-    UnorderedSet<cfg::Block*> members;
-    for (const auto* rb : UnorderedIterable(sc.reduced_components)) {
-      for (const auto* b : UnorderedIterable(rb->blocks)) {
-        members.insert(const_cast<cfg::Block*>(b));
-      }
-    }
     for (const auto& written : sc.region_plan->written_registers()) {
-      if (!reg_class_sound(ctx.method->get_code()->cfg(), members, sc.args,
-                           written.type, written.reg)) {
+      if (!reg_class_sound(ctx.method->get_code()->cfg(), sc.cfg_blocks,
+                           sc.args, written.type, written.reg)) {
         return CandidateFate::Evaluation_RegisterClass;
       }
     }
@@ -2260,14 +2303,13 @@ std::vector<SplittableClosure> to_splittable_closures(
     return std::make_unique<UninitializedObjectEnvironments>(
         get_uninitialized_object_environments(method));
   });
-  Lazy<UnorderedMap<IRInstruction*, const ReducedBlock*>> insns([&rcfg] {
-    auto res =
-        std::make_unique<UnorderedMap<IRInstruction*, const ReducedBlock*>>();
-    for (const auto* reduced_block : rcfg.blocks()) {
-      for (const auto* block : UnorderedIterable(reduced_block->blocks)) {
-        for (const auto& mie : InstructionIterable(block)) {
-          res->emplace(mie.insn, reduced_block);
-        }
+  // Maps every instruction to its block, so that `in_blocks` can tell from a
+  // candidate's cfg blocks whether an instruction is in the candidate.
+  Lazy<UnorderedMap<IRInstruction*, cfg::Block*>> insn_blocks([&cfg] {
+    auto res = std::make_unique<UnorderedMap<IRInstruction*, cfg::Block*>>();
+    for (auto* block : cfg.blocks()) {
+      for (const auto& mie : InstructionIterable(block)) {
+        res->emplace(mie.insn, block);
       }
     }
     return res;
@@ -2303,9 +2345,9 @@ std::vector<SplittableClosure> to_splittable_closures(
         /* reason */ std::nullopt, sc.region_block_count());
   };
 
-  CandidateEvalContext ctx{ota,    liveness_fp_iter, uninitialized_objects,
-                           insns,  receiver,         ref_checker,
-                           config, host_compiled,    method};
+  CandidateEvalContext ctx{ota,         liveness_fp_iter, uninitialized_objects,
+                           insn_blocks, receiver,         ref_checker,
+                           config,      host_compiled,    method};
   // Selection runs in two phases. Phase 1 evaluates each candidate on its own
   // and drops the ones that fail, without looking at overlaps. It checks the
   // arguments and results, the dex references and the net-saving gates. Phase
@@ -2357,9 +2399,15 @@ std::vector<SplittableClosure> to_splittable_closures(
   // alone suffices: they sort by how many reduced nodes they span
   // (`suffix_nodes`), most first, and a suffix that holds another's entry
   // contains it.
-  UnorderedSet<const ReducedBlock*> covered;
+  //
+  // Both sets hold cfg blocks: `covered` is the union of the selected
+  // candidates' memberships, and `claimed_net_entries` the targets of the
+  // selected net-ranked ones. For candidates that are unions of whole nodes,
+  // as every region is, the block and node answers coincide, because a target
+  // lies in its own node.
+  UnorderedSet<cfg::Block*> covered;
   // The entries of the kept net-ranked candidates.
-  UnorderedSet<const ReducedBlock*> claimed_net_entries;
+  UnorderedSet<cfg::Block*> claimed_net_entries;
   // A region and a split of several cases of a switch, a suffix or region
   // switch group, are never both kept when the switch's block is in the
   // region. The region copies that block into its split, and its call block
@@ -2371,9 +2419,9 @@ std::vector<SplittableClosure> to_splittable_closures(
   // because every case of a member's switch leads to a member or to the
   // continuation, so one of the split's entries is a member. A region with
   // several exits can hold a switch whose cases all leave it.
-  UnorderedSet<const ReducedBlock*> region_covered;
+  UnorderedSet<cfg::Block*> region_covered;
   // The switch blocks the kept switch splits edit.
-  UnorderedSet<const ReducedBlock*> edited_switches;
+  UnorderedSet<cfg::Block*> edited_switches;
   // Greedy: the predicate reads these sets and then inserts into them, so
   // which candidates survive depends on the order the sort above left them in.
   // That sort must be a total order: a tie would make the kept set
@@ -2392,42 +2440,38 @@ std::vector<SplittableClosure> to_splittable_closures(
       return true;
     };
     for (const auto* c : sc.closures) {
-      if (covered.contains(c->reduced_block)) {
+      if (covered.contains(c->target)) {
         // We already have this contained closure covered by a valid
         // containing closure
         return displaced();
       }
     }
-    if (unordered_any_of(sc.reduced_components,
-                         [&claimed_net_entries](const auto* rb) {
-                           return claimed_net_entries.contains(rb);
-                         })) {
+    if (unordered_any_of(sc.cfg_blocks, [&claimed_net_entries](auto* b) {
+          return claimed_net_entries.contains(b);
+        })) {
       return displaced();
     }
-    const ReducedBlock* edited_switch =
-        sc.switch_block != nullptr ? rcfg.get_reduced_block(sc.switch_block)
-                                   : nullptr;
-    if (edited_switch != nullptr && region_covered.contains(edited_switch)) {
+    if (sc.switch_block != nullptr &&
+        region_covered.contains(sc.switch_block)) {
       return displaced();
     }
     if (sc.is_region() &&
-        unordered_any_of(sc.reduced_components,
-                         [&edited_switches](const auto* rb) {
-                           return edited_switches.contains(rb);
-                         })) {
+        unordered_any_of(sc.cfg_blocks, [&edited_switches](auto* b) {
+          return edited_switches.contains(b);
+        })) {
       return displaced();
     }
     if (sc.rank.net_tier) {
       for (const auto* c : sc.closures) {
-        claimed_net_entries.insert(c->reduced_block);
+        claimed_net_entries.insert(c->target);
       }
     }
-    insert_unordered_iterable(covered, sc.reduced_components);
-    if (edited_switch != nullptr) {
-      edited_switches.insert(edited_switch);
+    insert_unordered_iterable(covered, sc.cfg_blocks);
+    if (sc.switch_block != nullptr) {
+      edited_switches.insert(sc.switch_block);
     }
     if (sc.is_region()) {
-      insert_unordered_iterable(region_covered, sc.reduced_components);
+      insert_unordered_iterable(region_covered, sc.cfg_blocks);
     }
     return false;
   });
@@ -2715,9 +2759,11 @@ select_splittable_closures_from_top_level_switch_cases(
           .closures = {&c},
           .grouped_heads = collect_head_ids({&c}),
           .reduced_components = {},
+          .cfg_blocks = {},
           .args = {},
       };
       insert_unordered_iterable(sc.reduced_components, c.reduced_components);
+      insert_unordered_iterable(sc.cfg_blocks, c.cfg_blocks);
       scored_closures.emplace_back(std::move(sc));
     }
     auto splittable_closures =
@@ -2972,6 +3018,7 @@ RareSuffixSelection::RareSuffixSelection(
                 .closures = {&c},
                 .grouped_heads = collect_head_ids({&c}),
                 .reduced_components = c.reduced_components,
+                .cfg_blocks = c.cfg_blocks,
                 .args = {},
             };
             sc.covered_code_units = code_size(sc.reduced_components);

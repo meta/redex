@@ -406,6 +406,11 @@ SplitResult runSplitter(
     const std::vector<DexClass*>& extra_classes = {},
     const std::function<void(DexMethod*)>& before_split = {});
 
+// `runSplitter` on the `<clinit>` of a class whose final static fields are
+// the fields of `LFinal;` that `code_sexpr` puts.
+SplitResult runSplitterOnClassInitializer(
+    std::string_view code_sexpr, const method_splitting_impl::Config& cfg);
+
 // What became of the head whose block writes a field named `<marker>_<i>`.
 // Returns nullopt when no such head was considered. That is a finding in
 // itself, and different from "it was rejected".

@@ -421,9 +421,20 @@ inline SwitchEdgeEdit host_switch_edge_edit(HostSwitchEdit edit,
 
 // A split candidate: for a suffix, every block reachable from a reduced block;
 // for a region, the blocks `region->members` lists.
+//
+// Membership is a set of cfg blocks, `cfg_blocks`. For a suffix closure the
+// set is the union of the blocks of `reduced_components`. For a region it
+// holds the same blocks as `region->members`, the id-sorted view the emitter
+// walks.
+//
+// `reduced_components` is the coarse node view: the reduced nodes the closure
+// touches, for code that works on nodes, such as reduced-graph walks
+// (`rcfg.reachable`). `srcs` are the predecessors of `target` from outside
+// `cfg_blocks`.
 struct Closure {
   const ReducedBlock* reduced_block;
   UnorderedSet<const ReducedBlock*> reduced_components;
+  UnorderedSet<cfg::Block*> cfg_blocks;
   UnorderedSet<cfg::Block*> srcs;
   cfg::Block* target;
   // Set for region closures; nullopt for suffix closures.

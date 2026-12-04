@@ -48,8 +48,7 @@ struct Fixture {
     rcfg = std::make_unique<msi::ReducedControlFlowGraph>(code->cfg());
     units = std::make_unique<msi::RegionUnits>(
         *rcfg, config,
-        [this](const msi::ReducedBlock*,
-               cfg::Block* b) -> std::optional<msi::BlockRefusal> {
+        [this](cfg::Block* b) -> std::optional<msi::BlockRefusal> {
           queried.insert(b);
           if (msi::is_ghost_exit_block(code->cfg(), b)) {
             return msi::BlockRefusal::GhostExit;

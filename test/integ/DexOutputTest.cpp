@@ -160,8 +160,8 @@ TEST_F(DexOutputTest, TEST_SIMILARITY_ORDERER) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,
@@ -222,8 +222,8 @@ TEST_F(DexOutputTest, TEST_SIMILARITY_ORDERER_PERF_SENSITIVE) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,
@@ -280,8 +280,8 @@ TEST_F(DexOutputTest, TEST_COMPRESSION_ORDERER) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,
@@ -343,8 +343,8 @@ TEST_F(DexOutputTest, TEST_COMPRESSION_ORDERER_PERF_SENSITIVE) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,
@@ -408,8 +408,8 @@ TEST_F(DexOutputTest, TEST_COLDSTART_ORDER) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,
@@ -464,8 +464,8 @@ TEST_F(DexOutputTest, TEST_COLDSTART_ORDER_EMPTY_FILE) {
 
   // Lower the code
   instruction_lowering::normalize_cfg(stores);
-  walk::parallel::methods<>(
-      scope, [](DexMethod* m) { instruction_lowering::lower(m); });
+  walk::parallel::code(
+      scope, [](DexMethod* m, IRCode&) { instruction_lowering::lower(m); });
 
   auto gtypes = std::make_shared<GatheredTypes>(&*classes);
   DexOutput dout("", &*classes, std::move(gtypes), true, 0, nullptr, 0,

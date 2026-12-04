@@ -155,10 +155,11 @@ class TypeSystem {
    * Return the set of every parent interface of a given interface.
    * The type must be an interface (not a class).
    * The direct list of interfaces implemented can be retrieved in the
-   * DexClass.
+   * DexClass. Reads only the classes' own interface lists, so it needs no
+   * TypeSystem.
    */
-  void get_all_super_interfaces(const DexType* intf, TypeSet& supers) const;
-  TypeSet get_all_super_interfaces(const DexType* intf) const;
+  static void get_all_super_interfaces(const DexType* intf, TypeSet& supers);
+  static TypeSet get_all_super_interfaces(const DexType* intf);
 
   /**
    * Return the direct children of a given interface.

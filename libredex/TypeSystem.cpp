@@ -61,7 +61,7 @@ TypeSystem::TypeSystem(const Scope& scope)
 }
 
 void TypeSystem::get_all_super_interfaces(const DexType* intf,
-                                          TypeSet& supers) const {
+                                          TypeSet& supers) {
   auto* const cls = type_class(intf);
   if (cls == nullptr) {
     return;
@@ -72,7 +72,7 @@ void TypeSystem::get_all_super_interfaces(const DexType* intf,
   }
 }
 
-TypeSet TypeSystem::get_all_super_interfaces(const DexType* intf) const {
+TypeSet TypeSystem::get_all_super_interfaces(const DexType* intf) {
   TypeSet supers;
   get_all_super_interfaces(intf, supers);
   return supers;

@@ -116,6 +116,14 @@ bool is_inference_fallback_type(const DexType* type) {
   return type == type::java_lang_Throwable();
 }
 
+// Whether the supertypes that the definition `cls` lists are the ones it has
+// at runtime. The type hierarchies of the well known external types are assumed
+// to be stable across Android versions; other external ones may differ.
+bool has_stable_supertypes(const DexClass* cls) {
+  return !cls->is_external() ||
+         g_redex->pointers_cache().m_well_known_types.contains(cls->get_type());
+}
+
 /*
  * We might not have the external DexClass to fully determine the hierarchy.
  * Therefore, be more lenient when assigning from or to external DexType.
@@ -141,10 +149,7 @@ bool check_cast_helper(const DexType* from, const DexType* to) {
   // Assume the type hierarchies of the well known external types are stable
   // across Android versions. When their class definitions present, perform the
   // regular type inheritance check.
-  if ((from_cls->is_external() &&
-       (g_redex->pointers_cache().m_well_known_types.count(from) == 0u)) ||
-      (to_cls->is_external() &&
-       (g_redex->pointers_cache().m_well_known_types.count(to) == 0u))) {
+  if (!has_stable_supertypes(from_cls) || !has_stable_supertypes(to_cls)) {
     return true;
   }
   // A class above `from` that Redex does not know is a library class, which
@@ -847,6 +852,89 @@ void validate_invoke_polymorphic(const DexMethodRef* callee) {
   }
 }
 
+// What visit_supertypes does after visiting a supertype.
+enum class VisitNext {
+  kSupertypes, // Also visit the supertypes of this one.
+  kStop, // Stop the walk.
+};
+
+// Calls `visit` on the definition of every proper supertype of `cls`, each
+// once: its superclasses, the interfaces of `cls` and of its superclasses, and
+// their superinterfaces at any depth. Stops when `visit` returns
+// VisitNext::kStop. Returns false when the walk, up to where it stopped, may
+// have missed a supertype that it would have visited: one has no definition,
+// or has a definition whose own supertypes may differ at runtime (see
+// has_stable_supertypes).
+template <typename Visit>
+bool visit_supertypes(const DexClass* cls, const Visit& visit) {
+  bool complete = true;
+  UnorderedSet<const DexType*> visited;
+  std::vector<const DexType*> pending;
+  auto push_supertypes = [&](const DexClass* sub) {
+    if (!has_stable_supertypes(sub)) {
+      complete = false;
+    }
+    for (const auto* sub_intf : *sub->get_interfaces()) {
+      pending.push_back(sub_intf);
+    }
+    // An interface's superclass in dex is java.lang.Object, which is not one of
+    // its superinterfaces.
+    if (!is_interface(sub) && sub->get_super_class() != nullptr) {
+      pending.push_back(sub->get_super_class());
+    }
+  };
+  push_supertypes(cls);
+  while (!pending.empty()) {
+    const auto* type = pending.back();
+    pending.pop_back();
+    if (!visited.insert(type).second) {
+      continue;
+    }
+    const auto* def = type_class(type);
+    if (def == nullptr) {
+      complete = false;
+      continue;
+    }
+    const auto next = visit(def);
+    if (next == VisitNext::kStop) {
+      break;
+    }
+    push_supertypes(def);
+  }
+  return complete;
+}
+
+// Whether the interface `intf` is a superinterface of `type` at any depth: an
+// interface of `type` or of one of its superclasses, or a superinterface of one
+// of those. std::nullopt when `intf` is not found but a type the walk cannot
+// see completely, `type` itself included, could still have it above `type`.
+// Unlike type::is_instance_of_if_known, it does not trust the supertypes that
+// library definitions list (see has_stable_supertypes). Like
+// check_cast_helper, it takes a type it cannot see to be a library type, which
+// never has an app interface above it, so for an app `intf` the answer is
+// never unknown.
+std::optional<bool> is_superinterface(const DexType* type,
+                                      const DexType* intf) {
+  const auto* intf_cls = type_class(intf);
+  const bool library_intf = intf_cls == nullptr || intf_cls->is_external();
+  const auto* cls = type_class(type);
+  if (cls == nullptr) {
+    return library_intf ? std::nullopt : std::optional<bool>(false);
+  }
+  bool found = false;
+  const bool complete = visit_supertypes(cls, [&](const DexClass* super) {
+    found = super->get_type() == intf;
+    return found ? VisitNext::kStop : VisitNext::kSupertypes;
+  });
+  if (found) {
+    return true;
+  }
+  if (!complete && library_intf) {
+    return std::nullopt;
+  }
+  return false;
+}
+
 void validate_invoke_super(const DexMethod* caller,
                            const DexMethodRef* callee) {
   if (callee == nullptr) {
@@ -864,6 +952,35 @@ void validate_invoke_super(const DexMethod* caller,
   auto* callee_cls = type_class(callee->get_class());
   if ((callee_cls == nullptr) || !is_interface(callee_cls)) {
     return;
+  }
+
+  // ART's verifier accepts an invoke-super that names an interface only if the
+  // interface is a superinterface of the caller's class, at any depth, or,
+  // from Android 11, the caller's own interface (the IsStrictlyAssignableFrom
+  // check of MethodVerifier::VerifyInvocationArgs). Android 7 to 10 flag the
+  // caller's own interface as a soft verification failure, which does not stop
+  // the class from loading. The test below rejects only calls that every
+  // Android version from 7 on rejects, so it accepts the caller's own
+  // interface: kotlinc makes such calls in its `$jd` accessors, static
+  // interface methods through which its DefaultImpls compatibility classes call
+  // that interface's default methods.
+  //
+  // The check ignores the dex version on purpose: d8 already emits invoke-super
+  // calls to library default methods into dex 035 input (see the known gaps in
+  // DexVersion.h).
+  const auto* caller_type = caller->get_class();
+  // An unknown answer forgives only this test: what the call runs depends on
+  // the named interface alone, not on the caller's supertypes, and is checked
+  // below.
+  if (caller_type != callee_cls->get_type() &&
+      is_superinterface(caller_type, callee_cls->get_type()) ==
+          std::optional<bool>(false)) {
+    std::ostringstream out;
+    out << "\nillegal invoke-super to interface method "
+        << show_deobfuscated(callee) << " in " << show_deobfuscated(caller)
+        << ": " << show_deobfuscated(callee_cls)
+        << " is not a superinterface of " << show_deobfuscated(caller_type);
+    throw TypeCheckingException(out.str());
   }
 
   if (callee->is_def()) {

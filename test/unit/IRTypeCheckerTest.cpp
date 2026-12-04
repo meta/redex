@@ -3092,6 +3092,261 @@ TEST_F(IRTypeCheckerTest, invokeSuperInterfaceMethod) {
               MatchesRegex(".*\nillegal invoke-super to interface method.*"));
 }
 
+class IRTypeCheckerInvokeSuperTest : public RedexTest {
+ protected:
+  IRTypeCheckerInvokeSuperTest() { create_object_class(); }
+
+  enum class Declares { kNothing, kAbstractM, kDefaultM };
+
+  // Defines the interface `name` that extends `supers` and declares `m()V` as
+  // `declares` says; with `external`, as a library interface, such as one of
+  // the Android framework.
+  static void make_interface(const std::string& name,
+                             std::initializer_list<const char*> supers,
+                             Declares declares,
+                             bool external = false) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    creator.set_super(type::java_lang_Object());
+    for (const auto* super : supers) {
+      creator.add_interface(DexType::make_type(super));
+    }
+    auto* m = DexMethod::make_method(name + ".m:()V");
+    if (external) {
+      always_assert(declares == Declares::kDefaultM);
+      creator.set_external();
+      auto* def = dynamic_cast<DexMethod*>(m);
+      def->set_access(ACC_PUBLIC);
+      def->set_virtual(true);
+      def->set_external();
+      creator.add_method(def);
+    } else if (declares == Declares::kAbstractM) {
+      creator.add_method(
+          m->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+    } else if (declares == Declares::kDefaultM) {
+      creator.add_method(
+          m->make_concrete(ACC_PUBLIC,
+                           assembler::ircode_from_string(
+                               "((load-param-object v0) (return-void))"),
+                           /* is_virtual */ true));
+    }
+    creator.create();
+  }
+
+  // Defines the class or interface `name` with superclass `super`, interfaces
+  // `intfs` and access flags `access`, and returns its method `run()V`, which
+  // calls `callee` with invoke-super.
+  static DexMethod* make_caller(const std::string& name,
+                                const char* super,
+                                std::initializer_list<const char*> intfs,
+                                const std::string& callee,
+                                DexAccessFlags access = ACC_PUBLIC) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_access(access);
+    creator.set_super(DexType::make_type(super));
+    for (const auto* intf : intfs) {
+      creator.add_interface(DexType::make_type(intf));
+    }
+    auto* run = assembler::method_from_string(R"(
+      (method (public) ")" + name + R"(.run:()V"
+       (
+        (load-param-object v0)
+        (invoke-super (v0) ")" + callee + R"(")
+        (return-void)
+       )
+      )
+    )");
+    creator.add_method(run);
+    creator.create();
+    return run;
+  }
+
+  // Adds to the existing interface `intf` the static method
+  // `access$m$jd(LI;)V`, which calls `callee` on its argument with
+  // invoke-super, and returns it.
+  static DexMethod* make_static_accessor(const std::string& intf,
+                                         const std::string& callee) {
+    auto* accessor = assembler::method_from_string(R"(
+      (method (public static synthetic) ")" + intf +
+                                                   R"(.access$m$jd:(LI;)V"
+       (
+        (load-param-object v0)
+        (invoke-super (v0) ")" + callee + R"(")
+        (return-void)
+       )
+      )
+    )");
+    type_class(DexType::make_type(intf))->add_method(accessor);
+    return accessor;
+  }
+
+  static std::string check(DexMethod* method) {
+    IRTypeChecker checker(method, /* validate_access */ false,
+                          /* validate_invoke_super */ true);
+    checker.run();
+    return checker.good() ? "" : checker.what();
+  }
+};
+
+TEST_F(IRTypeCheckerInvokeSuperTest, notASuperinterface) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {}, "LI;.m:()V");
+  EXPECT_THAT(check(run),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LC;.run:\\(\\)V: LI; is not a "
+                           "superinterface of LC;.*"));
+}
+
+// A default method from outside the app, such as one of the Android framework,
+// called from a class that does not implement its interface.
+TEST_F(IRTypeCheckerInvokeSuperTest, externalDefaultMethodOfNonSuperinterface) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {}, "LExternal;.m:()V");
+  EXPECT_THAT(
+      check(run),
+      MatchesRegex(".*\nillegal invoke-super to interface method "
+                   "LExternal;.m:\\(\\)V in LC;.run:\\(\\)V: LExternal; is "
+                   "not a superinterface of LC;.*"));
+}
+
+TEST_F(IRTypeCheckerInvokeSuperTest, notASuperinterfaceFromStaticAccessor) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  make_interface("LJ;", {}, Declares::kNothing);
+  auto* accessor = make_static_accessor("LJ;", "LI;.m:()V");
+  EXPECT_THAT(check(accessor),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LJ;.access\\$m\\$jd:\\(LI;\\)V: "
+                           "LI; is not a superinterface of LJ;.*"));
+}
+
+// d8 compiles Kotlin's `super.onBindingDied(name)` in a ServiceConnection to
+// this call even in dex 035 (see DexVersion.h). Android versions whose library
+// declares the default method run it.
+TEST_F(IRTypeCheckerInvokeSuperTest, externalDefaultMethodOfSuperinterface) {
+  ClassCreator intf_creator(
+      DexType::make_type("Landroid/content/ServiceConnection;"));
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_external();
+  auto* on_binding_died = dynamic_cast<DexMethod*>(DexMethod::make_method(
+      "Landroid/content/ServiceConnection;"
+      ".onBindingDied:(Landroid/content/ComponentName;)V"));
+  on_binding_died->set_access(ACC_PUBLIC);
+  on_binding_died->set_virtual(true);
+  on_binding_died->set_external();
+  intf_creator.add_method(on_binding_died);
+  intf_creator.create();
+  ClassCreator creator(DexType::make_type("LC;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_interface(
+      DexType::make_type("Landroid/content/ServiceConnection;"));
+  auto* method = assembler::method_from_string(R"(
+    (method (public) "LC;.onBindingDied:(Landroid/content/ComponentName;)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (invoke-super (v0 v1) "Landroid/content/ServiceConnection;.onBindingDied:(Landroid/content/ComponentName;)V")
+      (return-void)
+     )
+    )
+  )");
+  creator.add_method(method);
+  creator.create();
+  EXPECT_EQ(check(method), "");
+}
+
+// javac requires a direct superinterface, but ART's verifier accepts any.
+TEST_F(IRTypeCheckerInvokeSuperTest,
+       externalDefaultMethodOfIndirectSuperinterface) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  make_interface("LJ;", {"LExternal;"}, Declares::kNothing);
+  make_caller("LB;", "Ljava/lang/Object;", {"LJ;"}, "LJ;.m:()V");
+  auto* run = make_caller("LC;", "LB;", {}, "LExternal;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+TEST_F(IRTypeCheckerInvokeSuperTest,
+       externalDefaultMethodOfInterfaceOfUndefinedSupertype) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  auto* run = make_caller("LC;", "LMissing;", {}, "LExternal;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+TEST_F(IRTypeCheckerInvokeSuperTest,
+       externalDefaultMethodFromUndefinedCallerClass) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  auto* run = assembler::method_from_string(R"(
+    (method (public) "LC;.run:()V"
+     (
+      (load-param-object v0)
+      (invoke-super (v0) "LExternal;.m:()V")
+      (return-void)
+     )
+    )
+  )");
+  EXPECT_EQ(check(run), "");
+}
+
+// The library definition of `Framework` need not list the interfaces that
+// `Framework` implements on every Android version, so `External` may be a
+// superinterface of `C` at runtime.
+TEST_F(IRTypeCheckerInvokeSuperTest,
+       externalDefaultMethodOfInterfaceOfExternalSuperclass) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  ClassCreator creator(DexType::make_type("LFramework;"));
+  creator.set_super(type::java_lang_Object());
+  creator.set_external();
+  creator.create();
+  auto* run = make_caller("LC;", "LFramework;", {}, "LExternal;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// A class the check cannot see is a library class, and no library class
+// implements the app interface `I`, so the call throws
+// IncompatibleClassChangeError.
+TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfUndefinedSupertype) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* run = make_caller("LC;", "LMissing;", {}, "LI;.m:()V");
+  EXPECT_THAT(check(run),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LC;.run:\\(\\)V: LI; is not a "
+                           "superinterface of LC;.*"));
+}
+
+// Whatever interfaces the library class `Framework` implements on an Android
+// version, the app interface `I` is not among them.
+TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfExternalSuperclass) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  ClassCreator creator(DexType::make_type("LFramework;"));
+  creator.set_super(type::java_lang_Object());
+  creator.set_external();
+  creator.create();
+  auto* run = make_caller("LC;", "LFramework;", {}, "LI;.m:()V");
+  EXPECT_THAT(check(run),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LC;.run:\\(\\)V: LI; is not a "
+                           "superinterface of LC;.*"));
+}
+
+// A caller class without a definition is taken to be a library class, which
+// does not implement the app interface `I`.
+TEST_F(IRTypeCheckerInvokeSuperTest, appDefaultMethodFromUndefinedCallerClass) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* run = assembler::method_from_string(R"(
+    (method (public) "LC;.run:()V"
+     (
+      (load-param-object v0)
+      (invoke-super (v0) "LI;.m:()V")
+      (return-void)
+     )
+    )
+  )");
+  EXPECT_THAT(check(run),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LC;.run:\\(\\)V: LI; is not a "
+                           "superinterface of LC;.*"));
+}
+
 TEST_F(IRTypeCheckerTest, synchronizedThrowOutsideCatchAllInTry) {
   auto* method = DexMethod::make_method("LFoo;.bar:()V;")
                      ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);

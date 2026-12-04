@@ -29,6 +29,16 @@ namespace {
 using namespace optimize_enums;
 using namespace ir_analyzer;
 
+// Whether source `src` of `insn` in the constructor `ctor` holds the instance
+// under construction.
+bool holds_receiver(const DexMethod* ctor,
+                    const live_range::UseDefChains& use_def_chains,
+                    const IRInstruction* insn,
+                    src_index_t src) {
+  return live_range::get_single_def(use_def_chains, insn, src) ==
+         ctor->get_code()->cfg().get_first_param_instruction();
+}
+
 // Whether the method references any candidate enum, and therefore must be
 // analyzed. This intentionally does NOT skip methods whose candidate enums are
 // already rejected: rejection is accumulated concurrently, so gating on it
@@ -138,6 +148,13 @@ class EnumUpcastDetector {
 
   void run(const EnumFixpointIterator& engine,
            const cfg::ControlFlowGraph& cfg) {
+    // In a candidate's constructor, find which registers hold the instance
+    // under construction: initializing it as an `Enum` is no upcast, and
+    // writing its own fields is no write outside its initializer.
+    if (method::is_init(m_method) &&
+        m_candidate_enums->count_unsafe(m_method->get_class()) != 0u) {
+      m_ctor_chains = live_range::MoveAwareChains(cfg).get_use_def_chains();
+    }
     if (m_config->support_kt_19_enum_entries && method::is_clinit(m_method) &&
         m_candidate_enums->count_unsafe(m_method->get_class()) != 0u) {
       m_clinit_chains.emplace(
@@ -232,8 +249,7 @@ class EnumUpcastDetector {
       break;
     case OPCODE_IPUT_OBJECT:
       process_isput_object(insn, env);
-      reject(insn, insn->get_field()->get_class(),
-             UnsafeType::kUsageIFieldSetOutsideInit);
+      process_iput(insn);
       break;
     case OPCODE_IPUT:
     case OPCODE_IPUT_WIDE:
@@ -241,8 +257,7 @@ class EnumUpcastDetector {
     case OPCODE_IPUT_BYTE:
     case OPCODE_IPUT_CHAR:
     case OPCODE_IPUT_SHORT:
-      reject(insn, insn->get_field()->get_class(),
-             UnsafeType::kUsageIFieldSetOutsideInit);
+      process_iput(insn);
       break;
     case OPCODE_SGET_OBJECT:
       process_sget_object(insn);
@@ -419,6 +434,19 @@ class EnumUpcastDetector {
       }
     }
     process_isput_object(insn, env);
+  }
+
+  /**
+   * Only a candidate's own constructor may set its instance fields, and only on
+   * the instance under construction. This checks the write itself; the stored
+   * value is checked by `process_isput_object`, like that of any other store.
+   */
+  void process_iput(const IRInstruction* insn) const {
+    if (m_ctor_chains && writes_own_field(m_method, *m_ctor_chains, insn)) {
+      return;
+    }
+    reject(insn, insn->get_field()->get_class(),
+           UnsafeType::kUsageIFieldSetOutsideInit);
   }
 
   /**
@@ -603,7 +631,9 @@ class EnumUpcastDetector {
   /**
    * Direct calls are checked like any other call, including the constructor
    * calls in a candidate's <clinit>: the candidate may stay an enum, and its
-   * constructor's parameters then keep their types.
+   * constructor's parameters then keep their types. The exception is a
+   * candidate's constructor initializing the instance under construction as
+   * an `Enum`.
    */
   void process_direct_invocation(const IRInstruction* insn,
                                  const EnumTypeEnvironment* env) const {
@@ -611,6 +641,11 @@ class EnumUpcastDetector {
     auto* invoked = insn->get_method();
     if (m_clinit_chains && is_kt_enum_entries_list_ctor(invoked)) {
       process_enum_entries_input(insn, 1, env, UnsafeType::kUsageCastParameter);
+      return;
+    }
+    if (invoked == method::java_lang_Enum_ctor() && m_ctor_chains &&
+        holds_receiver(m_method, *m_ctor_chains, insn, 0)) {
+      process_general_invocation(insn, env, /* unchecked_srcs */ {0});
       return;
     }
     process_general_invocation(insn, env);
@@ -958,6 +993,9 @@ class EnumUpcastDetector {
   Config* m_config;
   const ConcurrentSet<const DexType*>* m_candidate_enums;
   const RejectFn& m_reject_fn;
+  // In a candidate's constructor, its use-def chains, which tell which
+  // registers hold the instance under construction; absent elsewhere.
+  std::optional<live_range::UseDefChains> m_ctor_chains;
   // The chains of a candidate's `<clinit>`, where Kotlin builds `$ENTRIES`;
   // absent elsewhere, and computed only when an instruction needs them.
   mutable std::optional<Lazy<live_range::LazyLiveRanges>> m_clinit_chains;
@@ -1268,16 +1306,26 @@ void reject_unsafe_enums(
       return;
     }
 
-    // When doing static analysis, simply skip some javac-generated enum
-    // methods <init>, values(), and valueOf(String). Skip unconditionally:
-    // these methods have known-safe patterns and are only ever analyzed (under
-    // the old rejected-class gate) once the enum is already rejected, so
-    // skipping them never changes which enums are rejected -- it only avoids
-    // recording spurious, scheduling-dependent reasons against an
-    // already-rejected enum.
-    if ((candidate_enums->count_unsafe(method->get_class()) != 0u) &&
-        (method::is_init(method) || is_enum_values(method) ||
-         is_enum_valueof(method))) {
+    // When doing static analysis, simply skip the javac-generated methods
+    // values() and valueOf(String) of a candidate. Skip unconditionally: these
+    // methods have known-safe patterns and are only ever analyzed (under the
+    // old rejected-class gate) once the enum is already rejected, so skipping
+    // them never changes which enums are rejected -- it only avoids recording
+    // spurious, scheduling-dependent reasons against an already-rejected enum.
+    const bool is_candidate_method =
+        candidate_enums->count_unsafe(method->get_class()) != 0u;
+    if (is_candidate_method &&
+        (is_enum_values(method) || is_enum_valueof(method))) {
+      return;
+    }
+    // The code of a candidate's constructors is analyzed like that of any
+    // other method: it may store a constant of another candidate in a field of
+    // a wider type, such as `Object`. The detector exempts only initializing
+    // the instance under construction as an `Enum` and writing its own fields.
+    // Their signatures are not checked: a boxed candidate's constructors are
+    // deleted.
+    if (is_candidate_method && method::is_init(method)) {
+      analyze_code(method);
       return;
     }
 
@@ -1383,8 +1431,7 @@ bool writes_own_field(const DexMethod* ctor,
                       const live_range::UseDefChains& use_def_chains,
                       const IRInstruction* iput) {
   return iput->get_field()->get_class() == ctor->get_class() &&
-         live_range::get_single_def(use_def_chains, iput, 1) ==
-             ctor->get_code()->cfg().get_first_param_instruction();
+         holds_receiver(ctor, use_def_chains, iput, 1);
 }
 
 namespace {

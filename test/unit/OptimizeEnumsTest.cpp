@@ -2018,6 +2018,115 @@ TEST_F(OptimizeEnumsTest, inheritedFieldRefKeepsEnum) {
       optimize_enums::UnsafeType::kUsageInheritedFieldRef));
 }
 
+// The usage analysis checks the code of a candidate's constructor like that of
+// any other method, except that initializing the instance under construction
+// as an `Enum` and writing its own fields on it are allowed. `ctor` is the
+// constructor of the candidate `LCtorOwner;`, whose field `o` has type
+// `Object`; `Bar` is a candidate too.
+struct CandidateCtorCase {
+  const char* name;
+  const char* ctor;
+  std::set<optimize_enums::UnsafeType> owner_reasons;
+  std::set<optimize_enums::UnsafeType> bar_reasons;
+};
+
+class OptimizeEnumsCandidateCtorTest
+    : public OptimizeEnumsTest,
+      public WithParamInterface<CandidateCtorCase> {};
+
+TEST_P(OptimizeEnumsCandidateCtorTest, rejectionReasons) {
+  auto store = create_enum_store();
+  ClassCreator cc(DexType::make_type("LCtorOwner;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_field(DexField::make_field("LCtorOwner;.o:Ljava/lang/Object;")
+                   ->make_concrete(ACC_PUBLIC));
+  cc.add_method(assembler::method_from_string(GetParam().ctor));
+  store.add_classes({cc.create()});
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  auto* owner_type = DexType::get_type("LCtorOwner;");
+  auto* bar_type = DexType::get_type("LBar;");
+  optimize_enums::Config config(100);
+  config.candidate_enums.insert(owner_type);
+  config.candidate_enums.insert(bar_type);
+  EXPECT_EQ(rejection_reasons(scope, &config, owner_type),
+            GetParam().owner_reasons);
+  // The first run erased the candidates it rejected.
+  config.candidate_enums.insert(owner_type);
+  config.candidate_enums.insert(bar_type);
+  EXPECT_EQ(rejection_reasons(scope, &config, bar_type),
+            GetParam().bar_reasons);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CandidateCtors,
+    OptimizeEnumsCandidateCtorTest,
+    Values(
+        // Storing a constant of `Bar` in an `Object` field upcasts it.
+        CandidateCtorCase{"storesOtherCandidateAsObject",
+                          R"(
+          (method (private constructor) "LCtorOwner;.<init>:(Ljava/lang/String;ILBar;)V"
+            ((load-param-object v0)
+             (load-param-object v1)
+             (load-param v2)
+             (load-param-object v3)
+             (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+             (iput-object v3 v0 "LCtorOwner;.o:Ljava/lang/Object;")
+             (return-void)))
+        )",
+                          {},
+                          {optimize_enums::UnsafeType::kUsageCastISPutObject}},
+        // The exemptions follow the instance under construction through the
+        // code, not parameter positions: this constructor, which only
+        // hand-written bytecode contains, takes its name and ordinal last.
+        CandidateCtorCase{"nameAndOrdinalInOtherPositions",
+                          R"(
+          (method (private constructor) "LCtorOwner;.<init>:(Ljava/lang/Object;ILjava/lang/String;)V"
+            ((load-param-object v0)
+             (load-param-object v1)
+             (load-param v2)
+             (load-param-object v3)
+             (invoke-direct (v0 v3 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+             (iput-object v1 v0 "LCtorOwner;.o:Ljava/lang/Object;")
+             (return-void)))
+        )",
+                          {},
+                          {}},
+        // Storing the instance under construction in an `Object` field upcasts
+        // it like any other value.
+        CandidateCtorCase{"storesInstanceAsObject",
+                          R"(
+          (method (private constructor) "LCtorOwner;.<init>:(Ljava/lang/String;I)V"
+            ((load-param-object v0)
+             (load-param-object v1)
+             (load-param v2)
+             (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+             (move-object v3 v0)
+             (iput-object v3 v0 "LCtorOwner;.o:Ljava/lang/Object;")
+             (return-void)))
+        )",
+                          {optimize_enums::UnsafeType::kUsageCastISPutObject},
+                          {}},
+        // Only the instance under construction may have its fields set.
+        CandidateCtorCase{
+            "writesAnotherInstance",
+            R"(
+          (method (private constructor) "LCtorOwner;.<init>:(Ljava/lang/String;ILCtorOwner;)V"
+            ((load-param-object v0)
+             (load-param-object v1)
+             (load-param v2)
+             (load-param-object v3)
+             (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+             (iput-object v1 v3 "LCtorOwner;.o:Ljava/lang/Object;")
+             (return-void)))
+        )",
+            {optimize_enums::UnsafeType::kUsageIFieldSetOutsideInit},
+            {}}),
+    [](const auto& info) { return info.param.name; });
+
 /* Create an enum with constants A and B whose <clinit> runs `clinit_prefix`
 and then passes the given ordinals to the constructor, like this hand-written
 Java-like code:

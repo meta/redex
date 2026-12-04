@@ -449,6 +449,21 @@ enum REREAD_OBJECT_FIELD {
 
   static Object read() { return A.o; }
 }
+// Overloaded constructors are fine when each one is simple.
+// CHECK: class: redex.OVERLOADED_CTORS
+// CHECK-NEXT: Access flags:
+// PRECHECK-NEXT: Superclass: java.lang.Enum
+// POSTCHECK-NEXT: Superclass: java.lang.Object
+enum OVERLOADED_CTORS {
+  ONE(1),
+  TWO;
+
+  final int value;
+
+  OVERLOADED_CTORS(int value) { this.value = value; }
+
+  OVERLOADED_CTORS() { this.value = 42; }
+}
 // CHECK: class: redex.CAST_CHECK_CAST
 // CHECK-NEXT: Access flags:
 // CHECK-NEXT: Superclass: java.lang.Enum
@@ -1001,5 +1016,11 @@ public class EnumTransformTest {
     assertThat(STORED_UPCAST_IN_CTOR.ONE.target.toString()).isEqualTo("TARGET");
     assertThat(STORED_BOXED_ENUM.ONE.t.ordinal()).isEqualTo(1);
     assertThat(STORED_BOXED_ENUM.ONE.t.name()).isEqualTo("Y");
+  }
+
+  @Test
+  public void overloaded_ctors() {
+    assertThat(OVERLOADED_CTORS.ONE.value).isEqualTo(1);
+    assertThat(OVERLOADED_CTORS.TWO.value).isEqualTo(42);
   }
 }

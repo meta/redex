@@ -1846,44 +1846,40 @@ class EnumTransformer final {
   }
 
   /**
-   * An instance field without a constant value per enum constant, the type of
-   * the array that keeps its values (see get_stored_array_type), and which
-   * argument of the enum's only constructor it is set from (none when the
-   * constructor stores null or never sets it).
+   * An instance field without a constant value per enum constant, and the type
+   * of the array that keeps its values (see get_stored_array_type).
    */
   struct StoredField {
     DexField* field;
     DexType* array_type;
-    std::optional<src_index_t> ctor_arg;
   };
 
   /**
-   * The stored fields of an enum and the constructor that sets them.
+   * The stored fields of an enum and, for each constructor, the argument each
+   * of them is set from (none when the constructor stores null or never sets
+   * it).
    */
   struct StoredFields {
-    const DexMethod* ctor{nullptr};
     std::vector<StoredField> fields;
+    UnorderedMap<const DexMethod*, std::vector<std::optional<src_index_t>>>
+        ctor_args;
   };
 
+  // Whether `def` puts zero, or null, in its register.
+  static bool is_zero_literal(const IRInstruction* def) {
+    return opcode::is_a_literal_const(def->opcode()) && def->get_literal() == 0;
+  }
+
   /**
-   * Find, for each of the enum's stored fields, the constructor argument it is
-   * set from. The constructor is simple: it calls `Enum.<init>` and then only
-   * puts parameters and constants into its fields. Return none when a field
-   * is set more than once or from anything but a parameter or null, or when
-   * `<clinit>` cannot allocate its array (see get_stored_array_type).
+   * Find, for each stored field, the argument of the simple constructor `ctor`
+   * it is set from: `ctor` calls `Enum.<init>` and then only puts parameters
+   * and constants into its fields. Return none when a field is set more than
+   * once or from anything but a parameter or null.
    */
-  [[nodiscard]] static std::optional<StoredFields> collect_stored_fields(
-      const DexClass* enum_cls,
-      const EnumAttributes& attributes,
-      const Config& config) {
-    StoredFields stored;
-    if (attributes.m_stored_fields.empty()) {
-      return stored;
-    }
-    const auto ctors = enum_cls->get_ctors();
-    // `is_safe_enum` admits only enums with one constructor.
-    stored.ctor = only(ctors);
-    const auto& cfg = stored.ctor->get_code()->cfg();
+  [[nodiscard]] static std::optional<std::vector<std::optional<src_index_t>>>
+  collect_simple_ctor_args(const DexMethod* ctor,
+                           const std::vector<StoredField>& fields) {
+    const auto& cfg = ctor->get_code()->cfg();
     const auto param_to_arg = get_load_param_map(cfg);
     live_range::MoveAwareChains chains(cfg);
     const auto use_def_chains = chains.get_use_def_chains();
@@ -1894,7 +1890,9 @@ class EnumTransformer final {
         continue;
       }
       auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
-      if (!attributes.m_stored_fields.contains(field)) {
+      if (std::none_of(fields.begin(), fields.end(), [&](const auto& stored) {
+            return stored.field == field;
+          })) {
         continue;
       }
       const auto* def = live_range::get_single_def(use_def_chains, insn, 0);
@@ -1906,8 +1904,7 @@ class EnumTransformer final {
           return std::nullopt;
         }
         arg = param_it->second;
-      } else if (def == nullptr || !opcode::is_a_literal_const(def->opcode()) ||
-                 def->get_literal() != 0) {
+      } else if (def == nullptr || !is_zero_literal(def)) {
         // The constructor is simple, so the value is a literal. Null leaves
         // every slot null; a string constant in a field of another type, as
         // in Kotlin's `val label: CharSequence = "x"`, keeps the enum.
@@ -1917,6 +1914,23 @@ class EnumTransformer final {
         return std::nullopt;
       }
     }
+    std::vector<std::optional<src_index_t>> args;
+    for (const auto& stored : fields) {
+      auto it = field_to_arg.find(stored.field);
+      args.push_back(it == field_to_arg.end() ? std::nullopt : it->second);
+    }
+    return args;
+  }
+
+  /**
+   * Find, for each of the enum's stored fields and each constructor, the
+   * constructor argument it is set from (see collect_simple_ctor_args).
+   */
+  [[nodiscard]] static std::optional<StoredFields> collect_stored_fields(
+      const DexClass* enum_cls,
+      const EnumAttributes& attributes,
+      const Config& config) {
+    StoredFields stored;
     for (auto* field : enum_cls->get_ifields()) {
       if (!attributes.m_stored_fields.contains(field)) {
         continue;
@@ -1926,10 +1940,18 @@ class EnumTransformer final {
       if (array_type == nullptr) {
         return std::nullopt;
       }
-      auto it = field_to_arg.find(field);
-      stored.fields.push_back(
-          {field, array_type,
-           it == field_to_arg.end() ? std::nullopt : it->second});
+      stored.fields.push_back({field, array_type});
+    }
+    if (stored.fields.empty()) {
+      return stored;
+    }
+    // `is_safe_enum` admits only enums whose constructors are all simple.
+    for (const auto* ctor : enum_cls->get_ctors()) {
+      auto args = collect_simple_ctor_args(ctor, stored.fields);
+      if (!args) {
+        return std::nullopt;
+      }
+      stored.ctor_args.emplace(ctor, std::move(*args));
     }
     return stored;
   }
@@ -2028,7 +2050,8 @@ class EnumTransformer final {
     for (auto it = ii.begin(); it != ii.end(); ++it) {
       auto* insn = it->insn;
       if (!opcode::is_invoke_direct(insn->opcode()) ||
-          insn->get_method() != stored_fields.ctor) {
+          stored_fields.ctor_args.find(insn->get_method()->as_def()) ==
+              stored_fields.ctor_args.end()) {
         continue;
       }
       const auto* allocation =
@@ -2045,7 +2068,6 @@ class EnumTransformer final {
     struct StoredArray {
       DexField* field;
       const DexType* component;
-      std::optional<src_index_t> ctor_arg;
       // Holds the array for the rest of <clinit>; nothing else writes it.
       reg_t reg;
     };
@@ -2067,8 +2089,7 @@ class EnumTransformer final {
       array_field->set_deobfuscated_name(show_deobfuscated(array_field));
       enum_cls->add_field(array_field);
       m_stored_field_arrays.emplace(stored.field, array_field);
-      arrays.push_back(
-          {array_field, component, stored.ctor_arg, cfg.allocate_temp()});
+      arrays.push_back({array_field, component, cfg.allocate_temp()});
     }
 
     auto size_reg = cfg.allocate_temp();
@@ -2087,15 +2108,17 @@ class EnumTransformer final {
 
     cfg::CFGMutation mutation(cfg);
     for (const auto& [call, ordinal] : ctor_calls) {
+      const auto& ctor_args =
+          stored_fields.ctor_args.at(call->insn->get_method()->as_def());
       std::vector<IRInstruction*> stores{
           dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}})};
-      for (const auto& array : arrays) {
-        if (!array.ctor_arg) {
+      for (size_t i = 0; i < arrays.size(); ++i) {
+        if (!ctor_args[i]) {
           continue;
         }
-        stores.push_back(dasm(opcode::aput_opcode_for_type(array.component),
-                              {{VREG, call->insn->src(*array.ctor_arg)},
-                               {VREG, array.reg},
+        stores.push_back(dasm(opcode::aput_opcode_for_type(arrays[i].component),
+                              {{VREG, call->insn->src(*ctor_args[i])},
+                               {VREG, arrays[i].reg},
                                {VREG, ordinal_reg}}));
       }
       mutation.insert_before(call, std::move(stores));
@@ -2189,8 +2212,6 @@ class EnumTransformer final {
                            DexMethod* clinit,
                            const UnorderedSet<DexField*>& synth_fields) {
     auto* code = clinit->get_code();
-    auto ctors = enum_cls->get_ctors();
-    auto* ctor = only(ctors);
     side_effects::InvokeToSummaryMap summaries;
     auto& cfg = code->cfg();
     auto ii = InstructionIterable(cfg);
@@ -2214,8 +2235,9 @@ class EnumTransformer final {
           m.remove(it);
         }
       } else if (opcode::is_invoke_direct(insn->opcode()) &&
-                 insn->get_method() == ctor) {
-        // The enum constructor is side-effect free (see is_safe_enum). Its
+                 method::is_init(insn->get_method()) &&
+                 insn->get_method()->get_class() == enum_cls->get_type()) {
+        // The enum constructors are side-effect free (see is_safe_enum). Their
         // instance is the boxed constant now, which may have other uses.
         m.remove(it);
       } else if ((opcode::is_invoke_static(insn->opcode()) &&
@@ -2232,7 +2254,7 @@ class EnumTransformer final {
     cfg.calculate_exit_block();
     ptrs::FixpointIterator fp_iter(cfg);
     fp_iter.run(ptrs::Environment());
-    used_vars::FixpointIterator uv_fpiter(fp_iter, summaries, cfg, ctor);
+    used_vars::FixpointIterator uv_fpiter(fp_iter, summaries, cfg, clinit);
     uv_fpiter.run(used_vars::UsedVarsSet());
     auto dead_instructions = used_vars::get_dead_instructions(cfg, uv_fpiter);
     for (const auto& insn : dead_instructions) {

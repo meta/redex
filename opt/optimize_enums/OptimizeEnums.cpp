@@ -300,10 +300,11 @@ class OptimizeEnums {
     };
 
     /**
-     * An enum is safe if it is not external and has only one simple enum
-     * constructor. Static fields, primitive or string instance fields, other
-     * instance fields with `box_enums_with_object_fields`, virtual methods and,
-     * with `box_enums_with_interfaces`, interfaces are safe: the usage analysis
+     * An enum is safe if it is not external and its constructors are simple
+     * enum constructors, only one unless `box_enums_with_several_ctors`. Static
+     * fields, primitive or string instance fields, other instance fields with
+     * `box_enums_with_object_fields`, virtual methods and, with
+     * `box_enums_with_interfaces`, interfaces are safe: the usage analysis
      * rejects an enum that code uses as one of its interfaces.
      */
 
@@ -336,9 +337,13 @@ class OptimizeEnums {
       }
 
       const auto& ctors = cls->get_ctors();
-      if (ctors.size() != 1) {
+      if (!config.box_enums_with_several_ctors && ctors.size() > 1) {
         utypes.insert(UnsafeType::kMultipleCtors);
-      } else if (!is_simple_enum_constructor(ctors.front())) {
+      } else if (ctors.empty() ||
+                 !std::all_of(ctors.begin(), ctors.end(),
+                              [](const DexMethod* ctor) {
+                                return is_simple_enum_constructor(ctor);
+                              })) {
         utypes.insert(UnsafeType::kComplexCtor);
       }
 
@@ -928,6 +933,8 @@ void OptimizeEnumsPass::bind_config() {
        "Box enums with instance fields of types other than primitives and "
        "String; their values are kept in arrays. Works without "
        "box_enums_with_computed_fields.");
+  bind("box_enums_with_several_ctors", false, m_box_enums_with_several_ctors,
+       "Box enums with more than one constructor that calls Enum.<init>.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -952,6 +959,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.box_enums_with_interfaces = m_box_enums_with_interfaces;
     config.box_enums_with_computed_fields = m_box_enums_with_computed_fields;
     config.box_enums_with_object_fields = m_box_enums_with_object_fields;
+    config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
     const auto min_sdk = mgr.get_redex_options().min_sdk;
     if (conf.get_android_sdk_api_file(min_sdk)) {
       config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);

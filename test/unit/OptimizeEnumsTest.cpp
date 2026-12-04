@@ -6511,6 +6511,110 @@ TEST_F(OptimizeEnumsTest, storedFieldComputedByOwnStaticMethodIsBoxed) {
   EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
 }
 
+// Without `box_enums_with_several_ctors`, an enum with a second simple
+// constructor stays an enum for that reason alone.
+TEST_F(OptimizeEnumsTest, enumWithSeveralCtorsStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* second_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LBar;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (return-void)))
+  )");
+  second_ctor->get_code()->build_cfg();
+  bar->add_method(second_ctor);
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_several_ctors", false));
+
+  EXPECT_TRUE(is_enum(bar));
+  EXPECT_EQ(metrics["reason.MultipleCtors"], 1);
+}
+
+// Two simple constructors set one stored field from different arguments, and
+// each constant's slot gets the argument of the constructor that builds it, in
+// this Java-like view of `<clinit>`:
+//
+//   enum Outer {
+//     A, B;
+//     final int i;
+//     Outer(int i) { this.i = i; }
+//     Outer(int unused, int i) { this.i = i; }
+//     static {
+//       int c = Helper.compute();
+//       A = new Outer(c);     // A.i is c
+//       B = new Outer(c, 9);  // B.i is 9
+//     }
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldOfSeveralSimpleConstructors) {
+  auto store = create_enum_store();
+  build_outer_computing(store, R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((invoke-static () "LHelper;.compute:()I")
+       (move-result v0)
+       (const v7 9)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const-string "B")
+       (move-result-pseudo-object v8)
+       (const v9 1)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v10)
+       (invoke-direct (v10 v8 v9 v0 v7) "LOuter;.<init>:(Ljava/lang/String;III)V")
+       (sput-object v10 "LOuter;.B:LOuter;")
+       (const v4 2)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (aput-object v10 v4 v9)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  outer->add_field(
+      DexField::make_field("LOuter;.B:LOuter;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  auto* second_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;III)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (load-param v4)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput v4 v0 "LOuter;.i:I")
+       (return-void)))
+  )");
+  second_ctor->get_code()->build_cfg();
+  outer->add_method(second_ctor);
+  auto options = pass_option("box_enums_with_several_ctors", true);
+  options["box_enums_with_computed_fields"] = true;
+  run_optimize_enums(std::move(store), options);
+
+  ASSERT_EQ(outer->get_super_class(), type::java_lang_Object());
+  // The slot and the register each array store in `<clinit>` writes.
+  cfg::ScopedCFG cfg(outer->get_clinit()->get_code());
+  UnorderedMap<reg_t, int64_t> literals;
+  std::vector<std::pair<int64_t, reg_t>> stores;
+  for (const auto& mie : cfg::InstructionIterable(*cfg)) {
+    if (mie.insn->opcode() == OPCODE_CONST) {
+      literals[mie.insn->dest()] = mie.insn->get_literal();
+    } else if (opcode::is_an_aput(mie.insn->opcode())) {
+      auto it = literals.find(mie.insn->src(2));
+      stores.emplace_back(it == literals.end() ? -1 : it->second,
+                          mie.insn->src(0));
+    }
+  }
+  EXPECT_EQ(stores, (std::vector<std::pair<int64_t, reg_t>>{{0, 0}, {1, 7}}));
+}
+
 // Adds `LOuter;`, an enum like this Java code, whose constructor stores a
 // constant of the enum `Bar` in a field of type `Object`:
 //

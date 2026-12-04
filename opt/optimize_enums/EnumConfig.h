@@ -73,6 +73,11 @@ struct Config {
    */
   bool box_enums_with_object_fields{false};
   /**
+   * Whether an enum with more than one constructor that calls `Enum.<init>`
+   * may be boxed.
+   */
+  bool box_enums_with_several_ctors{false};
+  /**
    * The API of the minimum SDK, which decides whether a class may reference an
    * external type it does not reference yet (see RefChecker), or null when its
    * file is missing, which makes every external type unavailable.

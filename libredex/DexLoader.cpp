@@ -16,6 +16,7 @@
 #include "DexAccess.h"
 #include "DexCallSite.h"
 #include "DexDefs.h"
+#include "DexVersion.h"
 #include "Show.h"
 #include "Trace.h"
 #include "TypeUtil.h"
@@ -160,36 +161,39 @@ void validate_dex_header(const dex_header* dh,
   bool supported = false;
   bool is_this_dex_version = false;
   switch (support_dex_version) {
-  case 39:
+  case dex_version::kConstMethodHandles:
     is_this_dex_version =
         memcmp(dh->magic, DEX_HEADER_DEXMAGIC_V39, sizeof(dh->magic)) == 0;
     supported = supported || is_this_dex_version;
     if (is_this_dex_version) {
-      input_dex_version = std::max(input_dex_version, 39);
+      input_dex_version =
+          std::max(input_dex_version, dex_version::kConstMethodHandles);
     }
     [[fallthrough]]; /* intentional fallthrough to also check for v38 */
-  case 38:
+  case dex_version::kMethodHandles:
     is_this_dex_version =
         memcmp(dh->magic, DEX_HEADER_DEXMAGIC_V38, sizeof(dh->magic)) == 0;
     supported = supported || is_this_dex_version;
     if (is_this_dex_version) {
-      input_dex_version = std::max(input_dex_version, 38);
+      input_dex_version =
+          std::max(input_dex_version, dex_version::kMethodHandles);
     }
     [[fallthrough]]; /* intentional fallthrough to also check for v37 */
-  case 37:
+  case dex_version::kDefaultMethods:
     is_this_dex_version =
         memcmp(dh->magic, DEX_HEADER_DEXMAGIC_V37, sizeof(dh->magic)) == 0;
     supported = supported || is_this_dex_version;
     if (is_this_dex_version) {
-      input_dex_version = std::max(input_dex_version, 37);
+      input_dex_version =
+          std::max(input_dex_version, dex_version::kDefaultMethods);
     }
     [[fallthrough]]; /* intentional fallthrough to also check for v35 */
-  case 35:
+  case dex_version::kBaseline:
     is_this_dex_version =
         memcmp(dh->magic, DEX_HEADER_DEXMAGIC_V35, sizeof(dh->magic)) == 0;
     supported = supported || is_this_dex_version;
     if (is_this_dex_version) {
-      input_dex_version = std::max(input_dex_version, 35);
+      input_dex_version = std::max(input_dex_version, dex_version::kBaseline);
     }
     break;
   default:
@@ -953,7 +957,8 @@ DexClasses load_classes_from_dex(const dex_header* dh,
   auto size = dh->file_size;
 
   return load_classes_from_dex(std::move(non_owning), size, location, balloon,
-                               throw_on_balloon_error, 35, p);
+                               throw_on_balloon_error, dex_version::kBaseline,
+                               p);
 }
 
 std::string load_dex_magic_from_dex(const DexLocation* location) {

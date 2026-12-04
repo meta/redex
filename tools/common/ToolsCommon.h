@@ -10,6 +10,7 @@
 #include "ConfigFiles.h"
 #include "DexStats.h"
 #include "DexStore.h"
+#include "DexVersion.h"
 #include "RedexOptions.h"
 
 namespace redex {
@@ -34,7 +35,7 @@ void load_classes_from_dexes_and_metadata(
     dex_stats_t& input_totals,
     std::vector<dex_stats_t>& input_dexes_stats,
     int& input_dex_version,
-    int support_dex_version = 35);
+    int support_dex_version = dex_version::kBaseline);
 
 std::string get_dex_output_name(const std::string& output_dir,
                                 const DexStore& store,

@@ -14,6 +14,7 @@
 #include "DexIdx.h"
 #include "DexStats.h"
 #include "DexUtil.h"
+#include "DexVersion.h"
 
 class DexLoader {
  public:
@@ -39,12 +40,12 @@ class DexLoader {
   static DexLoader create(const DexLocation* location,
                           DataUPtr data,
                           size_t size,
-                          int support_dex_version = 35,
+                          int support_dex_version = dex_version::kBaseline,
                           Parallel parallel = Parallel::kYes);
 
   // Convenience API to load from file.
   static DexLoader create(const DexLocation* location,
-                          int support_dex_version = 35,
+                          int support_dex_version = dex_version::kBaseline,
                           Parallel parallel = Parallel::kYes);
 
   DexClasses& get_classes() { return m_classes; }
@@ -72,7 +73,7 @@ DexClasses load_classes_from_dex(
     int* input_dex_version = nullptr,
     bool balloon = true,
     bool throw_on_balloon_error = true,
-    int support_dex_version = 35,
+    int support_dex_version = dex_version::kBaseline,
     DexLoader::Parallel p = DexLoader::Parallel::kYes);
 DexClasses load_classes_from_dex(
     const dex_header* dh,
@@ -86,7 +87,7 @@ DexClasses load_classes_from_dex(
     const DexLocation* location,
     bool balloon = true,
     bool throw_on_balloon_error = true,
-    int support_dex_version = 35,
+    int support_dex_version = dex_version::kBaseline,
     DexLoader::Parallel p = DexLoader::Parallel::kYes);
 
 std::string load_dex_magic_from_dex(const DexLocation* location);

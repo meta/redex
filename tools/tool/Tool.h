@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "DexStore.h"
+#include "DexVersion.h"
 #include "ToolRegistry.h"
 
 namespace po = boost::program_options;
@@ -49,7 +50,7 @@ class Tool {
                        const std::string& dexen_dir,
                        bool balloon = true,
                        bool throw_on_balloon_error = true,
-                       int support_dex_version = 35);
+                       int support_dex_version = dex_version::kBaseline);
 
   void add_standard_options(po::options_description& options) const;
 
@@ -66,4 +67,4 @@ void load_root_dexen(DexStore& store,
                      bool balloon = false,
                      bool throw_on_balloon_error = true,
                      bool verbose = true,
-                     int support_dex_version = 35);
+                     int support_dex_version = dex_version::kBaseline);

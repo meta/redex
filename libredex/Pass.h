@@ -12,6 +12,7 @@
 #include "Configurable.h"
 #include "DeterministicContainers.h"
 #include "DexStore.h"
+#include "DexVersion.h"
 #include "RedexProperties.h"
 #include "Traits.h"
 
@@ -34,7 +35,9 @@ class Pass : public Configurable {
 
   bool is_analysis_pass() const { return m_kind == ANALYSIS; }
 
-  virtual int pass_support_dex_version() { return 35; }
+  // The newest dex version whose features this pass handles; PassManager
+  // checks it against the input (see DexVersion.h).
+  virtual int pass_support_dex_version() { return dex_version::kBaseline; }
 
   bool need_dex_version_support(int input_dex_version,
                                 int check_against_version) {

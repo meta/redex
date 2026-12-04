@@ -32,7 +32,7 @@ void load_store_dexen(DexStore& store,
                       bool verbose,
                       bool balloon,
                       bool throw_on_balloon_error,
-                      int support_dex_version = 35) {
+                      int support_dex_version = dex_version::kBaseline) {
   for (const auto& file_path : store_metadata.get_files()) {
     if (verbose) {
       std::cout << "Loading " << file_path << '\n';

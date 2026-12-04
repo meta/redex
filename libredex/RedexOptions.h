@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <string>
 
+#include "DexVersion.h"
+
 namespace Json {
 class Value;
 } // namespace Json
@@ -54,7 +56,7 @@ class RedexOptions {
   // Emit the dexvt build-side export (symbolicated disassembly + PGO + sizes).
   bool emit_dexvt{false};
   int32_t min_sdk{0};
-  int32_t input_dex_version{35};
+  int32_t input_dex_version{dex_version::kBaseline};
   Architecture arch{Architecture::UNKNOWN};
   DebugInfoKind debug_info_kind{DebugInfoKind::NoCustomSymbolication};
   std::string jni_summary_path;

@@ -53,6 +53,7 @@
 #include "DexLoader.h"
 #include "DexOutput.h"
 #include "DexPosition.h"
+#include "DexVersion.h"
 #include "DexVt.h"
 #include "DuplicateClasses.h"
 #include "GlobalConfig.h"
@@ -1555,7 +1556,8 @@ void redex_frontend(ConfigFiles& conf, /* input */
     std::vector<dex_stats_t> input_dexes_stats;
     int input_dex_version = 0;
     int64_t support_dex_version;
-    json_config.get("support_dex_version", 35, support_dex_version);
+    json_config.get("support_dex_version", dex_version::kBaseline,
+                    support_dex_version);
     redex::load_classes_from_dexes_and_metadata(
         args.dex_files, stores, input_totals, input_dexes_stats,
         input_dex_version, static_cast<int>(support_dex_version));

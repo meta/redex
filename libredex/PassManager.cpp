@@ -32,6 +32,7 @@
 #include "DexClass.h"
 #include "DexStructure.h"
 #include "DexUtil.h"
+#include "DexVersion.h"
 #include "GlobalConfig.h"
 #include "GraphVisualizer.h"
 #include "IRCode.h"
@@ -600,8 +601,14 @@ std::optional<int> pass_dex_version_to_check(Pass* pass,
   if (pass->pass_support_dex_version() >= input_dex_version) {
     return std::nullopt;
   }
-  always_assert(input_dex_version <= 39);
-  for (int version : {39, 38, 37}) {
+  always_assert(input_dex_version <= dex_version::kNewest);
+  // check_no_new_dex_features detects the features of these versions only.
+  static_assert(dex_version::kNewest == dex_version::kConstMethodHandles,
+                "Detect the new dex version's features in "
+                "check_no_new_dex_features and check them here");
+  for (int version :
+       {dex_version::kConstMethodHandles, dex_version::kMethodHandles,
+        dex_version::kDefaultMethods}) {
     if (pass->need_dex_version_support(input_dex_version, version)) {
       return version;
     }
@@ -1499,7 +1506,7 @@ class PassManager::RunPassesContext {
   // pass order. Each pass gets a current pass info for the duration of its own
   // eval_pass so that it can record metrics, and none afterwards.
   void eval_passes() {
-    if (mgr.m_redex_options.input_dex_version >= 37) {
+    if (mgr.m_redex_options.input_dex_version >= dex_version::kDefaultMethods) {
       always_assert_log(
           std::find_if(mgr.m_activated_passes.begin(),
                        mgr.m_activated_passes.end(),
@@ -1524,12 +1531,15 @@ class PassManager::RunPassesContext {
   // annotation, so its result is memoized in the has_dex3*_features members
   // for the rest of the run.
   void check_no_new_dex_features(const Pass* pass, int check_against_version) {
-    always_assert_log(check_against_version <= 39 &&
-                          check_against_version >= 35,
+    always_assert_log(check_against_version <= dex_version::kNewest &&
+                          check_against_version >= dex_version::kBaseline,
                       "Checking on unknown version %d", check_against_version);
-    if ((check_against_version >= 37 && has_dex37_features == std::nullopt) ||
-        (check_against_version >= 38 && has_dex38_features == std::nullopt) ||
-        (check_against_version >= 39 && has_dex39_features == std::nullopt)) {
+    if ((check_against_version >= dex_version::kDefaultMethods &&
+         has_dex37_features == std::nullopt) ||
+        (check_against_version >= dex_version::kMethodHandles &&
+         has_dex38_features == std::nullopt) ||
+        (check_against_version >= dex_version::kConstMethodHandles &&
+         has_dex39_features == std::nullopt)) {
       // We run the feature check once in the full pass run and store the value
       std::atomic<bool> found_dex37_features{false};
       std::atomic<bool> found_dex38_features{false};
@@ -1592,25 +1602,25 @@ class PassManager::RunPassesContext {
     }
 
     switch (check_against_version) {
-    case 39:
+    case dex_version::kConstMethodHandles:
       always_assert_log(
           !has_dex39_features.value(),
           "Input APK has dex39 features that this pass %s doesn't support",
           pass->name().c_str());
       [[fallthrough]];
-    case 38:
+    case dex_version::kMethodHandles:
       always_assert_log(
           !has_dex38_features.value(),
           "Input APK has dex38 features that this pass %s doesn't support",
           pass->name().c_str());
       [[fallthrough]];
-    case 37:
+    case dex_version::kDefaultMethods:
       always_assert_log(
           !has_dex37_features.value(),
           "Input APK has dex37 features that this pass %s doesn't support",
           pass->name().c_str());
       [[fallthrough]];
-    case 35:
+    case dex_version::kBaseline:
       return;
     default:
       not_reached();

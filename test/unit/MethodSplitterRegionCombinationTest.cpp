@@ -114,6 +114,78 @@ TEST_F(MethodSplitterRegionCombinationTest, ColdLoopInsideTryNest) {
          "the interaction it claims to";
 }
 
+// A `try` holding a branch with a block no region may take on one arm. The
+// single-entry rule and the throw-boundary rule together refuse the shape. That
+// arm also reaches the shared tail, a second way in, so the tail leaves the
+// region. The arm throws into the handler from outside the region, so the
+// handler leaves too. Then the head's own throw edge escapes the region, so
+// growing the largest region gives up. The single-exit region from the head to
+// its continuation is refused as well: control leaves it at the refused arm
+// first.
+TEST_F(MethodSplitterRegionCombinationTest, BranchingOffenderInTryNest) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 0)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.try_start t)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "head", "v1")
+      << "  (if-eqz v0 :offender)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "clean", "v1")
+      << "  (goto :join)\n"
+      << "  (:offender)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << "  (const v2 0)\n"
+      << "  (monitor-enter v2)\n"
+      << "  (monitor-exit v2)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "offender", "v1")
+      << "  (goto :join)\n"
+      << "  (:join)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "tail", "v1")
+      << "  (.try_end t)\n"
+      << "  (goto :rejoin)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v3)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v1")
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  const std::vector<std::string> markers{"head", "clean", "offender", "tail",
+                                         "handler"};
+  auto res = mt::runSplitter("(I)V", oss.str(), mt::regionTestConfig());
+
+  EXPECT_EQ(inSplits(res, "head") + inSplits(res, "clean") +
+                inSplits(res, "tail") + inSplits(res, "handler"),
+            0u)
+      << "a region came out of a try nest with an offender, but the shrink "
+         "must evict the tail and the handler, after which the seed's own "
+         "throw edge crosses the boundary"
+      << mt::describeSeeds(res) << mt::describeSelection(res)
+      << mt::describePlacement(res, markers);
+  // "Nothing split" is satisfied by any refusal, including one that never
+  // reached this shape's hazard. Check that the head was considered and refused
+  // because its throw edge escapes: the handler cannot join the region, since
+  // the refused arm's monitor ops throw into it. So the test cannot pass
+  // because discovery stopped earlier.
+  EXPECT_EQ(mt::seedRefusalProblem(res, "head",
+                                   msi::CandidateFate::Discovery_ThrowEscapes),
+            "");
+  // Kept as its own claim rather than folded into the sum above: "nothing
+  // survives" and "the ineligible arm never moves" fail for different
+  // reasons, and only this one stays meaningful if the shape ever splits.
+  EXPECT_EQ(inSplits(res, "offender"), 0u)
+      << "the inadmissible arm was pulled into the split"
+      << mt::describeSeeds(res) << mt::describePlacement(res, markers);
+}
+
 // A cold region with one entry and one exit inside a hot loop, with a block no
 // region may take on one of its arms. Per-block hotness has to find the region,
 // and the region has to be shrunk to leave that arm out, on the same shape.

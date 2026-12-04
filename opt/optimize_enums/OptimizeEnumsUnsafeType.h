@@ -25,6 +25,7 @@ enum class UnsafeType {
   kUnrenamableDmethod,
   kUnrenamableVmethod,
   kComplexField,
+  kKeptConstantOrSynthField,
   kUsage,
   kUsageUnrenamableFieldType,
   kUsageUnrenamableMethodRef,
@@ -86,6 +87,9 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
     break;
   case UnsafeType::kComplexField:
     os << "ComplexField";
+    break;
+  case UnsafeType::kKeptConstantOrSynthField:
+    os << "KeptConstantOrSynthField";
     break;
   case UnsafeType::kUsage:
     os << "Usage";

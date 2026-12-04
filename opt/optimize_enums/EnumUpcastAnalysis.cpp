@@ -1255,13 +1255,6 @@ void reject_unsafe_enums(
         if (can_rename(field)) {
           return;
         }
-        if (candidate_enums->count_unsafe(field->get_class()) != 0u) {
-          auto access = field->get_access();
-          if (check_required_access_flags(enum_field_access(), access) ||
-              check_required_access_flags(synth_access(), access)) {
-            return;
-          }
-        }
         auto* type = const_cast<DexType*>(
             type::make_element_type_if_array(field->get_type()));
         if (candidate_enums->count_unsafe(type) != 0u) {
@@ -1432,6 +1425,10 @@ bool writes_own_field(const DexMethod* ctor,
                       const IRInstruction* iput) {
   return iput->get_field()->get_class() == ctor->get_class() &&
          holds_receiver(ctor, use_def_chains, iput, 1);
+}
+
+bool is_kept_field(const DexField* field) {
+  return !can_rename(field) || !can_delete(field);
 }
 
 namespace {

@@ -790,6 +790,19 @@ DexClass* make_kotlin_enum(const std::string& type,
   return cls;
 }
 
+// The rest of kotlinc's `<clinit>` for `LMode;`: it builds `$ENTRIES` from
+// `$VALUES`.
+constexpr const char* KOTLINC_MODE_ENTRIES_CLINIT_TAIL = R"(
+      (sget-object "LMode;.$VALUES:[LMode;")
+      (move-result-pseudo-object v5)
+      (check-cast v5 "[Ljava/lang/Enum;")
+      (move-result-pseudo-object v5)
+      (invoke-static (v5) "Lkotlin/enums/EnumEntriesKt;.enumEntries:([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
+      (move-result-object v5)
+      (sput-object v5 "LMode;.$ENTRIES:Lkotlin/enums/EnumEntries;")
+      (return-void)
+  )";
+
 void run_optimize_enums_with_entries(DexStoresVector& stores) {
   optimize_enums::OptimizeEnumsPass pass;
   Json::Value conf_obj;
@@ -822,20 +835,65 @@ TEST_F(OptimizeEnumsTest, enumEntriesFactoryIsMatchedByItsReturnType) {
 // and passes it to the `enumEntries` factory, as kotlinc emits it, is boxed.
 TEST_F(OptimizeEnumsTest, kotlincEnumEntriesFactoryIsRemoved) {
   DexStoresVector stores({create_enum_store()});
-  auto* mode = make_kotlin_enum("LMode;", R"(
-      (sget-object "LMode;.$VALUES:[LMode;")
-      (move-result-pseudo-object v5)
-      (check-cast v5 "[Ljava/lang/Enum;")
-      (move-result-pseudo-object v5)
-      (invoke-static (v5) "Lkotlin/enums/EnumEntriesKt;.enumEntries:([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
-      (move-result-object v5)
-      (sput-object v5 "LMode;.$ENTRIES:Lkotlin/enums/EnumEntries;")
-      (return-void)
-  )");
+  auto* mode = make_kotlin_enum("LMode;", KOTLINC_MODE_ENTRIES_CLINIT_TAIL);
   stores[0].add_classes({mode});
   run_optimize_enums_with_entries(stores);
 
   EXPECT_EQ(mode->get_super_class(), type::java_lang_Object());
+}
+
+// A keep rule preserves a field for code Redex does not see, such as JNI or
+// reflection. The transformation deletes an enum's constants and its
+// synthetic `$VALUES` and `$ENTRIES` fields, so it must leave such an enum
+// alone.
+TEST_F(OptimizeEnumsTest, keptEnumEntriesFieldKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto* mode = make_kotlin_enum("LMode;", KOTLINC_MODE_ENTRIES_CLINIT_TAIL);
+  stores[0].add_classes({mode});
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers class Mode {
+      static kotlin.enums.EnumEntries *;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  run_optimize_enums_with_entries(stores);
+
+  EXPECT_EQ(mode->get_super_class(), type::java_lang_Enum());
+  EXPECT_NE(mode->find_sfield("$ENTRIES",
+                              DexType::get_type("Lkotlin/enums/EnumEntries;")),
+            nullptr);
+}
+
+TEST_F(OptimizeEnumsTest, keptEnumConstantKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers class Bar {
+      public static Bar Y;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  run_optimize_enums_with_entries(stores);
+
+  const auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+  EXPECT_NE(bar->find_sfield("Y", bar->get_type()), nullptr);
+}
+
+// `allowobfuscation` lets Redex rename the field, not delete it.
+TEST_F(OptimizeEnumsTest, keptRenamableValuesFieldKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers,allowobfuscation class Bar {
+      static Bar[] *;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  run_optimize_enums_with_entries(stores);
+
+  const auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+  EXPECT_NE(bar->find_sfield("$VALUES", type::make_array_type(bar->get_type())),
+            nullptr);
 }
 
 // The same enum keeps its `$ENTRIES` when the app's copy of the factory is
@@ -866,16 +924,7 @@ TEST_F(OptimizeEnumsTest, untrustedEnumEntriesFactoryKeepsEnum) {
   calls->make_concrete(ACC_PUBLIC | ACC_STATIC);
   kc.add_field(calls);
   factory->get_code()->build_cfg();
-  auto* mode = make_kotlin_enum("LMode;", R"(
-      (sget-object "LMode;.$VALUES:[LMode;")
-      (move-result-pseudo-object v5)
-      (check-cast v5 "[Ljava/lang/Enum;")
-      (move-result-pseudo-object v5)
-      (invoke-static (v5) "Lkotlin/enums/EnumEntriesKt;.enumEntries:([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
-      (move-result-object v5)
-      (sput-object v5 "LMode;.$ENTRIES:Lkotlin/enums/EnumEntries;")
-      (return-void)
-  )");
+  auto* mode = make_kotlin_enum("LMode;", KOTLINC_MODE_ENTRIES_CLINIT_TAIL);
   stores[0].add_classes({kc.create(), mode});
   run_optimize_enums_with_entries(stores);
 

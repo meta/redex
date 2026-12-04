@@ -339,6 +339,21 @@ class OptimizeEnums {
         }
       }
 
+      // The transformation deletes the enum constants and the synthetic
+      // fields, `$VALUES` and Kotlin's `$ENTRIES`. A keep rule preserves such a
+      // field for code Redex does not see, such as JNI or reflection.
+      const auto enum_field_access = optimize_enums::enum_field_access();
+      const auto synth_access = optimize_enums::synth_access();
+      for (auto* sfield : cls->get_sfields()) {
+        const auto access = sfield->get_access();
+        if ((check_required_access_flags(enum_field_access, access) ||
+             check_required_access_flags(synth_access, access)) &&
+            optimize_enums::is_kept_field(sfield)) {
+          utypes.insert(UnsafeType::kKeptConstantOrSynthField);
+          break;
+        }
+      }
+
       const auto ctors = optimize_enums::analyze_enum_ctors(cls);
       if (!config.box_enums_with_several_ctors &&
           std::count_if(ctors.ordered.begin(), ctors.ordered.end(),

@@ -54,6 +54,13 @@ bool writes_own_field(const DexMethod* ctor,
                       const live_range::UseDefChains& use_def_chains,
                       const IRInstruction* iput);
 
+/**
+ * Whether `field` must keep its name or its existence, as a keep rule
+ * requires. Code Redex does not see, such as JNI or reflection, may use such
+ * a field, so OptimizeEnums must neither delete it nor change its type.
+ */
+bool is_kept_field(const DexField* field);
+
 constexpr const char* KT_ENUM_ENTRIES_TYPE = "Lkotlin/enums/EnumEntries;";
 constexpr const char* ENUM_VALUES_FIELD = "$VALUES";
 constexpr const char* ENUM_ENTRIES_FIELD = "$ENTRIES";

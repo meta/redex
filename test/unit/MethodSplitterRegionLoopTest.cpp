@@ -1154,10 +1154,6 @@ TEST_F(MethodSplitterRegionLoopTest, LoopCarriedParameterOfAColdLoopIsSplit) {
         << ")\n";
     auto res = mt::runSplitter(sig, oss.str(), mt::regionTestConfig());
     ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSeeds(res);
-    EXPECT_EQ(res.stats.region_fates
-                  [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
-              0u)
-        << mt::describeSeeds(res);
     EXPECT_EQ(mt::typeCheckFailure(res.main_method), "");
     EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
   }

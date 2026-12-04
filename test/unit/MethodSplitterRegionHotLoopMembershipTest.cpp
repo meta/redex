@@ -30,6 +30,7 @@
 #include <string_view>
 #include <vector>
 
+#include "Creators.h"
 #include "IRTypeChecker.h"
 #include "MethodSplitterTestFixture.h"
 #include "RedexTest.h"
@@ -830,51 +831,170 @@ TEST_F(MethodSplitterRegionHotLoopMembershipTest,
       << mt::describeSeeds(res);
 }
 
-// The arm passes v1 to a `char` parameter and writes a constant into it, and
-// the code after it stores v1 as an `int`:
-//
-//   char c = 0;
-//   for (...) {
-//     if (rare) { take(c); c = 'A'; } // cold
-//     total += c;                     // hot
-//   }
-//
-// The next iteration's call block passes the value the split returned and the
-// call block stored back to the split's `char` parameter, so a stored-back type
-// chosen for the code after the arm alone (`int`) would fail there. The region
-// is refused.
-TEST_F(MethodSplitterRegionHotLoopMembershipTest,
-       WriteBackReachingItsOwnParameterIsRefused) {
+// A cold arm inside a hot loop reads each of `k` registers as an `LImpl;`,
+// writes a new `LImpl;` into it, and the code after the arm, still inside the
+// loop, uses it only as `use`. The loop carries the written value back into the
+// arm, so after splitting, the call block passes the split's result as that
+// register's argument on the next iteration.
+std::string writeBackReenteringCfg(size_t k, std::string_view use) {
   std::ostringstream oss;
-  oss << "(\n  (load-param v0)\n  (const v1 0)\n"
+  oss << "(\n  (load-param v0)\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (sget-object \"LFoo;.p" << i << ":LImpl;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+  }
+  oss << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(60, "cold");
+  for (size_t i = 0; i < k; i++) {
+    oss << "  (invoke-virtual (v" << (1 + i) << ") \"LImpl;.use:()V\")\n"
+        << "  (sget-object \"LFoo;.q" << i << ":LImpl;\")\n"
+        << "  (move-result-pseudo-object v" << (1 + i) << ")\n";
+  }
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n";
+  for (size_t i = 0; i < k; i++) {
+    oss << "  "
+        << std::string(use).replace(use.find("%r"), 2,
+                                    "v" + std::to_string(1 + i))
+        << "\n";
+  }
+  oss << "  (add-int/lit v0 v0 -1)\n"
+      << "  (if-nez v0 :loop)\n"
+      << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// The type the host holds in a register after the call block stores the result
+// into it: the split's return type with one result, else what the call block
+// casts the array element to (`Object` when it casts nothing).
+std::vector<const DexType*> writeBackTypes(const mt::SplitResult& res,
+                                           size_t k) {
+  std::vector<const DexType*> types;
+  if (k == 1) {
+    types.push_back(res.region_splits.front()->get_proto()->get_rtype());
+    return types;
+  }
+  for (auto* b : res.main_method->get_code()->cfg().blocks()) {
+    for (const auto& mie : InstructionIterable(b)) {
+      if (mie.insn->opcode() == OPCODE_CHECK_CAST) {
+        types.push_back(mie.insn->get_type());
+      }
+    }
+  }
+  return types;
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       WriteBackCarriedAroundTheLoopStaysAssignableToItsParameter) {
+  // The arm's own uses make each parameter an `LImpl;`. The code after the arm
+  // needs less: an interface `LImpl;` implements, its superclass, or `Object`.
+  // The result must still be an `LImpl;`, because the next iteration passes it
+  // to that parameter.
+  ClassCreator iface_creator(DexType::make_type("LIface;"));
+  iface_creator.set_super(type::java_lang_Object());
+  iface_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* iface = iface_creator.create();
+  auto* base = mt::defineInStoreClass("LBase;");
+  ClassCreator impl_creator(DexType::make_type("LImpl;"));
+  impl_creator.set_super(base->get_type());
+  impl_creator.set_access(ACC_PUBLIC);
+  impl_creator.add_interface(iface->get_type());
+  auto* impl = impl_creator.create();
+  const std::vector<DexClass*> classes{iface, base, impl};
+  for (std::string_view use :
+       {"(invoke-interface (%r) \"LIface;.m:()V\")",
+        "(invoke-virtual (%r) \"LBase;.m:()V\")",
+        "(sput-object %r \"LFoo;.sink:Ljava/lang/Object;\")"}) {
+    for (size_t k : {1u, 2u}) {
+      SCOPED_TRACE(std::string(use) + " k=" + std::to_string(k));
+      auto res =
+          run("(I)V", writeBackReenteringCfg(k, use), hotLoopConfig(), classes);
+      ASSERT_EQ(res.region_splits.size(), 1u)
+          << mt::describeSeeds(res) << mt::describeSelection(res);
+      expectHostAndSplitsTypeCheck(res);
+      EXPECT_EQ(writeBackTypes(res, k),
+                std::vector<const DexType*>(k, impl->get_type()));
+    }
+  }
+}
+
+namespace {
+
+// The classes `ValueCarriedBackIntoTheArmKeepsItsType` and
+// `SupertypeHandedInValueCarriedBackFitsItsParameter` use: `LImplR;` extends
+// `LBaseR;` and implements `LIfaceR;`.
+std::vector<DexClass*> reentryHierarchy() {
+  ClassCreator iface_creator(DexType::make_type("LIfaceR;"));
+  iface_creator.set_super(type::java_lang_Object());
+  iface_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* iface = iface_creator.create();
+  auto* base = mt::defineInStoreClass("LBaseR;");
+  ClassCreator impl_creator(DexType::make_type("LImplR;"));
+  impl_creator.set_super(base->get_type());
+  impl_creator.set_access(ACC_PUBLIC);
+  impl_creator.add_interface(iface->get_type());
+  return {iface, base, impl_creator.create()};
+}
+
+// A cold arm inside a hot loop that reads v1 as an `LImplR;`; `arm` is the
+// rest of the arm, and `after` the hot code after it, still in the loop.
+std::string reenteringArmCfg(std::string_view arm, std::string_view after) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (sget-object \"LFoo;.p:LImplR;\")\n"
+      << "  (move-result-pseudo-object v1)\n"
+      << "  (sget-object \"LFoo;.r:LImplR;\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (sget-object \"LFoo;.s:LImplR;\")\n"
+      << "  (move-result-pseudo-object v3)\n"
       << "  (:loop)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
       << "  (if-eqz v0 :rejoin)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
       << mt::sputChain(60, "cold")
-      << "  (invoke-static (v1) \"LFoo;.take:(C)V\")\n"
-      << "  (const v1 65)\n"
-      << "  (:rejoin)\n"
+      << "  (invoke-virtual (v1) \"LImplR;.use:()V\")\n"
+      << arm << "  (:rejoin)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
-      << "  (sput v1 \"LFoo;.i:I\")\n"
-      << "  (add-int/lit v0 v0 -1)\n"
+      << after << "  (add-int/lit v0 v0 -1)\n"
       << "  (if-nez v0 :loop)\n"
       << "  (return-void)\n)\n";
-  auto res = run("(I)V", oss.str(), hotLoopConfig());
-  EXPECT_TRUE(res.region_splits.empty())
-      << mt::describeSeeds(res) << mt::describeSelection(res);
-  EXPECT_EQ(res.stats.region_fates
-                [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
-            1u)
-      << mt::describeSeeds(res);
-  expectHostAndSplitsTypeCheck(res);
+  return oss.str();
 }
 
-// As in `WriteBackReachingItsOwnParameterIsRefused`, but the arm reads v2 and
-// writes v1, and the code after it copies v1 into v2: the stored-back value
-// reaches the `char` parameter through the host's copy.
+} // namespace
+
 TEST_F(MethodSplitterRegionHotLoopMembershipTest,
-       WriteBackCopiedIntoAnotherParameterIsRefused) {
+       ValueCarriedBackIntoTheArmKeepsItsType) {
+  // The next iteration can pass a value back into the arm in two ways: as an
+  // argument the arm copies into v1, or as a host copy of a value the arm
+  // writes to another register. Either way, the arm's result is not wider than
+  // what the arm's parameter for it accepts.
+  auto classes = reentryHierarchy();
+  for (auto [arm, after] :
+       {std::pair<std::string_view, std::string_view>{
+            "  (move-object v1 v2)\n",
+            "  (invoke-interface (v1) \"LIfaceR;.m:()V\")\n"},
+        {"  (sget-object \"LFoo;.q:LImplR;\")\n"
+         "  (move-result-pseudo-object v3)\n",
+         "  (invoke-interface (v3) \"LIfaceR;.m:()V\")\n"
+         "  (move-object v1 v3)\n"}}) {
+    SCOPED_TRACE(std::string(arm));
+    auto res =
+        run("(I)V", reenteringArmCfg(arm, after), hotLoopConfig(), classes);
+    ASSERT_EQ(res.region_splits.size(), 1u)
+        << mt::describeSeeds(res) << mt::describeSelection(res);
+    expectHostAndSplitsTypeCheck(res);
+  }
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       NarrowWriteBackCopiedIntoAnotherParameterFitsIt) {
+  // As in `NarrowWriteBackCarriedAroundTheLoopFitsItsParameter`, but the arm
+  // reads v2 and writes v1, and the code after it copies v1 into v2: the result
+  // reaches the `char` parameter through the copy.
   std::ostringstream oss;
   oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v2 0)\n"
       << "  (:loop)\n"
@@ -892,20 +1012,201 @@ TEST_F(MethodSplitterRegionHotLoopMembershipTest,
       << "  (if-nez v0 :loop)\n"
       << "  (return-void)\n)\n";
   auto res = run("(I)V", oss.str(), hotLoopConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u)
+      << mt::describeSeeds(res) << mt::describeSelection(res);
+  expectHostAndSplitsTypeCheck(res);
+  const auto* proto = res.region_splits.front()->get_proto();
+  EXPECT_NE(proto->get_rtype(), type::_int()) << show(proto);
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       NarrowWriteBackCarriedAroundTheLoopFitsItsParameter) {
+  // The arm passes v1 to a `boolean`/`byte`/`char`/`short` parameter and writes
+  // a constant into it, and the code after it stores v1 as an `int`. ART types
+  // the register by the constants in the original method, but the result the
+  // call block stores is typed by the split's return type, and the next
+  // iteration passes it to the split's narrow parameter: an `int` return would
+  // fail there.
+  for (auto [narrow, lit] : {std::pair<std::string_view, int>{"Z", 1},
+                             {"B", 5},
+                             {"C", 65},
+                             {"S", -3}}) {
+    SCOPED_TRACE(std::string(narrow));
+    std::ostringstream oss;
+    oss << "(\n  (load-param v0)\n  (const v1 0)\n"
+        << "  (:loop)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+        << "  (if-eqz v0 :rejoin)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+        << mt::sputChain(60, "cold") << "  (invoke-static (v1) \"LFoo;.take:("
+        << narrow << ")V\")\n"
+        << "  (const v1 " << lit << ")\n"
+        << "  (:rejoin)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+        << "  (sput v1 \"LFoo;.i:I\")\n"
+        << "  (add-int/lit v0 v0 -1)\n"
+        << "  (if-nez v0 :loop)\n"
+        << "  (return-void)\n)\n";
+    auto res = run("(I)V", oss.str(), hotLoopConfig());
+    ASSERT_EQ(res.region_splits.size(), 1u)
+        << mt::describeSeeds(res) << mt::describeSelection(res);
+    expectHostAndSplitsTypeCheck(res);
+    const auto* proto = res.region_splits.front()->get_proto();
+    EXPECT_EQ(proto->get_args()->at(1),
+              DexType::make_type(std::string(narrow)));
+    EXPECT_NE(proto->get_rtype(), type::_int()) << show(proto);
+  }
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       SupertypeHandedInValueCarriedBackFitsItsParameter) {
+  // The arm reads v3 as an `LImplR;` and v2 as an `LBaseR;`, and copies v2
+  // into v1. Two definitions of v2 reach it, both an `LImplR;`, so its
+  // parameter is the `LImplR;` the host holds. The code after it copies v1
+  // into v3, which the next iteration passes to the `LImplR;` parameter.
+  auto classes = reentryHierarchy();
+  for (size_t k : {1u, 2u}) {
+    SCOPED_TRACE("k=" + std::to_string(k));
+    std::ostringstream oss;
+    oss << "(\n  (load-param v0)\n";
+    for (int r = 1; r <= (k == 2 ? 4 : 3); ++r) {
+      oss << "  (sget-object \"LFoo;.p" << r << ":LImplR;\")\n"
+          << "  (move-result-pseudo-object v" << r << ")\n";
+    }
+    oss << "  (:loop)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+        << "  (if-eqz v0 :rejoin)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+        << mt::sputChain(60, "cold")
+        << "  (invoke-virtual (v3) \"LImplR;.use:()V\")\n"
+        << "  (invoke-virtual (v2) \"LBaseR;.m:()V\")\n"
+        << "  (move-object v1 v2)\n";
+    if (k == 2) {
+      oss << "  (sget-object \"LFoo;.q4:LImplR;\")\n"
+          << "  (move-result-pseudo-object v4)\n";
+    }
+    oss << "  (:rejoin)\n"
+        << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+        << "  (invoke-interface (v1) \"LIfaceR;.m:()V\")\n";
+    if (k == 2) {
+      oss << "  (invoke-interface (v4) \"LIfaceR;.m:()V\")\n";
+    }
+    oss << "  (move-object v3 v1)\n"
+        << "  (sget-object \"LFoo;.r:LImplR;\")\n"
+        << "  (move-result-pseudo-object v2)\n"
+        << "  (add-int/lit v0 v0 -1)\n"
+        << "  (if-nez v0 :loop)\n"
+        << "  (return-void)\n)\n";
+    auto res = run("(I)V", oss.str(), hotLoopConfig(), classes);
+    expectHostAndSplitsTypeCheck(res);
+    ASSERT_EQ(res.region_splits.size(), 1u)
+        << mt::describeSeeds(res) << mt::describeSelection(res);
+    if (k == 1) {
+      // The single result is returned directly, as the `LImplR;` it holds.
+      EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+                DexType::make_type("LImplR;"));
+    }
+  }
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       WriteBackMergedWithAHostValueFitsItsParameter) {
+  // The arm passes v1 to a `char` parameter and writes 1 into it. On the next
+  // iteration the call block passes the result merged with a 65 the host also
+  // brings to the arm: the 65 from before the loop, or one written on another
+  // way into the arm. A `boolean` result could merge with 65 into a `byte`,
+  // which no `char` holds, so the split returns a `char`.
+  const std::string arm = mt::sputChain(60, "cold") +
+                          "  (invoke-static (v1) \"LFoo;.take:(C)V\")\n"
+                          "  (const v1 1)\n";
+  std::ostringstream before_loop;
+  before_loop
+      << "(\n  (load-param v0)\n  (const v1 65)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << arm << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (sput v1 \"LFoo;.i:I\")\n"
+      << "  (add-int/lit v0 v0 -1)\n"
+      << "  (if-nez v0 :loop)\n"
+      << "  (return-void)\n)\n";
+  std::ostringstream other_way;
+  other_way << "(\n  (load-param v0)\n  (const v1 0)\n"
+            << "  (:loop)\n"
+            << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+            << "  (if-eqz v0 :other)\n"
+            << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kHotWeights << ")\n"
+            << "  (if-gtz v0 :cold)\n"
+            << "  (goto :rejoin)\n"
+            << "  (:other)\n"
+            << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+            << "  (const v1 65)\n"
+            << "  (if-ltz v0 :cold)\n"
+            << "  (return-void)\n"
+            << "  (:cold)\n"
+            << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights
+            << ")\n"
+            << arm << "  (:rejoin)\n"
+            << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+            << "  (add-int/lit v0 v0 -1)\n"
+            << "  (if-nez v0 :loop)\n"
+            << "  (return-void)\n)\n";
+  for (const auto& code : {before_loop.str(), other_way.str()}) {
+    SCOPED_TRACE(code);
+    auto res = run("(I)V", code, hotLoopConfig());
+    ASSERT_EQ(res.region_splits.size(), 1u)
+        << mt::describeSeeds(res) << mt::describeSelection(res);
+    expectHostAndSplitsTypeCheck(res);
+    EXPECT_EQ(res.region_splits.front()->get_proto()->get_rtype(),
+              type::_char());
+  }
+}
+
+TEST_F(MethodSplitterRegionHotLoopMembershipTest,
+       NarrowHandedInCopyCarriedBackIsRefused) {
+  // The arm reads v3 as a `char` and v2 as an `int` (two constants reach v2, so
+  // its parameter is `int`), and copies v2 into v1. The code after it stores v1
+  // as an `int` and copies it into v3, which the next iteration passes to the
+  // `char` parameter. The result may hold the `int` argument, which no `char`
+  // holds, so the region is refused.
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v2 65)\n"
+      << "  (const v3 0)\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sputChain(60, "cold")
+      << "  (invoke-static (v3) \"LFoo;.take:(C)V\")\n"
+      << "  (invoke-static (v2) \"LFoo;.takeI:(I)V\")\n"
+      << "  (move v1 v2)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kHotWeights << ")\n"
+      << "  (sput v1 \"LFoo;.i:I\")\n"
+      << "  (move v3 v1)\n"
+      << "  (const v2 66)\n"
+      << "  (add-int/lit v0 v0 -1)\n"
+      << "  (if-nez v0 :loop)\n"
+      << "  (return-void)\n)\n";
+  auto res = run("(I)V", oss.str(), hotLoopConfig());
   EXPECT_TRUE(res.region_splits.empty())
       << mt::describeSeeds(res) << mt::describeSelection(res);
-  EXPECT_EQ(res.stats.region_fates
-                [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
-            1u)
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+      1u)
       << mt::describeSeeds(res);
   expectHostAndSplitsTypeCheck(res);
 }
 
-// As in `WriteBackReachingItsOwnParameterIsRefused`, but the arm also writes
-// v3, which the code after it stores too, so the split returns both values in
-// an array. Only v1 is carried back into the arm.
+// As in `NarrowWriteBackCarriedAroundTheLoopFitsItsParameter` with a `char`,
+// but the arm also writes v3, which the code after it stores too, so the split
+// returns both results in an array. Only v1 is carried back into the arm, and
+// the value the call block takes out of the array must still fit the `char`
+// parameter on the next iteration.
 TEST_F(MethodSplitterRegionHotLoopMembershipTest,
-       ArrayWriteBackReachingItsOwnParameterIsRefused) {
+       NarrowArrayWriteBackCarriedAroundTheLoopFitsItsParameter) {
   std::ostringstream oss;
   oss << "(\n  (load-param v0)\n  (const v1 0)\n  (const v3 0)\n"
       << "  (:loop)\n"
@@ -924,11 +1225,17 @@ TEST_F(MethodSplitterRegionHotLoopMembershipTest,
       << "  (if-nez v0 :loop)\n"
       << "  (return-void)\n)\n";
   auto res = run("(I)V", oss.str(), hotLoopConfig());
-  EXPECT_TRUE(res.region_splits.empty())
+  ASSERT_EQ(res.region_splits.size(), 1u)
       << mt::describeSeeds(res) << mt::describeSelection(res);
-  EXPECT_EQ(res.stats.region_fates
-                [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
-            1u)
-      << mt::describeSeeds(res);
   expectHostAndSplitsTypeCheck(res);
+  const auto* proto = res.region_splits.front()->get_proto();
+  const auto* args = proto->get_args();
+  EXPECT_NE(std::find(args->begin(), args->end(), type::_char()), args->end())
+      << show(proto);
+  // The element for v1 comes back as a `char`, not as an `int`.
+  const auto casts = writeBackTypes(res, 2);
+  EXPECT_NE(std::find(casts.begin(), casts.end(),
+                      DexType::make_type("Ljava/lang/Character;")),
+            casts.end())
+      << show(res.main_method->get_code()->cfg());
 }

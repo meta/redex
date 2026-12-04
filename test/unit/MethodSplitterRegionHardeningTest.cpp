@@ -355,10 +355,13 @@ TEST_F(MethodSplitterRegionHardeningCoverageTest, PinnedSeedsTypeCheck) {
     auto cfg = mt::generateRandomCfg(specForSeed(seed));
     auto res = mt::runSplitter("(I)V", cfg.code, defaults, "LFoo",
                                mt::randomCfgClasses());
-    // The seed still makes the shape it is pinned for.
-    EXPECT_GE(res.stats.region_fates
-                  [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
-              1u)
+    // The random seed still reaches the typing of the region's results and has
+    // a result it refuses. The recorded outcome does not say which result or
+    // why; for these seeds it is the integral result that also reaches a
+    // reference parameter.
+    EXPECT_GE(
+        res.stats.region_fates[msi::CandidateFate::Evaluation_LiveOutUntypable],
+        1u)
         << describe(cfg);
     expectTypeChecks(res.main_method, cfg);
     for (auto* m : res.region_splits) {

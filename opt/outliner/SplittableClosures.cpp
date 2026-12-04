@@ -1158,31 +1158,54 @@ bool is_unsafe_uninitialized_object(
   return !opt_uninitialized || *opt_uninitialized;
 }
 
-// The types an integral result may be stored back as, the one a `move-result`
-// writes first; empty to refuse the result.
+// A parameter of the split that a returned result comes back to on the next
+// iteration of a host loop: the call block stores the result into its host
+// register, the loop carries that value back to the region's head, and the
+// call block passes it to this parameter (see `PassedDefs::write_back`).
+struct Reentry {
+  // The parameter's declared type.
+  const DexType* parameter;
+  // What reaches the parameter's register at the region's entry in the
+  // original method (`OutlinerTypeAnalysis::supply_at`). The value the call
+  // block stores takes the place of the region's own values in it, which it
+  // holds anyway.
+  art::Value beside;
+};
+
+// The types the call block may give an integral result when it stores it
+// into its host register, the one a `move-result` writes first; empty to
+// refuse the result.
 //
-// The stored-back value must not make any register wider, in ART's types, than
-// it is in the original method. Every region of a method is typed against the
-// original method (`OutlinerTypeAnalysis::supply_at`), so a region further down
-// may declare a parameter with the type the register has at its entry. A wider
+// That store must not make any register wider, in ART's types, than it is in
+// the original method. Every region of a method is typed against the original
+// method (`OutlinerTypeAnalysis::supply_at`), so a region further down may
+// declare a parameter with the type the register has at its entry. A wider
 // value in that register would not fit that parameter.
 //
-// Storing back replaces the region's own definitions of the register with one
+// The store replaces the region's own definitions of the register with one
 // value of the stored type. Wherever that value reaches outside the region,
 // whether the region computed it or copied it from a parameter, the register
 // must stay within its original type. Where only constants reach, ART types
 // the register by their range instead, so there the bound is what the
 // continuation's uses need.
 //
-// A `move-result` stores back `supply`, the join of the types the value can
-// have, when that widens no register. Otherwise a constant the region writes
-// may still be stored back as another type that holds it. For example, where
-// the constant 65 merges downstream with a `char`, storing it back as `char`
-// leaves that register a `char`; the narrowest such type comes first. An `aget`
-// from an `int[]` stores back `int`, so that array may carry the result only
-// when `int` is among the types. When there is none, the result is refused: for
-// example, a constant in [128, 32767] that merges with a `short` on one path
-// and with a `char` on another.
+// A `move-result` stores `supply`, the join of the types the value can have,
+// when that widens no register. Otherwise a constant the region writes may
+// still be stored as another type that holds it. For example, where the
+// constant 65 merges downstream with a `char`, storing it as `char` leaves
+// that register a `char`; the narrowest such type comes first. An `aget` from
+// an `int[]` stores `int`, so that array may carry the result only when `int`
+// is among the types. When there is none, the result is refused: for example,
+// a constant in [128, 32767] that merges with a `short` on one path and with
+// a `char` on another.
+//
+// Inside a hot loop the stored value also reaches the region's own entry on
+// the next iteration. There the call block passes it to the split's
+// parameter, merged with whatever else the host brings to the entry, in an
+// order ART chooses, so the parameter must hold that merge
+// (`art::accepts_argument`). A parameter that is not integral holds no
+// stored type, as when a zero the region writes also reaches a reference
+// parameter.
 std::vector<const DexType*> integral_write_back_type(
     OutlinerTypeAnalysis& ota,
     // The blocks that move into the split: the region's, or every case's.
@@ -1197,7 +1220,9 @@ std::vector<const DexType*> integral_write_back_type(
     // The register's value at the continuation in the original method, where
     // the call block stores it; nullopt when it is not integral.
     const std::optional<IntegralType>& at_rejoin,
-    const art::Demand& demand) {
+    const art::Demand& demand,
+    // The split's parameters the call block's store comes back to.
+    const std::vector<Reentry>& reentries) {
   // What the split returns: the region's own values, and the parameter's.
   std::optional<IntegralType> value;
   if (!in_region.empty()) {
@@ -1285,6 +1310,13 @@ std::vector<const DexType*> integral_write_back_type(
     // type `written`.
     if (!demand.accepts(written)) {
       return false;
+    }
+    for (const auto& r : reentries) {
+      auto passed = r.beside;
+      passed.join_with(art::Value::of_type(t));
+      if (!art::accepts_argument(r.parameter, passed)) {
+        return false;
+      }
     }
     return std::all_of(reached.begin(), reached.end(), [&](const Reached& r) {
       auto after = IntegralType::join(r.others, written);
@@ -1749,6 +1781,9 @@ const DexType* type_region_live_out(
     bool object_cast_target,
     // What the region may leave in `lo_reg` at the continuation.
     const LiveOutSupply& supply,
+    // The split's parameters the call block's write comes back to on the next
+    // iteration of a host loop (see `integral_write_back_type`).
+    const std::vector<Reentry>& reentries,
     // Set to every type the call block may give the result when it stores it
     // into its register, the returned one first.
     std::vector<const DexType*>* write_backs,
@@ -1834,12 +1869,20 @@ const DexType* type_region_live_out(
       *why = CandidateFate::Evaluation_LiveOutDemandUnmet;
       return nullptr;
     }
-    // The join of the values that can reach the register counts a value passed
-    // into the region at its parameter's declared type, which can be wider than
-    // the value the host held. So the register's type at the continuation in
-    // the original method also bounds the stored-back value, and a wider type
-    // refuses the region. ART treats an interface type like `Object` where it
-    // assigns and merges, so an `Object` or interface original bounds nothing.
+    // The join of what the region can leave in the register counts a value
+    // passed into the region at its parameter's declared type, which can be
+    // wider than the value the host held. So the register's type at the
+    // continuation in the original method also bounds the call block's store,
+    // and a wider type refuses the region. ART treats an interface type like
+    // `Object` where it assigns and merges, so an `Object` or interface
+    // original bounds nothing.
+    // The bound also applies to a parameter the store comes back to on the
+    // next iteration of a host loop: that parameter holds what reached the
+    // region's entry, which includes this original type. Even so, the
+    // candidate checks that parameter against everything that comes back to
+    // it, because ART merges arrays of interfaces in an order-dependent way
+    // (see `art::accepts_argument`). With an `Object` or interface original,
+    // that parameter accepts any reference.
     // Type inference gives the register no type where it cannot join the
     // classes that reach it, such as a class Redex has no definition for. ART's
     // merge is still at or above every value that reaches the register, so a
@@ -1887,7 +1930,7 @@ const DexType* type_region_live_out(
     *write_backs = integral_write_back_type(
         ota, members, lo_reg, supply.producers, t, supply.extra,
         supply.extra_value, ota.supply_at(exit_anchor, lo_reg).integral(),
-        continuation_demand());
+        continuation_demand(), reentries);
     return write_backs->empty() ? nullptr : write_backs->front();
   }
   *write_backs = {t};
@@ -2259,19 +2302,53 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       // multi-exit region returns only its exit index and has no results, so
       // a region with a result has one continuation.
       always_assert(!representative.is_multi_exit());
-      // Whether a result the call block stores back comes back into the split
-      // as one of its parameters, on the next iteration of a host loop (see
+      // Whether the call block's store of a result comes back to the split's
+      // parameter for `arg` on the next iteration of a host loop (see
       // `PassedDefs::write_back`).
-      auto write_back_reaches_parameter = [&](const LiveOutSupply& supply) {
-        return std::any_of(
-            sc.args.begin(), sc.args.end(), [&](const auto& arg) {
-              return arg.type != nullptr &&
-                     unordered_any_of(passed_of.at(arg.reg).write_back,
-                                      [&](const IRInstruction* def) {
-                                        return supply.writers.contains(def);
-                                      });
-            });
+      auto comes_back = [&](const ClosureArgument& arg,
+                            const LiveOutSupply& supply) {
+        return arg.type != nullptr &&
+               unordered_any_of(passed_of.at(arg.reg).write_back,
+                                [&](const IRInstruction* def) {
+                                  return supply.writers.contains(def);
+                                });
       };
+      auto reentries = [&](const LiveOutSupply& supply) {
+        std::vector<Reentry> res;
+        for (const auto& arg : sc.args) {
+          if (comes_back(arg, supply)) {
+            res.push_back(
+                Reentry{.parameter = arg.type,
+                        .beside = ctx.ota->supply_at(first_insn, arg.reg)});
+          }
+        }
+        return res;
+      };
+      // Whether each parameter that the call block's writes of `lives` come
+      // back to holds them all at once, merged with what else reaches the
+      // entry. An integral write was typed to fit alone, but several can come
+      // back to one parameter, and a write of another kind is checked only
+      // here.
+      // TODO: This check is safe but over-strict and refuses some correct
+      // hot-loop regions; the fix needs a region-aware producer query.
+      auto parameters_hold_write_backs =
+          [&](const auto& supplies, const std::vector<TypedLiveOut>& lives) {
+            for (const auto& arg : sc.args) {
+              auto reaching = ctx.ota->supply_at(first_insn, arg.reg);
+              bool any_comes_back = false;
+              for (const auto& lo : lives) {
+                if (comes_back(arg, supplies.at(lo.reg))) {
+                  reaching.join_with(art::Value::of_type(lo.type));
+                  any_comes_back = true;
+                }
+              }
+              if (any_comes_back &&
+                  !art::accepts_argument(arg.type, reaching)) {
+                return false;
+              }
+            }
+            return true;
+          };
       if (representative.live_outs.size() == 1) {
         // Type the single result once, over every case, the way the arms of
         // one branched region are typed: the split returns from each case, so
@@ -2285,20 +2362,17 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         if (!supply) {
           return why;
         }
-        // Inside a hot loop the next iteration's call block passes the
-        // stored-back result to the parameter it reaches. The type it is stored
-        // back as is chosen for the code after the region only, not for that
-        // parameter, so the candidate is refused before any mutation.
-        if (write_back_reaches_parameter(supply->at(lo_reg))) {
-          return CandidateFate::Evaluation_LiveOutReachesOwnParameter;
-        }
         const auto* lo_type = type_region_live_out(
             *ctx.ota, ctx.insn_blocks, *ctx.uninitialized_objects,
             ctx.ref_checker, ctx.method, sc.cfg_blocks, representative, lo_reg,
             /* object_cast_target */ false, supply->at(lo_reg),
-            &write_backs[lo_reg], &why);
+            reentries(supply->at(lo_reg)), &write_backs[lo_reg], &why);
         if (lo_type == nullptr) {
           return why;
+        }
+        if (!parameters_hold_write_backs(
+                *supply, {TypedLiveOut{.reg = lo_reg, .type = lo_type}})) {
+          return CandidateFate::Evaluation_LiveOutDemandUnmet;
         }
         typed.push_back(TypedLiveOut{.reg = lo_reg, .type = lo_type});
       } else {
@@ -2316,10 +2390,6 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           return why;
         }
         for (auto lo : representative.live_outs) {
-          // As for a single result above.
-          if (write_back_reaches_parameter(supply->at(lo))) {
-            return CandidateFate::Evaluation_LiveOutReachesOwnParameter;
-          }
           // The result goes into the array rather than being returned, but
           // its type still matters: a boxed `Object[]` picks the box from it.
           // Suppose the in-region writers alone type a result as `Z`, but it
@@ -2335,14 +2405,17 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           const auto* t = type_region_live_out(
               *ctx.ota, ctx.insn_blocks, *ctx.uninitialized_objects,
               ctx.ref_checker, ctx.method, sc.cfg_blocks, representative, lo,
-              /* object_cast_target */ true, supply->at(lo), &write_backs[lo],
-              &why);
+              /* object_cast_target */ true, supply->at(lo),
+              reentries(supply->at(lo)), &write_backs[lo], &why);
           if (t == nullptr) {
             return why;
           }
           // For a reference, `t` is the join of what the region can leave in
           // the register, which the call block casts the element back to.
           typed.push_back(TypedLiveOut{.reg = lo, .type = t});
+        }
+        if (!parameters_hold_write_backs(*supply, typed)) {
+          return CandidateFate::Evaluation_LiveOutDemandUnmet;
         }
       }
     }

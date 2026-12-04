@@ -71,7 +71,6 @@ enum class CandidateFate : uint8_t {
   Evaluation_ArgTypeIllegal,
   Evaluation_LiveInUninitialized,
   Evaluation_ReceiverUninitialized,
-  Evaluation_LiveOutReachesOwnParameter, // the loop passes it back to the split
   Evaluation_LiveOutUntypable,
   // A type the split returns or casts a result to is not loadable, as for an
   // argument (`Evaluation_ArgTypeIllegal`).
@@ -138,8 +137,6 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_in_uninitialized"},
         {CandidateFate::Evaluation_ReceiverUninitialized,
          "evaluation_receiver_uninitialized"},
-        {CandidateFate::Evaluation_LiveOutReachesOwnParameter,
-         "evaluation_live_out_reaches_own_parameter"},
         {CandidateFate::Evaluation_LiveOutUntypable,
          "evaluation_live_out_untypable"},
         {CandidateFate::Evaluation_LiveOutTypeIllegal,

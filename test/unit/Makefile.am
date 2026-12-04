@@ -159,6 +159,7 @@ check_PROGRAMS = \
     method_splitter_region_throw_test \
     method_splitter_region_decomposition_test \
     method_splitter_region_hot_loop_membership_test \
+    method_splitter_region_combination_test \
     method_splitter_suffix_net_gate_test \
     method_util_test \
     metrics_sink_test \
@@ -560,6 +561,10 @@ method_splitter_region_loop_test_SOURCES = \
 method_splitter_region_throw_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionThrowTest.cpp
+
+method_splitter_region_combination_test_SOURCES = \
+	MethodSplitterTestFixture.cpp \
+	MethodSplitterRegionCombinationTest.cpp
 
 method_splitter_region_decomposition_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

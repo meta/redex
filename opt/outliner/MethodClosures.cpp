@@ -608,8 +608,8 @@ std::vector<Closure> RegionStrategy::discover(
               },
       });
     };
-    // With `region_multiple_exits` on, the region grown as far as it can go
-    // becomes a multi-exit region if it has several exits and
+    // With `region_multiple_exits` on, the largest region that only the head
+    // enters becomes a multi-exit region if it has several exits and
     // `select_multi_exit` accepts it. The single-exit regions, which may move
     // the continuation past a cold join and return the region's results, are
     // candidates too: the exit index, the branch on it and the arguments of

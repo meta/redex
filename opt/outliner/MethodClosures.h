@@ -236,7 +236,6 @@ inline std::string_view describe(BlockRefusal refusal) {
 // Why `select_multi_exit` refuses a grown region with two or more exits.
 enum class MultiExitRefusal : uint8_t {
   TooManyExits, // more than `max_exits`
-  SecondEntry, // a member other than the entry has an outside predecessor
   IllegalExit, // an exit that is not a legal boundary (`is_legal_boundary`)
   LiveOut, // a value the region defines is live at an exit
 };
@@ -493,16 +492,17 @@ class SuffixStrategy : public ClosureDiscoveryStrategy {
 };
 
 // Discovers cold regions. A region grows from a cold head block and is entered
-// only at the head. A single-exit region ends at the block where control from
-// the head continues, and returns at most `max_marshalable_live_outs` values. A
-// head may end at several continuations (`grow_to_rejoin`, farthest first), and
-// each gives a region. A multi-exit region instead leaves for two or more
-// continuations and returns the index of the one it left by, which the call
-// block dispatches on. No value the region defines may be live at any of them.
-// Every continuation is a block that control may land on. Returns one
-// `Closure` per region. A head can give several: its multi-exit region and its
-// single-exit regions all compete in selection. Eligibility
-// includes these checks:
+// only at the head. A single-exit region ends where control from the head comes
+// back to the host and returns at most `max_marshalable_live_outs` values. A
+// head may have several possible continuations (`grow_to_rejoin`, farthest
+// first), and each gives a region. A multi-exit region instead takes what the
+// head reaches, shrunk to the largest part that only the head enters, and
+// leaves for two or more continuations; it returns the index of the one it left
+// by, which the call block dispatches on. No value the region defines may be
+// live at any of them. The continuation and every exit are blocks that control
+// may land on. Returns one `Closure` per region. A head can give several: its
+// multi-exit region and its single-exit regions all compete in selection.
+// Eligibility includes these checks:
 // - a loop joins a region only whole, and only with `region_cyclic` on;
 // - no throw edge crosses the boundary of a region block;
 // - each region block is entered with no monitor held;

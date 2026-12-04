@@ -146,10 +146,10 @@ std::string multiExitSecondEntryCfg(size_t body) {
       << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n"
       << "  (if-eqz v0 :x0)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n" // cold_0
-      << mt::sputChain(body, "") << "  (if-eqz v0 :x0)\n"
+      << mt::sputChain(body, "coldzero") << "  (if-eqz v0 :x0)\n"
       << "  (:cold_1)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 2 (0.0 0.0))\n" // cold_1
-      << mt::sputChain(body, "") << "  (goto :x1)\n"
+      << mt::sputChain(body, "coldone") << "  (goto :x1)\n"
       << "  (:x0)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 3 (1.0 1.0))\n"
       << "  (add-int v0 v0 v0)\n"
@@ -329,14 +329,27 @@ TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_RejectsLiveOutAcrossExits) {
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 
-TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_RejectsASecondEntry) {
-  // `x0` jumps into `cold_1`, a second way into the region grown from
-  // `cold_0`, so that region is refused.
+TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_LeavesOutASecondEntry) {
+  // `x0` jumps into `cold_1`, a second way into what `cold_0` reaches. The
+  // region shrinks to `cold_0` alone, which leaves to `x0` and to `cold_1`;
+  // `cold_1` is the head of a region of its own.
   auto res =
       mt::runSplitter("(I)V", multiExitSecondEntryCfg(20), multiExitConfig());
-  EXPECT_EQ(res.stats.region_multi_exit_refused_second_entry, 1u)
+  EXPECT_EQ(res.stats.region_multi_exit_emitted, 1u)
       << mt::describeSelection(res);
-  EXPECT_EQ(res.stats.region_multi_exit_candidates, 0u);
+  ASSERT_EQ(res.region_splits.size(), 2u) << mt::describeSelection(res);
+  // The split that returns the exit index holds `cold_0` only.
+  DexMethod* multi = nullptr;
+  DexMethod* single = nullptr;
+  for (auto* split : res.region_splits) {
+    (split->get_proto()->get_rtype() == type::_int() ? multi : single) = split;
+  }
+  ASSERT_NE(multi, nullptr);
+  ASSERT_NE(single, nullptr);
+  EXPECT_EQ(mt::countFieldRefs(multi, "coldzero"), 20u);
+  EXPECT_EQ(mt::countFieldRefs(multi, "coldone"), 0u);
+  EXPECT_EQ(mt::countFieldRefs(single, "coldone"), 20u);
+  EXPECT_EQ(mt::countFieldRefs(single, "coldzero"), 0u);
 }
 
 TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_RejectsTheGhostExit) {

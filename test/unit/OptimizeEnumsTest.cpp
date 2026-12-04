@@ -6547,3 +6547,70 @@ TEST_F(OptimizeEnumsTest, appendInBaseStoreKeepsAFeatureEnum) {
         (invoke-virtual (v1 v0) "Ljava/lang/StringBuilder;.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
   )"));
 }
+
+// `<clinit>` also writes another static field, `static int n = 7;`, and its
+// code is laid out with `return-void` before the code that runs first:
+//
+//   (goto :build) (:done) (return-void) (:build) ... (goto :done)
+//
+// Once the constants are boxed, `<clinit>` still writes `n`, so it is not
+// empty and must stay.
+TEST_F(OptimizeEnumsTest, clinitWithReturnInLowestBlockKeepsOtherWrites) {
+  auto store = create_enum_store();
+  build_outer(store, "LOuter;.i:I", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;II)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput v3 v0 "LOuter;.i:I")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((goto :build)
+       (:done)
+       (return-void)
+       (:build)
+       (const v8 7)
+       (sput v8 "LOuter;.n:I")
+       (const v0 5)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;II)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (goto :done)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()I"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LOuter;.i:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  outer->add_field(DexField::make_field("LOuter;.n:I")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  {
+    auto& cfg = outer->get_clinit()->get_code()->cfg();
+    ASSERT_NE(cfg.blocks().front(), cfg.entry_block());
+    ASSERT_TRUE(opcode::is_return_void(
+        cfg::InstructionIterable(cfg).begin()->insn->opcode()));
+  }
+
+  run_optimize_enums(std::move(store));
+
+  ASSERT_EQ(outer->get_super_class(), type::java_lang_Object());
+  ASSERT_NE(outer->get_clinit(), nullptr);
+  EXPECT_THAT(outer_method_opcodes("<clinit>"), Contains(OPCODE_SPUT));
+}

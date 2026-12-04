@@ -21,6 +21,7 @@
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
 #include "LiveRange.h"
+#include "MethodUtil.h"
 #include "Mutators.h"
 #include "RedexContext.h"
 #include "Resolver.h"
@@ -2074,7 +2075,7 @@ class EnumTransformer final {
     std::erase_if(dmethods, [&, this](auto* method) {
       if (method::is_clinit(method)) {
         clean_clinit(attributes, enum_cls, method, synth_fields);
-        return empty(method->get_code());
+        return method::is_trivial_clinit(*method->get_code());
       }
       return this->is_generated_enum_method(method);
     });
@@ -2170,15 +2171,6 @@ class EnumTransformer final {
                             !synth_fields.count(insn->get_field()->as_def()),
                         "%s can not be deleted", SHOW(insn));
     }
-  }
-
-  /**
-   * Only use for <clinit> code.
-   */
-  static bool empty(IRCode* code) {
-    auto iterable = InstructionIterable(code->cfg());
-    auto begin = iterable.begin();
-    return opcode::is_return_void(begin->insn->opcode());
   }
 
   /**

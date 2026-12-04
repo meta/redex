@@ -29,14 +29,10 @@ Outliner::Outliner(Config config)
       m_append_str(DexString::get_string("append")),
       m_stringbuilder(DexType::get_type("Ljava/lang/StringBuilder;")),
       m_stringbuilder_default_ctor(
-          DexMethod::get_method("Ljava/lang/StringBuilder;.<init>:()V")),
-      m_stringbuilder_capacity_ctor(
-          DexMethod::get_method("Ljava/lang/StringBuilder;.<init>:(I)V")),
+          DexMethod::make_method("Ljava/lang/StringBuilder;.<init>:()V")),
       m_stringbuilder_tostring(method::java_lang_StringBuilder_toString()) {
   always_assert(m_append_str);
   always_assert(m_stringbuilder);
-  always_assert(m_stringbuilder_default_ctor);
-  always_assert(m_stringbuilder_capacity_ctor);
 }
 
 /*

@@ -75,8 +75,11 @@ class Outliner {
 
   const DexString* m_append_str;
   DexType* m_stringbuilder;
+  // Created with `make_method`, not looked up: every helper calls
+  // `StringBuilder()`, which the input need not mention (it may build all its
+  // outlined StringBuilders with `StringBuilder(String)`, and Redex may run
+  // without the Android SDK jar).
   DexMethodRef* m_stringbuilder_default_ctor;
-  DexMethodRef* m_stringbuilder_capacity_ctor;
   DexMethodRef* m_stringbuilder_tostring;
 
   // Map typelists of potentially outlinable StringBuilder call sequence to

@@ -1233,3 +1233,136 @@ TEST_F(StringBuilderOutlinerTest, hotCallSiteLeftInlineIsNotCountedAsOutlined) {
 
   EXPECT_EQ(stats.tostring_outlined_hot.load(), 0);
 }
+
+/*
+ * Redex may run without the Android SDK jar, so a method ref exists only if the
+ * app's code mentions it or Redex creates it itself. javac's string
+ * concatenation never calls `StringBuilder(int)`, and code that writes
+ * `new StringBuilder(s)` never mentions `StringBuilder()`.
+ */
+class StringBuilderOutlinerWithoutLibraryTest : public RedexTest {
+ protected:
+  void SetUp() override {
+    m_stores.emplace_back("classes");
+    m_stores[0].get_dexen().emplace_back();
+  }
+
+  void run_outliner(IRCode* code) {
+    Config config;
+    config.min_outline_count = 1;
+    code->build_cfg();
+    Outliner outliner(config);
+    outliner.analyze(*code);
+    outliner.create_outline_helpers(&m_stores);
+    outliner.transform(nullptr, code);
+    code->clear_cfg();
+    EXPECT_EQ(outliner.get_stats().helper_methods_created, 1u);
+  }
+
+  static IRCode* helper_code() {
+    auto* helper_ref = DexMethod::get_method(
+        "Lcom/redex/OutlinedStringBuilders;.concat:(Ljava/lang/String;Ljava/"
+        "lang/String;)Ljava/lang/String;");
+    if (helper_ref == nullptr || !helper_ref->is_def()) {
+      return nullptr;
+    }
+    auto* code = helper_ref->as_def()->get_code();
+    if (code != nullptr && code->cfg_built()) {
+      code->clear_cfg();
+    }
+    return code;
+  }
+
+  static std::unique_ptr<IRCode> expected_helper_code() {
+    return assembler::ircode_from_string(R"(
+      (
+        (load-param-object v1)
+        (load-param-object v2)
+        (new-instance "Ljava/lang/StringBuilder;")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) "Ljava/lang/StringBuilder;.<init>:()V")
+        (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+        (invoke-virtual (v0 v2) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+        (invoke-virtual (v0) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+        (move-result-object v0)
+        (return-object v0)
+      )
+    )");
+  }
+
+  DexStoresVector m_stores;
+};
+
+TEST_F(StringBuilderOutlinerWithoutLibraryTest, noCapacityConstructorRef) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const-string "foo")
+      (move-result-pseudo-object v1)
+      (new-instance "Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "Ljava/lang/StringBuilder;.<init>:()V")
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (invoke-virtual (v0) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+      (move-result-object v2)
+      (new-instance "Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0 v2) "Ljava/lang/StringBuilder;.<init>:(Ljava/lang/String;)V")
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (invoke-virtual (v0) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+    )
+  )");
+  ASSERT_EQ(DexMethod::get_method("Ljava/lang/StringBuilder;.<init>:(I)V"),
+            nullptr);
+
+  run_outliner(code.get());
+
+  auto* concat = DexMethod::get_method(
+      "Lcom/redex/OutlinedStringBuilders;.concat:(Ljava/lang/String;Ljava/"
+      "lang/String;)Ljava/lang/String;");
+  ASSERT_NE(concat, nullptr);
+  size_t concat_calls = 0;
+  for (const auto& mie : InstructionIterable(*code)) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+        mie.insn->get_method() == concat) {
+      ++concat_calls;
+    }
+  }
+  EXPECT_EQ(concat_calls, 2u);
+  auto* helper = helper_code();
+  ASSERT_NE(helper, nullptr);
+  auto expected_helper = expected_helper_code();
+  EXPECT_CODE_EQ(expected_helper.get(), helper);
+}
+
+/*
+ * The helper always builds its result with `StringBuilder()`, a constructor of
+ * every Java runtime, even where the outlined code calls only
+ * `StringBuilder(String)`.
+ */
+TEST_F(StringBuilderOutlinerWithoutLibraryTest, noDefaultConstructorRef) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const-string "foo")
+      (move-result-pseudo-object v1)
+      (new-instance "Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0 v1) "Ljava/lang/StringBuilder;.<init>:(Ljava/lang/String;)V")
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (invoke-virtual (v0) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+    )
+  )");
+  ASSERT_EQ(DexMethod::get_method("Ljava/lang/StringBuilder;.<init>:()V"),
+            nullptr);
+
+  run_outliner(code.get());
+
+  auto* helper = helper_code();
+  ASSERT_NE(helper, nullptr);
+  auto expected_helper = expected_helper_code();
+  EXPECT_CODE_EQ(expected_helper.get(), helper);
+}

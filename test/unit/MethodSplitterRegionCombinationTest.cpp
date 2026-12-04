@@ -37,6 +37,18 @@ namespace msi = method_splitting_impl;
 
 namespace {
 
+// Loosens the suffix candidates that compete with a test's regions, so that its
+// outcome holds with many suffixes in play, not only the few that the default
+// ratios admit. The overhead ratios gate suffixes only; regions are judged by
+// net saving. The sweep doubles from `max_overhead_ratio` up to the method's
+// cap, so all three ratios move together: raising only the first leaves the
+// sweep empty and no suffix is scored.
+void relaxCost(msi::Config& c) {
+  c.max_overhead_ratio = 10.0;
+  c.max_hot_overhead_ratio = 10.0;
+  c.max_huge_overhead_ratio = 10.0;
+}
+
 size_t inSplits(const mt::SplitResult& res, const char* marker) {
   return mt::countFieldRefsIn(res, marker, mt::Where::RegionSplits);
 }
@@ -254,6 +266,194 @@ TEST_F(MethodSplitterRegionCombinationTest, ColdInHotLoopWithOffender) {
       << mt::describePlacement(res, markers);
   EXPECT_EQ(inSplits(res, "hotbody") + inSplits(res, "hotlatch"), 0u)
       << "hot loop code was pulled into the split"
+      << mt::describePlacement(res, markers);
+}
+
+// A cold loop is the block no region may take, on one arm of a cold branch. It
+// holds monitor ops, so it can neither be cut nor moved whole; the region must
+// be shrunk to leave it in the host and keep the rest.
+TEST_F(MethodSplitterRegionCombinationTest, LoopAsTheOffender) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 3)\n"
+      << "  (const v2 1)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "head", "v0")
+      << "  (if-eqz v0 :badloop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "clean", "v0")
+      << "  (goto :join)\n"
+      // A cold loop holding monitor ops: no region can take it, and it is a
+      // loop.
+      << "  (:badloop)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << "  (const v3 0)\n"
+      << "  (monitor-enter v3)\n"
+      << "  (monitor-exit v3)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "badloop", "v0")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :badloop)\n"
+      << "  (goto :join)\n"
+      << "  (:join)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "tail", "v0")
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin()
+      << "\n"
+      // The rest of the method: without it a suffix from the head takes the
+      // loop's cold code too and outranks the region.
+      << mt::hotContinuation(12 * mt::kOversizeCodeUnits) << "  (return-void)\n"
+      << ")\n";
+  const std::vector<std::string> markers{"head", "clean", "badloop", "tail"};
+  auto cfg = mt::regionTestConfig();
+  relaxCost(cfg);
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_GT(
+      inSplits(res, "head") + inSplits(res, "clean") + inSplits(res, "tail"),
+      0u)
+      << "an inadmissible cold loop cost the admissible code around it"
+      << mt::describeSeeds(res) << mt::describeSelection(res)
+      << mt::describePlacement(res, markers);
+  EXPECT_EQ(inSplits(res, "badloop"), 0u)
+      << "the inadmissible loop was extracted"
+      << mt::describePlacement(res, markers);
+}
+
+// A cold loop with a preamble, a branching arm no region may take, and a `try`
+// in one method. As in `BranchingOffenderInTryNest`, the `tail` block, which
+// that arm also reaches, leaves the region and takes the rest of the region
+// with it, so nothing splits.
+TEST_F(MethodSplitterRegionCombinationTest, LoopOffenderAndTryNestInOneMethod) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 2)\n"
+      << "  (const v2 1)\n"
+      << "  (const v4 0)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.try_start t)\n"
+      // A cold loop with a preamble, not a loop nest: `:outer` runs once and
+      // falls into `:inner` (both of its `if-eqz` edges target `:inner`), and
+      // the only back edge is `:inner -> :inner`.
+      << "  (:outer)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "outerhead", "v4")
+      << "  (if-eqz v0 :inner)\n"
+      << "  (:inner)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "innerbody", "v4")
+      << "  (sub-int v1 v1 v2)\n"
+      << "  (if-nez v1 :inner)\n"
+      // Branching arm no region may take, after the loop.
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "afterloop", "v4")
+      << "  (if-eqz v0 :offender)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "clean", "v4")
+      << "  (goto :done)\n"
+      << "  (:offender)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 5 " << mt::kColdWeights << ")\n"
+      << "  (const v3 0)\n"
+      << "  (monitor-enter v3)\n"
+      << "  (monitor-exit v3)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "offender", "v4")
+      << "  (goto :done)\n"
+      << "  (:done)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 6 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "tail", "v4")
+      << "  (.try_end t)\n"
+      << "  (goto :rejoin)\n"
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 7 " << mt::kColdWeights << ")\n"
+      << "  (move-exception v5)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "handler", "v4")
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 8 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  const std::vector<std::string> markers{"outerhead", "innerbody", "afterloop",
+                                         "clean",     "offender",  "tail",
+                                         "handler"};
+  auto cfg = mt::regionTestConfig();
+  relaxCost(cfg);
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  EXPECT_EQ(inSplits(res, "outerhead") + inSplits(res, "innerbody") +
+                inSplits(res, "afterloop") + inSplits(res, "clean") +
+                inSplits(res, "tail") + inSplits(res, "handler"),
+            0u)
+      << "a loop, an offender and a try nest in one method yielded a "
+         "split, but the tail the offender's arm also reaches must be "
+         "evicted, and it takes the region with it"
+      << mt::describeSeeds(res) << mt::describeSelection(res)
+      << mt::describePlacement(res, markers);
+  // The outer head was considered and refused; otherwise "nothing split" would
+  // also hold for a discovery that never reached the hazard.
+  EXPECT_EQ(mt::seedRefusalProblem(res, "outerhead"), "");
+  EXPECT_EQ(inSplits(res, "offender"), 0u)
+      << "the inadmissible arm was extracted"
+      << mt::describePlacement(res, markers);
+}
+
+// A `try` with a block no region can take and a hot handler that reads a value
+// the `try` body defines. Anything that takes the `try` must still be rejected.
+// `MethodSplitterRegionThrowTest.HotHandlerKeepsItsTryBodyInTheHost` tests that
+// hazard, and the rejection must survive a shrink that would otherwise work
+// around the bad block.
+TEST_F(MethodSplitterRegionCombinationTest, HandlerReadingDefStaysRejected) {
+  std::ostringstream oss;
+  oss << "(\n"
+      << "  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf") << "  (const v1 0)\n"
+      << "  (const v3 1)\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.try_start t)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "body", "v1")
+      << "  (const v3 7)\n"
+      << "  (if-eqz v0 :bad)\n"
+      << "  (:bad)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
+      << "  (const v4 0)\n"
+      << "  (monitor-enter v4)\n"
+      << "  (monitor-exit v4)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "bad", "v1")
+      << "  (.try_end t)\n"
+      << "  (goto :rejoin)\n"
+      // Hot handler that reads v3, defined inside the try.
+      << "  (.catch (t))\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
+      << "  (move-exception v2)\n"
+      << "  (sput v3 \"LFoo;.observed:I\")\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hothandler", "v1")
+      << "  (goto :rejoin)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 4 " << mt::kHotWeights << ")\n"
+      << "  " << mt::nonMergeableRejoin() << "\n"
+      << "  (return-void)\n"
+      << ")\n";
+  const std::vector<std::string> markers{"body", "bad", "hothandler"};
+  auto cfg = mt::regionTestConfig();
+  relaxCost(cfg);
+  auto res = mt::runSplitter("(I)V", oss.str(), cfg);
+  // Positive control: the zero below shows the hazard was respected only if a
+  // candidate taking the body was actually offered and turned down. The
+  // expected refusal is the one this configuration gives.
+  EXPECT_EQ(mt::seedRefusalProblem(res, "body",
+                                   msi::CandidateFate::Discovery_ThrowEscapes),
+            "");
+  EXPECT_EQ(inSplits(res, "body"), 0u)
+      << "a try body whose hot handler reads a value the body defines was "
+         "extracted: the handler would read the host's pre-region value"
+      << mt::describeSeeds(res) << mt::describeSelection(res)
       << mt::describePlacement(res, markers);
 }
 

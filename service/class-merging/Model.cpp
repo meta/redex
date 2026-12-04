@@ -162,6 +162,29 @@ size_t trim_groups(MergerType::ShapeCollector& shapes, size_t min_count) {
   return num_trimmed_types;
 }
 
+/**
+ * Returns the default method that a merged dispatch on `meth`'s signature calls
+ * for mergeables that do not override it, or nullptr. It may be external.
+ */
+DexMethod* find_default_method(const virtual_scope::VirtualScope& intf_scope,
+                               const DexMethod* meth) {
+  const auto& intfs = intf_scope.implemented_interfaces();
+  always_assert(!intfs.empty());
+  // Iterate in a deterministic order: the first default method found is the
+  // fallback, so an unordered walk would make the choice (and the output)
+  // nondeterministic.
+  for (const auto* intf : unordered_to_ordered(intfs, compare_dextypes)) {
+    const auto* intf_cls = type_class(intf);
+    always_assert(intf_cls);
+    auto* intf_method =
+        resolve_interface_method(intf_cls, meth->get_name(), meth->get_proto());
+    if (intf_method != nullptr && !is_abstract(intf_method)) {
+      return intf_method;
+    }
+  }
+  return nullptr;
+}
+
 } // namespace
 
 const TypeSet Model::empty_set = TypeSet();
@@ -963,66 +986,53 @@ void Model::add_virtual_scope(MergerType& merger,
 void Model::add_interface_scope(MergerType& merger,
                                 const virtual_scope::VirtualScope& intf_scope) {
 
-  const auto& insert_to = [&merger, &intf_scope](
-                              MergerType::InterfaceMethod& intf_meth) {
-    bool inserted = false;
-    for (const auto* intf :
-         UnorderedIterable(intf_scope.implemented_interfaces())) {
-      intf_meth.interfaces.insert(intf);
-    }
-    for (const auto* vmeth : intf_scope.methods()) {
-      // Skip synthetic miranda placeholders (!is_def()) -- they are not real
-      // methods to merge and would crash downstream consumers (e.g.
-      // ModelMethodMerger::fix_visibility). Matches legacy add_interface_scope.
-      if (!vmeth->is_def()) {
-        continue;
-      }
-      // Only collect intf methods on mergeable types
-      if (merger.mergeables.count(vmeth->get_class()) == 0) {
-        continue;
-      }
-      TRACE(CLMG,
-            8,
-            "add interface method %s (%s)",
-            vmeth->get_deobfuscated_name_or_empty_copy().c_str(),
-            SHOW(vmeth->get_name()));
-      intf_meth.methods.emplace_back(const_cast<DexMethod*>(vmeth));
-      inserted = true;
-    }
-
-    if (!inserted) {
-      return;
-    }
-
-    // An interface VirtualScope rooted from a mergeable needs to consider
-    // the interface method it implements. The interface method can be a
-    // default method or even an external default method.
-    // In the default method case, if it's not overridden by all mergeables,
-    // we need to identify the default method as the fall back.
-    // Here we check if the overridden interface is an external non-abstract
-    // class. If it is, we assume it's an external default method, and
-    // update MergerType.InterfaceMethod.overridden_method accordingly.
-    if (intf_meth.overridden_meth == nullptr) {
-      const auto& intfs = intf_scope.implemented_interfaces();
-      always_assert(!intfs.empty());
-      // Iterate in a deterministic order: this loop commits to the first
-      // external default method it finds as the fallback, so an unordered
-      // walk would make the choice (and the output) nondeterministic.
-      for (const auto* intf : unordered_to_ordered(intfs, compare_dextypes)) {
-        const auto* intf_cls = type_class(intf);
-        always_assert(intf_cls);
-        const auto* meth = intf_meth.methods.front();
-        auto* intf_method = resolve_interface_method(intf_cls, meth->get_name(),
-                                                     meth->get_proto());
-        if ((intf_method != nullptr) && !is_abstract(intf_method)) {
-          intf_meth.overridden_meth = intf_method;
-          TRACE(CLMG, 8, "Update InterfaceMethod.overridden_meth %s",
-                SHOW(intf_method));
-          break;
+  const auto& insert_to =
+      [&merger, &intf_scope](MergerType::InterfaceMethod& intf_meth) {
+        bool inserted = false;
+        for (const auto* intf :
+             UnorderedIterable(intf_scope.implemented_interfaces())) {
+          intf_meth.interfaces.insert(intf);
         }
-      }
-    }
-  };
+        for (const auto* vmeth : intf_scope.methods()) {
+          // Skip synthetic miranda placeholders (!is_def()) -- they are not
+          // real methods to merge and would crash downstream consumers (e.g.
+          // ModelMethodMerger::fix_visibility). Matches legacy
+          // add_interface_scope.
+          if (!vmeth->is_def()) {
+            continue;
+          }
+          // Only collect intf methods on mergeable types
+          if (merger.mergeables.count(vmeth->get_class()) == 0) {
+            continue;
+          }
+          TRACE(CLMG,
+                8,
+                "add interface method %s (%s)",
+                vmeth->get_deobfuscated_name_or_empty_copy().c_str(),
+                SHOW(vmeth->get_name()));
+          intf_meth.methods.emplace_back(const_cast<DexMethod*>(vmeth));
+          inserted = true;
+        }
+
+        if (!inserted) {
+          return;
+        }
+
+        // An interface VirtualScope rooted at a mergeable implements an
+        // interface method. For mergeables that do not override it, the
+        // merged dispatch falls back to the default method they inherit:
+        // find_default_method returns the first non-abstract interface method
+        // with this signature, from the app or a library, which becomes
+        // MergerType::InterfaceMethod::overridden_meth.
+        if (intf_meth.overridden_meth == nullptr) {
+          intf_meth.overridden_meth =
+              find_default_method(intf_scope, intf_meth.methods.front());
+          if (intf_meth.overridden_meth != nullptr) {
+            TRACE(CLMG, 8, "Update InterfaceMethod.overridden_meth %s",
+                  SHOW(intf_meth.overridden_meth));
+          }
+        }
+      };
 
   always_assert(!intf_scope.methods().empty());
   const auto* vmethod = intf_scope.methods()[0];

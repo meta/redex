@@ -239,13 +239,16 @@ const DexType* primitive_array_element(std::span<const TypedLiveOut> live_outs,
   return nullptr;
 }
 
-// A primitive array takes only `int`s or only `float`s. Its plain `aget` stores
-// back the element type, so a `Z`/`B`/`C`/`S` result goes into an `int[]` only
-// where an `int` may take its place; elsewhere such values are boxed instead,
-// and the unbox stores back their own type. A plain `Object[]` takes references
-// only, and any other mixture is boxed. Wide values get no array. A set that a
-// primitive array or a plain `Object[]` can carry is never boxed instead, even
-// with that array's flag off.
+// An `int[]` or `float[]` takes only `int`s or only `float`s. Its plain `aget`
+// stores the element type into the result's register, so a `Z`/`B`/`C`/`S`
+// result goes into an `int[]` only where an `int` may take its place;
+// elsewhere such values are boxed instead, and the unbox stores their own
+// type. A `long[]` or
+// `double[]` likewise takes only `long`s or only `double`s, and a plain
+// `Object[]` takes references only. Any other mixture is boxed, unless it holds
+// a wide value: boxing has no wide path, so such a mixture gets no array. A set
+// that a typed array or a plain `Object[]` can carry is never boxed instead,
+// even with that array's flag off.
 std::optional<ArrayTier> classify_array_tier(
     std::span<const TypedLiveOut> live_outs,
     const MayWriteBack& may_write_back) {
@@ -255,14 +258,19 @@ std::optional<ArrayTier> classify_array_tier(
     return std::all_of(live_outs.begin(), live_outs.end(),
                        [&](const TypedLiveOut& lo) { return pred(lo.type); });
   };
-  if (!every([](const DexType* t) { return !type::is_wide_type(t); })) {
-    return std::nullopt;
-  }
+  const auto* first = live_outs[0].type;
+  const bool uniform = every([&](const DexType* t) { return t == first; });
   if (primitive_array_element(live_outs, may_write_back) != nullptr) {
     return ArrayTier::Primitive;
   }
+  if (uniform && type::is_wide_type(first)) {
+    return ArrayTier::Wide;
+  }
   if (every([](const DexType* t) { return type::is_object(t); })) {
     return ArrayTier::Object;
+  }
+  if (!every([](const DexType* t) { return !type::is_wide_type(t); })) {
+    return std::nullopt;
   }
   return ArrayTier::Boxed;
 }
@@ -294,6 +302,14 @@ std::optional<ReturnShape> plan_region_return(
       array.elements.push_back(ArrayElement{
           .value = TypedLiveOut{.reg = lo.reg, .type = array.element},
           .unpack = Unpack::Plain});
+    }
+    break;
+  case ArrayTier::Wide:
+    // Uniform: every result has the element's type.
+    array.element = live_outs[0].type;
+    for (const auto& lo : live_outs) {
+      array.elements.push_back(
+          ArrayElement{.value = lo, .unpack = Unpack::Plain});
     }
     break;
   case ArrayTier::Object:

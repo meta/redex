@@ -125,15 +125,18 @@ TEST_F(RegionPlanTest, ClassifyArrayTier_Primitive) {
   EXPECT_EQ(tier_of({type::_int(), type::_int()}), msi::ArrayTier::Primitive);
 }
 
-TEST_F(RegionPlanTest, ClassifyArrayTier_RefusesWideValues) {
-  // A wide value fits neither an `int[]` nor a `float[]`, and is not boxed.
-  EXPECT_EQ(tier_of({type::_long(), type::_long()}), std::nullopt);
-  EXPECT_EQ(tier_of({type::_long(), type::_int()}), std::nullopt);
-}
-
 TEST_F(RegionPlanTest, ClassifyArrayTier_Object) {
   EXPECT_EQ(tier_of({type::java_lang_String(), type::java_lang_Object()}),
             msi::ArrayTier::Object);
+}
+
+TEST_F(RegionPlanTest, ClassifyArrayTier_Wide) {
+  EXPECT_EQ(tier_of({type::_long(), type::_long()}), msi::ArrayTier::Wide);
+  EXPECT_EQ(tier_of({type::_double(), type::_double()}), msi::ArrayTier::Wide);
+  // Boxing has no wide path, and a wide array holds one kind.
+  EXPECT_EQ(tier_of({type::_long(), type::_double()}), std::nullopt);
+  EXPECT_EQ(tier_of({type::_long(), type::_int()}), std::nullopt);
+  EXPECT_EQ(tier_of({type::_double(), type::java_lang_Object()}), std::nullopt);
 }
 
 TEST_F(RegionPlanTest, MakeSoloRegionSharesItsRejoin) {

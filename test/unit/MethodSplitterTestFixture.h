@@ -192,6 +192,9 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_wide_result",
      &method_splitting_impl::Config::region_wide_result,
      {}},
+    {"region_multi_wide_array",
+     &method_splitting_impl::Config::region_multi_wide_array,
+     {}},
 });
 
 // The flags of every array return: without them a region returns at most one

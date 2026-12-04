@@ -77,6 +77,7 @@ struct NamedConfig {
 // generator does not produce yet has no entry.
 constexpr auto kLaneCapabilities = std::to_array<std::string_view>({
     "region_cyclic",
+    "region_hot_loop_interior",
 });
 
 // One configuration per listed option on its own, plus every option off and
@@ -339,6 +340,32 @@ TEST_P(MethodSplitterRegionHardeningTest, EverySplitIsReachableFromTheHost) {
       EXPECT_TRUE(reachable.contains(m))
           << "nothing the host can reach calls " << show(m) << describe(cfg)
           << capability();
+    }
+  }
+}
+
+// Two random-CFG seeds beyond `kSeedCount`. With every option at its default,
+// each has a region inside a hot loop whose integral result goes into a
+// register that a reference parameter of the same split takes on the next
+// iteration. Kept here so the shape stays tested without raising `kSeedCount`.
+TEST_F(MethodSplitterRegionHardeningCoverageTest, PinnedSeedsTypeCheck) {
+  auto defaults = configsUnderTest().back().config;
+  for (uint64_t seed : {uint64_t{245}, uint64_t{1827}}) {
+    SCOPED_TRACE(seed);
+    auto cfg = mt::generateRandomCfg(specForSeed(seed));
+    auto res = mt::runSplitter("(I)V", cfg.code, defaults, "LFoo",
+                               mt::randomCfgClasses());
+    // The seed still makes the shape it is pinned for.
+    EXPECT_GE(res.stats.region_fates
+                  [msi::CandidateFate::Evaluation_LiveOutReachesOwnParameter],
+              1u)
+        << describe(cfg);
+    expectTypeChecks(res.main_method, cfg);
+    for (auto* m : res.region_splits) {
+      expectTypeChecks(m, cfg);
+    }
+    for (auto* m : res.suffix_splits) {
+      expectTypeChecks(m, cfg);
     }
   }
 }

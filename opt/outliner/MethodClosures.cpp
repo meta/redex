@@ -426,15 +426,15 @@ std::vector<Closure> RegionStrategy::discover(
 
   // Monitors. Extracting code from inside a monitor would split the monitor
   // across the invoke, so a block entered with a monitor held is refused. A
-  // block that itself holds a `monitor-enter` or `monitor-exit` is refused too:
-  // when the matching op stays outside the block, the split and the host each
-  // hold an unbalanced monitor, which the verifier rejects. This is
+  // block that itself holds a `monitor-enter` or `monitor-exit` is refused
+  // too: when the matching op stays outside the block, the split and the host
+  // each hold an unbalanced monitor, which the verifier rejects. This is
   // conservative: it also refuses a self-contained synchronized block.
   //
-  // The answer is per cfg block; a node is refused when any of its blocks is
-  // (see `region_block_refusal`). It is memoized: the regions grown from
-  // several heads can reach the same block, and the answer does not depend on
-  // the head.
+  // The answer is per cfg block, so a block of a hot loop is not refused for a
+  // `synchronized` statement elsewhere in the loop. It is memoized: the
+  // regions grown from several heads can reach the same block, and the answer
+  // does not depend on the head.
   UnorderedMap<const cfg::Block*, bool> monitor_excluded;
   auto is_monitor_excluded = [&](const cfg::Block* b) {
     auto it = monitor_excluded.find(b);
@@ -460,6 +460,14 @@ std::vector<Closure> RegionStrategy::discover(
   };
 
   const bool try_with_handler = m_config.region_try_with_handler;
+  const bool hot_loop_interior = m_config.region_hot_loop_interior;
+  // Judges hotness per block rather than per node while
+  // `region_hot_loop_interior` is on. The reduced graph ORs hotness over an
+  // SCC's members, so a loop with one cold branch reads as entirely hot. For a
+  // single-block node both answers agree.
+  auto block_is_hot = [&](const cfg::Block* b) {
+    return hot_loop_interior ? is_hot(b) : rcfg.get_reduced_block(b)->is_hot;
+  };
   // Why block `b` may not be part of a region, or nullopt when it may. The
   // same checks apply to the head and to every block that growing the region
   // reaches. Whether a whole node may join is decided by
@@ -471,8 +479,16 @@ std::vector<Closure> RegionStrategy::discover(
     if (is_ghost_exit_block(cfg, b)) {
       return BlockRefusal::GhostExit;
     }
-    if (rcfg.get_reduced_block(b)->is_hot) {
+    if (block_is_hot(b)) {
       return BlockRefusal::Hot;
+    }
+    // Only the entry block itself is refused. A node taken whole is admitted
+    // only if every block of it is (see `RegionUnits::node_admission`), so such
+    // a node fails when it holds the entry. In a node that is not taken whole,
+    // such as a loop the method starts straight into, the other blocks are
+    // judged on their own.
+    if (b == cfg.entry_block()) {
+      return BlockRefusal::MethodEntry;
     }
     // A block that ends in a return is a suffix, not a region. A block that
     // ends in an `if` or a `switch` may join a region: emission copies the
@@ -517,15 +533,10 @@ std::vector<Closure> RegionStrategy::discover(
         return BlockRefusal::ThrowEdge;
       }
     }
-    // Asked of the block's whole node: a monitor or a final-field put in any
-    // of its blocks refuses every block of the node.
-    const auto& node_blocks = rcfg.get_reduced_block(b)->blocks;
-    if (unordered_any_of(node_blocks, is_monitor_excluded)) {
+    if (is_monitor_excluded(b)) {
       return BlockRefusal::Monitor;
     }
-    if (unordered_any_of(node_blocks, [&](const cfg::Block* m) {
-          return excluded_blocks.contains(m);
-        })) {
+    if (excluded_blocks.contains(b)) {
       return BlockRefusal::FinalFieldPut;
     }
     return std::nullopt;
@@ -554,42 +565,68 @@ std::vector<Closure> RegionStrategy::discover(
           reason ? describe(*reason).data() : "");
   };
 
-  // Head candidates, one per cold node that a hot block feeds: the call block
-  // that calls the split hangs on that hot block. The head block is the node's
-  // only block or, for an SCC (a loop), its single way in. Growth can still add
-  // a cold block that no hot block feeds, inside a region.
+  // Candidate heads: one per cold unit (a block, or a loop taken whole; see
+  // `takes_whole_node`) with a hot predecessor, whose edge into the head will
+  // go to the call block that calls the split. A node taken whole gives one
+  // head: its only block, or for an SCC its single way in. A node that is not
+  // taken whole gives one head per cold block. Growth can still add a cold
+  // block with no hot predecessor, inside a region.
+  //
+  // A head has a hot predecessor when one of its entry block's own cfg
+  // predecessors is a hot block. Both halves matter inside a loop: the node's
+  // predecessors are the loop's, not the head's, and node hotness would count
+  // a cold block of a hot loop as a hot predecessor.
+  auto hot_fed = [&](const cfg::Block* entry, const ReducedBlock* node) {
+    return std::any_of(
+        entry->preds().begin(), entry->preds().end(), [&](const cfg::Edge* e) {
+          return (node == nullptr || !node->blocks.contains(e->src())) &&
+                 block_is_hot(e->src());
+        });
+  };
   struct SeedCandidate {
     const ReducedBlock* node;
     cfg::Block* entry;
+    size_t code_units;
   };
   std::vector<SeedCandidate> seeds;
   for (const auto* reduced_block : rcfg.blocks()) {
-    if (reduced_block == rcfg.entry_block() || reduced_block->is_hot) {
-      continue;
-    }
-    const bool has_hot_pred =
-        unordered_any_of(reduced_block->preds, [](const auto* pe) {
-          return pe->src != nullptr && pe->src->is_hot;
-        });
-    if (!has_hot_pred) {
-      continue;
-    }
     if (reduced_block->blocks.size() == 1) {
       auto* entry_block = const_cast<cfg::Block*>(
           *UnorderedIterable(reduced_block->blocks).begin());
       // The synthetic exit block holds no code; it is not a head.
-      if (!is_ghost_exit_block(cfg, entry_block)) {
+      if (!is_ghost_exit_block(cfg, entry_block) &&
+          !block_is_hot(entry_block) && hot_fed(entry_block, nullptr)) {
         m_stats.region_fates.candidates++;
-        seeds.push_back({reduced_block, entry_block});
+        seeds.push_back({reduced_block, entry_block, reduced_block->code_size});
       }
+      continue;
+    }
+    if (!units.takes_whole_node(reduced_block)) {
+      for (auto* b : blocks_in_id_order(reduced_block)) {
+        if (!block_is_hot(b) && hot_fed(b, nullptr)) {
+          m_stats.region_fates.candidates++;
+          seeds.push_back({reduced_block, b, b->estimate_code_units()});
+        }
+      }
+      continue;
+    }
+    // An SCC (a loop) taken whole that is hot (any of its blocks), or that no
+    // hot block feeds, is no candidate. That includes a node holding the cfg
+    // entry, which nothing outside reaches.
+    auto ordered = blocks_in_id_order(reduced_block);
+    // A node of one block took the branch above.
+    always_assert(ordered.size() > 1);
+    if (reduced_block->is_hot ||
+        std::none_of(ordered.begin(), ordered.end(), [&](cfg::Block* b) {
+          return hot_fed(b, reduced_block);
+        })) {
       continue;
     }
     // Without `region_cyclic` a loop is never a region.
     if (!m_config.region_cyclic) {
       m_stats.region_fates.candidates++;
-      refuse(blocks_in_id_order(reduced_block).front(),
-             CandidateFate::Discovery_Cycle, BlockRefusal::Cycle,
-             reduced_block->code_size);
+      refuse(ordered.front(), CandidateFate::Discovery_Cycle,
+             BlockRefusal::Cycle, reduced_block->code_size);
       continue;
     }
     // An SCC (a loop) is either entered through one block or irreducible.
@@ -602,19 +639,18 @@ std::vector<Closure> RegionStrategy::discover(
       // Entered at more than one block, so no single block can be where the
       // split starts. The refusal is recorded at the node's min-id block, so
       // the record does not depend on hashing.
-      refuse(blocks_in_id_order(reduced_block).front(),
-             CandidateFate::Discovery_IrreducibleCycle, std::nullopt,
-             reduced_block->code_size);
+      refuse(ordered.front(), CandidateFate::Discovery_IrreducibleCycle,
+             std::nullopt, reduced_block->code_size);
       continue;
     }
     always_assert(entry != nullptr);
-    seeds.push_back({reduced_block, entry});
+    seeds.push_back({reduced_block, entry, reduced_block->code_size});
   }
 
   for (const auto& seed : seeds) {
     const auto* reduced_block = seed.node;
     auto* entry_block = seed.entry;
-    const auto code_units = reduced_block->code_size;
+    const auto code_units = seed.code_units;
     // A catch handler is entered only by throw edges, which the call block's
     // `goto` cannot replace. With `region_try_with_handler` it is admitted as
     // an interior block, and growth would refuse it as an entry anyway; it is
@@ -624,6 +660,10 @@ std::vector<Closure> RegionStrategy::discover(
              BlockRefusal::ResultReadingHead, code_units);
       continue;
     }
+    // A head is admitted as its unit: the whole node for a head that is a
+    // whole node, and the block alone inside a node that is not taken whole.
+    // Admitting that block with its whole node would let the node's hot blocks
+    // veto it, and the cold interior would stay invisible.
     if (auto reason = units.admission(entry_block)) {
       const auto fate = seed_refusal_fate(*reason);
       always_assert_log(fate.has_value(), "seed %zu in %s is no candidate",
@@ -668,8 +708,9 @@ std::vector<Closure> RegionStrategy::discover(
     if (m_config.region_multiple_exits) {
       if (auto grown = grow_maximal_region(entry_block, units)) {
         std::optional<MultiExitRefusal> refused;
-        if (auto targets = select_multi_exit(
-                *grown, *liveness, m_config.max_region_exits, &refused)) {
+        if (auto targets =
+                select_multi_exit(*grown, units, *liveness,
+                                  m_config.max_region_exits, &refused)) {
           add_closure(std::move(grown->members),
                       MultiExit{.targets = std::move(*targets)}, {});
           m_stats.region_multi_exit_candidates++;

@@ -343,14 +343,20 @@ void size_eviction(const UnorderedSet<cfg::Block*>& remaining_cfg_blocks,
   sc->evicted_size = sc->covered_code_units - duplicated_size;
 }
 
-// How hot a region split of `closures` is. The predecessors of the target from
-// outside the membership (`srcs`) decide, each judged by its reduced node's
-// hotness. For a closure that is a union of whole nodes, as every region is,
-// these are exactly the nodes feeding its head node, the nodes the suffix
-// version (`classify_hot_split_kind`) reads.
+// How hot a region split of `closures` is. As for a suffix
+// (`classify_hot_split_kind`), the predecessors of the target from outside the
+// membership (`srcs`) decide, each judged by its reduced node's hotness. For a
+// closure that is a union of whole nodes, these are exactly the nodes feeding
+// its head node. A src inside a loop node is judged by the loop's hotness
+// rather than its own. The verdict is unaffected: every region head has a hot
+// predecessor, which is a src because no region holds a hot block, and the
+// node holding that predecessor is hot too.
 //
-// A region's own hotness is that of its own blocks. For a region that is a
-// union of whole nodes, that equals the hotness of its nodes.
+// A region's own hotness is that of its own blocks, not of its reduced node. A
+// loop node is hot if any of its blocks is, so a cold region that is a strict
+// part of it would be classified `Hot`. That is more than a wrong label: a
+// `Hot` split takes the root's profile stats and stays compiled. For a region
+// that is a union of whole nodes, the two answers agree.
 HotSplitKind classify_region_hot_split_kind(
     const ReducedControlFlowGraph& rcfg,
     const std::vector<const Closure*>& closures) {
@@ -1302,8 +1308,8 @@ std::vector<const DexType*> integral_write_back_type(
   return admitted;
 }
 
-// Whether the call block can store a value of type `t` into `reg`: whether
-// the live range of that store in the host keeps one register class, and, for
+// Whether the call block can write a value of type `t` into `reg`: whether
+// the live range of that write in the host keeps one register class, and, for
 // a wide value, keeps its pair together.
 //
 // Register allocation gives one class to each live range: a definition, the
@@ -1312,10 +1318,12 @@ std::vector<const DexType*> integral_write_back_type(
 // region's member blocks become the call block, which reads the split's
 // arguments and then writes each register the split returns. So a path into a
 // member block ends at the call block, which reads `reg` if the split takes
-// it, and a path out of one starts at the call block's write. A host definition
-// whose value dies, or is overwritten, before reaching a use the write
-// reaches belongs to another live range: an object written to a register that
-// the region then fills with an int, say, does not constrain the write.
+// it, and a path out of one starts at the call block's write. Every other block
+// stays in the host, including the host blocks of a loop the region sits
+// inside. A host definition whose value dies, or is overwritten, before
+// reaching a use the write reaches belongs to another live range: an object
+// written to a register that the region then fills with an int, say, does not
+// constrain the write.
 //
 // The write is refused when its live range holds:
 // - a definition or use of another class, such as an object written on a path
@@ -1941,28 +1949,111 @@ std::optional<const DexType*> region_parameter_type(
   return value;
 }
 
-// What a split's call block passes for one of the split's arguments, `reg`.
-// The call takes the place of the code from `entry`, the candidate's first
-// instruction, so it passes the definitions that reach `entry` from outside
-// the candidate's blocks (`in_cover`). A definition inside those blocks that
-// reaches `entry` only along their own back edges, as in a suffix whose head
-// is a loop, is not passed: the split carries it to `entry` itself. An
-// outlined parameter must hold every value its call passes.
+// What a split's call block passes for one of the split's arguments, `reg`:
+// the definitions whose values the call carries into the split. An outlined
+// parameter must hold every value its call passes.
+//
+// The call block takes the place of the code where the host enters the
+// candidate's blocks (`in_cover`), so it passes what reaches their entry from
+// the host: just before `entry` when the host holds `entry` (`entry_block` is
+// nullptr), as for the switch of split cases, else at the end of each
+// predecessor of `entry_block` outside the candidate's blocks, looking
+// through blocks without instructions. A definition inside the candidate's
+// blocks that reaches the entry only along their own back edges, as in a
+// suffix whose head is a loop, is not passed: the split carries it to the
+// entry itself.
 struct PassedDefs {
-  // The host's definitions that reach the entry. The call passes their values.
+  // The host's definitions that reach the entry; a host copy is one of them.
+  // The call passes their values as the host holds them.
   sparta::PatriciaTreeSet<IRInstruction*> host;
-  // The values the call passes, as ART types them (`value_of_producers`).
+  // The definitions in the candidate's blocks that come back to the entry
+  // through the host, directly or through host copies, as when a host loop
+  // runs through those blocks. Once split, the call passes what the split
+  // returned in their place, so the type the split returns must suit the
+  // parameter.
+  UnorderedSet<const IRInstruction*> write_back;
+  // What `host` gives the register in the original method, as ART types it
+  // (`value_of_producers`). It looks through every copy, so for a host copy of
+  // a definition in `write_back` it holds that definition's value; what the
+  // split returns in its place is checked separately.
   art::Value value;
 };
 
 PassedDefs passed_defs(OutlinerTypeAnalysis& ota,
+                       const std::function<bool(cfg::Block*)>& block_in_cover,
                        const Membership& in_cover,
+                       cfg::Block* entry_block,
                        IRInstruction* entry,
                        reg_t reg) {
-  const auto defs = ota.immediate_defs_at(entry, reg);
+  // The instructions after which the host enters the candidate's blocks;
+  // nullptr stands for just before `entry`.
+  std::vector<IRInstruction*> handoffs;
+  if (entry_block == nullptr) {
+    handoffs.push_back(nullptr);
+  } else {
+    std::vector<cfg::Block*> blocks;
+    for (const auto* e : entry_block->preds()) {
+      if (!block_in_cover(e->src())) {
+        blocks.push_back(e->src());
+      }
+    }
+    UnorderedSet<cfg::Block*> seen;
+    while (!blocks.empty()) {
+      auto* b = blocks.back();
+      blocks.pop_back();
+      if (!seen.insert(b).second) {
+        continue;
+      }
+      auto last = b->get_last_insn();
+      if (last != b->end()) {
+        handoffs.push_back(last->insn);
+        continue;
+      }
+      for (const auto* e : b->preds()) {
+        blocks.push_back(e->src());
+      }
+    }
+  }
   PassedDefs passed;
-  passed.host = defs;
-  passed.host.filter([&](IRInstruction* def) { return !in_cover(def); });
+  // Host copies to follow back, each with the register it copies.
+  std::vector<std::pair<IRInstruction*, reg_t>> copies;
+  UnorderedSet<const IRInstruction*> followed;
+  // `def` reaches one of `handoffs` (where the host enters the candidate's
+  // blocks) directly (`direct`), or through host copies.
+  auto visit = [&](IRInstruction* def, bool direct) {
+    if (in_cover(def)) {
+      passed.write_back.insert(def);
+      return;
+    }
+    if (direct) {
+      passed.host.insert(def);
+    }
+    if (opcode::is_a_move(def->opcode()) && followed.insert(def).second) {
+      copies.emplace_back(def, def->src(0));
+    }
+  };
+  for (auto* handoff : handoffs) {
+    if (handoff != nullptr && handoff->has_dest() && handoff->dest() == reg) {
+      visit(handoff, /* direct */ true);
+      continue;
+    }
+    for (auto* def :
+         ota.immediate_defs_at(handoff != nullptr ? handoff : entry, reg)) {
+      visit(def, /* direct */ true);
+    }
+  }
+  // Copies are followed here, not through the copy rule of
+  // `OutlinerTypeAnalysis::value_of_producers`, which looks through every copy
+  // in the method: a copy inside the candidate's blocks must stop the walk,
+  // because once split its value comes back from the split even when it only
+  // copies a host value.
+  while (!copies.empty()) {
+    auto [copy, src] = copies.back();
+    copies.pop_back();
+    for (auto* def : ota.immediate_defs_at(copy, src)) {
+      visit(def, /* direct */ false);
+    }
+  }
   passed.value = ota.value_of_producers(UnorderedSet<const IRInstruction*>(
       passed.host.begin(), passed.host.end()));
   return passed;
@@ -1996,6 +2087,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         ctx.liveness_fp_iter->get_live_in_vars_at(c->target).elements());
   }
   IRInstruction* first_insn;
+  // The candidate's first block, or nullptr when the host holds
+  // `first_insn`.
+  cfg::Block* entry_block{nullptr};
   if (sc.switch_block != nullptr) {
     always_assert(sc.closures.size() > 1);
     first_insn = sc.switch_block->get_last_insn()->insn;
@@ -2007,6 +2101,7 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       return CandidateFate::Evaluation_EmptyHead;
     }
     first_insn = it->insn;
+    entry_block = c->target;
   }
   // A suffix's call block returns where the closure started. In a constructor
   // whose receiver may not be initialized there yet, that is a return ART's
@@ -2071,6 +2166,13 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   auto in_cover = [&ctx, &sc](IRInstruction* insn) {
     return in_blocks(*ctx.insn_blocks, sc.cfg_blocks, insn);
   };
+
+  // Whether a block is one of the candidate's blocks, for `passed_defs`.
+  auto in_cover_block = [&sc](cfg::Block* b) {
+    return sc.cfg_blocks.contains(b);
+  };
+  // What the call passes for each argument it passes in a register.
+  UnorderedMap<reg_t, PassedDefs> passed_of;
   for (auto reg : ordered_live_in) {
     auto defs = ctx.ota->defs_at(first_insn, reg);
     if (defs.size() == 1 && opcode::is_a_const((*defs.begin())->opcode())) {
@@ -2081,7 +2183,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     // call does not pass could declare the parameter narrower than the value
     // the host passes. Like the rest of Redex, this assumes that no use relies
     // on the type ART's verifier gives a register after an `instance-of`.
-    const auto passed = passed_defs(*ctx.ota, in_cover, first_insn, reg);
+    const auto passed = passed_defs(*ctx.ota, in_cover_block, in_cover,
+                                    entry_block, first_insn, reg);
+    passed_of.emplace(reg, passed);
     const auto uses = ctx.ota->demand_of_uses(passed.host, in_cover);
     // A suffix declares a parameter at the widest type its uses accept, or else
     // at the type of the value passed. A region never declares an integral
@@ -2155,6 +2259,19 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       // multi-exit region returns only its exit index and has no results, so
       // a region with a result has one continuation.
       always_assert(!representative.is_multi_exit());
+      // Whether a result the call block stores back comes back into the split
+      // as one of its parameters, on the next iteration of a host loop (see
+      // `PassedDefs::write_back`).
+      auto write_back_reaches_parameter = [&](const LiveOutSupply& supply) {
+        return std::any_of(
+            sc.args.begin(), sc.args.end(), [&](const auto& arg) {
+              return arg.type != nullptr &&
+                     unordered_any_of(passed_of.at(arg.reg).write_back,
+                                      [&](const IRInstruction* def) {
+                                        return supply.writers.contains(def);
+                                      });
+            });
+      };
       if (representative.live_outs.size() == 1) {
         // Type the single result once, over every case, the way the arms of
         // one branched region are typed: the split returns from each case, so
@@ -2167,6 +2284,13 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
                                              {lo_reg}, &why);
         if (!supply) {
           return why;
+        }
+        // Inside a hot loop the next iteration's call block passes the
+        // stored-back result to the parameter it reaches. The type it is stored
+        // back as is chosen for the code after the region only, not for that
+        // parameter, so the candidate is refused before any mutation.
+        if (write_back_reaches_parameter(supply->at(lo_reg))) {
+          return CandidateFate::Evaluation_LiveOutReachesOwnParameter;
         }
         const auto* lo_type = type_region_live_out(
             *ctx.ota, ctx.insn_blocks, *ctx.uninitialized_objects,
@@ -2192,6 +2316,10 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           return why;
         }
         for (auto lo : representative.live_outs) {
+          // As for a single result above.
+          if (write_back_reaches_parameter(supply->at(lo))) {
+            return CandidateFate::Evaluation_LiveOutReachesOwnParameter;
+          }
           // The result goes into the array rather than being returned, but
           // its type still matters: a boxed `Object[]` picks the box from it.
           // Suppose the in-region writers alone type a result as `Z`, but it
@@ -2402,9 +2530,10 @@ std::vector<SplittableClosure> to_splittable_closures(
   //
   // Both sets hold cfg blocks: `covered` is the union of the selected
   // candidates' memberships, and `claimed_net_entries` the targets of the
-  // selected net-ranked ones. For candidates that are unions of whole nodes,
-  // as every region is, the block and node answers coincide, because a target
-  // lies in its own node.
+  // selected net-ranked ones. Blocks, not reduced nodes, because two regions
+  // inside one loop node are disjoint even though they share it.
+  // For candidates that are unions of whole nodes, the block and node answers
+  // coincide, because a target lies in its own node.
   UnorderedSet<cfg::Block*> covered;
   // The entries of the kept net-ranked candidates.
   UnorderedSet<cfg::Block*> claimed_net_entries;

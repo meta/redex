@@ -183,6 +183,37 @@ std::string multiExitThrowCfg(size_t body) {
   return oss.str();
 }
 
+// A method whose only exit is an uncaught `throw`: a hot loop that runs
+// forever unless its cold path throws. Each branch tests its own parameter, so
+// every block, the throw included, can run. `calculate_exit_block()` makes the
+// throw block itself the method's exit, with no synthetic exit block. With
+// `region_hot_loop_interior` on, the region grown from `cold_0` takes in the
+// throw block and leaves at `hot_a` and `hot_b`.
+std::string throwOnlyExitCfg(size_t body) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n  (load-param v1)\n  (load-param v2)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 0 (1.0 1.0))\n"
+      << "  (:loop)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 1 (1.0 1.0))\n"
+      << "  (if-eqz v0 :hot_a)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 2 (0.0 0.0))\n" // cold_0
+      << mt::sputChain(body, "") << "  (if-eqz v1 :hot_a)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 3 (0.0 0.0))\n" // cold_1
+      << mt::sputChain(body, "") << "  (if-nez v2 :hot_b)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 4 (0.0 0.0))\n" // the throw
+      << "  (const v3 0)\n"
+      << "  (throw v3)\n"
+      << "  (:hot_a)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 5 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (goto :loop)\n"
+      << "  (:hot_b)\n"
+      << "  (.src_block \"LFoo;.bar:(III)V\" 6 (1.0 1.0))\n"
+      << "  (add-int v0 v0 v0)\n"
+      << "  (goto :loop)\n)\n";
+  return oss.str();
+}
+
 // Two INDEPENDENT regions with several exits in one method, one after the
 // other: both exits of region A go to `mid`, which branches into region B. Both
 // regions are admitted and emitted in the same process_dex pass. Each split
@@ -360,6 +391,21 @@ TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_RejectsTheGhostExit) {
       << mt::describeSelection(res);
   EXPECT_EQ(res.stats.region_multi_exit_candidates, 0u);
   EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+// The throw moves into the split, which throws where the method did. The
+// split's exit block is not the host's throw block: the split also returns.
+TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_TakesInTheOnlyExitThrow) {
+  auto cfg = multiExitConfig();
+  cfg.region_hot_loop_interior = true;
+  auto res = mt::runSplitter("(III)V", throwOnlyExitCfg(20), cfg);
+  ASSERT_EQ(res.region_splits.size(), 1u) << mt::describeSelection(res);
+  auto* split = res.region_splits.front();
+  EXPECT_TRUE(mt::hasOpcode(split, OPCODE_THROW)) << show(split->get_code());
+  EXPECT_EQ(split->get_code()->cfg().exit_block(), nullptr)
+      << show(split->get_code()->cfg());
+  EXPECT_EQ(mt::allocatedTypeCheckFailure(split), "");
+  EXPECT_EQ(mt::allocatedTypeCheckFailure(res.main_method), "");
 }
 
 TEST_F(MethodSplitterRegionMultiExitTest, MultiExit_SplitReturnsIntSelector) {

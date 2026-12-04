@@ -181,16 +181,35 @@ struct Config {
   // before anything else is considered. (A self-loop is a single block and
   // splits without this flag.)
   //
-  // Taking only part of a loop would cut its cycle, so under this flag a region
-  // takes a node whole or not at all: it takes the node only if it may take
-  // every block in it, and its continuation then lies past the node. For a
-  // single-block node this changes nothing.
+  // A region takes a node of several blocks whole only if it may take every
+  // block in it, and its continuation then lies past the node. Under
+  // `region_hot_loop_interior`, a node a region may not take whole is taken
+  // block by block (see `RegionUnits`): a region may then take some blocks of
+  // that loop without its cycle, and a cycle among those blocks, such as a cold
+  // loop nested in a hot loop, only with this flag on. For a single-block node
+  // this changes nothing.
   //
   // A loop entered at more than one block (an irreducible cycle) is never a
   // region's head: there is no single block for the split to start at. A region
   // entered elsewhere may still take such a loop whole, since none of its
   // entries is then a way into the region.
   bool region_cyclic{true};
+
+  // Find cold regions inside a hot loop.
+  //
+  // The reduced CFG collapses each loop into one node, hot if any of its blocks
+  // is hot. A loop with one cold branch, such as error handling on a hot path,
+  // is then a single hot node, and nothing inside it is a candidate.
+  //
+  // Under this flag hotness is judged per cfg block rather than per node, and a
+  // cold block of a hot loop can be a region's head. A loop that a region may
+  // not take whole, hot or cold, is then taken block by block (see
+  // `RegionUnits`).
+  //
+  // Taking part of a loop does not cut its cycle: the back edge stays in the
+  // host, which calls the split on each iteration that enters the region. The
+  // single-entry check is what makes this sound, not whole-node membership.
+  bool region_hot_loop_interior{true};
 
   // Size floor for sub-floor suffix candidates: each suffix net gate lowers
   // both size floors of its kind to this value where it is lower.

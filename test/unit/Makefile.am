@@ -147,6 +147,7 @@ check_PROGRAMS = \
     method_splitter_region_int_live_out_test \
     method_splitter_region_object_live_out_test \
     method_splitter_region_wide_live_out_test \
+    method_splitter_region_boxed_element_test \
     method_splitter_region_return_type_ref_budget_test \
     method_splitter_region_supply_set_test \
     method_splitter_region_multi_live_out_array_test \
@@ -524,6 +525,9 @@ method_splitter_region_object_live_out_test_SOURCES = \
 method_splitter_region_wide_live_out_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \
 	MethodSplitterRegionWideLiveOutTest.cpp
+
+method_splitter_region_boxed_element_test_SOURCES = \
+	MethodSplitterRegionBoxedElementTest.cpp
 
 method_splitter_region_return_type_ref_budget_test_SOURCES = \
 	MethodSplitterTestFixture.cpp \

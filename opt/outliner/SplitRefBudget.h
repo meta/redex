@@ -36,24 +36,36 @@ class DexState {
            size_t reserved_trefs,
            size_t reserved_mrefs);
 
-  bool can_insert_type_refs(const UnorderedSet<const DexType*>& types);
+  bool can_insert_type_refs(const UnorderedSet<const DexType*>& types) const;
   void insert_type_refs(const UnorderedSet<const DexType*>& types);
 
-  bool can_insert_method_ref();
-  void insert_method_ref();
+  // Whether a new split method plus the members of `extra` not yet in the dex
+  // all fit.
+  bool can_insert_method_refs(const UnorderedSet<DexMethodRef*>& extra) const;
+  // Counts a new split method and the members of `extra` not yet in the dex.
+  void insert_method_refs(const UnorderedSet<DexMethodRef*>& extra);
 
  private:
+  // How many of `extra` the dex does not reference yet.
+  size_t count_new_method_refs(const UnorderedSet<DexMethodRef*>& extra) const;
+
   TypeRefRoom m_type_ref_room;
+  // The dex's method-refs. A split's other new refs, such as the `valueOf`
+  // and `xxxValue` of boxed array elements, are deduped against them.
+  UnorderedSet<DexMethodRef*> m_method_refs;
   MethodRefRoom m_method_ref_room;
 };
 
-// Charges `dex_state` for a new split method and returns true, or returns false
-// and charges nothing when the dex cannot take it. The split adds one
-// method-ref, its own, and the type-refs its prototype names: the argument
-// types `arg_types` and the `extra_type_refs` its return needs.
+// Charges `dex_state` for a new split method and returns true, or returns
+// false and charges nothing when the dex cannot take it. The split adds one
+// method-ref, its own, and the `extra_method_refs` it calls. It adds the
+// type-refs its prototype names, the argument types `arg_types` and the
+// `extra_type_refs` its return needs, and every type an added method-ref
+// names: its class and the types of its prototype.
 bool account_for_added_split_method(
     const std::vector<const DexType*>& arg_types,
     const std::vector<const DexType*>& extra_type_refs,
+    const std::vector<DexMethodRef*>& extra_method_refs,
     DexState* dex_state);
 
 } // namespace method_splitting_impl

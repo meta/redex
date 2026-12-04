@@ -186,6 +186,9 @@ inline constexpr auto kCapabilities = std::to_array<Capability>({
     {"region_multi_object_array",
      &method_splitting_impl::Config::region_multi_object_array,
      {}},
+    {"region_multi_boxed_array",
+     &method_splitting_impl::Config::region_multi_boxed_array,
+     {}},
     {"region_wide_result",
      &method_splitting_impl::Config::region_wide_result,
      {}},
@@ -411,6 +414,16 @@ SplitResult runSplitterWithTypeRefSlack(
     const method_splitting_impl::Config& cfg,
     std::string_view class_prefix,
     size_t type_ref_slack);
+
+// `runSplitterWithTypeRefSlack` that also pins the dex's method-ref ceiling
+// `method_ref_slack` refs above the method-refs the dex already holds. Unlike
+// type-refs, method-refs may reach their ceiling.
+SplitResult runSplitterWithRefSlack(std::string_view sig,
+                                    std::string_view code_sexpr,
+                                    const method_splitting_impl::Config& cfg,
+                                    std::string_view class_prefix,
+                                    size_t type_ref_slack,
+                                    size_t method_ref_slack);
 
 // The field markers a split can reach, sorted. This is the part of
 // `splitSignature` that discriminates WHERE a split landed.

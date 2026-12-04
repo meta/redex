@@ -1797,9 +1797,10 @@ const DexType* type_region_live_out(
     }
   }
   if (type::is_integral(t)) {
-    // The call block's `move-result`, or its `aget` from an `int[]`, makes ART
-    // type the register as exactly the type it writes. So it may write only a
-    // type that widens no register outside the region.
+    // The call block's `move-result`, its `aget` from an `int[]`, or its unbox
+    // of the written type's own box makes ART type the register as exactly the
+    // type it writes. So it may write only a type that widens no register
+    // outside the region.
     *write_backs = integral_write_back_type(
         ota, members, lo_reg, supply.producers, t, supply.extra,
         supply.extra_value, ota.supply_at(exit_anchor, lo_reg).integral(),
@@ -2098,11 +2099,11 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
         }
         typed.push_back(TypedLiveOut{.reg = lo_reg, .type = lo_type});
       } else {
-        // Several results. Only a single region has them; a switch group never
-        // does. Each is typed here, and `plan_region_return` then picks the
-        // array their types call for, if that array's flag is on. The type kept
-        // per result is the precise one: for a reference, the type to cast back
-        // to.
+        // Several results. Only a single region has them; a switch group
+        // never does. Each is typed here, and `plan_region_return` then picks
+        // the array their types call for, if that array's flag is on. The type
+        // kept per result is the precise one: the primitive to box, or the
+        // reference to cast back to.
         always_assert(sc.closures.size() == 1);
         // One reaching-definitions pass for every result of this
         // candidate.
@@ -2112,6 +2113,18 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
           return why;
         }
         for (auto lo : representative.live_outs) {
+          // The result goes into the array rather than being returned, but
+          // its type still matters: a boxed `Object[]` picks the box from it.
+          // Suppose the in-region writers alone type a result as `Z`, but it
+          // can still hold a passed-in `int` parameter, say 42. Boxed with
+          // `Boolean.valueOf`, it would come back as 1 rather than 42. So the
+          // values passed into the region count here, as they do for a single
+          // result; refusing such a result instead would drop every region
+          // whose result is a copy of a parameter.
+          //
+          // References count the passed-in values too: the call block casts
+          // the element back to `t`, so `t` must hold every value the region
+          // can leave in the register.
           const auto* t = type_region_live_out(
               *ctx.ota, ctx.insns, *ctx.uninitialized_objects, ctx.ref_checker,
               ctx.method, sc.reduced_components, representative,

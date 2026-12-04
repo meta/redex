@@ -234,8 +234,22 @@ TEST_F(MethodSplitterRegionObjectLiveOutTest, ObjectLiveOut_K2StillRejected) {
                      R"(
       (return-object v0)
     ))";
-  auto res = mt::runSplitter("(Ljava/lang/Object;)Ljava/lang/Object;", code,
-                             mt::regionTestConfig());
+  // The array returns are switched off explicitly: `regionTestConfig()` has
+  // them on, so a test about their ABSENCE has to state it.
+  auto off = mt::without(mt::kMultiOutputTiers);
+
+  // Positive control, mandatory: with the array returns on, the fixture must
+  // split, which keeps it from drifting below the net-saving floor.
+  auto on = mt::regionTestConfig();
+  ASSERT_EQ(mt::runSplitter("(Ljava/lang/Object;)Ljava/lang/Object;", code, on,
+                            "LK2Ctl")
+                .region_splits.size(),
+            1u)
+      << "fixture no longer admits with the tiers on; the rejection below "
+         "would be vacuous";
+
+  auto res =
+      mt::runSplitter("(Ljava/lang/Object;)Ljava/lang/Object;", code, off);
   EXPECT_EQ(res.region_splits.size(), 0u);
 }
 

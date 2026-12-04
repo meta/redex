@@ -6,13 +6,16 @@
  */
 
 // Returning two or more values from a region in an `int[]` or `float[]`
-// (`region_multi_primitive_array`) or in an `Object[]` of references
-// (`region_multi_object_array`), and how such a region ranks against a suffix
+// (`region_multi_primitive_array`), in an `Object[]` of references
+// (`region_multi_object_array`) or boxed into an `Object[]`
+// (`region_multi_boxed_array`), and how such a region ranks against a suffix
 // taking the same cold code.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -561,9 +564,10 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, AdmitsThreeInt) {
 }
 
 TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, MixedCategoryRejected) {
-  // int + float results -> different array categories -> no primitive array.
-  auto res =
-      mt::runSplitter("(I)V", mixedLiveOutFixture(), mt::regionTestConfig());
+  // An int and a float are in different array categories, so no primitive array
+  // carries them. With boxing on, a boxed `Object[]` would.
+  auto res = mt::runSplitter("(I)V", mixedLiveOutFixture(),
+                             mt::without({"region_multi_boxed_array"}));
   EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Evaluation_NoReturnTier],
             1u)
       << mt::describeSelection(res);
@@ -586,9 +590,9 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
   // `boolean` results share the int category, but the generic `aput`/`aget`
   // round-trip hands them back as ints. Returning them through an `int[]` would
   // fail verification at the host's first narrow use, so they are refused
-  // instead.
+  // instead. With boxing on, a boxed `Object[]` would carry them.
   auto res = mt::runSplitter("(I)V", calledLiveOutFixture("Z"),
-                             mt::regionTestConfig());
+                             mt::without({"region_multi_boxed_array"}));
   EXPECT_EQ(res.stats.region_fates[msi::CandidateFate::Evaluation_NoReturnTier],
             1u)
       << mt::describeSelection(res);
@@ -688,9 +692,10 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, ObjThreeObjects) {
 
 TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
        ObjMixedWithPrimitiveRejected) {
-  // An object and an int -> mixed category -> neither a primitive array nor
-  // an `Object[]` takes it.
-  auto both = mt::regionTestConfig();
+  // An object and an int are a mixed category, which neither a primitive array
+  // nor a plain `Object[]` takes. Only a boxed `Object[]` would, so its flag is
+  // off.
+  auto both = mt::without({"region_multi_boxed_array"});
   auto res = mt::runSplitter("(I)V", objPrimMixedFixture(), both, "LFoo",
                              {valueClass()});
   EXPECT_EQ(res.region_splits.size(), 0u);
@@ -1162,6 +1167,97 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
   EXPECT_EQ(mt::typeCheckFailure(res.region_splits.front()), "");
 }
 
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       BoxMixedRejectedWithoutBoxingFlag) {
+  // int+float is mixed-category; the primitive- and object-array flags alone
+  // can't take it, and the boxing flag is off.
+  auto c = mt::without({"region_multi_boxed_array"});
+  auto res = mt::runSplitter("(I)V", mixedLiveOutFixture(60), c);
+  EXPECT_EQ(res.region_splits.size(), 0u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, BoxMixedIntFloatAdmits) {
+  // int + float -> boxed Object[] with Integer + Float.
+  auto res =
+      mt::runSplitter("(I)V", mixedLiveOutFixture(60), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(split->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  // Both primitives boxed -> two valueOf invoke-statics + two aput-object.
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_INVOKE_STATIC), 2u);
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_APUT_OBJECT), 2u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       BoxMixedObjectPrimitiveAdmits) {
+  // An object and an int -> boxed Object[]: the object is stored as is, the
+  // int boxed to Integer.
+  auto res = mt::runSplitter("(I)V", objPrimMixedFixture(60),
+                             mt::regionTestConfig(), "LFoo", {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_INVOKE_STATIC), 1u); // valueOf(int)
+  EXPECT_EQ(mt::countOpcode(split, OPCODE_APUT_OBJECT), 2u);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       BoxLaunchpadUnboxesPrimitives) {
+  // For int+float, the call block `aget-object`s each element, casts it to the
+  // wrapper, and unboxes it (two invoke-virtual xxxValue calls).
+  auto res =
+      mt::runSplitter("(I)V", mixedLiveOutFixture(60), mt::regionTestConfig());
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* main = res.main_method;
+  EXPECT_EQ(mt::countOpcode(main, OPCODE_AGET_OBJECT), 2u);
+  EXPECT_EQ(mt::countOpcode(main, OPCODE_INVOKE_VIRTUAL),
+            2u); // intValue/floatValue
+}
+
+// A boxed narrow result that the region may return unchanged. `v1` is a `char`
+// parameter. The region reads it as an int (`add-int`), rewrites it on one path
+// and leaves it alone on the other, and the continuation uses it as a `char`.
+// The split boxes it with `Character.valueOf(C)`, so on the unchanged path the
+// register it boxes is the split's PARAMETER. Typed by its use inside the
+// region (`int`), that parameter would make the box call pass an `int` where
+// ART requires a `char`, which ART's verifier rejects hard and Redex's type
+// checker does not report. The parameter must carry the host's narrow type
+// instead, which satisfies every use in the region because the original method
+// verified with it.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       BoxNarrowPassThroughParamKeepsHostType) {
+  std::ostringstream oss;
+  oss << "(\n  (load-param v0)\n"
+      << "  (load-param v1)\n"
+      << "  (sget-object \"LFoo;.str0:" << kValue << "\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (.src_block \"LFoo;.bar:(IC)V\" 0 (1.0 1.0))\n"
+      << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(IC)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(60, "") << "  (add-int v3 v1 v1)\n"
+      << "  (sget-object \"LFoo;.str:" << kValue << "\")\n"
+      << "  (move-result-pseudo-object v2)\n"
+      << "  (if-eqz v3 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(IC)V\" 2 (0.0 0.0))\n"
+      << "  (int-to-char v1 v0)\n"
+      << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(IC)V\" 3 (1.0 1.0))\n"
+      << "  (invoke-static (v1) \"Ljava/lang/Character;.valueOf:(C)"
+         "Ljava/lang/Character;\")\n"
+      << "  (invoke-static (v2) \"LFoo;.take:(" << kValue << ")V\")\n"
+      << rest() << "  (return-void)\n)\n";
+  auto res = mt::runSplitter("(IC)V", oss.str(), mt::regionTestConfig(), "LFoo",
+                             {valueClass()});
+  ASSERT_EQ(res.region_splits.size(), 1u);
+  auto* split = res.region_splits.front();
+  EXPECT_EQ(split->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  const auto* args = split->get_proto()->get_args();
+  EXPECT_NE(std::find(args->begin(), args->end(), type::_char()), args->end())
+      << "the pass-through char parameter must keep its host type: "
+      << show(split->get_proto());
+}
+
 // The host's own type for an argument is a valid parameter type only if it is
 // the type ART gives the value. `v5` is `and-int` of a `char` and a `boolean`,
 // which ART types as int (a bitwise operation is boolean only when both
@@ -1186,6 +1282,163 @@ TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
   auto res = mt::runSplitter("(CZ)V", oss.str(), mt::regionTestConfig());
   ASSERT_EQ(res.region_splits.size(), 1u);
   EXPECT_EQ(show(res.region_splits.front()->get_proto()), "(I)V");
+}
+
+namespace {
+
+// One primitive kind a split boxes: its field type and the suffix of its
+// `sget`/`sput`.
+struct BoxedKind {
+  const char* field_type;
+  const char* op_suffix;
+};
+
+constexpr BoxedKind kBoxedKinds[] = {
+    {"Z", "-boolean"}, {"B", "-byte"}, {"C", "-char"},
+    {"S", "-short"},   {"I", ""},      {"F", ""},
+};
+
+// A hot-cold-hot method whose cold region writes `v1` of `kind` and `v2`, an
+// `Object`, which the continuation stores. Both also have a value on the path
+// that skips the region. With `kind` null, `v1` is an `Object` too: the twin
+// whose two elements need no boxing.
+std::string boxedKindFixture(const BoxedKind* kind, size_t body_instrs) {
+  const std::string t =
+      kind != nullptr ? kind->field_type : "Ljava/lang/Object;";
+  const std::string suffix = kind != nullptr ? kind->op_suffix : "-object";
+  const std::string pseudo =
+      kind != nullptr ? "move-result-pseudo" : "move-result-pseudo-object";
+  std::ostringstream oss;
+  auto define = [&](std::string_view tag) {
+    oss << "  (sget" << suffix << " \"LFoo;.k" << tag << ":" << t << "\")\n"
+        << "  (" << pseudo << " v1)\n"
+        << "  (sget-object \"LFoo;.o" << tag << ":Ljava/lang/Object;\")\n"
+        << "  (move-result-pseudo-object v2)\n";
+  };
+  oss << "(\n  (load-param v0)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 0 (1.0 1.0))\n";
+  define("a");
+  oss << "  (if-eqz v0 :rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 1 (0.0 0.0))\n"
+      << mt::sputChain(body_instrs, "", "v0");
+  define("b");
+  oss << "  (:rejoin)\n"
+      << "  (.src_block \"LFoo;.bar:(I)V\" 2 (1.0 1.0))\n"
+      << "  (sput" << suffix << " v1 \"LFoo;.kc:" << t << "\")\n"
+      << "  (sput-object v2 \"LFoo;.oc:Ljava/lang/Object;\")\n"
+      << rest() << "  (return-void)\n)\n";
+  return oss.str();
+}
+
+// No suffix competes with the region.
+method_splitting_impl::Config boxedKindConfig() {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  return cfg;
+}
+
+// The dex code units of the instructions entry-reachable in `m`.
+size_t reachableDexCodeUnits(DexMethod* m) {
+  auto& cfg = m->get_code()->cfg();
+  UnorderedSet<cfg::Block*> seen{cfg.entry_block()};
+  std::vector<cfg::Block*> work{cfg.entry_block()};
+  size_t units = 0;
+  while (!work.empty()) {
+    auto* b = work.back();
+    work.pop_back();
+    units += msi::dex_code_units(b);
+    for (auto* e : b->succs()) {
+      if (seen.insert(e->target()).second) {
+        work.push_back(e->target());
+      }
+    }
+  }
+  return units;
+}
+
+// The emitted region's net terms and the code units of the host and split.
+struct EmittedBoxedRegion {
+  msi::ClosureNetTerms terms;
+  size_t units;
+};
+
+std::optional<EmittedBoxedRegion> emitBoxedKind(const BoxedKind* kind,
+                                                size_t body_instrs) {
+  auto res = mt::runSplitter("(I)V", boxedKindFixture(kind, body_instrs),
+                             boxedKindConfig());
+  auto emitted = mt::evaluationsOf(res, msi::SplitKind::Region,
+                                   msi::CandidateFate::Emitted);
+  if (res.region_splits.size() != 1 || emitted.size() != 1) {
+    return std::nullopt;
+  }
+  return EmittedBoxedRegion{
+      .terms = *emitted.front().terms,
+      .units = reachableDexCodeUnits(res.main_method) +
+               reachableDexCodeUnits(res.region_splits.front())};
+}
+
+} // namespace
+
+// For each primitive kind, the dex the model charges for boxing one element is
+// the dex boxing emits: in the split `invoke-static valueOf` and its
+// `move-result-object`; in the call block, `check-cast`, the `xxxValue` invoke
+// and its `move-result`. The twin returns two `Object`s, which need neither,
+// and otherwise emits the same code.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest,
+       BoxChargesTheDexItEmitsForEachKind) {
+  const auto plain = emitBoxedKind(nullptr, 30);
+  ASSERT_TRUE(plain.has_value());
+  for (const auto& kind : kBoxedKinds) {
+    SCOPED_TRACE(kind.field_type);
+    const auto boxed = emitBoxedKind(&kind, 30);
+    ASSERT_TRUE(boxed.has_value());
+    const auto emitted =
+        static_cast<int64_t>(boxed->units) - static_cast<int64_t>(plain->units);
+    EXPECT_EQ(boxed->terms.dex_added - plain->terms.dex_added, emitted);
+    EXPECT_EQ(
+        emitted,
+        static_cast<int64_t>(msi::opcode_code_units(OPCODE_INVOKE_STATIC) +
+                             msi::opcode_code_units(OPCODE_CHECK_CAST) +
+                             msi::opcode_code_units(OPCODE_INVOKE_VIRTUAL) +
+                             2 * msi::opcode_code_units(OPCODE_MOVE_RESULT)));
+  }
+}
+
+// The net-saving check charges boxing. At 13 body `sput`s the int element's
+// boxing, 10 dex code units and 6 compiled ones in the call block, is what
+// keeps the region's net saving from being positive; one `sput` more pays for
+// it.
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, BoxNetGateRefusesBelowCost) {
+  auto res = mt::runSplitter("(I)V", boxedKindFixture(&kBoxedKinds[4], 13),
+                             boxedKindConfig());
+  EXPECT_EQ(res.region_splits.size(), 0u) << mt::describeSelection(res);
+  EXPECT_EQ(
+      res.stats.region_fates[msi::CandidateFate::Evaluation_NetNotPositive], 1u)
+      << mt::describeSelection(res);
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, BoxNetGateEmitsAboveCost) {
+  const auto boxed = emitBoxedKind(&kBoxedKinds[4], 14);
+  ASSERT_TRUE(boxed.has_value());
+  EXPECT_GT(boxed->terms.net, 0);
+  // It is admitted with boxing charged, not because boxing went uncharged.
+  const auto plain = emitBoxedKind(nullptr, 14);
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_EQ(
+      boxed->terms.dex_added - plain->terms.dex_added,
+      static_cast<int64_t>(msi::opcode_code_units(OPCODE_INVOKE_STATIC) +
+                           msi::opcode_code_units(OPCODE_CHECK_CAST) +
+                           msi::opcode_code_units(OPCODE_INVOKE_VIRTUAL) +
+                           2 * msi::opcode_code_units(OPCODE_MOVE_RESULT)));
+}
+
+TEST_F(MethodSplitterRegionMultiLiveOutArrayTest, BoxDeterminismRunTwice) {
+  bool ok = mt::runTwiceAndCompare([](std::string_view prefix) {
+    return mt::runSplitter("(I)V", mixedLiveOutFixture(60),
+                           mt::regionTestConfig(), prefix);
+  });
+  EXPECT_TRUE(ok);
 }
 
 // The register-class scan of a region returning several values must refuse a

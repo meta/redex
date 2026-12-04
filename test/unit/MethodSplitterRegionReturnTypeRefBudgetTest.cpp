@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -140,4 +141,129 @@ TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
   EXPECT_EQ(tight.region_splits.size(), 0u);
   EXPECT_EQ(tight.stats.region_fates[msi::CandidateFate::Emission_DexLimit], 1u)
       << mt::describeSelection(tight);
+}
+
+namespace {
+
+// A cold region that writes a `char` `v0` and an `int` `v3`, which the
+// continuation reads. No array holds both, so the split boxes them into an
+// `Object[]`: `v0` is a `char` on the path that skips the region too, so an
+// `int[]`, which would give it back as an `int`, may not carry it. Boxing calls
+// `Character.valueOf:(C)` and `Character.charValue:()C`, which name `char`, a
+// type nothing else in the dex names.
+std::string boxedCharLiveOutFixture() {
+  return R"(
+    (
+      (load-param v0)
+      (int-to-char v0 v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" +
+         mt::sputChain(20, "", "v1") + R"(
+      (int-to-char v0 v1)
+      (add-int v3 v1 v1)
+      (:rejoin)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v2 v0 v3)
+      (return-void)
+    ))";
+}
+
+} // namespace
+
+// The boxing method-refs' prototypes are charged too. The split adds four
+// type-refs: `Object[]`, the wrappers `Character` and `Integer`, and the `char`
+// that only `Character.valueOf:(C)` and `Character.charValue:()C` name. Four
+// slots must refuse it and five must emit it.
+TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
+       BoxingMethodPrototypeTypeRefsChargedAgainstCeiling) {
+  const auto code = boxedCharLiveOutFixture();
+  // No suffix may take the cold block and its continuation.
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  auto loose = mt::runSplitterWithTypeRefSlack(
+      "(I)V", code, cfg, "LBudgetBoxLoose", /* type_ref_slack */ 5);
+  ASSERT_EQ(loose.region_splits.size(), 1u) << mt::describeSelection(loose);
+  EXPECT_EQ(loose.region_splits.front()->get_proto()->get_rtype(),
+            type::make_array_type(type::java_lang_Object()));
+  auto tight = mt::runSplitterWithTypeRefSlack(
+      "(I)V", code, cfg, "LBudgetBoxTight", /* type_ref_slack */ 4);
+  EXPECT_EQ(tight.region_splits.size(), 0u) << mt::describeSelection(tight);
+  EXPECT_EQ(tight.stats.region_fates[msi::CandidateFate::Emission_DexLimit], 1u)
+      << mt::describeSelection(tight);
+}
+
+namespace {
+
+// A hot method with two cold regions in a row, `first_sputs` (`a_`) and
+// `second_sputs` (`b_`) long. Each writes a `char` `v0` and an `int` `v3` that
+// its continuation reads, so each split boxes both into an `Object[]`, as in
+// `boxedCharLiveOutFixture`.
+std::string twoRegionFixture(size_t first_sputs, size_t second_sputs) {
+  const std::string box_writes = R"(
+      (int-to-char v0 v1)
+      (add-int v3 v1 v1)
+  )";
+  return R"(
+    (
+      (load-param v0)
+      (int-to-char v0 v0)
+      (.src_block "LFoo;.bar:(I)V" 0 (1.0 1.0))
+      (const v1 0)
+      (const v3 0)
+      (if-eqz v1 :rejoin1)
+      (.src_block "LFoo;.bar:(I)V" 1 (0.0 0.0))
+      )" +
+         mt::sputChain(first_sputs, "a", "v1") + box_writes + R"(
+      (:rejoin1)
+      (.src_block "LFoo;.bar:(I)V" 2 (1.0 1.0))
+      (add-int v2 v0 v3)
+      (if-eqz v1 :rejoin2)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.0 0.0))
+      )" +
+         mt::sputChain(second_sputs, "b", "v1") + box_writes + R"(
+      (:rejoin2)
+      (.src_block "LFoo;.bar:(I)V" 4 (1.0 1.0))
+      (add-int v2 v0 v3)
+      (return-void)
+    ))";
+}
+
+// `regionTestConfig` with no suffix split, so that each cold block can only
+// leave as its own region.
+msi::Config regionsOnlyConfig() {
+  auto cfg = mt::regionTestConfig();
+  cfg.min_hot_cold_split_size = std::numeric_limits<size_t>::max();
+  cfg.min_suffix_sub_floor_split_size = std::numeric_limits<size_t>::max();
+  return cfg;
+}
+
+} // namespace
+
+// A method-ref an earlier split added counts as the dex's own. Both regions
+// box a `char` and an `int`. The first adds five method-refs, its own and the
+// four boxing ones, and the second only its own, so six to spare emit both.
+// With five, the first takes them all and the second is refused.
+TEST_F(MethodSplitterRegionReturnTypeRefBudgetTest,
+       BoxingMethodRefsAddedByAnEarlierSplitCountOnce) {
+  const auto code = twoRegionFixture(40, 30);
+  auto loose = mt::runSplitterWithRefSlack("(I)V", code, regionsOnlyConfig(),
+                                           "LBudgetBoxTwiceLoose",
+                                           /* type_ref_slack */ 100,
+                                           /* method_ref_slack */ 6);
+  ASSERT_EQ(loose.region_splits.size(), 2u) << mt::describeSelection(loose);
+  for (const auto* split : loose.region_splits) {
+    EXPECT_EQ(split->get_proto()->get_rtype(),
+              type::make_array_type(type::java_lang_Object()));
+  }
+  auto tight = mt::runSplitterWithRefSlack("(I)V", code, regionsOnlyConfig(),
+                                           "LBudgetBoxTwiceTight",
+                                           /* type_ref_slack */ 100,
+                                           /* method_ref_slack */ 5);
+  EXPECT_EQ(tight.region_splits.size(), 1u) << mt::describeSelection(tight);
+  EXPECT_EQ(tight.stats.dex_limits_hit, 1u);
 }

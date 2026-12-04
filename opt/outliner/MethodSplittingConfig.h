@@ -123,6 +123,18 @@ struct Config {
   // `check-cast` for each element the call block casts (see `Unpack`), and a
   // region is taken only when its eviction pays for them.
   bool region_multi_object_array{true};
+  // Lets a region return two or more results in an `Object[]` when no other
+  // array can carry them: a mix of primitives and references, or primitives
+  // that cannot share one primitive array. An `int` with a `float` cannot. A
+  // `boolean`, `byte`, `char` or `short` result goes into an `int[]` when
+  // storing it back as `int` widens no register (`primitive_array_element`),
+  // and is boxed only otherwise. The split boxes each primitive into its
+  // wrapper (`Integer.valueOf` etc.); the call block casts each reference back
+  // and unboxes each primitive (`intValue` etc.). The casts and unbox calls
+  // put code back into the compiled host, and the box calls add dex code to
+  // the split. `split_net_saving` charges both, and a region is taken only
+  // when its eviction pays for them.
+  bool region_multi_boxed_array{true};
   // The most values a region may return through an array. A region with more
   // results is refused. Within the cap, the net saving decides whether a
   // region pays. Must be at least 2 while any array return is enabled.
@@ -193,7 +205,7 @@ struct Config {
 // The ways a region can return two or more values. Each packs the values into
 // one array and has its own flag. With every flag off, a region returns at most
 // one value.
-enum class ArrayTier : uint8_t { Primitive, Object };
+enum class ArrayTier : uint8_t { Primitive, Object, Boxed };
 
 struct ArrayTierFlag {
   ArrayTier tier;
@@ -205,6 +217,7 @@ struct ArrayTierFlag {
 inline constexpr auto kArrayTierFlags = std::to_array<ArrayTierFlag>({
     {ArrayTier::Primitive, &Config::region_multi_primitive_array},
     {ArrayTier::Object, &Config::region_multi_object_array},
+    {ArrayTier::Boxed, &Config::region_multi_boxed_array},
 });
 
 inline bool is_array_tier_enabled(const Config& config, ArrayTier tier) {

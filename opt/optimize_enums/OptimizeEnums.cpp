@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <fstream>
 #include <ostream>
-#include <set>
 #include <sstream>
 
 #include "ConfigFiles.h"
@@ -327,16 +326,12 @@ class OptimizeEnums {
           !cls->get_interfaces()->empty()) {
         utypes.insert(UnsafeType::kHasInterfaces);
       }
-      const auto* enum_entries_type =
-          DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
-      if (support_kt_19_enum_entries && enum_entries_type != nullptr) {
-        if (!only_has_expected_static_synth_fields(cls)) {
-          utypes.insert(UnsafeType::kUnexpectedSynthFields);
-        }
-      } else {
-        if (!only_one_static_synth_field(cls)) {
-          utypes.insert(UnsafeType::kMoreThanOneSynthField);
-        }
+      const bool allow_entries =
+          support_kt_19_enum_entries &&
+          DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE) != nullptr;
+      if (!only_has_expected_static_synth_fields(cls, allow_entries)) {
+        utypes.insert(allow_entries ? UnsafeType::kUnexpectedSynthFields
+                                    : UnsafeType::kMoreThanOneSynthField);
       }
 
       // The transformation deletes the enum constants and the synthetic
@@ -501,82 +496,35 @@ class OptimizeEnums {
 
  private:
   /**
-   * There is usually one synthetic static field in enum class, typically named
-   * "$VALUES", but also may be renamed.
-   * Return true if the class has exactly one static synthetic field and it is
-   * the values array, otherwise return false. Boxing deletes that field as the
-   * values array, so another one, like javac's `$assertionsDisabled` once the
-   * values array was removed, must keep the enum.
+   * The synthetic static fields must be the values array and, when
+   * `allow_entries`, Kotlin's `$ENTRIES`, each at most once. Boxing deletes
+   * just these, so another one, like javac's `$assertionsDisabled` once the
+   * values array was removed, must keep the enum. Both are recognized by their
+   * types, since shrinkers that ran on a library before Redex may have renamed
+   * them.
    */
-  bool only_one_static_synth_field(const DexClass* cls) {
-    DexField* synth_field = nullptr;
-    auto synth_access = optimize_enums::synth_access();
-    for (auto* field : cls->get_sfields()) {
-      if (check_required_access_flags(synth_access, field->get_access())) {
-        if (synth_field != nullptr) {
-          TRACE(ENUM, 2, "Multiple synthetic fields %s %s", SHOW(synth_field),
-                SHOW(field));
-          return false;
-        }
-        synth_field = field;
-      }
-    }
-    if (synth_field == nullptr) {
-      TRACE(ENUM, 2, "No synthetic field found on %s", SHOW(cls));
-      return false;
-    }
-    if (!optimize_enums::is_enum_values_field(synth_field)) {
-      TRACE(ENUM, 2, "Synthetic field %s is not the values array",
-            SHOW(synth_field));
-      return false;
-    }
-    return true;
-  }
-
-  bool only_has_expected_static_synth_fields(const DexClass* cls) {
+  bool only_has_expected_static_synth_fields(const DexClass* cls,
+                                             bool allow_entries) {
     const auto synth_access = optimize_enums::synth_access();
-    const auto* enum_entries_type =
-        DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
-    always_assert(enum_entries_type != nullptr);
-    std::set<std::string> expected_fields = {ENUM_VALUES_FIELD,
-                                             ENUM_ENTRIES_FIELD};
+    bool has_values = false;
+    bool has_entries = false;
     for (auto* field : cls->get_sfields()) {
       if (!check_required_access_flags(synth_access, field->get_access())) {
         continue;
       }
-      auto fname = field->get_name()->str_copy();
-      if (expected_fields.count(fname) != 0u) {
-        expected_fields.erase(fname);
-        if (fname == ENUM_ENTRIES_FIELD &&
-            field->get_type() != enum_entries_type) {
-          TRACE(ENUM, 2, "Unexpected synthetic field %s", SHOW(field));
-          return false;
-        }
+      if (is_enum_values_field(field) && !has_values) {
+        has_values = true;
+      } else if (allow_entries && is_enum_entries(field) && !has_entries) {
+        has_entries = true;
       } else {
         TRACE(ENUM, 2, "Unexpected synthetic field %s", SHOW(field));
         return false;
       }
     }
-    if (expected_fields.empty()) {
-      return true;
+    if (!has_values) {
+      TRACE(ENUM, 2, "No synthetic values field found on %s", SHOW(cls));
     }
-    if (expected_fields.size() == 1 &&
-        *expected_fields.begin() == ENUM_ENTRIES_FIELD) {
-      return true;
-    }
-
-    if (traceEnabled(ENUM, 2)) {
-      std::ostringstream s;
-      for (const auto& field : cls->get_sfields()) {
-        if (!check_required_access_flags(synth_access, field->get_access())) {
-          continue;
-        }
-        s << field->get_name()->str() << ", ";
-      }
-      TRACE(ENUM, 2, "Unexpected synthetic fields found on %s %s", SHOW(cls),
-            s.str().c_str());
-    }
-    return false;
+    return has_values;
   }
 
   /**

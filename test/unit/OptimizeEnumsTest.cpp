@@ -221,7 +221,7 @@ class enum Bar {
   }
 }
 */
-DexStore create_enum_store() {
+DexStore create_enum_store(const std::string& values_name = "$VALUES") {
   // Make a fake Enum class that Bar can call
   ClassCreator ec(type::java_lang_Enum());
   ec.add_method(assembler::method_from_string(R"(
@@ -337,8 +337,8 @@ DexStore create_enum_store() {
   )"));
 
   // Add static enum fields
-  auto* VALUES =
-      dynamic_cast<DexField*>(DexField::make_field("LBar;.$VALUES:[LBar;"));
+  auto* VALUES = dynamic_cast<DexField*>(
+      DexField::make_field("LBar;." + values_name + ":[LBar;"));
   VALUES->make_concrete(ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC);
   cc.add_field(VALUES);
   auto* Y = dynamic_cast<DexField*>(DexField::make_field("LBar;.Y:LBar;"));
@@ -389,7 +389,8 @@ DexStore create_enum_store() {
 
   // Add clinit. This part contains the unique pattern to test, which is when an
   // instance field is a resource ID specified using the R_CONST instruction.
-  cc.add_method(assembler::method_from_string(R"(
+  cc.add_method(assembler::method_from_string(
+      boost::replace_all_copy(std::string(R"(
     (method (public static) "LBar;.<clinit>:()V"
      (
       (r-const v0 2132351567)
@@ -414,7 +415,8 @@ DexStore create_enum_store() {
       (return-void)
      )
     )
-  )"));
+  )"),
+                              "$VALUES", values_name)));
   auto* bar = cc.create();
 
   for (auto* m : bar->get_all_methods()) {
@@ -714,6 +716,47 @@ TEST_F(OptimizeEnumsTest, repeatedAllocationSiteKeepsEnum) {
       << show(count->get_code()->cfg());
 }
 
+// A shrinker that ran on a library before Redex may have renamed `$VALUES`,
+// for example to `zza`. The values array is still recognized by its type, so
+// the enum is boxed.
+TEST_F(OptimizeEnumsTest, renamedValuesFieldIsRecognized) {
+  DexType::make_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
+  DexStoresVector stores({create_enum_store("zza")});
+  auto* bar = type_class(DexType::get_type("LBar;"));
+
+  optimize_enums::OptimizeEnumsPass pass;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"]["support_kt_19_enum_entries"] = true;
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  PassManager manager({&pass}, conf, RedexOptions{});
+  manager.run_passes(stores, conf);
+
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Object());
+}
+
+// Likewise Kotlin's `$ENTRIES`, renamed here to `zzb`, is recognized by its
+// type and its synthetic access, so a field the code declares with the same
+// type, like `@JvmField val all = entries` in the enum's companion, is not
+// taken for it.
+TEST_F(OptimizeEnumsTest, enumEntriesFieldIsRecognizedByTypeAndAccess) {
+  ClassCreator cc(DexType::make_type("LKtEnum;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  auto* renamed =
+      DexField::make_field("LKtEnum;.zzb:Lkotlin/enums/EnumEntries;")
+          ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC);
+  auto* declared =
+      DexField::make_field("LKtEnum;.all:Lkotlin/enums/EnumEntries;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  cc.add_field(renamed);
+  cc.add_field(declared);
+  cc.create();
+
+  EXPECT_TRUE(optimize_enums::is_enum_entries(renamed));
+  EXPECT_FALSE(optimize_enums::is_enum_entries(declared));
+}
+
 namespace {
 
 // Creates a Kotlin enum `type` with constants A and B and the synthetic
@@ -814,6 +857,49 @@ void run_optimize_enums_with_entries(DexStoresVector& stores) {
 }
 
 } // namespace
+
+// A keep rule on the values array, renamed here to `zza`, keeps the enum:
+// boxing would delete the field.
+TEST_F(OptimizeEnumsTest, keptRenamedValuesFieldKeepsEnum) {
+  DexType::make_type(optimize_enums::KT_ENUM_ENTRIES_TYPE);
+  DexStoresVector stores({create_enum_store("zza")});
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* values = DexField::get_field("LBar;.zza:[LBar;")->as_def();
+  values->rstate.set_root();
+  run_optimize_enums_with_entries(stores);
+
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+  const auto& sfields = bar->get_sfields();
+  EXPECT_NE(std::find(sfields.begin(), sfields.end(), values), sfields.end());
+}
+
+// A keep rule on Kotlin's `$ENTRIES`, renamed here to `zzb`, keeps the enum
+// too.
+TEST_F(OptimizeEnumsTest, keptRenamedEntriesFieldKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto* mode = make_kotlin_enum("LMode;", R"(
+      (sget-object "LMode;.$VALUES:[LMode;")
+      (move-result-pseudo-object v5)
+      (check-cast v5 "[Ljava/lang/Enum;")
+      (move-result-pseudo-object v5)
+      (invoke-static (v5) "Lkotlin/enums/EnumEntriesKt;.enumEntries:([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;")
+      (move-result-object v5)
+      (sput-object v5 "LMode;.$ENTRIES:Lkotlin/enums/EnumEntries;")
+      (return-void)
+  )");
+  auto* entries =
+      DexField::get_field("LMode;.$ENTRIES:Lkotlin/enums/EnumEntries;")
+          ->as_def();
+  DexFieldSpec renamed(nullptr, DexString::make_string("zzb"), nullptr);
+  entries->change(renamed);
+  entries->rstate.set_root();
+  stores[0].add_classes({mode});
+  run_optimize_enums_with_entries(stores);
+
+  EXPECT_EQ(mode->get_super_class(), type::java_lang_Enum());
+  const auto& sfields = mode->get_sfields();
+  EXPECT_NE(std::find(sfields.begin(), sfields.end(), entries), sfields.end());
+}
 
 // Only Kotlin's factory, whose return type ResolveRefsPass may specialize to
 // `EnumEntriesList`, builds `$ENTRIES`. A method with the same name and

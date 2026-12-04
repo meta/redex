@@ -33,10 +33,11 @@ bool is_enum_valueof(const DexMethodRef* method);
 bool is_enum_values(const DexMethodRef* method);
 
 /**
- * Return whether the field is
- * LEnumSubtype;.$ENTRIES:Lkotlin/enums/EnumEntries;
+ * Whether `field_ref` is a Kotlin enum's synthetic `$ENTRIES` field, of type
+ * `kotlin.enums.EnumEntries`. It is recognized by its type, as shrinkers that
+ * ran on a library before Redex may have renamed it.
  */
-bool is_enum_entries(const DexFieldRef* field);
+bool is_enum_entries(const DexFieldRef* field_ref);
 
 /**
  * Whether `field_ref` is an enum's synthetic values array field, usually
@@ -62,8 +63,6 @@ bool writes_own_field(const DexMethod* ctor,
 bool is_kept_field(const DexField* field);
 
 constexpr const char* KT_ENUM_ENTRIES_TYPE = "Lkotlin/enums/EnumEntries;";
-constexpr const char* ENUM_VALUES_FIELD = "$VALUES";
-constexpr const char* ENUM_ENTRIES_FIELD = "$ENTRIES";
 constexpr const char* KT_ENUM_ENTRIES_FACTORY_METHOD =
     "Lkotlin/enums/EnumEntriesKt;.enumEntries:([Ljava/lang/Enum;)Lkotlin/"
     "enums/EnumEntries;";

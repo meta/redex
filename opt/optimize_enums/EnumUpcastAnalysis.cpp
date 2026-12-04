@@ -1459,12 +1459,15 @@ bool is_kt_enum_entries_list_ctor(const DexMethodRef* method) {
          runs_kotlin_library_code(method);
 }
 
-bool is_enum_entries(const DexFieldRef* field) {
-  if (!is_static_field_on_enum_class(field) ||
-      field->str() != ENUM_ENTRIES_FIELD) {
+bool is_enum_entries(const DexFieldRef* field_ref) {
+  if (!is_static_field_on_enum_class(field_ref)) {
     return false;
   }
-  return field->get_type() == DexType::get_type(KT_ENUM_ENTRIES_TYPE);
+  // is_static_field_on_enum_class accepts only a field ref that has a
+  // definition.
+  const auto* field = field_ref->as_def();
+  return check_required_access_flags(synth_access(), field->get_access()) &&
+         field->get_type() == DexType::get_type(KT_ENUM_ENTRIES_TYPE);
 }
 
 } // namespace optimize_enums

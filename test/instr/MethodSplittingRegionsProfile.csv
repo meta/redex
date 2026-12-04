@@ -1,0 +1,5 @@
+interaction,appear#
+ColdStart,4
+name,profiled_srcblks_exprs
+Lcom/facebook/redextest/MethodSplittingRegionsTest;.relocatedCycle:(ZI)I,(1.0:100.0 g(1.0:100.0 g(0.0:0.0 g(0.0:0.0 g) b(0.0:0.0 g(1.0:100.0)))) b)
+Lcom/facebook/redextest/MethodSplittingRegionsTest;.liveOuts:(ZI)I,(1.0:100.0 g(0.0:0.0 g(1.0:100.0)) b)

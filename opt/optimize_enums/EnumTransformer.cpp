@@ -24,6 +24,7 @@
 #include "MethodUtil.h"
 #include "Mutators.h"
 #include "RedexContext.h"
+#include "RefChecker.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -1373,7 +1374,7 @@ class EnumTransformer final {
                 SHOW(enum_cls), num_enum_constants);
         }
       }
-      auto stored_fields = collect_stored_fields(enum_cls, attributes);
+      auto stored_fields = collect_stored_fields(enum_cls, attributes, config);
       if (!stored_fields ||
           !store_instance_fields(enum_cls, *stored_fields, attributes,
                                  static_cast<uint32_t>(num_enum_constants))) {
@@ -1845,12 +1846,15 @@ class EnumTransformer final {
   }
 
   /**
-   * An instance field without a constant value per enum constant, and which
-   * argument of the enum's only constructor it is set from.
+   * An instance field without a constant value per enum constant, the type of
+   * the array that keeps its values (see get_stored_array_type), and which
+   * argument of the enum's only constructor it is set from (none when the
+   * constructor stores null or never sets it).
    */
   struct StoredField {
     DexField* field;
-    src_index_t ctor_arg;
+    DexType* array_type;
+    std::optional<src_index_t> ctor_arg;
   };
 
   /**
@@ -1865,10 +1869,13 @@ class EnumTransformer final {
    * Find, for each of the enum's stored fields, the constructor argument it is
    * set from. The constructor is simple: it calls `Enum.<init>` and then only
    * puts parameters and constants into its fields. Return none when a field
-   * is set more than once.
+   * is set more than once or from anything but a parameter or null, or when
+   * `<clinit>` cannot allocate its array (see get_stored_array_type).
    */
   [[nodiscard]] static std::optional<StoredFields> collect_stored_fields(
-      const DexClass* enum_cls, const EnumAttributes& attributes) {
+      const DexClass* enum_cls,
+      const EnumAttributes& attributes,
+      const Config& config) {
     StoredFields stored;
     if (attributes.m_stored_fields.empty()) {
       return stored;
@@ -1880,7 +1887,7 @@ class EnumTransformer final {
     const auto param_to_arg = get_load_param_map(cfg);
     live_range::MoveAwareChains chains(cfg);
     const auto use_def_chains = chains.get_use_def_chains();
-    UnorderedMap<const DexFieldRef*, src_index_t> field_to_arg;
+    UnorderedMap<const DexFieldRef*, std::optional<src_index_t>> field_to_arg;
     for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
       auto* insn = mie.insn;
       if (!opcode::is_an_iput(insn->opcode())) {
@@ -1891,13 +1898,22 @@ class EnumTransformer final {
         continue;
       }
       const auto* def = live_range::get_single_def(use_def_chains, insn, 0);
+      std::optional<src_index_t> arg;
       auto param_it = param_to_arg.find(def);
-      // Defensive: a field without a constant value is set from a parameter,
-      // and the verifier lets no primitive or String field hold the instance.
-      if (param_it == param_to_arg.end() || param_it->second == 0) {
+      if (param_it != param_to_arg.end()) {
+        // The instance itself (argument 0) disappears; it cannot be stored.
+        if (param_it->second == 0) {
+          return std::nullopt;
+        }
+        arg = param_it->second;
+      } else if (def == nullptr || !opcode::is_a_literal_const(def->opcode()) ||
+                 def->get_literal() != 0) {
+        // The constructor is simple, so the value is a literal. Null leaves
+        // every slot null; a string constant in a field of another type, as
+        // in Kotlin's `val label: CharSequence = "x"`, keeps the enum.
         return std::nullopt;
       }
-      if (!field_to_arg.emplace(field, param_it->second).second) {
+      if (!field_to_arg.emplace(field, arg).second) {
         return std::nullopt;
       }
     }
@@ -1905,25 +1921,80 @@ class EnumTransformer final {
       if (!attributes.m_stored_fields.contains(field)) {
         continue;
       }
-      auto it = field_to_arg.find(field);
-      // Defensive: a field the constructor never sets holds 0 in every
-      // constant, which is a constant value.
-      if (it == field_to_arg.end()) {
+      auto* array_type =
+          get_stored_array_type(enum_cls, field->get_type(), config);
+      if (array_type == nullptr) {
         return std::nullopt;
       }
-      stored.fields.push_back({field, it->second});
+      auto it = field_to_arg.find(field);
+      stored.fields.push_back(
+          {field, array_type,
+           it == field_to_arg.end() ? std::nullopt : it->second});
     }
     return stored;
+  }
+
+  /**
+   * The type of the array that keeps the values of a stored field of type
+   * `field_type`, or null when `<clinit>` of `enum_cls` cannot allocate it.
+   *
+   * The verifier proves that a value stored into a field of a class type
+   * belongs to that class, and ART's also proves it for an array type, whose
+   * components it checks strictly, interfaces included (see jvm_rules.md,
+   * "Where ART is stricter"), so an array of exactly that type accepts the
+   * value and `aput-object` cannot throw ArrayStoreException. The verifier
+   * treats an interface type itself like `Object`, though, so a field of
+   * interface type may hold a value that does not implement the interface;
+   * such values go into an `Object[]`, and reading the field back from it
+   * needs no cast, by the same rule.
+   *
+   * Declaring and writing a field checks access to the field, not to its
+   * type, so the field's class may be one that `<clinit>` cannot allocate an
+   * array of: one that Redex has no definition for (nor can it tell whether
+   * it is an interface), one that `enum_cls` may not name (see
+   * RefChecker::check_type_from_package), such as a class of a newer SDK than
+   * the minimum one, and an array type that already has the 255 dimensions
+   * DEX allows.
+   */
+  static DexType* get_stored_array_type(const DexClass* enum_cls,
+                                        const DexType* field_type,
+                                        const Config& config) {
+    // The DEX format allows array types of at most 255 dimensions.
+    constexpr uint32_t MAX_ARRAY_DIMENSIONS = 255;
+    const auto* component = field_type;
+    if (!type::is_primitive(field_type) && !type::is_array(field_type)) {
+      const auto* cls = type_class(field_type);
+      if (cls == nullptr) {
+        return nullptr;
+      }
+      if (is_interface(cls)) {
+        component = type::java_lang_Object();
+      }
+    }
+    auto* array_type = type::make_array_type(component);
+    if (type::get_array_level(array_type) > MAX_ARRAY_DIMENSIONS) {
+      return nullptr;
+    }
+    const auto* enum_type = enum_cls->get_type();
+    const RefChecker ref_checker(config.xstores,
+                                 config.xstores == nullptr
+                                     ? 0
+                                     : config.xstores->get_store_idx(enum_type),
+                                 config.min_sdk_api);
+    return ref_checker.check_type_from_package(
+               array_type, type::get_package_name(enum_type))
+               ? array_type
+               : nullptr;
   }
 
   /**
    * Keep the values of stored fields in static arrays indexed by ordinal.
    * <clinit> allocates each array before anything else runs and holds it in a
    * register, then writes each constant's value right before the constructor
-   * call that would have set the field. For a field `owner` of type `String` of
+   * call that would have set the field. For a field `owner` of type `User` of
    * an enum with two constants:
    *
-   *   redex$OE$owner = new String[2];  // at the start of <clinit>
+   *   redex$OE$owner = new User[2];   // at the start of <clinit>
    *   ...
    *   redex$OE$owner[1] = <the constructor argument for owner>;
    *   new CandidateEnum(name, 1, ...);  // dropped once the constants
@@ -1974,15 +2045,16 @@ class EnumTransformer final {
     struct StoredArray {
       DexField* field;
       const DexType* component;
-      src_index_t ctor_arg;
+      std::optional<src_index_t> ctor_arg;
       // Holds the array for the rest of <clinit>; nothing else writes it.
       reg_t reg;
     };
     std::vector<StoredArray> arrays;
     for (const auto& stored : stored_fields.fields) {
-      const auto* component = stored.field->get_type();
-      auto* array_type = type::make_array_type(component);
-      // The class may already have a field of this name and type.
+      auto* array_type = stored.array_type;
+      const auto* component = type::get_array_component_type(array_type);
+      // The class may already have a field of this name and type, such as a
+      // second field of the same name whose type also needs an `Object[]`.
       const auto* name = DexField::get_unique_name(
           enum_cls->get_type(),
           DexString::make_string("redex$OE$" + stored.field->str()),
@@ -2018,8 +2090,11 @@ class EnumTransformer final {
       std::vector<IRInstruction*> stores{
           dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}})};
       for (const auto& array : arrays) {
+        if (!array.ctor_arg) {
+          continue;
+        }
         stores.push_back(dasm(opcode::aput_opcode_for_type(array.component),
-                              {{VREG, call->insn->src(array.ctor_arg)},
+                              {{VREG, call->insn->src(*array.ctor_arg)},
                                {VREG, array.reg},
                                {VREG, ordinal_reg}}));
       }

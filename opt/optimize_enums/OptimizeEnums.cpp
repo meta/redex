@@ -462,9 +462,10 @@ class OptimizeEnums {
 
     /**
      * An enum is safe if it is not external and has only one simple enum
-     * constructor. Static fields, primitive or string instance fields, virtual
-     * methods and, with `box_enums_with_interfaces`, interfaces are safe: the
-     * usage analysis rejects an enum that code uses as one of its interfaces.
+     * constructor. Static fields, primitive or string instance fields, other
+     * instance fields with `box_enums_with_object_fields`, virtual methods and,
+     * with `box_enums_with_interfaces`, interfaces are safe: the usage analysis
+     * rejects an enum that code uses as one of its interfaces.
      */
 
     auto is_safe_enum = [this, &base_enum_check, support_kt_19_enum_entries,
@@ -520,12 +521,11 @@ class OptimizeEnums {
       }
 
       const auto& ifields = cls->get_ifields();
-      bool all_of =
-          std::all_of(ifields.begin(), ifields.end(), [](DexField* field) {
+      if (!config.box_enums_with_object_fields &&
+          !std::all_of(ifields.begin(), ifields.end(), [](DexField* field) {
             auto* type = field->get_type();
             return type::is_primitive(type) || type == type::java_lang_String();
-          });
-      if (!all_of) {
+          })) {
         utypes.insert(UnsafeType::kComplexField);
       }
 
@@ -722,7 +722,7 @@ class OptimizeEnums {
    * SubEnum.<init>:(Ljava/lang/String;I[other parameters...])V
    * load-param * // multiple load parameter instructions
    * invoke-direct {} Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V
-   * (iput|const) * // put/const instructions for primitive instance fields
+   * (iput|const) * // put/const instructions for instance fields
    * return-void
    */
   static bool is_simple_enum_constructor(const DexMethod* method) {
@@ -1084,6 +1084,10 @@ void OptimizeEnumsPass::bind_config() {
        "Box enums whose primitive or String instance fields get values that "
        "the analysis of the class initializer cannot tell, like computed "
        "ones; their values are kept in arrays.");
+  bind("box_enums_with_object_fields", false, m_box_enums_with_object_fields,
+       "Box enums with instance fields of types other than primitives and "
+       "String; their values are kept in arrays. Works without "
+       "box_enums_with_computed_fields.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1107,6 +1111,14 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.support_kt_19_enum_entries = m_support_kt_19_enum_entries;
     config.box_enums_with_interfaces = m_box_enums_with_interfaces;
     config.box_enums_with_computed_fields = m_box_enums_with_computed_fields;
+    config.box_enums_with_object_fields = m_box_enums_with_object_fields;
+    const auto min_sdk = mgr.get_redex_options().min_sdk;
+    if (conf.get_android_sdk_api_file(min_sdk)) {
+      config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);
+    } else {
+      mgr.incr_metric("min_sdk_no_file", 1);
+      TRACE(ENUM, 2, "Android SDK API %d file cannot be found.", min_sdk);
+    }
     const XStoreRefs xstores(stores, conf.normal_primary_dex());
     config.xstores = &xstores;
     config.breaking_reference_equality_allowlist.insert(

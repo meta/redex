@@ -61,9 +61,10 @@ struct EnumAttributes {
   // The field of the constant that each `new-instance` in `<clinit>` creates.
   // Valid while `<clinit>` is unchanged.
   UnorderedMap<const IRInstruction*, const DexFieldRef*> m_constant_allocations;
-  // Primitive or String instance fields without a constant value per enum
-  // constant, such as a computed value passed to the constructor. Their values
-  // must be kept somewhere else once the instances are gone.
+  // Instance fields whose values are kept in arrays once the instances are
+  // gone: every field of a type other than a primitive or String, and the
+  // primitive or String fields without a constant value per enum constant,
+  // such as a computed value passed to the constructor.
   UnorderedSet<const DexFieldRef*> m_stored_fields;
 
   std::map<uint64_t, const DexString*> get_ordered_names() {
@@ -154,8 +155,9 @@ class ConstantReadSummaries {
 
 /**
  * Returns an EnumInstanceFieldMap and an EnumConstantsMap if success,
- * otherwise, return empty maps. A primitive or String instance field without a
- * constant value per enum constant is a stored field with
+ * otherwise, return empty maps. An instance field of a type other than a
+ * primitive or String is always a stored field. A primitive or String instance
+ * field without a constant value per enum constant is a stored field with
  * `box_computed_fields`, and fails the analysis without it.
  */
 EnumAttributes analyze_enum_clinit(const DexClass* cls,

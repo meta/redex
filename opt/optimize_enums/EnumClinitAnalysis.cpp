@@ -772,6 +772,14 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
         attributes.m_field_map.erase(enum_ifield);
         attributes.m_stored_fields.insert(enum_ifield);
       };
+      // Only primitive and String values can become constants of the getter;
+      // any other field keeps its values in an array (is_safe_enum admits such
+      // fields only with box_enums_with_object_fields).
+      if (!type::is_primitive(enum_ifield->get_type()) &&
+          enum_ifield->get_type() != type::java_lang_String()) {
+        store_field();
+        continue;
+      }
       auto env_value = ptr.get(enum_ifield);
       if (env_value.is_bottom()) {
         if (enum_ifield->get_type() == type::java_lang_String()) {
@@ -819,9 +827,7 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
         }
       }
 
-      if (!box_computed_fields ||
-          (!type::is_primitive(enum_ifield->get_type()) &&
-           enum_ifield->get_type() != type::java_lang_String())) {
+      if (!box_computed_fields) {
         TRACE(ENUM, 9,
               "Reject enum %s because we could not find constant value of "
               "instance field %s",

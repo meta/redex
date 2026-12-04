@@ -6434,6 +6434,632 @@ TEST_F(OptimizeEnumsTest, storedFieldComputedByOwnStaticMethodIsBoxed) {
   EXPECT_EQ(outer->get_super_class(), type::java_lang_Object());
 }
 
+// Adds `LOuter;`, an enum like this Java code, whose constructor stores a
+// constant of the enum `Bar` in a field of type `Object`:
+//
+//   enum Outer {
+//     A(Bar.Y);
+//     final Object o;
+//     Outer(Bar b) { o = b; }
+//   }
+//
+// `ctors` are the constructors of `Outer`; `<clinit>` creates `A` with
+// `clinit_ctor`, passing the registers `clinit_args`. By default these are the
+// new instance, the name "A", the ordinal 0 and `Bar.Y`; `v5` holds 7.
+void add_outer_enum(DexStore& store,
+                    const std::vector<std::string>& ctors,
+                    const std::string& clinit_ctor,
+                    const std::string& clinit_args = "v3 v1 v2 v0") {
+  ClassCreator cc(DexType::make_type("LOuter;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_field(DexField::make_field("LOuter;.o:Ljava/lang/Object;")
+                   ->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  cc.add_field(DexField::make_field("LOuter;.$VALUES:[LOuter;")
+                   ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL |
+                                   ACC_SYNTHETIC));
+  cc.add_field(
+      DexField::make_field("LOuter;.A:LOuter;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  for (const auto& ctor : ctors) {
+    cc.add_method(assembler::method_from_string(ctor));
+  }
+  cc.add_method(assembler::method_from_string(
+      boost::replace_all_copy(boost::replace_all_copy(std::string(R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((sget-object "LBar;.Y:LBar;")
+       (move-result-pseudo-object v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (const v5 7)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (ARGS) "CTOR")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )"),
+                                                      "CTOR", clinit_ctor),
+                              "ARGS", clinit_args)));
+  auto* outer = cc.create();
+  for (auto* m : outer->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({outer});
+}
+
+constexpr const char* OUTER_CTOR_STORING_PARAM = R"(
+  (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;IPARAM)V"
+    ((load-param-object v0)
+     (load-param-object v1)
+     (load-param v2)
+     (load-param-object v3)
+     (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+     (iput-object v3 v0 "LOuter;.o:Ljava/lang/Object;")
+     (return-void)))
+)";
+
+std::string outer_ctor_storing(const std::string& param_type) {
+  return boost::replace_all_copy(std::string(OUTER_CTOR_STORING_PARAM), "PARAM",
+                                 param_type);
+}
+
+// The constructor upcasts `Bar` to `Object` when it stores its parameter, so
+// `Bar` must stay an enum. `Outer` itself is still boxed.
+TEST_F(OptimizeEnumsTest, enumUpcastByConstructorStoreStaysEnum) {
+  auto store = create_enum_store();
+  add_outer_enum(store, {outer_ctor_storing("LBar;")},
+                 "LOuter;.<init>:(Ljava/lang/String;ILBar;)V");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
+// Here `<clinit>` already upcasts `Bar` to the `Object` parameter, which keeps
+// `Bar`. The constructor's store into its own field is no upcast, so `Outer`
+// is boxed.
+TEST_F(OptimizeEnumsTest, constructorStoringObjectParameterIsBoxed) {
+  auto store = create_enum_store();
+  add_outer_enum(store, {outer_ctor_storing("Ljava/lang/Object;")},
+                 "LOuter;.<init>:(Ljava/lang/String;ILjava/lang/Object;)V");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
+// Without `box_enums_with_object_fields`, an enum with an instance field of
+// type `Object` stays an enum for that reason alone.
+TEST_F(OptimizeEnumsTest, enumWithObjectFieldStaysEnumWhenOptionIsOff) {
+  auto store = create_enum_store();
+  add_outer_enum(store, {outer_ctor_storing("Ljava/lang/Object;")},
+                 "LOuter;.<init>:(Ljava/lang/String;ILjava/lang/Object;)V");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", false));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 1);
+}
+
+// A constructor that takes its name and ordinal in other positions, which only
+// hand-written bytecode contains, is boxed too: the transformer stores the
+// argument that the constructor's code puts into the field, whatever its
+// position. `<clinit>` passes `Bar.Y` as an `Object`, so `Bar` stays an enum:
+//
+//   enum Outer {
+//     A(Bar.Y, 0, "A");
+//     final Object o;
+//     Outer(Object o, int ordinal, String name) {
+//       super(name, ordinal);
+//       this.o = o;
+//     }
+//   }
+TEST_F(OptimizeEnumsTest, constructorWithNameAndOrdinalLastIsBoxed) {
+  auto store = create_enum_store();
+  add_outer_enum(store, {R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/Object;ILjava/lang/String;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v3 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-object v1 v0 "LOuter;.o:Ljava/lang/Object;")
+       (return-void)))
+  )"},
+                 "LOuter;.<init>:(Ljava/lang/Object;ILjava/lang/String;)V",
+                 "v3 v0 v2 v1");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
+// A field whose type is another candidate enum is kept in an array of that
+// enum, which becomes an `Integer[]` once both enums are boxed.
+//
+//   enum Outer {
+//     A(Bar.Y);
+//     final Bar b;
+//     Outer(Bar b) { this.b = b; }
+//     static Bar read() { return A.b; }
+//   }
+TEST_F(OptimizeEnumsTest, storedFieldOfCandidateEnumType) {
+  auto store = create_enum_store();
+  build_outer(store, "LOuter;.b:LBar;", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ILBar;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-object v3 v0 "LOuter;.b:LBar;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((sget-object "LBar;.Y:LBar;")
+       (move-result-pseudo-object v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;ILBar;)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()LBar;"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LOuter;.b:LBar;")
+       (move-result-pseudo-object v0)
+       (return-object v0)))
+  )");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(),
+              ::testing::ElementsAre("[Ljava/lang/Integer;"));
+  // `<clinit>` allocates the array as an `Integer[]` too, so storing a boxed
+  // `Bar` in it cannot throw `ArrayStoreException`.
+  std::vector<std::string> allocated;
+  auto* clinit = type_class(DexType::get_type("LOuter;"))->get_clinit();
+  for (const auto& mie : InstructionIterable(*clinit->get_code())) {
+    if (mie.insn->opcode() == OPCODE_NEW_ARRAY) {
+      allocated.push_back(show(mie.insn->get_type()));
+    }
+  }
+  EXPECT_THAT(allocated, ::testing::Contains("[Ljava/lang/Integer;"));
+  EXPECT_THAT(allocated, ::testing::Not(::testing::Contains("[LBar;")));
+}
+
+// Builds `LOuter;` with a stored field of type `field_type`, which its
+// constructor sets from a parameter of type `value_type`, and a `read` method
+// that returns the field of `A`. `<clinit>` gets the value from a call, so the
+// field has no constant value; a `value_type` of `Object` is instead a new
+// `int[]`, which is not null and implements no interface of the test. With
+// `value_type` a supertype of `field_type`, this is synthetic bytecode that
+// javac and kotlinc do not emit, since they cast the value first; ART's
+// verifier accepts it when the field's type is an interface, as it treats
+// interface types like `Object`.
+void build_outer_storing(DexStore& store,
+                         const std::string& field_type,
+                         const std::string& value_type) {
+  const std::string make = value_type == "Ljava/lang/Object;"
+                               ? R"((const v0 1)
+       (new-array v0 "[I")
+       (move-result-pseudo-object v0))"
+                               : R"((invoke-static () "LMaker;.make:()@VALUE@")
+       (move-result-object v0))";
+  auto replace = [&](const char* text) {
+    return boost::replace_all_copy(
+        boost::replace_all_copy(
+            boost::replace_all_copy(std::string(text), "@MAKE@", make),
+            "@FIELD@", field_type),
+        "@VALUE@", value_type);
+  };
+  ClassCreator mc(DexType::make_type("LMaker;"));
+  mc.set_super(type::java_lang_Object());
+  mc.set_access(ACC_PUBLIC);
+  mc.add_method(assembler::method_from_string(replace(R"(
+    (method (public static) "LMaker;.make:()@VALUE@"
+      ((const v0 0)
+       (return-object v0)))
+  )")));
+  auto* maker = mc.create();
+  for (auto* m : maker->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  store.add_classes({maker});
+  build_outer(store, replace("LOuter;.f:@FIELD@"), replace(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;I@VALUE@)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-object v3 v0 "LOuter;.f:@FIELD@")
+       (return-void)))
+  )"),
+              replace(R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      (@MAKE@
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;I@VALUE@)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )"),
+              replace(R"(
+    (method (public static) "LOuter;.read:()@FIELD@"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LOuter;.f:@FIELD@")
+       (move-result-pseudo-object v0)
+       (return-object v0)))
+  )"));
+}
+
+void add_interface(DexStore& store, const char* name) {
+  ClassCreator ic(DexType::make_type(name));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  store.add_classes({ic.create()});
+}
+
+// A value in a field of interface type need not implement the interface, so it
+// is kept in an `Object[]`, where `aput-object` cannot throw
+// `ArrayStoreException`, and read back without a cast.
+TEST_F(OptimizeEnumsTest, storedFieldOfInterfaceTypeIsKeptAsObject) {
+  auto store = create_enum_store();
+  add_interface(store, "LIface;");
+  build_outer_storing(store, "LIface;", "Ljava/lang/Object;");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(),
+              ::testing::ElementsAre("[Ljava/lang/Object;"));
+  auto getter = outer_method_opcodes("redex$OE$get_f");
+  EXPECT_THAT(getter, ::testing::Contains(OPCODE_AGET_OBJECT));
+  EXPECT_THAT(getter, ::testing::Not(::testing::Contains(OPCODE_CHECK_CAST)));
+}
+
+// The verifier checks the components of an array type strictly, so a field of
+// type `Iface[]` holds only arrays whose components implement `Iface`, and
+// its values keep their exact type.
+TEST_F(OptimizeEnumsTest, storedFieldOfInterfaceArrayTypeKeepsItsType) {
+  auto store = create_enum_store();
+  add_interface(store, "LIface;");
+  build_outer_storing(store, "[LIface;", "[LIface;");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(), ::testing::ElementsAre("[[LIface;"));
+}
+
+// A class in another package that is not public cannot be the component of an
+// array that `Outer` allocates, though `Outer` may declare and write a field of
+// that type, so the enum is kept.
+TEST_F(OptimizeEnumsTest, storedFieldOfInaccessibleClassKeepsEnum) {
+  auto store = create_enum_store();
+  ClassCreator hc(DexType::make_type("Lother/Hidden;"));
+  hc.set_super(type::java_lang_Object());
+  store.add_classes({hc.create()});
+  build_outer_storing(store, "Lother/Hidden;", "Lother/Hidden;");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+}
+
+// A class of the SDK that the minimum SDK lacks may be missing at runtime,
+// where allocating an array of it fails, so the enum is kept. Here no minimum
+// SDK is known, so no external class counts as available, and the pass reports
+// the missing file.
+TEST_F(OptimizeEnumsTest, storedFieldOfUnavailableExternalClassKeepsEnum) {
+  auto store = create_enum_store();
+  ClassCreator nc(DexType::make_type("Landroid/os/NewThing;"));
+  nc.set_super(type::java_lang_Object());
+  nc.set_access(ACC_PUBLIC);
+  nc.set_external();
+  nc.create();
+  build_outer_storing(store, "Landroid/os/NewThing;", "Landroid/os/NewThing;");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+  EXPECT_EQ(metrics["min_sdk_no_file"], 1);
+}
+
+// Without the definition of a class, no array type is known to hold the
+// field's values, so the enum is kept.
+TEST_F(OptimizeEnumsTest, storedFieldOfUnknownClassKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_storing(store, "LUnknown;", "LUnknown;");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+}
+
+// DEX allows array types of at most 255 dimensions, so a field whose type
+// already has 255 cannot keep its values in an array, and the enum is kept;
+// one with 254 can.
+TEST_F(OptimizeEnumsTest, storedFieldOf255DimensionArrayKeepsEnum) {
+  auto store = create_enum_store();
+  const auto type = std::string(255, '[') + "I";
+  build_outer_storing(store, type, type);
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+}
+
+TEST_F(OptimizeEnumsTest, storedFieldOf254DimensionArrayIsBoxed) {
+  auto store = create_enum_store();
+  const auto type = std::string(254, '[') + "I";
+  build_outer_storing(store, type, type);
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(),
+              ::testing::ElementsAre(show(DexType::get_type("[" + type))));
+}
+
+// Builds `LOuter;` with the field `field`, which its only constant `A` gets
+// from the constructor body `ctor_body` (run after `Enum.<init>`, with the
+// instance in `v0`), and a `<clinit>` that passes nothing else.
+void build_outer_setting(DexStore& store,
+                         const std::string& field,
+                         const std::string& ctor_body) {
+  build_outer(store, field, std::string(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+)") + ctor_body + R"(
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2) "LOuter;.<init>:(Ljava/lang/String;I)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()V"
+      ((return-void)))
+  )");
+}
+
+// A string constant that the constructor stores in a field of another type,
+// as Kotlin does for `val label: CharSequence = "x"`, is no constructor
+// argument that `<clinit>` could store, so the enum is kept.
+TEST_F(OptimizeEnumsTest, storedFieldSetFromStringConstantKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_setting(store, "LOuter;.o:Ljava/lang/Object;", R"(
+       (const-string "x")
+       (move-result-pseudo-object v3)
+       (iput-object v3 v0 "LOuter;.o:Ljava/lang/Object;")
+)");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+}
+
+// A field that holds the instance itself, `self = this`, cannot be kept once
+// the instance is gone, so the enum is kept.
+TEST_F(OptimizeEnumsTest, storedFieldHoldingTheInstanceKeepsEnum) {
+  auto store = create_enum_store();
+  build_outer_setting(store, "LOuter;.self:LOuter;", R"(
+       (iput-object v0 v0 "LOuter;.self:LOuter;")
+)");
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_object_fields", true));
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(metrics["reason.ComplexField"], 0);
+}
+
+// A constructor that stores null, as Kotlin does for `val o: Any? = null`, or
+// that never sets the field leaves the field null in every constant, and its
+// array is never written:
+//
+//   enum Outer {
+//     A;
+//     Object o;
+//     Outer() { this.o = null; }  // or Outer() {}
+//   }
+class StoredFieldWithoutArgumentTest
+    : public OptimizeEnumsTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(StoredFieldWithoutArgumentTest, isBoxed) {
+  auto store = create_enum_store();
+  build_outer(store, "LOuter;.o:Ljava/lang/Object;", std::string(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+)") + GetParam() + R"(
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2) "LOuter;.<init>:(Ljava/lang/String;I)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()Ljava/lang/Object;"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LOuter;.o:Ljava/lang/Object;")
+       (move-result-pseudo-object v0)
+       (return-object v0)))
+  )");
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_sfield_types(),
+              ::testing::ElementsAre("[Ljava/lang/Object;"));
+  EXPECT_TRUE(stored_slots().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    StoredFieldsWithoutArgument,
+    StoredFieldWithoutArgumentTest,
+    ::testing::Values(
+        R"((const v3 0) (iput-object v3 v0 "LOuter;.o:Ljava/lang/Object;"))",
+        ""),
+    [](const auto& info) {
+      return std::string(info.param).empty() ? "neverSetsField" : "storesNull";
+    });
+
+// A field of the enum's own type may hold a constant that `<clinit>` copied
+// before assigning it, as in this Java-like view of hand-written or
+// transformed code:
+//
+//   enum Outer {
+//     A(null),
+//     S(a);  // a, a copy of A made before `A = a`
+//     final Outer prev;
+//     Outer(Outer prev) { this.prev = prev; }
+//   }
+//
+// Once boxed, the copy holds `A`'s boxed constant, which `S.prev` then holds.
+TEST_F(OptimizeEnumsTest, storedFieldHoldsConstantCopiedBeforeItsAssignment) {
+  auto store = create_enum_store();
+  build_outer(store, "LOuter;.prev:LOuter;", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ILOuter;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-object v3 v0 "LOuter;.prev:LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((const v0 0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;ILOuter;)V")
+       (move-object v7 v3)
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const-string "S")
+       (move-result-pseudo-object v8)
+       (const v9 1)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v10)
+       (invoke-direct (v10 v8 v9 v7) "LOuter;.<init>:(Ljava/lang/String;ILOuter;)V")
+       (sput-object v10 "LOuter;.S:LOuter;")
+       (const v4 2)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (aput-object v10 v4 v9)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()LOuter;"
+      ((sget-object "LOuter;.S:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LOuter;.prev:LOuter;")
+       (move-result-pseudo-object v0)
+       (return-object v0)))
+  )");
+  type_class(DexType::get_type("LOuter;"))
+      ->add_field(
+          DexField::make_field("LOuter;.S:LOuter;")
+              ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_object_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_THAT(outer_method_opcodes("<clinit>"),
+              ::testing::Not(::testing::Contains(OPCODE_NEW_INSTANCE)));
+}
+
 // A switch-map class whose <clinit> fills a second table that it stores in no
 // field, as after RemoveUnusedFieldsPass removed the field of a table nothing
 // reads: no switch can read that table, so collecting the switch cases skips

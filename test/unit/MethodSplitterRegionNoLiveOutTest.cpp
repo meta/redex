@@ -469,6 +469,11 @@ TEST_F(MethodSplitterRegionNoLiveOutTest,
   cfg.min_region_remaining_code_units = kKept;
   auto at = mt::runSplitter("(I)V", oss.str(), cfg);
   EXPECT_EQ(at.region_splits.size(), 1u) << mt::describeSelection(at);
+  EXPECT_EQ(
+      at.stats.region_emitted_predicted_saved,
+      static_cast<int64_t>(mt::measureCodeUnits(mt::sputChain(200, "cold"))))
+      << "the predicted saving is not the cold block's code, so the region "
+         "that split is not exactly the cold block";
   cfg.min_region_remaining_code_units = kKept + 1;
   auto above = mt::runSplitter("(I)V", oss.str(), cfg);
   EXPECT_EQ(above.region_splits.size(), 0u) << mt::describeSelection(above);
@@ -2561,11 +2566,14 @@ std::string coldFedChainCfg() {
   oss << "(\n"
       << "  (load-param v0)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 0 " << mt::kHotWeights << ")\n"
-      << mt::sizedChain(size_t{400}, "hf") << "  (if-eqz v0 :rejoin)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "hf")
+      << "  (if-eqz v0 :rejoin)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 1 " << mt::kColdWeights << ")\n"
-      << mt::sizedChain(size_t{400}, "colda", "v0") << "  (if-eqz v0 :rejoin)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "colda", "v0")
+      << "  (if-eqz v0 :rejoin)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 2 " << mt::kColdWeights << ")\n"
-      << mt::sizedChain(size_t{400}, "coldb", "v0") << "  (goto :rejoin)\n"
+      << mt::sizedChain(mt::kOversizeCodeUnits, "coldb", "v0")
+      << "  (goto :rejoin)\n"
       << "  (:rejoin)\n"
       << "  (.src_block \"LFoo;.bar:(I)V\" 3 " << mt::kHotWeights << ")\n"
       << "  " << mt::nonMergeableRejoin() << "\n"

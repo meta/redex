@@ -99,6 +99,24 @@ std::string hotContinuation(size_t code_units, std::string_view reg) {
   return sizedChain(code_units, "cont", reg);
 }
 
+size_t measureCodeUnits(std::string_view body_sexpr) {
+  auto measure = [](const std::string& body) {
+    std::ostringstream oss;
+    oss << "(\n  (load-param v0)\n" << body << "  (return-void)\n)\n";
+    auto code = assembler::ircode_from_string(oss.str());
+    redex_assert(code != nullptr);
+    code->build_cfg();
+    size_t total = 0;
+    for (auto* b : code->cfg().blocks()) {
+      total += b->estimate_code_units();
+    }
+    return total;
+  };
+  // Subtract the wrapper so the number is the body's size, which is what every
+  // floor in the splitter is compared against.
+  return measure(std::string(body_sexpr)) - measure("");
+}
+
 std::string hotColdHotCfg(std::string_view cold_body, std::string_view sig) {
   std::ostringstream oss;
   oss << "(\n"

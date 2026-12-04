@@ -91,8 +91,20 @@ std::string sizedChain(size_t code_units,
 // the int register `reg`.
 std::string hotContinuation(size_t code_units, std::string_view reg = "v0");
 
-// A code-unit count at the scale of real cold regions.
+// Oversize, in code units like every size floor in the splitter
+// (`min_region_evicted_code_units`, the remaining-size floor): large enough
+// that a plain cold region clears every floor and the cost model (checked by
+// `Calibration_PlainColdRegionSplitsAtOversize`).
+inline constexpr size_t kOversizeCodeUnits = 400;
+
+// A code-unit count at the scale of real cold regions. An option that works at
+// oversize but fails here is a cost-model finding, not a missing feature.
 inline constexpr size_t kRealisticCodeUnits = 60;
+
+// Measured code units of a body S-expression, via the same
+// `estimate_code_units` the splitter uses. Lets a test assert its own sizing
+// rather than trusting `sizedChain`'s arithmetic.
+size_t measureCodeUnits(std::string_view body_sexpr);
 
 // Build a hot-cold-hot CFG template: hot prefix -> if-eqz -> (cold body
 // | hot rejoin) -> return-void. The cold body is exactly `cold_body`

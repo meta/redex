@@ -57,6 +57,7 @@ check_PROGRAMS = \
     cfg_positions_test \
     chrome_trace_writer_test \
     class_checker_test \
+    class_merging_default_method_test \
     class_merging_fields_test \
     class_merging_hot_cold_grouping_test \
     class_merging_method_handle_test \
@@ -382,6 +383,9 @@ EXTRA_clinit_batching_pass_test_DEPENDENCIES = clinit_batching_pass_test.env
 $(eval $(call make_env,clinit_batching_pass_test,manifest=$(srcdir)/../integ/ClinitBatchingTestManifest.xml))
 
 class_checker_test_SOURCES = ClassCheckerTest.cpp ScopeHelper.cpp
+
+class_merging_default_method_test_SOURCES = \
+    ClassMergingDefaultMethodTest.cpp ScopeHelper.cpp
 
 class_merging_fields_test_SOURCES = \
     ClassMergingFieldsTest.cpp ScopeHelper.cpp

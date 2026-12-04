@@ -43,7 +43,9 @@
  *    Redex writes the input's version into every output dex file. So no
  *    pass may add a feature that version forbids: a transformation that
  *    would need one must not happen, and a pass reads the version only to
- *    avoid such transformations.
+ *    avoid such transformations. For example, before dex 037 class merging
+ *    splits a group whose merged dispatch would call an interface default
+ *    method with an invoke-super.
  *
  * Known gaps:
  * - Input can already contain a form its version forbids: d8 compiles a
@@ -53,9 +55,7 @@
  *   allows only from dex 037. Android versions whose library has that
  *   method run it. Redex accepts such input.
  * - Nothing checks that every feature of the output fits the version
- *   Redex writes. Class merging, for one, can add an invoke-super to an
- *   interface default method to dex 035 output, when only some classes
- *   of a merged group override that method.
+ *   Redex writes.
  * - PassManager checks a pass's version only before its run_pass. Every
  *   pass's eval_pass runs earlier, before any check.
  * - PassManager scans for features once, at the first pass that needs the

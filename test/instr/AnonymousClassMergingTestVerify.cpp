@@ -58,7 +58,43 @@ TEST_F(PostVerify, MergeablesRemoval) {
   auto* cls_7 = find_class_named(
       classes, "Lcom/facebook/redextest/AnonymousClassMergingTest$7;");
   verify_class_merged(cls_6);
-  verify_class_merged(cls_7);
+  // $7 is the only comparator that overrides the library default method
+  // Comparator.reversed(). The input is dex 035, where a merged class cannot
+  // fall back to an interface default method, so class merging splits $7 from
+  // the comparators that inherit reversed(). Its part is below
+  // global_min_count, so $7 stays unmerged and keeps its override.
+  // ClassMergingDefaultMethodTest covers the dex 037 fallback.
+  ASSERT_NE(cls_7, nullptr);
+  EXPECT_NE(find_vmethod_named(*cls_7, "reversed"), nullptr);
+}
+
+// The input is dex 035, where an invoke-super must not name an interface
+// method (see DexVersion.h), so no class may invoke-super a method of an
+// interface it implements, such as a merged comparator's Comparator.reversed().
+TEST_F(PostVerify, NoInvokeSuperToAnInterfaceMethod) {
+  for (const auto* cls : classes) {
+    UnorderedSet<const DexType*> interfaces;
+    for (const auto* c = cls; c != nullptr;
+         c = c->get_super_class() == nullptr
+                 ? nullptr
+                 : type_class(c->get_super_class())) {
+      for (const auto* intf : *c->get_interfaces()) {
+        interfaces.insert(intf);
+      }
+    }
+    for (auto* method : cls->get_all_methods()) {
+      if (method->get_dex_code() == nullptr) {
+        continue;
+      }
+      method->balloon();
+      for (const auto& mie : InstructionIterable(method->get_code())) {
+        if (mie.insn->opcode() == OPCODE_INVOKE_SUPER) {
+          EXPECT_FALSE(interfaces.contains(mie.insn->get_method()->get_class()))
+              << show(method) << ": " << show(mie.insn);
+        }
+      }
+    }
+  }
 }
 
 TEST_F(PostVerify, InterfaceMethodsOnShape) {
@@ -81,6 +117,6 @@ TEST_F(PostVerify, InterfaceMethodsOnShape) {
         return boost::regex_match(name, comparator_shape_name_pattern);
       });
   ASSERT_NE(shape, nullptr) << "Not find merged shape for Comparator\n";
-  auto* reversed = find_vmethod_named(*shape, "reversed");
-  ASSERT_NE(reversed, nullptr);
+  // None of the comparators merged into the shape overrides reversed().
+  EXPECT_EQ(find_vmethod_named(*shape, "reversed"), nullptr);
 }

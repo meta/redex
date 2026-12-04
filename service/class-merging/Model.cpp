@@ -16,6 +16,7 @@
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Debug.h"
+#include "DexVersion.h"
 #include "MergeabilityCheck.h"
 #include "MergingStrategies.h"
 #include "MethodUtil.h"
@@ -185,6 +186,39 @@ DexMethod* find_default_method(const virtual_scope::VirtualScope& intf_scope,
   return nullptr;
 }
 
+/**
+ * The interface default methods that virtual methods `type` itself defines
+ * override, sorted. A method with the signature of a superclass's virtual
+ * method does not count: mergeables that do not define it inherit the
+ * superclass's method, and the dispatch falls back to that one with an
+ * invoke-super that names a method of a class, not of an interface, which
+ * every dex version allows.
+ * vscopes.find(meth) finds the scope whether it is rooted at `type` or at a
+ * superclass that implements the interface without defining the method.
+ */
+std::vector<const DexMethod*> get_overridden_default_methods(
+    const DexType* type, const virtual_scope::VirtualScopes& vscopes) {
+  std::vector<const DexMethod*> res;
+  const auto* cls = type_class(type);
+  always_assert(cls != nullptr);
+  for (const auto* meth : cls->get_vmethods()) {
+    if (find_class_chain_vmethod(type_class(cls->get_super_class()),
+                                 meth->get_name(),
+                                 meth->get_proto()) != nullptr) {
+      continue;
+    }
+    const auto* virt_scope = vscopes.find(meth);
+    if (virt_scope == nullptr || !virt_scope->implements_interface()) {
+      continue;
+    }
+    if (const auto* default_meth = find_default_method(*virt_scope, meth)) {
+      res.push_back(default_meth);
+    }
+  }
+  std::sort(res.begin(), res.end(), compare_dexmethods);
+  return res;
+}
+
 } // namespace
 
 const TypeSet Model::empty_set = TypeSet();
@@ -195,14 +229,16 @@ Model::Model(const Scope& scope,
              const ModelSpec& spec,
              const TypeSystem& type_system,
              const virtual_scope::VirtualScopes& vscopes,
-             const RefChecker& refchecker)
+             const RefChecker& refchecker,
+             int32_t input_dex_version)
     : m_spec(spec),
       m_type_system(type_system),
       m_vscopes(vscopes),
       m_ref_checker(refchecker),
       m_scope(scope),
       m_conf(conf),
-      m_x_dex(XDexRefs(stores)) {
+      m_x_dex(XDexRefs(stores)),
+      m_input_dex_version(input_dex_version) {
   init(scope, spec, type_system);
 }
 
@@ -474,6 +510,57 @@ void Model::create_hot_cold_mergers(
   };
   create_part_mergers(hot);
   create_part_mergers(cold);
+}
+
+/**
+ * Before dex 037, splits `types` so that all mergeables of one merged class
+ * override the same interface default methods, and drops parts below
+ * `min_count`. A merged dispatch must reach a default method for the
+ * mergeables that do not override it while others do; add_interface_scope
+ * does so with an invoke-super, and an invoke-super may name an interface
+ * method only from dex 037 (see DexVersion.h). If none of the mergeables
+ * override the default method, the dispatch has no case for it; if all do,
+ * collect_methods drops the fallback (`overridden_meth`).
+ */
+std::vector<TypeSet> Model::split_by_overridden_default_methods(
+    const TypeSet& types) {
+  if (m_input_dex_version >= dex_version::kDefaultMethods) {
+    return {types};
+  }
+  // The mergeables of `types` share their superclass and interfaces, so
+  // mergeables with equal lists need the same fallbacks.
+  std::vector<std::pair<std::vector<const DexMethod*>, TypeSet>> parts;
+  for (const auto* type : types) {
+    auto default_methods = get_overridden_default_methods(type, m_vscopes);
+    auto it = std::find_if(parts.begin(), parts.end(), [&](const auto& part) {
+      return part.first == default_methods;
+    });
+    if (it == parts.end()) {
+      parts.emplace_back(std::move(default_methods), TypeSet{type});
+    } else {
+      it->second.insert(type);
+    }
+  }
+  if (parts.size() > 1) {
+    m_stats.m_default_method_split_groups++;
+  }
+  std::vector<TypeSet> res;
+  for (auto& part : parts) {
+    if (part.second.size() < m_spec.min_count) {
+      // flatten_shapes trims groups below min_count before splitting them, so
+      // only a split leaves a part this small.
+      redex_assert(parts.size() > 1);
+      TRACE(CLMG, 5,
+            "Not merging %zu types: they override different interface "
+            "default methods than the rest of their group",
+            part.second.size());
+      m_stats.m_default_method_dropped += part.second.size();
+      m_stats.m_dropped += part.second.size();
+      continue;
+    }
+    res.push_back(std::move(part.second));
+  }
+  return res;
 }
 
 /**
@@ -753,22 +840,29 @@ void Model::flatten_shapes(const InterDexGrouping& interdex_grouping,
     // Type identity grouping layer (interface impl set)
     for (const TypeSet* intf_set : intf_sets) {
       const TypeSet& implementors = shape_hierarchy.groups.at(*intf_set);
-      // Per dex grouping layer
-      for (auto& pair : group_per_dex(implementors, m_spec)) {
-        auto dex_id = pair.first;
-        auto group = pair.second;
-        const auto interdex_visitor = [&](const InterdexSubgroupIdx gid,
-                                          const TypeSet& itd_group) {
-          create_hot_cold_mergers(merger.type, *shape, *intf_set, dex_id,
-                                  itd_group, gid);
-          m_stats.m_interdex_groups[gid] += itd_group.size();
-        };
-        // InterDex grouping layer
-        if (interdex_grouping.num_groups() > 1) {
-          interdex_grouping.visit_groups(m_spec, group, interdex_visitor);
-        } else {
-          create_hot_cold_mergers(merger.type, *shape, *intf_set, dex_id, group,
-                                  std::nullopt);
+      // Default method grouping layer (before dex 037). It runs after shapes
+      // are approximated and trimmed, and the layers below only subdivide a
+      // part, so the mergeables of each merged class still override the same
+      // default methods.
+      for (const TypeSet& part :
+           split_by_overridden_default_methods(implementors)) {
+        // Per dex grouping layer
+        for (auto& pair : group_per_dex(part, m_spec)) {
+          auto dex_id = pair.first;
+          auto group = pair.second;
+          const auto interdex_visitor = [&](const InterdexSubgroupIdx gid,
+                                            const TypeSet& itd_group) {
+            create_hot_cold_mergers(merger.type, *shape, *intf_set, dex_id,
+                                    itd_group, gid);
+            m_stats.m_interdex_groups[gid] += itd_group.size();
+          };
+          // InterDex grouping layer
+          if (interdex_grouping.num_groups() > 1) {
+            interdex_grouping.visit_groups(m_spec, group, interdex_visitor);
+          } else {
+            create_hot_cold_mergers(merger.type, *shape, *intf_set, dex_id,
+                                    group, std::nullopt);
+          }
         }
       }
     }
@@ -1415,11 +1509,13 @@ Model Model::build_model(const Scope& scope,
                          const ModelSpec& spec,
                          const TypeSystem& type_system,
                          const virtual_scope::VirtualScopes& vscopes,
-                         const RefChecker& refchecker) {
+                         const RefChecker& refchecker,
+                         int32_t input_dex_version) {
   Timer t("build_model");
 
   TRACE(CLMG, 3, "Build Model for %s", to_string(spec).c_str());
-  Model model(scope, stores, conf, spec, type_system, vscopes, refchecker);
+  Model model(scope, stores, conf, spec, type_system, vscopes, refchecker,
+              input_dex_version);
   TRACE(CLMG, 3, "Model:\n%s\nBuild Model done", model.print().c_str());
 
   TRACE(CLMG, 3, "Shape Model");
@@ -1447,6 +1543,8 @@ ModelStats& ModelStats::operator+=(const ModelStats& stats) {
   m_hot_mergeables += stats.m_hot_mergeables;
   m_cold_mergeables += stats.m_cold_mergeables;
   m_hot_cold_dropped += stats.m_hot_cold_dropped;
+  m_default_method_split_groups += stats.m_default_method_split_groups;
+  m_default_method_dropped += stats.m_default_method_dropped;
 
   for (const auto& pair : stats.m_merging_size_counts) {
     m_merging_size_counts[pair.first] += pair.second;
@@ -1494,6 +1592,14 @@ void ModelStats::update_redex_stats(const std::string& prefix,
     mgr.incr_metric(prefix + "_hot_mergeables", m_hot_mergeables);
     mgr.incr_metric(prefix + "_cold_mergeables", m_cold_mergeables);
     mgr.incr_metric(prefix + "_hot_cold_dropped", m_hot_cold_dropped);
+  }
+
+  // Only emitted when a split happened, so other models add no keys.
+  if (m_default_method_split_groups > 0) {
+    mgr.incr_metric(prefix + "_default_method_split_groups",
+                    m_default_method_split_groups);
+    mgr.incr_metric(prefix + "_default_method_dropped",
+                    m_default_method_dropped);
   }
 
   for (const auto& pair : m_merging_size_counts) {

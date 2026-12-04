@@ -140,8 +140,8 @@ void handle_default_block(
     always_assert_log(spec.overridden_meth->is_virtual(),
                       "non-virtual overridden method %s\n",
                       SHOW(spec.overridden_meth));
-    // Note that the overridden can be an default interface or external default
-    // interface method.
+    // Note that the overridden method can be a default method of an app or
+    // library interface, but only from dex 037 (see Spec::overridden_meth).
     auto artificial_pos = std::make_unique<DexPosition>(
         DexString::make_string(show_deobfuscated(spec.overridden_meth)),
         DexString::make_string("UnknownSource"), 0);

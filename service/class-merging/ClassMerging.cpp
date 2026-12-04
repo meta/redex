@@ -156,7 +156,8 @@ ModelStats merge_model(const TypeSystem& type_system,
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
   auto model = Model::build_model(scope, stores, conf, spec, type_system,
-                                  vscopes, *refchecker);
+                                  vscopes, *refchecker,
+                                  mgr.get_redex_options().input_dex_version);
   ModelStats stats = model.get_model_stats();
   bool update_method_profiles_stats;
   conf.get_json_config().get("update_method_profiles_stats", false,
@@ -199,7 +200,8 @@ Model construct_model(const TypeSystem& type_system,
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
   auto model = Model::build_model(scope, stores, conf, spec, type_system,
-                                  vscopes, *refchecker);
+                                  vscopes, *refchecker,
+                                  mgr.get_redex_options().input_dex_version);
   return model;
 }
 

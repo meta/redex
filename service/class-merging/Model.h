@@ -235,6 +235,10 @@ struct ModelStats {
   uint32_t m_hot_mergeables = 0;
   uint32_t m_cold_mergeables = 0;
   uint32_t m_hot_cold_dropped = 0;
+  // Groups split before dex 037 because their mergeables override different
+  // interface default methods, and mergeables dropped by those splits.
+  uint32_t m_default_method_split_groups = 0;
+  uint32_t m_default_method_dropped = 0;
   // MergingStrategy grouping stats
   std::map<size_t, size_t> m_merging_size_counts;
   // Stats for approximate shape merging
@@ -275,7 +279,11 @@ struct ModelStats {
 class Model {
  public:
   /**
-   * Build a Model given a scope and a specification.
+   * Build a Model given a scope and a specification. `input_dex_version` is
+   * the dex version of the input (RedexOptions::input_dex_version), which the
+   * output keeps (see DexVersion.h). Before dex 037, the model keeps mergeables
+   * that override different interface default methods apart
+   * (split_by_overridden_default_methods).
    */
   static Model build_model(const Scope& scope,
                            const DexStoresVector& stores,
@@ -283,7 +291,8 @@ class Model {
                            const ModelSpec& spec,
                            const TypeSystem& type_system,
                            const virtual_scope::VirtualScopes& vscopes,
-                           const RefChecker& refchecker);
+                           const RefChecker& refchecker,
+                           int32_t input_dex_version);
 
   const std::string& get_name() const { return m_spec.name; }
   std::vector<const DexType*> get_roots() const {
@@ -433,6 +442,7 @@ class Model {
   const Scope& m_scope;
   ConfigFiles& m_conf;
   const XDexRefs m_x_dex;
+  const int32_t m_input_dex_version;
 
   // Cache for distribute_virtual_methods: VirtualScope* -> (class -> method),
   // avoiding a full re-scan of a scope's methods. Keys reference the
@@ -453,7 +463,8 @@ class Model {
         const ModelSpec& spec,
         const TypeSystem& type_system,
         const virtual_scope::VirtualScopes& vscopes,
-        const RefChecker& refchecker);
+        const RefChecker& refchecker,
+        int32_t input_dex_version);
 
   void init(const Scope& scope,
             const ModelSpec& spec,
@@ -491,6 +502,11 @@ class Model {
       const std::optional<InterdexSubgroupIdx>& interdex_subgroup_idx,
       const std::optional<size_t>& max_mergeables_count,
       size_t min_mergeables_count);
+
+  // Before dex 037, splits `types` into parts whose mergeables override the
+  // same interface default methods, and drops parts below the min count.
+  std::vector<TypeSet> split_by_overridden_default_methods(
+      const TypeSet& types);
 
   // Hot/cold grouping layer: splits `group_values` into hot and cold
   // mergeables when enabled, then applies the merging strategy to each part.

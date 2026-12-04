@@ -41,6 +41,12 @@ struct Spec {
   DexProto* proto;
   DexAccessFlags access_flags;
   DexField* type_tag_field;
+  // The method that the dispatch calls with an invoke-super for a type tag it
+  // has no case for, or nullptr. It may be an interface default method only
+  // in dex 037 or later output, since constraint A24 (see DexVersion.h) forbids
+  // an invoke-super that names an interface method before dex 037. Class
+  // merging keeps this precondition with
+  // Model::split_by_overridden_default_methods.
   DexMethod* overridden_meth;
   std::optional<size_t> max_num_dispatch_target;
   std::optional<size_t> type_tag_param_idx;

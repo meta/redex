@@ -13,9 +13,11 @@
 #include <vector>
 
 #include "ClassMergingPass.h"
+#include "ClassReorderingPass.h"
 #include "ConfigFiles.h"
 #include "DexClass.h"
 #include "DexStore.h"
+#include "DexVersion.h"
 #include "IRAssembler.h"
 #include "IRTemplate.h"
 #include "MethodProfiles.h"
@@ -108,7 +110,8 @@ class ClassMergingTest : public RedexTest {
     {
       std::ofstream out(api_file);
       out << "Ljava/lang/Object; 1 Ljava/lang/Object; 0 1 0\n"
-          << "  M Ljava/lang/Object;.<init>:()V 1\n";
+          << "  M Ljava/lang/Object;.<init>:()V 1\n"
+          << m_extra_api;
     }
     Json::Value json;
     json["android_sdk_api_21_file"] = api_file;
@@ -130,8 +133,15 @@ class ClassMergingTest : public RedexTest {
         "manual_hot", manual_hot_stats);
     RedexOptions options;
     options.min_sdk = 21;
+    options.input_dex_version = m_input_dex_version;
     class_merging::ClassMergingPass pass;
-    PassManager mgr({&pass}, conf, options);
+    // PassManager requires ClassReorderingPass from dex 037 on.
+    ClassReorderingPass reorder;
+    std::vector<Pass*> passes{&pass};
+    if (m_input_dex_version >= dex_version::kDefaultMethods) {
+      passes.push_back(&reorder);
+    }
+    PassManager mgr(passes, conf, options);
     DexStore store("classes");
     store.add_classes(m_scope);
     DexStoresVector stores{store};
@@ -143,6 +153,10 @@ class ClassMergingTest : public RedexTest {
   Scope m_scope;
   DexClass* m_base{nullptr};
   std::vector<DexMethod*> m_hot_methods;
+  // The dex version `run_merging` runs with.
+  int32_t m_input_dex_version{dex_version::kBaseline};
+  // Framework classes `run_merging` lists in the SDK API file besides Object.
+  std::string m_extra_api;
 };
 
 } // namespace class_merging_test

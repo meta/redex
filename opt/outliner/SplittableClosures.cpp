@@ -2230,6 +2230,12 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
   auto in_cover_block = [&sc](cfg::Block* b) {
     return sc.cfg_blocks.contains(b);
   };
+  // The instructions the split runs. For a switch group, they include a copy
+  // of the switch, which is outside the candidate's blocks and reads the
+  // selector as an `int`.
+  auto in_split = [&in_cover, &sc, first_insn](IRInstruction* insn) {
+    return (sc.switch_block != nullptr && insn == first_insn) || in_cover(insn);
+  };
   // What the call passes for each argument it passes in a register.
   UnorderedMap<reg_t, PassedDefs> passed_of;
   for (auto reg : ordered_live_in) {
@@ -2248,7 +2254,7 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
       return CandidateFate::Evaluation_LiveInUnreachable;
     }
     passed_of.emplace(reg, passed);
-    const auto uses = ctx.ota->demand_of_uses(passed.host, in_cover);
+    const auto uses = ctx.ota->demand_of_uses(passed.host, in_split);
     // A suffix declares a parameter at the widest type its uses accept, or else
     // at the type of the value passed. A region never declares an integral
     // parameter wider than the value passed (see

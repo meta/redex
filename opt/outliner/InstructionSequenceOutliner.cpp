@@ -399,8 +399,11 @@ static CandidateEdgeLabel normalize(cfg::Edge* e) {
 // list and types of incoming arguments. Normalized temporary registers start
 // at zero, and normalized argument registers follow after temporary registers
 // in the order in which they are referenced by the instructions when walking
-// the tree in order.
-static Candidate normalize(
+// the tree in order. Returns nullopt when an argument would carry the
+// placeholder an `unreachable` writes: it may only be thrown, directly or
+// through moves (`UnreachableLoweringPass` asserts this), so the sequence
+// stays in place.
+static std::optional<Candidate> normalize(
     OutlinerTypeAnalysis& type_analysis,
     const PartialCandidate& pc,
     const std::optional<std::pair<reg_t, bool>>& out_reg) {
@@ -533,6 +536,12 @@ static Candidate normalize(
   // that does not hold them is left untyped, which drops this copy of the
   // sequence.
   for (auto reg : arg_regs) {
+    const auto defs = type_analysis.defs_at(anchor, reg);
+    if (std::any_of(defs.begin(), defs.end(), [](const IRInstruction* def) {
+          return opcode::is_unreachable(def->opcode());
+        })) {
+      return std::nullopt;
+    }
     const auto* type = art::declare_parameter(
         type_analysis.demand_in_candidate(pc, reg, result),
         [&]() { return type_analysis.value_at(anchor, reg); });
@@ -945,6 +954,7 @@ static bool explore_candidates_from(
   FOR_EACH(live_out_to_throw_edge)              \
   FOR_EACH(live_out_multiple)                   \
   FOR_EACH(live_out_initialized_not)            \
+  FOR_EACH(arg_unreachable)                     \
   FOR_EACH(arg_type_not_computed)               \
   FOR_EACH(arg_type_illegal)                    \
   FOR_EACH(res_type_not_computed)               \
@@ -1109,7 +1119,15 @@ static MethodCandidates find_method_candidates(
             // instruction would be
             return;
           }
-          auto c = normalize(type_analysis, pc, out_reg);
+          auto normalized = normalize(type_analysis, pc, out_reg);
+          if (!normalized) {
+            TRACE(ISO, 4,
+                  "[invoke sequence outliner] [bail out] Cannot pass the "
+                  "value of an unreachable instruction");
+            lstats.arg_unreachable++;
+            return;
+          }
+          auto& c = *normalized;
           if (std::find(c.arg_types.begin(), c.arg_types.end(), nullptr) !=
               c.arg_types.end()) {
             TRACE(ISO, 4,

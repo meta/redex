@@ -264,6 +264,27 @@ before the region, because the region wrote them in the split's frame.
 
 ## Values that cross the boundary
 
+No value that an `unreachable` defines crosses the boundary of any split.
+Redex writes `unreachable v` after a call that never returns, and only a
+`throw` may use `v`, directly or through moves: `UnreachableLoweringPass`
+replaces the `unreachable` with a call that creates and throws an exception,
+and asserts that rule. Paths that throw the same register can share one
+`throw`, so such a value meets real values there:
+
+```
+B0: if-eqz v0 -> B2
+B1: invoke-static Foo.fail()V
+    unreachable v1           ; goto B3
+B2: invoke-static Foo.make()
+    move-result-object v1    ; goto B3
+B3: throw v1
+```
+
+A region {B0, B1, B2} that ends at B3 would return `v1`, and a split that
+starts at B3 would take `v1` as an argument. Both are refused
+(`Evaluation_LiveOutUnreachable`, `Evaluation_LiveInUnreachable`), suffix
+splits included.
+
 ### Arguments
 
 A value defined before the region that the region neither reads nor writes,
@@ -738,6 +759,9 @@ charged as dex (see "What the host keeps").
 - A region that starts at a loop entered at more than one block.
 - Trying every pair of first and last block, or moving the head.
 - A region with several continuations that also returns values.
+- A split whose argument or result holds the value of an `unreachable` on
+  some path. Control never takes that path to the boundary, so the split
+  could throw there itself instead.
 - Merging identical splits (through `InstructionSequenceOutliner` or
   `MethodDedupPass`).
 - Splitting blocks at a region's boundary.

@@ -70,6 +70,9 @@ enum class CandidateFate : uint8_t {
   // of an api model rather than on a real min-sdk violation.
   Evaluation_ArgTypeIllegal,
   Evaluation_LiveInUninitialized,
+  // The call would pass the value of an `unreachable`, which only a `throw`
+  // may use.
+  Evaluation_LiveInUnreachable,
   Evaluation_ReceiverUninitialized,
   Evaluation_LiveOutUntypable,
   // A type the split returns or casts a result to is not loadable, as for an
@@ -77,6 +80,9 @@ enum class CandidateFate : uint8_t {
   Evaluation_LiveOutTypeIllegal,
   // A result may be an object whose constructor has not run.
   Evaluation_LiveOutUninitialized,
+  // The split would return the value of an `unreachable`, which only a `throw`
+  // may use.
+  Evaluation_LiveOutUnreachable,
   Evaluation_LiveOutDemandUnmet,
   // An array element would be cast back to a class the host may not name.
   Evaluation_CastTargetInaccessible,
@@ -135,6 +141,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_arg_type_illegal"},
         {CandidateFate::Evaluation_LiveInUninitialized,
          "evaluation_live_in_uninitialized"},
+        {CandidateFate::Evaluation_LiveInUnreachable,
+         "evaluation_live_in_unreachable"},
         {CandidateFate::Evaluation_ReceiverUninitialized,
          "evaluation_receiver_uninitialized"},
         {CandidateFate::Evaluation_LiveOutUntypable,
@@ -143,6 +151,8 @@ inline constexpr std::array<CandidateFateName, kCandidateFateCount>
          "evaluation_live_out_type_illegal"},
         {CandidateFate::Evaluation_LiveOutUninitialized,
          "evaluation_live_out_uninitialized"},
+        {CandidateFate::Evaluation_LiveOutUnreachable,
+         "evaluation_live_out_unreachable"},
         {CandidateFate::Evaluation_LiveOutDemandUnmet,
          "evaluation_live_out_demand_unmet"},
         {CandidateFate::Evaluation_CastTargetInaccessible,

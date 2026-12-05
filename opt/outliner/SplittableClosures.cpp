@@ -1644,8 +1644,8 @@ struct LiveOutSupply {
 // returns from every case, so what it may return is what any case may leave,
 // joined the way the arms of one branched region join. It takes one
 // reaching-definitions pass over each case. When that cannot be established
-// for some result, returns nullopt and sets `*why`; the caller must then DROP
-// the candidate.
+// for some result, or a result may hold the value of an `unreachable`, returns
+// nullopt and sets `*why`; the caller must then DROP the candidate.
 std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
     OutlinerTypeAnalysis& ota,
     const std::vector<const Closure*>& cases,
@@ -1679,6 +1679,15 @@ std::optional<UnorderedMap<reg_t, LiveOutSupply>> region_live_out_supply(
       auto& supply = supplies[lo_reg];
       auto& [types, value, all_integral] = handed_in_of[lo_reg];
       auto defs = rrd->defs_at(rejoin, lo_reg);
+      // Only a `throw` may use the value of an `unreachable`
+      // (`UnreachableLoweringPass` asserts it), so the split may not return
+      // it.
+      if (unordered_any_of(defs.producers, [](const IRInstruction* insn) {
+            return opcode::is_unreachable(insn->opcode());
+          })) {
+        *why = CandidateFate::Evaluation_LiveOutUnreachable;
+        return std::nullopt;
+      }
       insert_unordered_iterable(supply.writers, defs.writers);
       insert_unordered_iterable(supply.producers, defs.producers);
       for (const auto& a : args) {
@@ -2020,6 +2029,10 @@ struct PassedDefs {
   // a definition in `write_back` it holds that definition's value; what the
   // split returns in its place is checked separately.
   art::Value value;
+  // Whether `host`, directly or through host copies, holds the value of an
+  // `unreachable`. Only a `throw` may use that value (`UnreachableLoweringPass`
+  // asserts it), so the call may not pass it.
+  bool unreachable{false};
 };
 
 PassedDefs passed_defs(OutlinerTypeAnalysis& ota,
@@ -2070,6 +2083,9 @@ PassedDefs passed_defs(OutlinerTypeAnalysis& ota,
     }
     if (direct) {
       passed.host.insert(def);
+    }
+    if (opcode::is_unreachable(def->opcode())) {
+      passed.unreachable = true;
     }
     if (opcode::is_a_move(def->opcode()) && followed.insert(def).second) {
       copies.emplace_back(def, def->src(0));
@@ -2228,6 +2244,9 @@ std::optional<CandidateFate> evaluate_candidate(ScoredClosure& sc,
     // on the type ART's verifier gives a register after an `instance-of`.
     const auto passed = passed_defs(*ctx.ota, in_cover_block, in_cover,
                                     entry_block, first_insn, reg);
+    if (passed.unreachable) {
+      return CandidateFate::Evaluation_LiveInUnreachable;
+    }
     passed_of.emplace(reg, passed);
     const auto uses = ctx.ota->demand_of_uses(passed.host, in_cover);
     // A suffix declares a parameter at the widest type its uses accept, or else

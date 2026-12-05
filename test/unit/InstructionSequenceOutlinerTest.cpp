@@ -31,6 +31,7 @@
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "TypeUtil.h"
+#include "UnreachableDefUseChains.h"
 
 namespace {
 
@@ -1050,4 +1051,94 @@ TEST_F(InstructionSequenceOutlinerTest, InterfaceHostFromDex037) {
                                              /* dex_version */ 37);
   ASSERT_NE(host, nullptr) << "nothing was outlined";
   EXPECT_EQ(host->get_type(), DexType::get_type("LItf;")) << show(host);
+}
+
+// Redex writes `unreachable v1` after a call that never returns; `v1` then
+// holds a placeholder that may only be thrown, directly or through moves
+// (`UnreachableLoweringPass`). Here `v1` merges with a real exception before
+// one shared `throw`, and `move-object v2 v1` in the outlinable code before
+// it copies `v1`. An outlined copy of that code would take `v1` as an
+// argument, so the copy stays in place.
+TEST_F(InstructionSequenceOutlinerTest, UnreachableValueIsNeverPassed) {
+  std::vector<DexType*> no_interfaces;
+  DexType* holder = DexType::make_type("LUR;");
+  DexClass* holder_cls =
+      create_class(holder, type::java_lang_Object(), no_interfaces, ACC_PUBLIC);
+  m_classes.push_back(holder_cls);
+  DexType* error = DexType::make_type("LUR_E;");
+  DexClass* error_cls = create_class(error, type::java_lang_Throwable(),
+                                     no_interfaces, ACC_PUBLIC);
+  m_classes.push_back(error_cls);
+  auto* error_init = DexMethod::make_method("LUR_E;.<init>:()V")
+                         ->make_concrete(ACC_PUBLIC, /* is_virtual */ false);
+  error_init->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (return-void)
+    )
+  )"));
+  error_cls->add_method(error_init);
+  for (const auto* field : {"LUR;.f1:I", "LUR;.f2:I"}) {
+    holder_cls->add_field(
+        DexField::make_field(field)->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  }
+  std::vector<DexMethod*> methods;
+  for (size_t i = 0; i < 4; i++) {
+    auto name = "m" + std::to_string(i);
+    auto* proto = DexProto::make_proto(
+        type::_void(), DexTypeList::make_type_list({type::_int()}));
+    auto* m =
+        DexMethod::make_method(holder, DexString::make_string(name), proto)
+            ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    holder_cls->add_method(m);
+    std::ostringstream oss;
+    oss << "(\n(load-param v0)\n"
+        << "(if-eqz v0 :fail)\n"
+        << "(new-instance \"LUR_E;\")\n"
+        << "(move-result-pseudo-object v1)\n"
+        << "(invoke-direct (v1) \"LUR_E;.<init>:()V\")\n"
+        << "(goto :join)\n"
+        << "(:fail)\n"
+        << "(invoke-static () \"LUR;.fail_" << name << ":()V\")\n"
+        << "(unreachable v1)\n"
+        << "(:join)\n"
+        << "(invoke-static () \"LUR;.mark_" << name << ":()V\")\n";
+    for (int j = 0; j < 7; j++) {
+      oss << "(sput v0 \"LUR;.f1:I\")\n";
+    }
+    oss << "(move-object v2 v1)\n";
+    for (int j = 0; j < 7; j++) {
+      oss << "(sput v0 \"LUR;.f2:I\")\n";
+    }
+    oss << "(throw v2)\n)";
+    m->set_code(assembler::ircode_from_string(oss.str()));
+    methods.push_back(m);
+  }
+
+  run(/* type_check */ false);
+
+  size_t outlined_calls = 0;
+  for (auto* m : methods) {
+    cfg::ScopedCFG cfg(m->get_code());
+    for (auto& mie : cfg::InstructionIterable(*cfg)) {
+      const auto* insn = mie.insn;
+      if (insn->has_method() && insn->get_method()->get_name()->str().find(
+                                    "$outlined") != std::string::npos) {
+        outlined_calls++;
+      }
+    }
+    auto chains = unreachable::get_def_use_chains(*cfg);
+    for (const auto& [def, uses] : UnorderedIterable(chains)) {
+      for (const auto& use : UnorderedIterable(uses)) {
+        EXPECT_TRUE(opcode::is_throw(use.insn->opcode()) ||
+                    opcode::is_move_object(use.insn->opcode()))
+            << show(use.insn) << " uses the value of " << show(def) << " in "
+            << show(m) << ":\n"
+            << show(*cfg);
+      }
+    }
+  }
+  // The stores on either side of the copy are still outlined, so the fixture
+  // presents outlinable code.
+  EXPECT_GT(outlined_calls, 0u);
 }

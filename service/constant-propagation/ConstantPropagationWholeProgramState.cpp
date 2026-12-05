@@ -230,10 +230,14 @@ void WholeProgramState::add_known_fields_and_methods(
     const UnorderedSet<const DexType*>& field_blocklist,
     const method::MethodHandleFields& method_handle_fields) {
   walk::fields(scope, [&](DexField* field) {
-    // We exclude those marked by keep rules: keep-marked fields may be
+    // We exclude roots, the fields Redex may not delete: they may be
     // written to by non-Dex bytecode. Likewise any field that a method handle
     // names, even a get handle, wherever the handle is held: code outside the
     // app may use the handle, as through reflection.
+    // A keep rule makes a field a root only if it lacks `allowshrinking`, so a
+    // field matched only by rules with `allowshrinking` is analyzed like any
+    // other ("Keep rules with `allowshrinking`" in
+    // website/docs/fb/faq/specbreaker.md).
     // All fields not in m_known_fields will be bound to Top.
     if (field_blocklist.count(field->get_class()) != 0u ||
         method_handle_fields.contains(field)) {

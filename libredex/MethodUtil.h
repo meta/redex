@@ -158,7 +158,7 @@ InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
 /**
  * The fields that the field method handles of a program name. Code outside the
  * app can get or put such a field through a handle, as through reflection, so
- * analyses treat these fields like kept fields. An analysis that changes only
+ * analyses treat these fields like root fields. An analysis that changes only
  * some classes still needs the fields that the whole program names: a handle
  * that any class holds can name a field of any class.
  */

@@ -1116,7 +1116,7 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   UnorderedSet<const DexField*> fields;
   for (const auto* cls : scope) {
     for (const auto* field : cls->get_sfields()) {
-      // Like a kept field, a field that a method handle names, even a get
+      // Like a root field, a field that a method handle names, even a get
       // handle, is not confined to the <clinit>: code outside the app may use
       // the handle, as through reflection.
       if (!is_volatile(field) && field->rstate.can_delete() &&

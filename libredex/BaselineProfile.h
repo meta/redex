@@ -70,9 +70,11 @@ constexpr uint32_t DEFAULT_ART_INLINE_MAX_CODE_UNITS = 32;
 // gate inside the optimizing compiler. All but kHugeMethod are evaluated
 // BEFORE the profile is consulted:
 //   :455 IsUncompilableMethod -- NOT modelled, see below
-//   :459 native    -> dex2oat emits a JNI stub for this unconditionally,
-//                     whether or not the profile mentions it, so the entry buys
-//                     nothing
+//   :459 native    -> dex2oat compiles the method's own JNI stub unless the
+//                     boot image has a stub with the same JniStubKey (:474
+//                     FindBootJniStub, android15-release and later); the
+//                     profile plays no part in either choice, so the entry
+//                     buys nothing
 //   :482 abstract  -> "Abstract methods don't have code."
 //   :484 @NeverCompile
 //   :490 <clinit>  -> compiled only under kEverything; app builds use

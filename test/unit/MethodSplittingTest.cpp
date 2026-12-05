@@ -2776,6 +2776,61 @@ TEST_F(MethodSplitterTest, RefuseLiveInWithoutType) {
             0u);
 }
 
+// A split that takes several cases of a switch begins with a copy of the
+// switch, which reads the selector as an `int`. Here the cases pass the
+// selector, a zero on two paths, as an `Object`. No parameter type satisfies
+// both uses, so every group of cases is refused, and each case is split on its
+// own, without a copy of the switch.
+TEST_F(MethodSplitterTest, SwitchGroupRefusesASelectorItsCasesUseAsAReference) {
+  auto [cls, m] = create("(I)V", R"(
+    (
+      (load-param v0)
+      (if-eqz v0 :x)
+      (const v1 0)
+      (goto :sw)
+    (:x)
+      (const v1 0)
+    (:sw)
+      (switch v1 (:a :b :c :d :e))
+      (return-void)
+    (:a 0)
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (return-void)
+    (:b 1)
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (return-void)
+    (:c 2)
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (return-void)
+    (:d 3)
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (return-void)
+    (:e 4)
+      (invoke-static (v1) "LFoo;.takeObject:(Ljava/lang/Object;)V")
+      (return-void)
+    ))");
+  m->get_code()->build_cfg();
+  const method_splitting_test::ArtTypeCheckOfOutput art_check({m});
+  method_splitting_impl::Stats stats;
+  split_with(cls, {}, defaultConfig(), &stats);
+  std::vector<DexMethod*> output{m};
+  for (const auto& [out, kind] : stats.added_methods) {
+    (void)kind;
+    output.push_back(out);
+  }
+  EXPECT_EQ(art_check.violations(output), "");
+  EXPECT_EQ(
+      stats.snapshot().suffix_fates
+          [method_splitting_impl::CandidateFate::Evaluation_LiveInUntypable],
+      2u);
+  EXPECT_EQ(stats.added_methods.size(), 5u);
+}
+
 namespace {
 
 // `n` writes of `v0` to distinct static fields named `<prefix>_<i>`, 2 code

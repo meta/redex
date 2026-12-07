@@ -26,6 +26,7 @@
 #include "InlinerConfig.h"
 #include "LiveRange.h"
 #include "LoopInfo.h"
+#include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "MonitorCount.h"
 #include "Mutators.h"
@@ -40,6 +41,8 @@
 #include "WorkQueue.h"
 
 using namespace outliner;
+
+namespace mog = method_override_graph;
 
 namespace {
 /*
@@ -225,9 +228,24 @@ MultiMethodInliner::MultiMethodInliner(
       m_unfinalized_init_methods(unfinalized_init_methods),
       m_methods_with_write_barrier(methods_with_write_barrier) {
   Timer t("MultiMethodInliner construction");
+  // Calling a method handle may run a candidate (`MethodHandlePins::is_callee`)
+  // and, for a true virtual one, an override of such a method, which a handle
+  // that dispatches runs on a receiver of its class. Every override counts,
+  // also of a method that only a handle that does not dispatch runs: more
+  // candidates than needed are counted as called elsewhere, never fewer.
+  auto is_method_handle_callee = [this](const DexMethod* method) {
+    return m_method_handle_pins.is_callee(method);
+  };
+  always_assert_log(method_override_graph != nullptr ||
+                        true_virtual_callers.empty(),
+                    "true virtual callers need the method override graph");
   for (const auto& callee_callers : UnorderedIterable(true_virtual_callers)) {
     auto* callee = callee_callers.first;
-    if (callee_callers.second.other_call_sites) {
+    if (callee_callers.second.other_call_sites ||
+        is_method_handle_callee(callee) ||
+        mog::any_overridden_methods(*method_override_graph, callee,
+                                    is_method_handle_callee,
+                                    /* include_interfaces */ true)) {
       m_callees_with_other_call_sites.insert(callee);
     }
     for (const auto& caller_insns :
@@ -266,14 +284,6 @@ MultiMethodInliner::MultiMethodInliner(
             targets_of_unknown_calls.insert(target);
           }
         };
-        for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* ref,
-                                  const DexMethodHandle* method_handle) {
-          if (method_handle != nullptr &&
-              resolve_method_handle_callees(method_handle, caller).empty()) {
-            possible_targets.for_each(ref, opcode_to_search(opcode),
-                                      /* resolved */ nullptr, add_target);
-          }
-        });
         if (!opcode::is_a_method_invoke(insn->opcode())) {
           return;
         }
@@ -298,6 +308,11 @@ MultiMethodInliner::MultiMethodInliner(
       });
   insert_unordered_iterable(m_callees_with_other_call_sites,
                             targets_of_unknown_calls);
+  for (auto* candidate : UnorderedIterable(candidates)) {
+    if (is_method_handle_callee(candidate)) {
+      m_callees_with_other_call_sites.insert(candidate);
+    }
+  }
   for (const auto& callee_callers : UnorderedIterable(true_virtual_callers)) {
     auto* callee = callee_callers.first;
     for (const auto& caller_insns :

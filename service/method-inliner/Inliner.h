@@ -390,6 +390,11 @@ class MultiMethodInliner {
    * We can do global inlining before InterDexPass, but after InterDexPass, we
    * can only inline methods within each dex. Set intra_dex to true if
    * inlining is needed after InterDex.
+   *
+   * A true virtual method that may be inlined goes in `true_virtual_callers`
+   * with its call sites, never in `candidates`: only there does the inliner
+   * count the overrides that a method handle may dispatch to. Passing true
+   * virtual callers requires `method_override_graph`.
    */
   MultiMethodInliner(
       const std::vector<DexClass*>& scope,
@@ -1119,7 +1124,10 @@ class MultiMethodInliner {
   const std::vector<DexClass*>& m_scope;
 
   // What the method handles of the scope pin: pinned methods are never made
-  // static (see `create_vmethod`). It stays true while inlining copies handles
+  // static (see `create_vmethod`). The candidates and true virtual callees
+  // that calling a handle may run, and the true virtual callees that override
+  // a method that calling a handle may run, have call sites outside
+  // `m_callee_caller`. The value stays valid while inlining copies handles
   // into other methods: `create_vmethod` keeps an invoke-direct handle, whose
   // target depends on the class that holds it, in its class.
   const method::MethodHandlePins m_method_handle_pins;

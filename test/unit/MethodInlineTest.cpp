@@ -23,6 +23,7 @@
 #include "InlinerConfig.h"
 #include "LegacyInliner.h"
 #include "MethodInlinePass.h"
+#include "MethodOverrideGraph.h"
 #include "PartialInliner.h"
 #include "PassManager.h"
 #include "RedexTest.h"
@@ -1964,6 +1965,88 @@ TEST_F(MethodInlineTest, caller_caller_callee_call_site) {
   EXPECT_CODE_EQ(outer_caller_actual, outer_caller_expected.get());
 }
 
+// static void inner(int x) { for 10 times: callee(x); }
+// static int callee(int x) { if (x == 0) { Bar.effect(); ... } return x; }
+// Every invoke of `inner` passes 1, but a method handle (tool-generated here)
+// of `inner` can call it with 0, so the call-site summaries do not assume that
+// `x` is 1 in `inner`, and its calls keep running `effect` when `x` is 0.
+TEST_F(MethodInlineTest, call_site_summaries_do_not_specialize_handle_callee) {
+  auto* foo_cls = create_a_class("LFoo;");
+  auto make = [&](const char* name, const std::string& code) {
+    auto* method = DexMethod::make_method(name)->make_concrete(
+        ACC_PUBLIC | ACC_STATIC, assembler::ircode_from_string(code),
+        /* is_virtual */ false);
+    foo_cls->add_method(method);
+    return method;
+  };
+  auto repeat = [](const std::string& code) {
+    std::string result;
+    for (int i = 0; i < 10; i++) {
+      result += code;
+    }
+    return result;
+  };
+  make("LFoo;.outer:()V",
+       "((const v0 1)" + repeat(R"((invoke-static (v0) "LFoo;.inner:(I)V"))") +
+           "(return-void))");
+  auto* inner = make("LFoo;.inner:(I)V",
+                     "((load-param v0)" +
+                         repeat(R"((invoke-static (v0) "LFoo;.callee:(I)I"))") +
+                         "(return-void))");
+  auto* callee = make("LFoo;.callee:(I)I",
+                      "((load-param v0) (if-nez v0 :exit)" +
+                          repeat(R"((invoke-static () "LBar;.effect:()V"))") +
+                          "(:exit) (return v0))");
+  make("LFoo;.handle:()V", R"((
+    (const-method-handle invoke-static "LFoo;.inner:(I)V")
+    (move-result-pseudo-object v0)
+    (return-void)
+  ))");
+
+  ConcurrentMethodResolver concurrent_method_resolver;
+  DexStoresVector stores;
+  {
+    DexStore store("root");
+    store.add_classes({});
+    store.add_classes({foo_cls});
+    stores.push_back(std::move(store));
+  }
+  UnorderedSet<DexMethod*> candidates{inner, callee};
+  auto scope = build_class_scope(stores);
+  api::LevelChecker::init(0, scope);
+  inliner::InlinerConfig inliner_config;
+  inliner_config.populate(scope);
+  inliner_config.multiple_callers = true;
+  inliner_config.use_call_site_summaries = true;
+  inliner_config.throws_inline = true;
+  inliner_config.shrinker.run_local_dce = true;
+  inliner_config.shrinker.run_const_prop = true;
+  inliner_config.shrinker.compute_pure_methods = false;
+  walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
+  {
+    init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+        scope, /* create_init_class_insns */ false);
+    MultiMethodInliner inliner(
+        scope, init_classes_with_side_effects, stores, conf, candidates,
+        std::ref(concurrent_method_resolver), inliner_config,
+        /* min_sdk */ 0, InterDex,
+        /* true_virtual_callers */ {},
+        /* inline_for_speed */ nullptr,
+        /* analyze_and_prune_inits */ false, {});
+    inliner.inline_methods();
+  }
+  walk::code(scope, [](auto*, IRCode& code) { code.clear_cfg(); });
+
+  size_t calls = 0;
+  for (const auto& mie : InstructionIterable(inner->get_code())) {
+    if (mie.insn->has_method()) {
+      const auto name = mie.insn->get_method()->get_name()->str();
+      calls += static_cast<size_t>(name == "effect" || name == "callee");
+    }
+  }
+  EXPECT_GT(calls, 0u);
+}
+
 TEST_F(MethodInlineTest,
        dont_inline_callee_with_tries_and_no_catch_all_at_sketchy_call_site) {
   auto* foo_cls = create_a_class("LFoo;");
@@ -3357,10 +3440,18 @@ TEST_F(MethodInlineTest,
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     // Both ordinary call sites get partially inlined.
@@ -3496,10 +3587,18 @@ TEST_F(MethodInlineTest,
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     // The ordinary call sites are unaffected, as in the test above.
@@ -3987,10 +4086,18 @@ TEST_F(MethodInlineTest, partially_inline_true_virtual_with_receiver_cast) {
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     EXPECT_EQ(inliner.get_info().partially_inlined, 2u);
@@ -4138,10 +4245,18 @@ TEST_F(MethodInlineTest,
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     EXPECT_EQ(inliner.get_info().partially_inlined, 0u);
@@ -4268,10 +4383,18 @@ TEST_F(MethodInlineTest, partially_inline_devirtualized_interface_callsite) {
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     EXPECT_EQ(inliner.get_info().partially_inlined, 2u);
@@ -4397,10 +4520,18 @@ TEST_F(MethodInlineTest, partially_inline_invoke_super_regression) {
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     auto inlined = inliner.get_inlined();
@@ -4528,10 +4659,18 @@ TEST_F(MethodInlineTest,
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
     int min_sdk = 0;
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, min_sdk,
-        intra_dex ? IntraDex : InterDex, true_virtual_callers);
+        intra_dex ? IntraDex : InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     inliner.inline_methods();
 
     auto inlined = inliner.get_inlined();
@@ -5664,10 +5803,18 @@ bool run_cross_store_inliner(DexStoresVector& stores,
     ConcurrentMethodResolver concurrent_method_resolver;
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, /* create_init_class_insns */ false);
+    auto override_graph = method_override_graph::build_graph(scope);
     MultiMethodInliner inliner(
         scope, init_classes_with_side_effects, stores, conf, candidates,
         std::ref(concurrent_method_resolver), inliner_config, /* min_sdk */ 0,
-        MultiMethodInlinerMode::InterDex, true_virtual_callers);
+        MultiMethodInlinerMode::InterDex, true_virtual_callers,
+        /* inline_for_speed */ nullptr, /* analyze_and_prune_inits */ false,
+        /* configured_pure_methods */ {}, /* min_sdk_api */ nullptr,
+        /* cross_dex_penalty */ false,
+        /* configured_finalish_field_names */ {}, /* local_only */ false,
+        HotColdInliningBehavior::None, /* baseline_profile */ {},
+        DEFAULT_COST_CONFIG, /* unfinalized_init_methods */ nullptr,
+        /* methods_with_write_barrier */ nullptr, override_graph.get());
     if (mode == SoleImplementationInlining::Explicit) {
       inliner.inline_callees(caller, invokes);
     } else {
@@ -6381,6 +6528,81 @@ TEST_F(MethodInlineTest,
 
   ASSERT_EQ(e_cls->get_vmethods().size(), 1u);
   EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
+}
+
+namespace {
+
+// class D { public int get(int x) { return 0; } }  // or interface D
+// class E extends D { public int get(int x) { return Helper.choose(x); } }
+// int use(E e) { return e.get(1); }
+// int use(D d) { return (int) D_GET.invokeExact(d, 0); }
+// `D_GET` is a method handle (tool-generated here) of `D.get(int)`, which
+// dispatches to E.get() on an `E`; returns E.get() after inlining.
+DexMethod* inline_with_handle_that_dispatches(bool interface) {
+  create_object_class();
+  auto* d_cls = assembler::class_from_string(
+      interface ? R"((interface (public) "LD;" (method "LD;.get:(I)I")))" : R"(
+    (class (public) "LD;"
+      (method (public) "LD;.get:(I)I"
+        ((load-param-object v0)
+         (load-param v1)
+         (const v2 0)
+         (return v2))))
+  )");
+  auto* e_cls = assembler::class_from_string(
+      std::string(R"((class (public) "LE;" )") +
+      (interface ? R"(implements "LD;")" : R"(extends "LD;")") + R"(
+      (method (public) "LE;.get:(I)I"
+        ((load-param-object v0)
+         (load-param v1)
+         (invoke-static (v1) "LHelper;.choose:(I)I")
+         (move-result v2)
+         (return v2)))))");
+  auto* caller_cls = assembler::class_from_string(R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.use:(LE;)I"
+        ((load-param-object v0)
+         (const v1 1)
+         (invoke-virtual (v0 v1) "LE;.get:(I)I")
+         (move-result v2)
+         (return v2))))
+  )");
+  auto* handle_caller_cls = assembler::class_from_string(
+      std::string(R"(
+    (class (public) "LHandleCaller;"
+      (method (public static) "LHandleCaller;.use:(LD;)I"
+        ((load-param-object v0)
+         (const v1 0)
+         (const-method-handle )") +
+      (interface ? "invoke-interface" : "invoke-instance") + R"( "LD;.get:(I)I")
+         (move-result-pseudo-object v2)
+         (invoke-polymorphic (v2 v0 v1) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "(LD;I)I")
+         (move-result v3)
+         (return v3))))
+  )");
+
+  run_method_inline_pass_on({make_choose_helper(), make_other_choose_caller(),
+                             d_cls, e_cls, caller_cls, handle_caller_cls});
+
+  always_assert(e_cls->get_vmethods().size() == 1);
+  return e_cls->get_vmethods().at(0);
+}
+
+} // namespace
+
+// E.get() overrides `D.get`, to which the handle resolves, so it is not
+// specialized for x == 1.
+TEST_F(MethodInlineTest,
+       override_that_a_handle_dispatches_to_is_unspecialized) {
+  EXPECT_TRUE(keeps_choose_result(
+      inline_with_handle_that_dispatches(/* interface */ false), 10));
+}
+
+// The same for an implementation of an interface method.
+TEST_F(MethodInlineTest,
+       implementation_that_a_handle_dispatches_to_is_unspecialized) {
+  EXPECT_TRUE(keeps_choose_result(
+      inline_with_handle_that_dispatches(/* interface */ true), 10));
 }
 
 // class D extends Missing {} // Missing is not in the input

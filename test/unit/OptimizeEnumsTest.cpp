@@ -10,9 +10,11 @@
 #include <gtest/gtest.h>
 
 #include <boost/algorithm/string/replace.hpp>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 
 #include "ControlFlow.h"
@@ -554,6 +556,15 @@ TEST_F(OptimizeEnumsTest, hashCodeSubstituteDoesNotLookUpName) {
     )
   )");
   EXPECT_CODE_EQ(hashcode->get_code(), expected.get());
+}
+
+// The contents of the metafile in which the pass lists the candidate enums it
+// rejected and why.
+std::string read_unsafe_enums(const ConfigFiles& conf) {
+  std::ifstream in(conf.metafile("redex-unsafe-enums.txt"));
+  std::stringstream contents;
+  contents << in.rdbuf();
+  return contents.str();
 }
 
 // An enum with an instance kept only in its values array is not boxed.
@@ -1215,6 +1226,305 @@ TEST_F(OptimizeEnumsTest, enumWithoutValuesArrayStaysEnumWhenOptionIsOff) {
   run_optimize_enums_with_entries(
       stores, pass_option("box_enums_without_values_array", false));
   EXPECT_EQ(flag->get_super_class(), type::java_lang_Enum());
+}
+
+namespace {
+
+// Adds the Kotlin enums Done and Reg to `stores`, and a class User with
+// `methods` and with `leak()`, which passes Reg.A to a method Redex does not
+// know, so OptimizeEnumsPass keeps Reg while `leak()` exists. Returns `leak()`.
+DexMethod* add_done_reg_and_user(DexStoresVector& stores,
+                                 const std::vector<std::string>& methods) {
+  auto* done = make_kotlin_enum("LDone;", "(return-void)");
+  auto* reg = make_kotlin_enum("LReg;", "(return-void)");
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  auto* leak = assembler::method_from_string(R"(
+    (method (public static) "LUser;.leak:()V"
+      (
+        (sget-object "LReg;.A:LReg;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LRegistry;.register:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    )
+  )");
+  uc.add_method(leak);
+  for (const auto& method : methods) {
+    uc.add_method(assembler::method_from_string(method));
+  }
+  auto* user = uc.create();
+  for (auto* m : user->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  stores[0].add_classes({done, reg, user});
+  return leak;
+}
+
+// The class of the first static field `method` reads: after OptimizeEnumsPass
+// rewrote `method`, the holder of the constant it boxed.
+const DexType* read_holder(DexMethod* method) {
+  cfg::ScopedCFG cfg(method->get_code());
+  for (const auto& mie : cfg::InstructionIterable(*cfg)) {
+    if (opcode::is_an_sget(mie.insn->opcode())) {
+      return mie.insn->get_field()->get_class();
+    }
+  }
+  return nullptr;
+}
+
+// Stands in for the passes that run between two OptimizeEnumsPass runs, and
+// can rewrite the code the second run sees.
+class InBetweenPass : public Pass {
+ public:
+  explicit InBetweenPass(std::function<void(ConfigFiles&)> fn)
+      : Pass("InBetweenPass"), m_fn(std::move(fn)) {}
+
+  redex_properties::PropertyInteractions get_property_interactions()
+      const override {
+    return {};
+  }
+
+  void run_pass(DexStoresVector&, ConfigFiles& conf, PassManager&) override {
+    m_fn(conf);
+  }
+
+ private:
+  std::function<void(ConfigFiles&)> m_fn;
+};
+
+// Runs OptimizeEnumsPass the way a pipeline that lists it twice does: one
+// PassManager runs the same pass object twice, and `in_between` runs between
+// the two runs, when the metafiles hold what the first run wrote. Returns the
+// redex-unsafe-enums.txt that the second run leaves.
+std::string run_optimize_enums_twice(
+    DexStoresVector& stores,
+    const std::function<void(ConfigFiles&)>& in_between) {
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"]["support_kt_19_enum_entries"] = true;
+  for (const auto* name :
+       {"OptimizeEnumsPass", "InBetweenPass", "OptimizeEnumsPass"}) {
+    conf_obj["redex"]["passes"].append(name);
+  }
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  auto dir = redex::make_tmp_dir("OptimizeEnumsTest%%%%%%%%");
+  conf.set_outdir(dir.path);
+  optimize_enums::OptimizeEnumsPass pass;
+  InBetweenPass in_between_pass(in_between);
+  PassManager manager({&pass, &in_between_pass}, conf, RedexOptions{});
+  manager.run_passes(stores, conf);
+  return read_unsafe_enums(conf);
+}
+
+} // namespace
+
+// A second run boxes an enum the first run had to keep, once the passes in
+// between removed the code that made it unsafe, as inlining and dead code
+// removal do.
+TEST_F(OptimizeEnumsTest, secondRunBoxesWhatFirstKept) {
+  DexStoresVector stores({create_enum_store()});
+  auto* leak = add_done_reg_and_user(stores, {});
+  auto* reg = type_class(DexType::get_type("LReg;"));
+  run_optimize_enums_twice(stores, [&](ConfigFiles&) {
+    EXPECT_EQ(reg->get_super_class(), type::java_lang_Enum());
+    type_class(DexType::get_type("LUser;"))->remove_method(leak);
+  });
+  EXPECT_EQ(reg->get_super_class(), type::java_lang_Object());
+}
+
+// Each run gives the constants it boxes its own holder class, and the second
+// run keeps the first run's holder and the reads the first run rewrote.
+TEST_F(OptimizeEnumsTest, bothRunsBoxWithTheirOwnHolders) {
+  DexStoresVector stores({create_enum_store()});
+  auto* leak = add_done_reg_and_user(stores, {R"(
+    (method (public static) "LUser;.done:()LDone;"
+      (
+        (sget-object "LDone;.A:LDone;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )",
+                                              R"(
+    (method (public static) "LUser;.reg:()LReg;"
+      (
+        (sget-object "LReg;.A:LReg;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  // Boxing rewrites these methods' signatures, so hold on to the methods.
+  auto* done_method = DexMethod::get_method("LUser;.done:()LDone;")->as_def();
+  auto* reg_method = DexMethod::get_method("LUser;.reg:()LReg;")->as_def();
+  const DexType* first_holder = nullptr;
+  run_optimize_enums_twice(stores, [&](ConfigFiles&) {
+    EXPECT_EQ(type_class(DexType::get_type("LDone;"))->get_super_class(),
+              type::java_lang_Object());
+    EXPECT_EQ(type_class(DexType::get_type("LReg;"))->get_super_class(),
+              type::java_lang_Enum());
+    first_holder = read_holder(done_method);
+    type_class(DexType::get_type("LUser;"))->remove_method(leak);
+  });
+  ASSERT_NE(first_holder, nullptr);
+  EXPECT_EQ(type_class(DexType::get_type("LReg;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_EQ(read_holder(done_method), first_holder);
+  const auto scope = build_class_scope(stores);
+  EXPECT_NE(std::find(scope.begin(), scope.end(), type_class(first_holder)),
+            scope.end());
+  const auto* second_holder = read_holder(reg_method);
+  ASSERT_NE(second_holder, nullptr);
+  EXPECT_NE(second_holder, first_holder);
+  EXPECT_NE(std::find(scope.begin(), scope.end(), type_class(second_holder)),
+            scope.end());
+}
+
+// static boolean same() { return (Object) Done.A == (Object) Reg.A; }
+// A constant an earlier run boxed is an Integer, so == against it keeps the
+// enum: equal ordinals would compare equal through the cached Integers. The
+// second run applies its rule for a comparison with any Integer; nothing marks
+// what the first run boxed.
+TEST_F(OptimizeEnumsTest, comparisonWithEarlierBoxedConstantKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto* leak = add_done_reg_and_user(stores, {R"(
+    (method (public static) "LUser;.same:()Z"
+      (
+        (sget-object "LDone;.A:LDone;")
+        (move-result-pseudo-object v0)
+        (sget-object "LReg;.A:LReg;")
+        (move-result-pseudo-object v1)
+        (const v2 0)
+        (if-ne v0 v1 :different)
+        (const v2 1)
+        (:different)
+        (return v2)
+      )
+    )
+  )"});
+  const auto report = run_optimize_enums_twice(stores, [&](ConfigFiles&) {
+    EXPECT_EQ(type_class(DexType::get_type("LDone;"))->get_super_class(),
+              type::java_lang_Object());
+    type_class(DexType::get_type("LUser;"))->remove_method(leak);
+  });
+  EXPECT_EQ(type_class(DexType::get_type("LReg;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_THAT(report, HasSubstr("LReg;: UsageComparedByIdentity\n"));
+}
+
+// static void log(Done d) {}
+// static void log(Reg r) {}
+// static void both() { log(Done.A); log(Reg.A); }
+// The first run turns log(Done) into log(Integer). When the second run boxes
+// Reg, log(Reg) needs that signature too, so it must get another one, and
+// each call must still reach its own method.
+TEST_F(OptimizeEnumsTest, secondRunKeepsSignaturesApartFromFirstRun) {
+  DexStoresVector stores({create_enum_store()});
+  auto* leak = add_done_reg_and_user(stores, {R"(
+    (method (public static) "LUser;.log:(LDone;)V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )",
+                                              R"(
+    (method (public static) "LUser;.log:(LReg;)V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )",
+                                              R"(
+    (method (public static) "LUser;.both:()V"
+      (
+        (sget-object "LDone;.A:LDone;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LUser;.log:(LDone;)V")
+        (sget-object "LReg;.A:LReg;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LUser;.log:(LReg;)V")
+        (return-void)
+      )
+    )
+  )"});
+  // Boxing rewrites these methods' signatures, so hold on to the methods.
+  auto* log_done = DexMethod::get_method("LUser;.log:(LDone;)V")->as_def();
+  auto* log_reg = DexMethod::get_method("LUser;.log:(LReg;)V")->as_def();
+  auto* both = DexMethod::get_method("LUser;.both:()V")->as_def();
+  run_optimize_enums_twice(stores, [&](ConfigFiles&) {
+    EXPECT_EQ(type_class(DexType::get_type("LDone;"))->get_super_class(),
+              type::java_lang_Object());
+    type_class(DexType::get_type("LUser;"))->remove_method(leak);
+  });
+  EXPECT_EQ(type_class(DexType::get_type("LReg;"))->get_super_class(),
+            type::java_lang_Object());
+  EXPECT_FALSE(log_done->get_name() == log_reg->get_name() &&
+               log_done->get_proto() == log_reg->get_proto());
+  std::vector<const DexMethodRef*> callees;
+  for (const auto& mie : InstructionIterable(*both->get_code())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+      callees.push_back(mie.insn->get_method());
+    }
+  }
+  EXPECT_EQ(callees, (std::vector<const DexMethodRef*>{log_done, log_reg}));
+}
+
+// enum Inlined { A, B } after MethodInlinePass inlined its constructor into
+// <clinit>: each `new Inlined` is initialized by a direct call to Enum.<init>.
+// A run after inlining, like the second one in the pipeline, meets this shape.
+// The call passes the enum as the receiver of a supertype's method, so the
+// enum stays an enum (UsageCastThisPointer; reject_enums_for_relaxed_inits
+// rejects it too). The enum Control, which keeps its constructor, is boxed by
+// the first run.
+TEST_F(OptimizeEnumsTest, enumWithInlinedConstructorStaysEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto* control = make_kotlin_enum("LControl;", "(return-void)");
+  auto* inlined = make_kotlin_enum("LInlined;", "(return-void)");
+  auto* enum_init =
+      DexMethod::make_method("Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V");
+  auto* inlined_init =
+      DexMethod::get_method("LInlined;.<init>:(Ljava/lang/String;I)V");
+  size_t inlined_calls = 0;
+  cfg::ScopedCFG clinit_cfg(inlined->get_clinit()->get_code());
+  for (auto& mie : cfg::InstructionIterable(*clinit_cfg)) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_DIRECT &&
+        mie.insn->get_method() == inlined_init) {
+      mie.insn->set_method(enum_init);
+      ++inlined_calls;
+    }
+  }
+  ASSERT_EQ(inlined_calls, 2u);
+  stores[0].add_classes({control, inlined});
+  const auto report = run_optimize_enums_twice(stores, [](ConfigFiles&) {});
+  EXPECT_EQ(control->get_super_class(), type::java_lang_Object());
+  EXPECT_EQ(inlined->get_super_class(), type::java_lang_Enum());
+  EXPECT_THAT(report, HasSubstr("LInlined;: UsageCastThisPointer\n"));
+}
+
+// Each run replaces the previous run's list of rejected candidates: a second
+// run that rejects Reg again writes the same list, and a second run that
+// boxes Reg does not list it.
+TEST_F(OptimizeEnumsTest, eachRunReplacesTheUnsafeEnumsReport) {
+  DexStoresVector stores({create_enum_store()});
+  auto* leak = add_done_reg_and_user(stores, {});
+  std::string first;
+  auto second = run_optimize_enums_twice(
+      stores, [&](ConfigFiles& conf) { first = read_unsafe_enums(conf); });
+  EXPECT_THAT(first, HasSubstr("LReg;:"));
+  EXPECT_EQ(second, first);
+
+  second = run_optimize_enums_twice(stores, [&](ConfigFiles& conf) {
+    first = read_unsafe_enums(conf);
+    type_class(DexType::get_type("LUser;"))->remove_method(leak);
+  });
+  EXPECT_THAT(first, HasSubstr("LReg;:"));
+  EXPECT_THAT(second, Not(HasSubstr("LReg;:")));
+  EXPECT_EQ(type_class(DexType::get_type("LReg;"))->get_super_class(),
+            type::java_lang_Object());
 }
 
 // An `EnumEntries` that the factory builds from the values array and that

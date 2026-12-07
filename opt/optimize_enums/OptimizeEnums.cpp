@@ -51,6 +51,13 @@
  *
  * 2. Try to replace enum objects with boxed Integer objects based on static
  * analysis results.
+ *
+ * The pass may run more than once in a pipeline. A later run checks the code
+ * as the passes in between left it, with the same checks, and boxes the enums
+ * that became safe. It sees the constants an earlier run boxed as plain
+ * Integers, so it keeps an enum whose constants are compared by identity with
+ * them. Each run creates its own holder classes (EnumUtilsHolders.h) and
+ * replaces the redex-unsafe-enums.txt of the runs before it.
  */
 
 namespace {
@@ -431,10 +438,10 @@ class OptimizeEnums {
       }
     }
 
-    // Write unsafe enums to file.
+    // Write unsafe enums to file. A later run of the pass may box an enum this
+    // run rejects, so each run replaces the list of the runs before it.
     {
-      std::ofstream ofs(conf.metafile("redex-unsafe-enums.txt"),
-                        std::ofstream::out | std::ofstream::app);
+      std::ofstream ofs(conf.metafile("redex-unsafe-enums.txt"));
       auto unsafe_types =
           unordered_to_ordered_keys(unsafe_enums, compare_dextypes);
       for (const auto* t : unsafe_types) {
@@ -956,8 +963,8 @@ namespace optimize_enums {
 
 void OptimizeEnumsPass::bind_config() {
   bind("max_enum_size", 100, m_max_enum_size,
-       "The maximum number of enum field substitutions that are generated and "
-       "stored in primary dex.");
+       "The maximum number of enum field substitutions that each run of the "
+       "pass generates and stores in primary dex.");
   bind("enum_utils_split_size", 0u, m_enum_utils_split_size,
        "When positive, put each block of this many boxed values into its own "
        "holder class, so that the runtime boxes a block only when code first "

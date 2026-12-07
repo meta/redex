@@ -20,6 +20,7 @@ std::vector<DexMethod*> delete_methods(
     std::function<DexMethod*(DexMethodRef*,
                              MethodSearch search,
                              const DexMethod*)> concurrent_resolver) {
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
 
   // if a removable candidate is invoked do not delete
   PossibleCallTargets possible_targets(scope);
@@ -32,17 +33,6 @@ std::vector<DexMethod*> delete_methods(
             removable_to_erase.insert(callee);
           }
         };
-        // A method handle whose target is unknown may run any of these; the
-        // handles' resolved targets are kept below.
-        for_each_method_handle(insn, [&](const DexMethodHandle* method_handle) {
-          if (DexMethodHandle::isInvokeType(method_handle->type()) &&
-              resolve_method_handle_callees(method_handle, meth).empty()) {
-            possible_targets.for_each(
-                method_handle->methodref(),
-                opcode_to_search(method_handle_opcode(method_handle)),
-                /* resolved */ nullptr, keep);
-          }
-        });
         if (!opcode::is_a_method_invoke(insn->opcode())) {
           return;
         }
@@ -55,14 +45,6 @@ std::vector<DexMethod*> delete_methods(
   for (auto* method : UnorderedIterable(removable_to_erase)) {
     removable.erase(method);
   }
-
-  // if a method handle in code, a static field value or an annotation names a
-  // removable candidate or can run it, do not delete
-  const auto named_by_method_handles =
-      method::gather_methods_named_by_method_handles(scope);
-  unordered_erase_if(removable, [&](const DexMethod* method) {
-    return named_by_method_handles.count(method) != 0;
-  });
 
   // if a removable candidate is referenced by an annotation do not delete
   walk::annotations(scope, [&](DexAnnotation* anno) {
@@ -83,7 +65,7 @@ std::vector<DexMethod*> delete_methods(
     if (!callee->is_concrete()) {
       continue;
     }
-    if (!can_delete(callee)) {
+    if (!method_handle_pins.can_delete(callee)) {
       continue;
     }
     if (method::is_argless_init(callee)) {

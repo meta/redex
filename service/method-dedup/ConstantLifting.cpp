@@ -94,13 +94,12 @@ std::vector<DexMethod*> ConstantLifting::lift_constants_from(
   }
   UnorderedSet<DexMethod*> lifted;
   UnorderedMap<DexMethod*, ConstantValues> lifted_constants;
-  if (!m_methods_named_by_method_handles) {
-    m_methods_named_by_method_handles =
-        method::gather_methods_named_by_method_handles(scope);
+  if (!m_method_handle_pins) {
+    m_method_handle_pins.emplace(method::gather_method_handle_pins(scope));
   }
   for (auto* method : methods) {
     always_assert(has_anno(method, s_method_meta_anno));
-    if (m_methods_named_by_method_handles->count(method) != 0) {
+    if (m_method_handle_pins->contains(method)) {
       // Adding parameters would change the type of the method handle.
       TRACE(METH_DEDUP, 5, "  named by a method handle: %s", SHOW(method));
       continue;

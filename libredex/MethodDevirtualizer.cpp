@@ -186,7 +186,7 @@ std::vector<DexMethod*> get_devirtualizable_dmethods(
 
 void MethodDevirtualizer::verify_and_split(
     const std::vector<DexMethod*>& candidates,
-    const InsertOnlyConcurrentSet<const DexMethod*>& method_handle_methods,
+    const method::MethodHandlePins& method_handle_pins,
     UnorderedSet<DexMethod*>& using_this,
     UnorderedSet<DexMethod*>& not_using_this) {
   for (auto* const m : candidates) {
@@ -205,7 +205,7 @@ void MethodDevirtualizer::verify_and_split(
     // Dropping the receiver changes the handle's method type, and so does
     // keeping it as the first parameter of an invoke-static handle when the
     // handle names the method through a subclass.
-    if (method_handle_methods.count(m) != 0u) {
+    if (method_handle_pins.contains(m)) {
       TRACE(VIRT, 2, "failed to devirt method %s: method handle", SHOW(m));
       continue;
     }
@@ -248,12 +248,11 @@ void MethodDevirtualizer::staticize_methods_using_this(
 DevirtualizerMetrics MethodDevirtualizer::devirtualize_methods(
     const Scope& scope, const std::vector<DexClass*>& target_classes) {
   reset_metrics();
-  const auto method_handle_methods =
-      method::gather_methods_named_by_method_handles(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   auto vmethods = get_devirtualizable_vmethods(
       scope, target_classes, m_config.do_not_devirt_anno);
   UnorderedSet<DexMethod*> using_this, not_using_this;
-  verify_and_split(vmethods, method_handle_methods, using_this, not_using_this);
+  verify_and_split(vmethods, method_handle_pins, using_this, not_using_this);
   TRACE(VIRT,
         2,
         " VIRT to devirt vmethods using this %zu, not using this %zu",
@@ -268,11 +267,13 @@ DevirtualizerMetrics MethodDevirtualizer::devirtualize_methods(
     staticize_methods_using_this(scope, using_this);
   }
 
+  // No method made static above is pinned, and none of them is among the
+  // direct methods decided on below, which the same pins decide.
   auto dmethods = get_devirtualizable_dmethods(
       scope, target_classes, {m_config.do_not_devirt_anno});
   using_this.clear();
   not_using_this.clear();
-  verify_and_split(dmethods, method_handle_methods, using_this, not_using_this);
+  verify_and_split(dmethods, method_handle_pins, using_this, not_using_this);
   TRACE(VIRT,
         2,
         " VIRT to devirt dmethods using this %zu, not using this %zu",

@@ -88,9 +88,8 @@ class DexType;
  * states which classes, methods and fields the handles of a scope pin; the
  * helpers listed below give part of them. A change that a handle cannot
  * follow is skipped: code that changes a method's prototype, makes it static
- * or deletes it leaves out the pinned methods, or the part of them that the
- * helper it uses gives, and class merging leaves out the pinned classes. A
- * change that a handle can follow, such as
+ * or deletes it leaves out the pinned methods, and class merging leaves out
+ * the pinned classes. A change that a handle can follow, such as
  * renaming a member, retargeting a reference to a deleted method or replacing
  * a type everywhere, is made in every holder of the handle, through
  * MethodHandleRewriter or by renaming the member in place. For a
@@ -120,9 +119,6 @@ class DexType;
  * Neither the pins nor the helpers distinguish the source patterns that
  * produce a handle. The helpers give the internal members among their results
  * as part of what the pins hold:
- * - `method::gather_methods_named_by_method_handles`: the pinned methods,
- *   but not those that `PossibleCallTargets` adds for a handle for which
- *   `resolve_method_handle_callees` gives none;
  * - `method::gather_method_handle_callees`: the methods for which
  *   `MethodHandlePins::is_callee` holds, but not those that
  *   `PossibleCallTargets` adds; the call graph strategies root them;

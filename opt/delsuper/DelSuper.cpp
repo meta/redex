@@ -315,19 +315,17 @@ class DelSuper {
         m_num_culled_super_is_interface(0) {}
 
   void run(bool do_delete, PassManager& mgr) {
-    // An override that a method handle names or can run is kept: unlike an
+    // An override that a method handle pins is kept: unlike an
     // invoke, the handle cannot be redirected to the super method. On Android
     // 9 an invoke-instance handle's type begins with the class that declares
     // the method it resolves to, and what an invoke-direct handle runs depends
     // on the class of the code that holds it.
-    const auto named_by_method_handles =
-        method::gather_methods_named_by_method_handles(m_scope);
+    const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
     const auto methods_named_by_no_optimizations =
         gather_methods_named_by_no_optimizations();
     walk::parallel::methods(m_scope, [&](DexMethod* meth) {
       m_num_methods++;
-      if (root(meth) || named_by_method_handles.count(meth) != 0 ||
-          meth->rstate.no_optimizations() ||
+      if (method_handle_pins.root(meth) || meth->rstate.no_optimizations() ||
           methods_named_by_no_optimizations.count(meth) != 0) {
         return;
       }

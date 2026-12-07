@@ -111,22 +111,6 @@ bool runs_method_handle_target(const DexMethodRef* method);
 bool has_unknown_target(const IRInstruction* insn);
 
 /**
- * The methods whose prototypes the method handles in `scope` fix: for every
- * method handle that code (const-method-handle, or the bootstrap method or a
- * bootstrap argument of a call site), a static field value or an annotation in
- * `scope` holds, the method that it names, the method that it resolves to
- * (`resolve_call`) and every method that calling it can run on some ART
- * version (`resolve_method_handle_callees`; a handle outside code resolves
- * without a caller). Changing the prototype of the member changes the handle's
- * type, and the caller of an invoke-polymorphic fixes the prototype of the
- * call, so a pass cannot rewrite these calls when it changes such a prototype:
- * it must leave these methods, and the virtual scopes that they belong to, as
- * they are.
- */
-InsertOnlyConcurrentSet<const DexMethod*>
-gather_methods_named_by_method_handles(const Scope& scope);
-
-/**
  * The methods that the method handles in `scope` resolve to: for each handle
  * that code, a static field value or an annotation holds, every method that
  * calling it can run as its resolved method on some ART version

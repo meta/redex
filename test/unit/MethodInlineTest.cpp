@@ -5365,6 +5365,45 @@ TEST_F(MethodInlineTest, delete_methods_keeps_encoded_method_handle_target) {
   EXPECT_EQ(foo_cls->get_dmethods().size(), 1);
 }
 
+// class Base extends Missing {}  // Missing is not in the input
+// class Sub extends Base { void m() {} }
+// A method handle of `Base.m` in a static field value resolves to no method,
+// so calling it may run `Sub.m`, which is not deleted.
+TEST_F(MethodInlineTest,
+       delete_methods_keeps_target_of_unresolved_method_handle) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LMissing;"));
+  auto* base_cls = base_creator.create();
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base_cls->get_type());
+  auto* m = DexMethod::make_method("LSub;.m:()V")
+                ->make_concrete(ACC_PUBLIC,
+                                assembler::ircode_from_string(R"((
+                                  (load-param-object v0)
+                                  (return-void)
+                                ))"),
+                                /* is_virtual */ true);
+  sub_creator.add_method(m);
+  auto* sub_cls = sub_creator.create();
+  auto* bar_cls = create_a_class("LBar;");
+  bar_cls->add_field(
+      DexField::make_field("LBar;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_INSTANCE,
+                                            "LBase;.m:()V"))));
+  Scope scope{base_cls, sub_cls, bar_cls};
+  walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
+
+  UnorderedSet<DexMethod*> removable{m};
+  ConcurrentMethodResolver concurrent_method_resolver;
+  auto deleted =
+      delete_methods(scope, removable, std::ref(concurrent_method_resolver));
+  EXPECT_TRUE(deleted.empty());
+  EXPECT_EQ(sub_cls->get_vmethods().size(), 1);
+}
+
 // Builds `LFoo;.callee:(I)I`, a switch on its argument whose every case costs
 // more than the invoke it would replace, called by three wrappers. Each wrapper
 // passes on the constant its two callers give it, so the constant is known at

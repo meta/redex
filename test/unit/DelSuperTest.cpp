@@ -232,6 +232,36 @@ TEST_F(DelSuperTest, overrideNamedByEncodedMethodHandleIsKept) {
   EXPECT_TRUE(declares(h.b, h.b_m));
 }
 
+// class A extends Missing { void m() {} }  // Missing is not in the input
+// class B extends A { void m() { super.m(); } }
+// A method handle of `Missing.m` resolves to no method, so calling it may run
+// `B.m`, which the handle cannot be redirected away from.
+TEST_F(DelSuperTest, possibleTargetOfUnresolvedMethodHandleIsKept) {
+  create_object_class();
+  auto* a_m = make_vmethod("LA;.m:()V", R"(
+    ((load-param-object v0) (return-void))
+  )");
+  auto* b_m = make_vmethod("LB;.m:()V", R"(
+    (
+      (load-param-object v0)
+      (invoke-super (v0) "LA;.m:()V")
+      (return-void)
+    )
+  )");
+  auto* a = make_class("LA;", DexType::make_type("LMissing;"), {}, {a_m});
+  auto* b = make_class("LB;", a->get_type(), {}, {b_m});
+  auto* user = make_class("LUser;", type::java_lang_Object(), {},
+                          {assembler::method_from_string(R"(
+    (method (public static) "LUser;.call:()V"
+     ((const-method-handle invoke-instance "LMissing;.m:()V")
+      (move-result-pseudo-object v0)
+      (return-void)))
+  )")});
+
+  run_pass({a, b, user});
+  EXPECT_TRUE(declares(b, b_m));
+}
+
 // class A { int m() { return 2; } }
 // class B extends A { @DoNotOptimize int m() { return super.m(); } }
 //

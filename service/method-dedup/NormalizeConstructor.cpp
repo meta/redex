@@ -489,8 +489,7 @@ size_t dedup_constructors(const std::vector<DexClass*>& classes,
   OrderedMethodSet ctor_set;
   MethodToType global_pending_ctor_changes;
   MethodToType pending_colliding_constructors_changes;
-  const auto methods_named_by_method_handles =
-      method::gather_methods_named_by_method_handles(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   walk::classes(classes, [&](DexClass* cls) {
     auto ctors = cls->get_ctors();
     if (ctors.size() < 2) {
@@ -501,7 +500,7 @@ size_t dedup_constructors(const std::vector<DexClass*>& classes,
              dexmethods_comparator>
         grouped_methods;
     for (auto* method : ctors) {
-      if (methods_named_by_method_handles.count(method) != 0) {
+      if (method_handle_pins.contains(method)) {
         // Deduplication can change the prototype of a constructor, and with it
         // the type of a method handle that names it.
         continue;

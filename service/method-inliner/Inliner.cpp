@@ -201,8 +201,7 @@ MultiMethodInliner::MultiMethodInliner(
           },
           0),
       m_scope(scope),
-      m_method_handle_methods(
-          method::gather_methods_named_by_method_handles(scope)),
+      m_method_handle_pins(method::gather_method_handle_pins(scope)),
       m_config(config),
       m_mode(mode),
       m_inline_for_speed(inline_for_speed),
@@ -2431,7 +2430,7 @@ bool MultiMethodInliner::create_vmethod(IRInstruction* insn,
     // Making the method static would change what kind of method a method
     // handle of it must be, so code that calls a private method that a method
     // handle names stays in its class.
-    if ((m_method_handle_methods.count(method) != 0u) || !can_rename(method) ||
+    if (m_method_handle_pins.contains(method) || !can_rename(method) ||
         method->rstate.no_optimizations()) {
       info.need_vmethod++;
       needs_vmethod = true;

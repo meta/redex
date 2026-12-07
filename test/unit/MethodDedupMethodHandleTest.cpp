@@ -84,6 +84,56 @@ TEST_F(MethodDedupMethodHandleTest,
   EXPECT_EQ(show(get), "LFoo;.get:()Ljava/lang/String;");
 }
 
+// class Sub implements MissingI {  // MissingI is not in the input
+//   String get() { return "post_id"; }
+// }
+// An invoke-interface method handle of `MissingI.get` resolves to no method,
+// so calling it may run `Sub.get`, which keeps its prototype.
+TEST_F(MethodDedupMethodHandleTest,
+       constantLiftingKeepsPrototypeOfPossibleTargetOfUnresolvedHandle) {
+  create_object_class();
+  auto* method_meta =
+      DexType::make_type("Lcom/facebook/redex/annotations/MethodMeta;");
+  auto* get = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LSub;.get:()Ljava/lang/String;"));
+  ASSERT_NE(get, nullptr);
+  ASSERT_TRUE(get->attach_annotation_set(create_anno_set(
+      {{"constantTypes", "S"}, {"constantValues", "post_id"}}, method_meta)));
+  get->make_concrete(ACC_PUBLIC,
+                     assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (const-string "post_id")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+    )
+  )"),
+                     /* is_virtual */ true);
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(type::java_lang_Object());
+  sub_creator.add_interface(DexType::make_type("LMissingI;"));
+  sub_creator.add_method(get);
+  auto* sub = sub_creator.create();
+  auto* use = assembler::method_from_string(R"(
+    (method (public static) "LUser;.use:()V"
+     (
+      (const-method-handle invoke-interface "LMissingI;.get:()Ljava/lang/String;")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )");
+  Scope scope{sub, make_class("LUser;", {use})};
+  build_cfgs(scope);
+
+  ConstantLifting constant_lifting;
+  ASSERT_TRUE(constant_lifting.is_applicable_to_constant_lifting(get));
+  constant_lifting.lift_constants_from(scope, /* type_tags */ nullptr, {get},
+                                       /* stud_method_threshold */ 100);
+
+  EXPECT_EQ(show(get), "LSub;.get:()Ljava/lang/String;");
+}
+
 // `A(String)` and `A(Integer)` only store their argument into `f`, so
 // deduplication keeps one of them, generalized to `A(Object)`. The method
 // handle (tool-generated here) names `A(Integer)`, and `invokeExact` passes an

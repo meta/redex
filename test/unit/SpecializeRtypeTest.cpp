@@ -450,6 +450,38 @@ TEST_F(SpecializeRtypeTest, keeps_static_method_named_by_method_handle) {
   EXPECT_EQ(get->get_proto()->get_rtype(), type::java_lang_Object());
 }
 
+// class Base extends Missing {}  // Missing is not in the input
+// class Sub extends Base { Object get() { return "S"; } }
+// The method handle of `Base.get` resolves to no method, so calling it may run
+// `Sub.get`, which keeps its return type.
+TEST_F(SpecializeRtypeTest, keeps_possible_target_of_unresolved_method_handle) {
+  create_object_class();
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LMissing;"));
+  auto* base = base_creator.create();
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base->get_type());
+  auto* get = assembler::method_from_string(R"(
+    (method (public) "LSub;.get:()Ljava/lang/Object;"
+     (
+      (load-param-object v1)
+      (const-string "S")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  sub_creator.add_method(get);
+  auto* sub = sub_creator.create();
+  auto* user =
+      make_handle_user(R"(invoke-instance "LBase;.get:()Ljava/lang/Object;")",
+                       "(LBase;)Ljava/lang/Object;");
+
+  specialize({base, sub, user}, {{get, type::java_lang_String()}});
+
+  EXPECT_EQ(get->get_proto()->get_rtype(), type::java_lang_Object());
+}
+
 TEST_F(SpecializeRtypeTest, keeps_interface_method_named_by_method_handle) {
   // The handle names `I.get()`, the root of the group of `C.get()`.
   create_object_class();

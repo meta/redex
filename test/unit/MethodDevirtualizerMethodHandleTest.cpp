@@ -78,9 +78,12 @@ class MethodDevirtualizerMethodHandleTest : public RedexTest {
                                        /* keep_all_annotation_classes */ false);
   }
 
-  // Runs the devirtualizer with every kind of staticization enabled.
-  void devirtualize(bool ignore_keep = false) {
+  // Runs the devirtualizer with every kind of staticization enabled, on the
+  // fixture's classes and `extra_classes`.
+  void devirtualize(bool ignore_keep = false,
+                    const std::vector<DexClass*>& extra_classes = {}) {
     Scope scope{m_foo, m_sub, m_user};
+    scope.insert(scope.end(), extra_classes.begin(), extra_classes.end());
     walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
     UnorderedSet<DexType*> do_not_devirt_anno;
     MethodDevirtualizer devirtualizer(
@@ -189,4 +192,29 @@ TEST_F(MethodDevirtualizerMethodHandleTest,
   ASSERT_NE(self, nullptr);
   EXPECT_NE(self->as_def(), nullptr);
   EXPECT_TRUE(is_static_method("m"));
+}
+
+// class Bar implements MissingI { final void run() {} }  // MissingI is not in
+// the input
+// An invoke-interface handle of `MissingI.run` resolves to no method, so
+// calling it may run `Bar.run`, which stays virtual.
+TEST_F(MethodDevirtualizerMethodHandleTest,
+       keepsPossibleTargetOfUnresolvedHandle) {
+  ClassCreator creator(DexType::make_type("LBar;"));
+  creator.set_access(ACC_PUBLIC);
+  creator.set_super(type::java_lang_Object());
+  creator.add_interface(DexType::make_type("LMissingI;"));
+  auto* run = assembler::method_from_string(R"(
+    (method (public final) "LBar;.run:()V"
+     ((load-param-object v0) (return-void))))");
+  creator.add_method(run);
+  auto* bar = creator.create();
+  make_user(R"((
+    (const-method-handle invoke-interface "LMissingI;.run:()V")
+    (move-result-pseudo-object v0)
+    (return-void)
+  ))");
+  devirtualize(/* ignore_keep */ false, {bar});
+  EXPECT_FALSE(is_static(run));
+  EXPECT_TRUE(is_static_method("n"));
 }

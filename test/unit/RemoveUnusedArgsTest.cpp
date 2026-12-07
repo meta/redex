@@ -371,6 +371,42 @@ TEST_F(RemoveUnusedArgsTest, virtualMethodNamedByMethodHandleKeepsPrototype) {
   ASSERT_NE(run->as_def(), nullptr);
 }
 
+// class Base extends Missing {}  // Missing is not in the input
+// class Sub extends Base { void run(int unused) {} }
+// The method handle (tool-generated here) of `Base.run` resolves to no
+// method, so calling it may run `Sub.run`, which must keep its prototype.
+TEST_F(RemoveUnusedArgsTest,
+       possibleTargetOfUnresolvedMethodHandleKeepsPrototype) {
+  auto* base = make_class("LBase;", DexType::make_type("LMissing;"), {});
+  auto* sub = make_class("LSub;", base->get_type(), {R"(
+    (method (public) "LSub;.run:(I)V"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (return-void)
+     )
+    )
+  )"});
+  auto* user = make_class("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:(LSub;)V"
+     (
+      (load-param-object v0)
+      (const v1 0)
+      (invoke-virtual (v0 v1) "LSub;.run:(I)V")
+      (const-method-handle invoke-instance "LBase;.run:(I)V")
+      (move-result-pseudo-object v2)
+      (return-void)
+     )
+    )
+  )"});
+
+  run_remove_unused_args({base, sub, user});
+
+  auto* run = DexMethod::get_method("LSub;.run:(I)V");
+  ASSERT_NE(run, nullptr);
+  ASSERT_NE(run->as_def(), nullptr);
+}
+
 // interface I { int m(); }
 // abstract class C implements I {}
 // class D extends C { public int m() { return 1; } }

@@ -16,6 +16,7 @@
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
 #include "DexUtil.h"
+#include "MethodUtil.h"
 #include "PriorityThreadPoolDAGScheduler.h"
 #include "RefChecker.h"
 #include "Resolver.h"
@@ -1117,9 +1118,11 @@ class MultiMethodInliner {
 
   const std::vector<DexClass*>& m_scope;
 
-  // The methods that method handles name or can run, which are never made
-  // static (see `create_vmethod`).
-  const InsertOnlyConcurrentSet<const DexMethod*> m_method_handle_methods;
+  // What the method handles of the scope pin: pinned methods are never made
+  // static (see `create_vmethod`). It stays true while inlining copies handles
+  // into other methods: `create_vmethod` keeps an invoke-direct handle, whose
+  // target depends on the class that holds it, in its class.
+  const method::MethodHandlePins m_method_handle_pins;
 
   const inliner::InlinerConfig& m_config;
 

@@ -732,25 +732,6 @@ MethodHandlePins gather_method_handle_pins(const Scope& scope) {
   return pins;
 }
 
-InsertOnlyConcurrentSet<const DexMethod*>
-gather_methods_named_by_method_handles(const Scope& scope) {
-  InsertOnlyConcurrentSet<const DexMethod*> methods;
-  // What a method handle in code calls depends on the method that holds it.
-  walk_method_handles(
-      scope,
-      [&](const DexMethodHandle* method_handle, const DexMethod* caller) {
-        auto insert = [&methods](const DexMethod* method) {
-          methods.insert(method);
-        };
-        for_each_method_named_by_method_handle(method_handle, caller, insert);
-        for (auto* callee :
-             resolve_method_handle_callees(method_handle, caller)) {
-          insert(callee);
-        }
-      });
-  return methods;
-}
-
 InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
     const Scope& scope) {
   InsertOnlyConcurrentSet<const DexMethod*> callees;

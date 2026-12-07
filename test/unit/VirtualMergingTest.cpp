@@ -457,6 +457,42 @@ TEST_F(VirtualMergingTest, KeepsOverrideThatMethodHandleNames) {
   EXPECT_EQ(get_method(2, "foo"), nullptr);
 }
 
+// The same for a method handle that a static field value holds, which no code
+// holds. The other overrides of `foo` still merge.
+TEST_F(VirtualMergingTest, KeepsOverrideThatStaticValueMethodHandleNames) {
+  ClassCreator cls_creator(DexType::make_type("LUser;"));
+  cls_creator.set_super(type::java_lang_Object());
+  cls_creator.add_field(
+      DexField::make_field("LUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_INSTANCE,
+                                            "LA1;.foo:()I"))));
+  stores[0].get_dexen().front().push_back(cls_creator.create());
+
+  run_virtual_merging();
+
+  EXPECT_NE(get_method(1, "foo"), nullptr);
+  EXPECT_EQ(get_method(11, "foo"), nullptr);
+  EXPECT_EQ(get_method(2, "foo"), nullptr);
+}
+
+// A method handle names `foo` through `LA14;`, which inherits it from `LA1;`,
+// so the handle resolves to `LA1;.foo`, which stays.
+TEST_F(VirtualMergingTest, KeepsOverrideThatMethodHandleResolvesTo) {
+  ClassCreator a14(DexType::make_type("LA14;"));
+  a14.set_super(types.at(1)->get_type());
+  stores[0].get_dexen().front().push_back(a14.create());
+  add_method_handle_user(R"(invoke-instance "LA14;.foo:()I")", "LA14;");
+
+  run_virtual_merging();
+
+  EXPECT_NE(get_method(1, "foo"), nullptr);
+  EXPECT_EQ(get_method(11, "foo"), nullptr);
+  EXPECT_EQ(get_method(2, "foo"), nullptr);
+}
+
 // `LA1;` calls its own `LA1;.bar` through an invoke-direct method handle,
 // which runs `LA1;.bar` without virtual dispatch on every ART version, also on
 // an `LA11;`. Merged into `LA;.bar`, it would dispatch on the receiver. So the

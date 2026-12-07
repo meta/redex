@@ -10,7 +10,7 @@
  * methods, by merging them, under certain conditions.
  * - we omit virtual scopes that are involved in invoke-supers, through an
  *   instruction or a method handle (this could be made less conservative)
- * - we omit virtual methods that method handles name, as a handle's method
+ * - we omit virtual methods that method handles pin, as a handle's method
  *   type depends on the class it names, so it cannot be remapped like an
  *   invoke-virtual.
  * - we omit virtual methods that might be involved in unresolved
@@ -58,6 +58,7 @@
 #include "IRInstruction.h"
 #include "Inliner.h"
 #include "MethodProfiles.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "RedexContext.h"
 #include "Resolver.h"
@@ -141,14 +142,12 @@ void VirtualMerging::flush() { m_inliner->flush(); }
 VirtualMerging::~VirtualMerging() {}
 
 // Part 1: Identify which virtual methods get invoked via invoke-super --- we'll
-// stay away from those virtual scopes --- and which virtual methods method
-// handles name --- we'll keep those methods.
+// stay away from those virtual scopes.
 // TODO: Relax this. Some portions of those virtual scopes could still
 // be handled
 void VirtualMerging::find_unsupported_virtual_scopes() {
   ConcurrentSet<const DexMethod*> invoke_super_methods;
   ConcurrentSet<const DexMethodRef*> invoke_super_unresolved_method_refs;
-  ConcurrentSet<const DexMethod*> method_handle_named_methods;
   walk::parallel::opcodes(
       m_scope,
       [](const DexMethod*) { return true; },
@@ -156,9 +155,6 @@ void VirtualMerging::find_unsupported_virtual_scopes() {
         // A method handle that calls like invoke-super counts like one.
         for_each_invoke(insn, [&](IROpcode opcode, DexMethodRef* method_ref,
                                   const DexMethodHandle* method_handle) {
-          if (method_handle != nullptr && method_ref->is_def()) {
-            method_handle_named_methods.insert(method_ref->as_def());
-          }
           if (opcode != OPCODE_INVOKE_SUPER) {
             return;
           }
@@ -192,15 +188,14 @@ void VirtualMerging::find_unsupported_virtual_scopes() {
        UnorderedIterable(invoke_super_unresolved_method_refs)) {
     m_unsupported_named_protos[method->get_name()].insert(method->get_proto());
   }
-
-  insert_unordered_iterable(m_method_handle_named_methods,
-                            method_handle_named_methods);
 }
 
 // Part 2: Identify all overriding virtual methods which might potentially be
-//         mergeable into other overridden virtual methods.
+//         mergeable into other overridden virtual methods, except those that
+//         method handles pin, which we'll keep.
 //         Group these methods by virtual scopes.
 void VirtualMerging::compute_mergeable_scope_methods() {
+  const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
   walk::parallel::methods(m_scope, [&](const DexMethod* overriding_method) {
     if (!overriding_method->is_virtual() || !overriding_method->is_concrete() ||
         is_native(overriding_method) || is_abstract(overriding_method)) {
@@ -228,8 +223,8 @@ void VirtualMerging::compute_mergeable_scope_methods() {
       return;
     }
 
-    if (m_method_handle_named_methods.count(overriding_method) != 0u) {
-      TRACE(VM, 5, "[VM] virtual method {%s} is named by a method handle",
+    if (method_handle_pins.contains(overriding_method)) {
+      TRACE(VM, 5, "[VM] virtual method {%s} is pinned by a method handle",
             SHOW(overriding_method));
       return;
     }

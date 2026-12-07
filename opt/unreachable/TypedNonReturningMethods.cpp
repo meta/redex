@@ -227,8 +227,7 @@ class Analysis {
     stats->rejected_methods = m_rejected.size();
     // A method handle names its method by prototype, possibly through a class
     // that inherits it, so the original signature stays for it.
-    auto methods_named_by_method_handles =
-        method::gather_methods_named_by_method_handles(m_scope);
+    const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
 
     std::vector<Selection> selected;
     for (auto* method : candidates) {
@@ -238,7 +237,7 @@ class Analysis {
       // Every candidate has references: the call sites it was found at are
       // instructions in methods without `no_optimizations`.
       bool keep_original = !m_references.at(method).fixed_dexen.empty() ||
-                           methods_named_by_method_handles.count(method) != 0;
+                           method_handle_pins.contains(method);
       switch (select(method, keep_original)) {
       case Outcome::Unprofitable:
         stats->unprofitable_methods++;

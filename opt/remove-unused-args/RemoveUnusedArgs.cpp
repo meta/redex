@@ -374,8 +374,7 @@ std::deque<uint16_t> live_args(const DexMethod* method,
  * method handle or call with an unknown target fixes its prototype.
  */
 bool RemoveArgs::can_change_signature(const DexMethod* method) const {
-  return method::can_change_signature(method) &&
-         m_methods_named_by_method_handles.count(method) == 0 &&
+  return m_method_handle_pins.can_change_signature(method) &&
          m_possible_targets_of_unknown_calls.count(method) == 0;
 }
 

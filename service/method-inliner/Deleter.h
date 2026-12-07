@@ -19,10 +19,8 @@
  * returns them. A candidate counts as used only when
  * - an invoke resolves to it through `concurrent_resolver`, called with the
  *   search of the invoke's opcode,
- * - an invoke or a method handle whose target is unknown may run it (see
- *   `PossibleCallTargets`),
- * - a method handle names it or can run it
- *   (method::gather_methods_named_by_method_handles), or
+ * - an invoke whose target is unknown may run it (see `PossibleCallTargets`),
+ *   or
  * - the value of an element of a class, member or parameter annotation is
  *   a method (DEVT_METHOD; not one inside an array or a nested annotation)
  *   that names its definition.
@@ -32,8 +30,9 @@
  * `removable` every other method a call can dispatch to.
  * On return `removable` holds the unused candidates, the deleted ones
  * included; the used ones are erased from it. Unused candidates that are not
- * concrete, that `can_delete` rejects, or that are argless constructors are
- * not deleted.
+ * concrete, that `method::MethodHandlePins::can_delete` rejects (a keep rule
+ * keeps them or a method handle pins them), or that are argless constructors
+ * are not deleted.
  * The resolver must be thread-safe.
  */
 std::vector<DexMethod*> delete_methods(

@@ -12,6 +12,7 @@
 
 #include "ConcurrentContainers.h"
 #include "DexClass.h"
+#include "MethodUtil.h"
 
 class DexMethodHandle;
 class RefChecker;
@@ -113,8 +114,13 @@ class MergeabilityChecker {
   };
   ConcurrentMap<const DexType*, RelaxedInitCalls> m_relaxed_init_calls;
 
-  void exclude_unsupported_cls_property(const RelaxedInitsByType& relaxed_inits,
-                                        TypeSet& non_mergeables);
+  // A merging target that cannot be deleted, or that a method handle pins
+  // (`method_handle_pins`, gathered from the whole program), is not merged:
+  // the handle must go on naming it.
+  void exclude_unsupported_cls_property(
+      const RelaxedInitsByType& relaxed_inits,
+      const method::MethodHandlePins& method_handle_pins,
+      TypeSet& non_mergeables);
   void classify_relaxed_inits(Mergeability& mergeability);
   void exclude_unsupported_bytecode(TypeSet& non_mergeables);
   void exclude_method_handle_refs(TypeSet& non_mergeables);

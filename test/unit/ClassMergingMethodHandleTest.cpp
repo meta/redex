@@ -526,3 +526,29 @@ TEST_F(ClassMergingMethodHandleTest, annotationMethodTypeKeepsItsClasses) {
 
   EXPECT_FALSE(run_merging());
 }
+
+// class A extends Base { int f; }  // mergeable
+// class Z extends A {}
+// @Anno(<instance-get handle of Z.f>) class User {}
+//
+// The handle names `Z` and resolves to `A.f`, so it pins `A` as well, and
+// neither merges, as for a handle that code holds.
+TEST_F(ClassMergingMethodHandleTest,
+       annotationHandleKeepsClassOfResolvedField) {
+  add_instance_fields({m_a, m_b}, "I");
+  add_ctor(make_class("Lcom/redextest/Z;", m_a->get_type()));
+  auto* user = make_class("Lcom/redextest/User;", type::java_lang_Object());
+  annotate(
+      user,
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INSTANCE_GET, "Lcom/redextest/Z;.f:I")));
+  Json::Value model;
+  model["name"] = "Handles";
+  model["class_name_prefix"] = "Handles";
+  model["roots"].append("Lcom/redextest/Base;");
+  model["include_primary_dex"] = true;
+
+  auto metrics = ClassMergingTest::run_merging({model});
+
+  EXPECT_EQ(metrics.at("Handles_non_mergeables"), 2);
+}

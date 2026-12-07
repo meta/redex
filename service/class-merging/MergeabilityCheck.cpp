@@ -7,8 +7,6 @@
 
 #include "MergeabilityCheck.h"
 
-#include <array>
-
 #include "ClassAssemblingUtils.h"
 #include "ClassUtil.h"
 #include "ConstructorAnalysis.h"
@@ -30,24 +28,6 @@
 
 using namespace class_merging;
 
-namespace {
-
-// The class of the member that `method_handle`, held by code of `holder`
-// (nullptr outside code), names, and the class of the member it resolves to.
-std::array<const DexType*, 2> classes_of_method_handle(
-    const DexMethodHandle* method_handle, const DexMethod* holder) {
-  if (DexMethodHandle::isInvokeType(method_handle->type())) {
-    const auto* method = resolve_method_handle(method_handle, holder);
-    return {method_handle->methodref()->get_class(),
-            method == nullptr ? nullptr : method->get_class()};
-  }
-  const auto* field = resolve_field_handle(method_handle);
-  return {method_handle->fieldref()->get_class(),
-          field == nullptr ? nullptr : field->get_class()};
-}
-
-} // namespace
-
 MergeabilityChecker::MergeabilityChecker(const Scope& scope,
                                          const ModelSpec& spec,
                                          const RefChecker& ref_checker,
@@ -60,10 +40,12 @@ MergeabilityChecker::MergeabilityChecker(const Scope& scope,
       m_track_use_of_reflection(spec.mergeability_checks_use_of_const_class) {}
 
 void MergeabilityChecker::exclude_unsupported_cls_property(
-    const RelaxedInitsByType& relaxed_inits, TypeSet& non_mergeables) {
+    const RelaxedInitsByType& relaxed_inits,
+    const method::MethodHandlePins& method_handle_pins,
+    TypeSet& non_mergeables) {
   for (const auto& type : UnorderedIterable(m_spec.merging_targets)) {
     const auto& cls = type_class(type);
-    if (!can_delete(cls)) {
+    if (!method_handle_pins.can_delete(cls)) {
       non_mergeables.insert(type);
       TRACE(CLMG, 5, "Cannot delete %s", SHOW(type));
       continue;
@@ -110,13 +92,6 @@ void MergeabilityChecker::exclude_unsupported_method_handle_refs(
   for (const auto* type : pinned_types) {
     if (m_spec.merging_targets.count(type) > 0) {
       TRACE(CLMG, 5, "[non mergeable] pinned by a method handle in %s",
-            SHOW(holder));
-      non_mergeables.insert(type);
-    }
-  }
-  for (const auto* type : classes_of_method_handle(method_handle, holder)) {
-    if (type != nullptr && m_spec.merging_targets.count(type) > 0) {
-      TRACE(CLMG, 5, "[non mergeable] named by a method handle in %s",
             SHOW(holder));
       non_mergeables.insert(type);
     }
@@ -459,10 +434,11 @@ void MergeabilityChecker::exclude_method_handle_refs(TypeSet& non_mergeables) {
   // Merging moves the code of a mergeable into its merger, which has the same
   // superclass, and replaces or deletes its methods and fields. So a mergeable
   // whose code does something that depends on the class that holds it beyond
-  // that class's superclass is not merged, and neither is the class of a
-  // member that a method handle names or resolves to, which the handle must go
-  // on naming. Unlike the other checks of bytecode, this one applies to the
-  // code of generated classes too.
+  // that class's superclass is not merged, and neither is a type that
+  // `type_reference::gather_types_pinned_by_method_handle` finds for a method
+  // handle; the classes that handles pin are left out with those that cannot
+  // be deleted (`exclude_unsupported_cls_property`). Unlike the other checks
+  // of bytecode, this one applies to the code of generated classes too.
   TypeSet excluded = walk::parallel::methods<TypeSet, MergeContainers<TypeSet>>(
       m_scope, [this](DexMethod* method) {
         TypeSet result;
@@ -730,7 +706,9 @@ Mergeability MergeabilityChecker::get_mergeability() {
         non_mergeables.size() - prev_size);
   prev_size = non_mergeables.size();
 
-  exclude_unsupported_cls_property(mergeability.relaxed_inits, non_mergeables);
+  const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
+  exclude_unsupported_cls_property(mergeability.relaxed_inits,
+                                   method_handle_pins, non_mergeables);
   exclude_unsupported_static_value_method_handles(non_mergeables);
   TRACE(CLMG,
         4,

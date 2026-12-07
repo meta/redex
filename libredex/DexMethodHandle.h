@@ -89,8 +89,8 @@ class DexType;
  * helpers listed below give part of them. A change that a handle cannot
  * follow is skipped: code that changes a method's prototype, makes it static
  * or deletes it leaves out the pinned methods, or the part of them that the
- * helper it uses gives, and class merging leaves out the classes that
- * MergeabilityChecker finds. A change that a handle can follow, such as
+ * helper it uses gives, and class merging leaves out the pinned classes. A
+ * change that a handle can follow, such as
  * renaming a member, retargeting a reference to a deleted method or replacing
  * a type everywhere, is made in every holder of the handle, through
  * MethodHandleRewriter or by renaming the member in place. For a
@@ -126,9 +126,6 @@ class DexType;
  * - `method::gather_method_handle_callees`: the methods for which
  *   `MethodHandlePins::is_callee` holds, but not those that
  *   `PossibleCallTargets` adds; the call graph strategies root them;
- * - `class_merging::MergeabilityChecker`: among the classes it excludes, the
- *   pinned classes, except, for a handle in an annotation, the class of the
- *   member that it resolves to.
  *
  * With desugaring, d8's default, Java and Kotlin lambdas, method
  * references, string concatenation, records and pattern switches compile to

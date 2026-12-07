@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "Debug.h"
+#include "MethodUtil.h"
 #include "Trace.h"
 
 #include "TypeUtil.h"
@@ -80,8 +81,7 @@ std::pair<const Callees*, bool> get_or_create_callees(
           if (!no_overrides && resolved_callee->is_virtual()) {
             always_assert(opcode::is_invoke_virtual(op) ||
                           opcode::is_invoke_interface(op));
-            if (is_interface(type_class(resolved_callee->get_class())) &&
-                (root(resolved_callee) || !can_rename(resolved_callee))) {
+            if (method::may_have_runtime_implementations(resolved_callee)) {
               res.any_unknown = true;
             }
             auto overriding_methods = mog::get_overriding_methods(

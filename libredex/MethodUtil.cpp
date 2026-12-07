@@ -559,6 +559,7 @@ bool can_change_signature(const DexMethod* method) {
 }
 
 bool may_have_runtime_implementations(const DexMethod* method) {
+  // Why can_rename? To mirror what VirtualRenamer looks at.
   return method->is_virtual() &&
          is_interface(type_class(method->get_class())) &&
          (root(method) || !can_rename(method));

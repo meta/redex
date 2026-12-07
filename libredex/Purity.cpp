@@ -17,6 +17,7 @@
 #include "DexClass.h"
 #include "EditableCfgAdapter.h"
 #include "IRInstruction.h"
+#include "MethodUtil.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "Timer.h"
@@ -456,8 +457,7 @@ MethodOverrideAction get_base_or_overriding_method_action_impl(
     return MethodOverrideAction::UNKNOWN;
   }
 
-  if ((method->is_virtual() && is_interface(type_class(method->get_class()))) &&
-      (root(method) || !can_rename(method))) {
+  if (method::may_have_runtime_implementations(method)) {
     // We cannot rule out that there are dynamically added classes, created via
     // Proxy.newProxyInstance, that override this method.
     // So we assume the worst.

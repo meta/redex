@@ -25,6 +25,7 @@
 #include "IRInstruction.h"
 #include "LiveRange.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "ReachableClasses.h"
 #include "RedexContext.h"
 #include "Resolver.h"
@@ -266,9 +267,7 @@ SameImplementationMap get_same_implementation_map(
         ((method->get_code() == nullptr) && !is_abstract(method))) {
       return;
     }
-    // Why can_rename? To mirror what VirtualRenamer looks at.
-    if (is_interface(type_class(method->get_class())) &&
-        (root(method) || !can_rename(method))) {
+    if (method::may_have_runtime_implementations(method)) {
       // We cannot rule out that there are dynamically added classes, possibly
       // even created at runtime via Proxy.newProxyInstance, that override this
       // method. So we assume the worst.
@@ -345,9 +344,7 @@ bool can_have_unknown_implementations(const mog::Graph& method_override_graph,
   return mog::any_overridden_methods(
       method_override_graph, method,
       [&](auto* overridden_method) {
-        return static_cast<bool>(
-            is_interface(type_class(overridden_method->get_class())) &&
-            (root(overridden_method) || !can_rename(overridden_method)));
+        return method::may_have_runtime_implementations(overridden_method);
       },
       /* include_interfaces */ true);
 };

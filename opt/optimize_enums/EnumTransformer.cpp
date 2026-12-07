@@ -390,7 +390,8 @@ struct EnumUtil {
    */
   std::vector<DexClass*> make_enumutils_classes(uint32_t fields_count) {
     // Note that the EnumUtilsFieldAnalyzer recognizes the fXXX fields of these
-    // classes through enum_utils, which names them.
+    // classes through enum_utils, by their names and the holder flag that
+    // `enum_utils::record_holder` sets.
     const uint32_t split_size = m_config.enum_utils_split_size;
     uint32_t num_holders = 1;
     if (split_size != 0 && fields_count > split_size) {
@@ -433,6 +434,7 @@ struct EnumUtil {
     DexClass* cls = cc.create();
     cls->rstate.set_generated();
     cls->rstate.set_clinit_has_no_side_effects();
+    enum_utils::record_holder(cls);
 
     // values() in the first holder reads the other holders' arrays.
     auto* values_field =
@@ -476,7 +478,7 @@ struct EnumUtil {
                             IRCode* code) {
     uint32_t value = first + index;
     // Note that the EnumUtilsFieldAnalyzer recognizes this field through
-    // enum_utils, which names it.
+    // enum_utils, by its name and the holder flag of its class.
     const auto* name = DexString::make_string(enum_utils::field_name(value));
     auto* field = DexField::make_field(cls->get_type(), name, INTEGER_TYPE)
                       ->make_concrete(ACC_PUBLIC | ACC_FINAL | ACC_STATIC);

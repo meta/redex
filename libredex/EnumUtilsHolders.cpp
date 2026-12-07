@@ -39,34 +39,6 @@ std::optional<uint32_t> parse_number(std::string_view s) {
   return static_cast<uint32_t>(value);
 }
 
-bool is_family(std::string_view name) {
-  if (!name.starts_with(kBaseFamily)) {
-    return false;
-  }
-  name.remove_prefix(kBaseFamily.size());
-  while (name.starts_with(kCollisionSuffix)) {
-    name.remove_prefix(kCollisionSuffix.size());
-  }
-  return name.empty();
-}
-
-// Whether `name` is what holder_name returns for some family and chunk.
-bool is_holder_name(std::string_view name) {
-  if (!name.ends_with(';')) {
-    return false;
-  }
-  name.remove_suffix(1);
-  if (is_family(name)) {
-    return true;
-  }
-  auto dollar = name.rfind('$');
-  if (dollar == std::string_view::npos) {
-    return false;
-  }
-  auto chunk = parse_number(name.substr(dollar + 1));
-  return chunk && *chunk > 0 && is_family(name.substr(0, dollar));
-}
-
 } // namespace
 
 std::string unused_family(uint32_t num_chunks) {
@@ -95,12 +67,11 @@ std::string holder_name(std::string_view family, uint32_t chunk) {
 
 std::string field_name(uint32_t value) { return "f" + std::to_string(value); }
 
+void record_holder(DexClass* cls) { cls->rstate.set_enum_utils_holder(); }
+
 bool is_holder(const DexType* type) {
-  if (!is_holder_name(type->str())) {
-    return false;
-  }
   const auto* cls = type_class(type);
-  return cls != nullptr && cls->rstate.is_generated();
+  return cls != nullptr && cls->rstate.is_enum_utils_holder();
 }
 
 std::optional<int32_t> boxed_value(const DexField* field) {

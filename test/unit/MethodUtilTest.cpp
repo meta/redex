@@ -10,11 +10,13 @@
 #include "Creators.h"
 #include "DexAnnotation.h"
 #include "DexUtil.h"
+#include "EnumUtilsHolders.h"
 #include "IRAssembler.h"
 #include "ProguardConfiguration.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "TypeUtil.h"
 
 class MethodUtilTest : public RedexTest {};
@@ -560,4 +562,46 @@ TEST_F(MethodUtilTest, runs_method_handle_target) {
       "Ljava/lang/invoke/MethodHandle;.type:()Ljava/lang/invoke/MethodType;")));
   EXPECT_FALSE(method::runs_method_handle_target(
       DexMethod::make_method("LFoo;.invokeWithArguments:()V")));
+}
+
+namespace {
+
+// A class `Lredex/$EnumUtils;` whose `values(int)` writes a static field of
+// another class.
+DexClass* make_enum_utils_lookalike() {
+  ClassCreator creator(DexType::make_type("Lredex/$EnumUtils;"));
+  creator.set_super(type::java_lang_Object());
+  auto* values = assembler::method_from_string(R"(
+    (method (public static) "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;"
+      (
+        (load-param v0)
+        (sput v0 "LSideEffect;.count:I")
+        (new-array v0 "[Ljava/lang/Integer;")
+        (move-result-pseudo-object v1)
+        (return-object v1)
+      )
+    )
+  )");
+  values->set_deobfuscated_name(show(values));
+  creator.add_method(values);
+  auto* cls = creator.create();
+  cls->rstate.set_generated();
+  return cls;
+}
+
+} // namespace
+
+TEST_F(MethodUtilTest, enum_utils_values_of_recorded_holder_is_clinit_benign) {
+  auto* cls = make_enum_utils_lookalike();
+  enum_utils::record_holder(cls);
+  EXPECT_TRUE(method::is_clinit_invoked_method_benign(DexMethod::get_method(
+      "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;")));
+}
+
+// An input class named `redex.$EnumUtils`, which a pass that adds methods to
+// it may also mark generated, is not OptimizeEnumsPass's holder.
+TEST_F(MethodUtilTest, enum_utils_values_of_input_class_is_not_clinit_benign) {
+  make_enum_utils_lookalike();
+  EXPECT_FALSE(method::is_clinit_invoked_method_benign(DexMethod::get_method(
+      "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;")));
 }

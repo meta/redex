@@ -80,7 +80,7 @@ class ReferencedState {
     bool m_force_startup_in_baseline_profile : 1;
 
     union {
-      // This is for class only. Currently, the number of flags is 7. Once new
+      // This is for class only. Currently, the number of flags is 8. Once new
       // flag is added, please update the corresponding number in comment.
       struct {
         // Whether it is a json serializer/deserializer class for a reachable
@@ -106,6 +106,10 @@ class ReferencedState {
         // m_renamable_initialized being true means a class' renamable status
         // has been set and can't be changed after that.
         bool m_renamable_initialized : 1;
+
+        // Whether OptimizeEnumsPass created this class to hold the boxed values
+        // of enum constants (see EnumUtilsHolders.h).
+        bool m_enum_utils_holder : 1;
       };
       // This is for method only. Currently, the number of flags
       // is 8. Once new flag is added, please update the corresponding number in
@@ -173,6 +177,7 @@ class ReferencedState {
       m_force_rename = false;
       m_dont_rename = false;
       m_renamable_initialized = false;
+      m_enum_utils_holder = false;
       m_dont_outline = false;
     }
 
@@ -287,6 +292,9 @@ class ReferencedState {
                                          other.inner_struct.m_by_string) != 0);
       this->inner_struct.m_is_kotlin = ((this->inner_struct.m_is_kotlin &
                                          other.inner_struct.m_is_kotlin) != 0);
+      this->inner_struct.m_enum_utils_holder =
+          ((this->inner_struct.m_enum_utils_holder &
+            other.inner_struct.m_enum_utils_holder) != 0);
     } else if (this->inner_struct.is_method()) {
       this->inner_struct.m_assumenosideeffects =
           ((this->inner_struct.m_assumenosideeffects &
@@ -607,6 +615,14 @@ class ReferencedState {
   bool clinit_has_no_side_effects() const {
     always_assert(inner_struct.is_class());
     return inner_struct.m_clinit_has_no_side_effects;
+  }
+  void set_enum_utils_holder() {
+    always_assert(inner_struct.is_class());
+    inner_struct.m_enum_utils_holder = true;
+  }
+  bool is_enum_utils_holder() const {
+    always_assert(inner_struct.is_class());
+    return inner_struct.m_enum_utils_holder;
   }
 
   bool is_force_rename() {

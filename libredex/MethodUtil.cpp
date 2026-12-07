@@ -11,6 +11,7 @@
 #include "Debug.h"
 #include "DexAnnotation.h"
 #include "EditableCfgAdapter.h"
+#include "EnumUtilsHolders.h"
 #include "ReachableClasses.h"
 #include "RedexContext.h"
 #include "Resolver.h"
@@ -509,13 +510,22 @@ bool is_clinit_invoked_method_benign(const DexMethodRef* method_ref) {
       "Ljava/util/regex/Pattern;.compile:(Ljava/lang/String;)Ljava/util/regex/Pattern;",
       "Ljava/util/regex/Pattern;.compile:(Ljava/lang/String;I)Ljava/util/regex/Pattern;",
       "Ljava/util/regex/Pattern;.quote:(Ljava/lang/String;)Ljava/lang/String;",
-      "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;",
       // clang-format on
   };
 
-  return method_ref->is_def() &&
-         (methods.count(
-              method_ref->as_def()->get_deobfuscated_name_or_empty()) != 0u);
+  if (!method_ref->is_def()) {
+    return false;
+  }
+  const auto& deobfuscated_name =
+      method_ref->as_def()->get_deobfuscated_name_or_empty();
+  // `redex.$EnumUtils` is the first holder OptimizeEnumsPass creates; its
+  // `values(int)` only reads the holders' boxed values. An input class with
+  // that name may do anything, so only a holder the pass created counts.
+  if (deobfuscated_name ==
+      "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;") {
+    return enum_utils::is_holder(method_ref->get_class());
+  }
+  return methods.count(deobfuscated_name) != 0u;
 }
 
 const DexClass* clinit_may_have_side_effects(

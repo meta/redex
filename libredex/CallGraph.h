@@ -112,9 +112,12 @@ class BuildStrategy {
  * for which `resolve` finds no callee; a static or direct call with an unknown
  * target runs no method of the program. A strategy passes the resolution its
  * get_callsites() uses, so that every call it leaves out for want of a callee
- * is reported. Calls that method handles make are not reported: the strategies
- * root the methods that handles resolve to, but not those that a handle with an
- * unknown target may run.
+ * is reported. Calls through method handles are not reported, as this reads
+ * only invoke instructions; instead, the single and multiple callee strategies
+ * root every method with code for which `method::MethodHandlePins::is_callee`
+ * holds, the complete callee strategy every such method, and the multiple and
+ * complete ones also its overrides in classes; a subinterface default method
+ * that overrides it is not rooted yet.
  */
 std::vector<const DexMethodRef*> find_unresolved_calls(
     const DexMethod* method,

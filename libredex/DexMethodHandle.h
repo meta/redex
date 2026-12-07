@@ -85,8 +85,9 @@ class DexType;
  *
  * Members that handles name. Code that Redex cannot see may use a member
  * that a handle names, as through reflection. `method::MethodHandlePins`
- * states which classes, methods and fields the handles of a scope pin; the
- * helpers listed below give part of them. A change that a handle cannot
+ * states which classes, methods and fields the handles of a scope pin, and
+ * which methods calling a handle may run, which the single, multiple and
+ * complete call graphs root. A change that a handle cannot
  * follow is skipped: code that changes a method's prototype, makes it static
  * or deletes it leaves out the pinned methods, and class merging leaves out
  * the pinned classes. A change that a handle can follow, such as renaming a
@@ -113,13 +114,6 @@ class DexType;
  * analysis that learns from field instructions how a field is used, or what
  * it holds, takes field handles into account as well, as constant
  * propagation, FinalInlineV2 and global type analysis do.
- *
- * Neither the pins nor the helpers distinguish the source patterns that
- * produce a handle. The helpers give the internal members among their results
- * as part of what the pins hold:
- * - `method::gather_method_handle_callees`: the methods for which
- *   `MethodHandlePins::is_callee` holds, but not those that
- *   `PossibleCallTargets` adds; the call graph strategies root them;
  *
  * With desugaring, d8's default, Java and Kotlin lambdas, method
  * references, string concatenation, records and pattern switches compile to

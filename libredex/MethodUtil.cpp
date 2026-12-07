@@ -732,20 +732,6 @@ MethodHandlePins gather_method_handle_pins(const Scope& scope) {
   return pins;
 }
 
-InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
-    const Scope& scope) {
-  InsertOnlyConcurrentSet<const DexMethod*> callees;
-  walk_method_handles(
-      scope,
-      [&](const DexMethodHandle* method_handle, const DexMethod* caller) {
-        for (auto* callee :
-             resolve_method_handle_callees(method_handle, caller)) {
-          callees.insert(callee);
-        }
-      });
-  return callees;
-}
-
 InsertOnlyConcurrentSet<const DexMethod*>
 gather_possible_targets_of_unknown_calls(const Scope& scope) {
   PossibleCallTargets possible_targets(scope);

@@ -26,6 +26,31 @@ DexMethod* add_method(ClassCreator& creator, const char* method) {
   return m;
 }
 
+// Whether `graph` has an edge from its ghost entry to `method`.
+bool is_root(const call_graph::Graph& graph, const DexMethod* method) {
+  for (const auto* edge : graph.entry()->callees()) {
+    if (edge->callee()->method() == method) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the single, multiple and complete callee graphs of `scope` all make
+// `method` a root.
+bool is_root_of_every_graph(const mog::Graph& method_override_graph,
+                            const Scope& scope,
+                            const DexMethod* method) {
+  return is_root(call_graph::single_callee_graph(method_override_graph, scope),
+                 method) &&
+         is_root(
+             call_graph::multiple_callee_graph(method_override_graph, scope,
+                                               /* big_override_threshold */ 5),
+             method) &&
+         is_root(call_graph::complete_call_graph(method_override_graph, scope),
+                 method);
+}
+
 } // namespace
 
 // class Base extends UndefinedSuper {}
@@ -150,25 +175,103 @@ TEST_F(CallGraphUnresolvedCallsTest, unresolvedCallTargetsAreGraphRoots) {
   walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
   auto method_override_graph = mog::build_graph(scope);
 
-  auto is_root = [](const call_graph::Graph& graph, const DexMethod* method) {
-    for (const auto* edge : graph.entry()->callees()) {
-      if (edge->callee()->method() == method) {
-        return true;
-      }
-    }
-    return false;
-  };
-  EXPECT_TRUE(is_root(
-      call_graph::single_callee_graph(*method_override_graph, scope), sub_m));
-  EXPECT_TRUE(
-      is_root(call_graph::multiple_callee_graph(*method_override_graph, scope,
-                                                /* big_override_threshold */ 5),
-              sub_m));
-  EXPECT_TRUE(is_root(
-      call_graph::complete_call_graph(*method_override_graph, scope), sub_m));
+  EXPECT_TRUE(is_root_of_every_graph(*method_override_graph, scope, sub_m));
 
   call_graph::CompleteCallers complete_callers(*method_override_graph, scope);
   const auto callers = complete_callers.get_callers(helper);
   EXPECT_EQ(callers.size(), 1);
   EXPECT_EQ(callers.count(sub_m), 1);
+}
+
+// class Base extends UndefinedSuper {}
+// class Sub extends Base { int m() }
+// class User { static void use() { <invoke-instance handle of Base.m> } }
+// The handle resolves to no method, so calling it may run `Sub.m`, and every
+// call graph makes `Sub.m` a root, although no invoke calls it.
+TEST_F(CallGraphUnresolvedCallsTest,
+       methodsThatAnUnresolvedHandleMayRunAreGraphRoots) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(base->get_type());
+  auto* sub_m = add_method(sub_creator, R"(
+    (method (public) "LSub;.m:()I"
+     (
+      (load-param-object v0)
+      (const v1 0)
+      (return v1)
+     )
+    )
+  )");
+  auto* sub = sub_creator.create();
+
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  add_method(user_creator, R"(
+    (method (public static) "LUser;.use:()V"
+     (
+      (const-method-handle invoke-instance "LBase;.m:()I")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )");
+  auto* user = user_creator.create();
+
+  Scope scope{base, sub, user};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = mog::build_graph(scope);
+
+  EXPECT_TRUE(is_root_of_every_graph(*method_override_graph, scope, sub_m));
+}
+
+// class A { void m() }
+// class B extends A { void m() }
+// class C extends B { static void use() { <invoke-direct handle of A.m> } }
+// The handle pins `A.m`, which it names and which `B.m` overrides, but only
+// `B.m` is a callee: on Android 9 calling it from `C` runs `B.m`. So the
+// multiple and complete callee graphs make `B.m` a root, not `A.m`. (The single
+// callee graph roots both, as it roots every method that is overridden or
+// overrides.)
+TEST_F(CallGraphUnresolvedCallsTest, handleCalleeIsRootButNamedMethodIsNot) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  auto* a_m = add_method(a_creator, R"(
+    (method (public) "LA;.m:()V" ((load-param-object v0) (return-void)))
+  )");
+  auto* a = a_creator.create();
+
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(a->get_type());
+  auto* b_m = add_method(b_creator, R"(
+    (method (public) "LB;.m:()V" ((load-param-object v0) (return-void)))
+  )");
+  auto* b = b_creator.create();
+
+  ClassCreator c_creator(DexType::make_type("LC;"));
+  c_creator.set_super(b->get_type());
+  add_method(c_creator, R"(
+    (method (public static) "LC;.use:()V"
+     (
+      (const-method-handle invoke-direct "LA;.m:()V")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )");
+  auto* c = c_creator.create();
+
+  Scope scope{a, b, c};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = mog::build_graph(scope);
+
+  for (const auto& graph :
+       {call_graph::multiple_callee_graph(*method_override_graph, scope,
+                                          /* big_override_threshold */ 5),
+        call_graph::complete_call_graph(*method_override_graph, scope)}) {
+    EXPECT_TRUE(is_root(graph, b_m));
+    EXPECT_FALSE(is_root(graph, a_m));
+  }
 }

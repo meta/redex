@@ -145,50 +145,6 @@ TEST_F(MethodUtilTest, clinitWithDynamicInvokeMayHaveSideEffects) {
             nullptr);
 }
 
-// The callees of method handles exclude a named method that calling the handle
-// does not run: here `LA;.m`, which the invoke-direct handle in `LC;` names but
-// which `LB;.m` overrides. A handle in an annotation counts like one in code.
-TEST_F(MethodUtilTest, gather_method_handle_callees) {
-  auto* a = make_class_with_methods("LA;", type::java_lang_Object(), {R"(
-    (method (public) "LA;.m:()V" ((load-param-object v0) (return-void)))
-  )"});
-  auto* b = make_class_with_methods("LB;", a->get_type(), {R"(
-    (method (public) "LB;.m:()V" ((load-param-object v0) (return-void)))
-  )"});
-  auto* c = make_class_with_methods("LC;", b->get_type(),
-                                    {R"(
-    (method (public static) "LC;.use:()V"
-     (
-      (const-method-handle invoke-direct "LA;.m:()V")
-      (move-result-pseudo-object v0)
-      (return-void)
-     )
-    )
-  )",
-                                     R"(
-    (method (public static) "LC;.annotated:()V" ((return-void)))
-  )"});
-  auto annotation = std::make_unique<DexAnnotation>(
-      DexType::make_type("LAnno;"), DAV_RUNTIME);
-  annotation->add_element(
-      "value",
-      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
-          METHOD_HANDLE_TYPE_INVOKE_STATIC, "LC;.annotated:()V")));
-  auto annotation_set = std::make_unique<DexAnnotationSet>();
-  annotation_set->add_annotation(std::move(annotation));
-  ASSERT_TRUE(c->attach_annotation_set(std::move(annotation_set)));
-
-  auto callees = method::gather_method_handle_callees({a, b, c});
-
-  auto called = [&](const char* method) {
-    return callees.count(DexMethod::get_method(method)->as_def()) != 0;
-  };
-  EXPECT_TRUE(called("LB;.m:()V"));
-  EXPECT_TRUE(called("LC;.annotated:()V"));
-  EXPECT_FALSE(called("LA;.m:()V"));
-  EXPECT_EQ(callees.size(), 2);
-}
-
 // A method handle pins the method that it names wherever it is held: in code,
 // as the bootstrap method and arguments of a call site, in a static field value
 // or in an annotation. An invoke-instance handle that names a method by a

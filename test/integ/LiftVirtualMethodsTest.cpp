@@ -12,6 +12,8 @@
 #include <gtest/gtest.h>
 
 #include "ApiLevelChecker.h"
+#include "Creators.h"
+#include "DexAnnotation.h"
 #include "DexStore.h"
 #include "FrameworkApi.h"
 #include "IRAssembler.h"
@@ -19,6 +21,7 @@
 #include "LiftVirtualMethods.h"
 #include "MethodProfiles.h"
 #include "RedexTest.h"
+#include "RedexTestUtils.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -75,6 +78,27 @@ class LiftVirtualMethodsTest : public RedexIntegrationTest {
     return lift_virtual_methods::lift(stores, m_method_profiles,
                                       normal_primary_dex, &m_min_sdk_api,
                                       max_inheritors_per_copy);
+  }
+
+  // Adds a class whose static field values hold invoke-instance method handles
+  // of the `m` of each of `classes`.
+  void add_method_handles_of_m(const std::vector<const char*>& classes) {
+    ClassCreator creator(
+        DexType::make_type("Lcom/facebook/redextest/Handles;"));
+    creator.set_super(type::java_lang_Object());
+    int i = 0;
+    for (const auto* cls : classes) {
+      creator.add_field(
+          DexField::make_field("Lcom/facebook/redextest/Handles;.h" +
+                               std::to_string(i++) +
+                               ":Ljava/lang/invoke/MethodHandle;")
+              ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+                              std::make_unique<DexEncodedValueMethodHandle>(
+                                  redex::make_method_handle(
+                                      METHOD_HANDLE_TYPE_INVOKE_INSTANCE,
+                                      std::string(cls) + ".m:(I)I"))));
+    }
+    stores[0].get_dexen().front().push_back(creator.create());
   }
 
   method_profiles::MethodProfiles m_method_profiles;
@@ -214,6 +238,30 @@ TEST_F(LiftVirtualMethodsTest, keeps_copies_that_cannot_change) {
   EXPECT_TRUE(declares_m("Lcom/facebook/redextest/TBase;"));
   EXPECT_TRUE(declares_m("Lcom/facebook/redextest/TM1;"));
   EXPECT_FALSE(declares_m("Lcom/facebook/redextest/TM2;"));
+}
+
+// A copy that a method handle names stays, as a kept one does: the handle
+// cannot be redirected to the lifted method.
+TEST_F(LiftVirtualMethodsTest, keeps_copy_that_a_method_handle_names) {
+  prepare();
+  add_method_handles_of_m({"Lcom/facebook/redextest/TM1;"});
+  run_lift();
+  EXPECT_TRUE(declares_m("Lcom/facebook/redextest/TBase;"));
+  EXPECT_TRUE(declares_m("Lcom/facebook/redextest/TM1;"));
+  EXPECT_FALSE(declares_m("Lcom/facebook/redextest/TM2;"));
+}
+
+// Lifting moves the method it keeps into the superclass, which would change
+// the class that a handle of it names, so no copy that a handle names is
+// lifted either.
+TEST_F(LiftVirtualMethodsTest, lifts_no_method_that_a_method_handle_names) {
+  prepare();
+  add_method_handles_of_m(
+      {"Lcom/facebook/redextest/UA;", "Lcom/facebook/redextest/UB;"});
+  run_lift();
+  EXPECT_FALSE(declares_m("Lcom/facebook/redextest/UBase;"));
+  EXPECT_TRUE(declares_m("Lcom/facebook/redextest/UA;"));
+  EXPECT_TRUE(declares_m("Lcom/facebook/redextest/UB;"));
 }
 
 TEST_F(LiftVirtualMethodsTest, clears_final) {

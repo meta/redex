@@ -43,8 +43,10 @@ DexMethod* declared_method(const DexType* type,
 
 bool is_lift_candidate(
     const DexMethod* method,
-    const ConcurrentSet<DexMethodRef*>& super_invoked_methods) {
-  return is_public(method) && dedup_vmethods::is_removable_copy(method) &&
+    const ConcurrentSet<DexMethodRef*>& super_invoked_methods,
+    const method::MethodHandlePins& method_handle_pins) {
+  return is_public(method) &&
+         dedup_vmethods::is_removable_copy(method, method_handle_pins) &&
          super_invoked_methods.count_unsafe(const_cast<DexMethod*>(method)) ==
              0;
 }
@@ -120,7 +122,8 @@ SubtreeEffect analyze_subtree(
     const TypeSystem& type_system,
     const DexClass* target,
     const DexMethod* representative,
-    const ConcurrentSet<DexMethodRef*>& super_invoked_methods) {
+    const ConcurrentSet<DexMethodRef*>& super_invoked_methods,
+    const method::MethodHandlePins& method_handle_pins) {
   const auto* name = representative->get_name();
   const auto* proto = representative->get_proto();
   const auto& cfg = representative->get_code()->cfg();
@@ -157,7 +160,8 @@ SubtreeEffect analyze_subtree(
       }
       // A method that cannot be removed, such as the target of an
       // invoke-super, stays as an override even when its code is identical.
-      if (!is_lift_candidate(declared, super_invoked_methods)) {
+      if (!is_lift_candidate(declared, super_invoked_methods,
+                             method_handle_pins)) {
         continue;
       }
       auto blocks = cfg.structural_block_pairing(declared->get_code()->cfg());
@@ -268,6 +272,10 @@ Stats lift(const DexStoresVector& stores,
   ConcurrentSet<DexMethodRef*> super_invoked_methods;
   dedup_vmethods::collect_all_invoke_super_called(scope,
                                                   &super_invoked_methods);
+  // The pins stay valid through the lifting below: a lifted method gets a
+  // reference that nothing named before (the target and subtree checks reject
+  // an existing one), so no handle comes to resolve to it.
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
 
   // Sibling candidates, grouped by their superclass and signature, in scope
   // order so that the lifting below is deterministic.
@@ -283,7 +291,8 @@ Stats lift(const DexStoresVector& stores,
       continue;
     }
     for (auto* method : cls->get_vmethods()) {
-      if (!is_lift_candidate(method, super_invoked_methods)) {
+      if (!is_lift_candidate(method, super_invoked_methods,
+                             method_handle_pins)) {
         continue;
       }
       Key key{target, method->get_name(), method->get_proto()};
@@ -361,7 +370,7 @@ Stats lift(const DexStoresVector& stores,
       continue;
     }
     auto effect = analyze_subtree(type_system, target, representative,
-                                  super_invoked_methods);
+                                  super_invoked_methods, method_handle_pins);
     if (effect.conflict) {
       reject(Rejection::kSubtreeConflict);
       continue;

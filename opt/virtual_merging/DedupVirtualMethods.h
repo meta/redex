@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ConcurrentContainers.h"
+#include "MethodUtil.h"
 #include "PositionJoin.h"
 
 namespace method_profiles {
@@ -45,13 +46,13 @@ uint32_t dedup(const DexStoresVector& stores,
 
 // Whether `method` may be removed in favor of an identical implementation in
 // a superclass: small code that does not depend on the class that holds it
-// (`depends_on_holder_class`), renamable, not a root, and not excluded from
-// optimizations.
-bool is_removable_copy(const DexMethod* method);
+// (`depends_on_holder_class`), renamable, not a root of `method_handle_pins`
+// (kept, or pinned by a method handle, which cannot be redirected to the
+// method that it overrides), and not excluded from optimizations.
+bool is_removable_copy(const DexMethod* method,
+                       const method::MethodHandlePins& method_handle_pins);
 
-// Collects every method that an invoke-super in `scope` names, and every
-// method that a method handle calling like invoke-super names or can run
-// (`resolve_method_handle_callees`).
+// Collects every method that an invoke-super in `scope` names.
 void collect_all_invoke_super_called(
     const Scope& scope, ConcurrentSet<DexMethodRef*>* super_invoked_methods);
 } // namespace dedup_vmethods

@@ -59,7 +59,9 @@ Stats replace_uninstantiable_refs(
 Stats replace_all_with_unreachable_throw(cfg::ControlFlowGraph& cfg);
 
 /// Perform structural changes to non-static methods that cannot be called, by
-/// either making them abstract, removing their body, or deleting them.
+/// either making them abstract, removing their body, or deleting them. A
+/// method that a method handle in \p scope, the whole program, pins
+/// (`method::MethodHandlePins`) is not deleted.
 Stats reduce_uncallable_instance_methods(
     const Scope& scope,
     const ConcurrentSet<DexMethod*>& uncallable_instance_methods,

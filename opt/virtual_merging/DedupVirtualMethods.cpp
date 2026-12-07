@@ -17,7 +17,6 @@
 #include "MethodProfiles.h"
 #include "MethodUtil.h"
 #include "PositionAmbiguity.h"
-#include "Resolver.h"
 #include "Show.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -53,8 +52,10 @@ bool eligible_code(const cfg::ControlFlowGraph& cfg) {
 
 namespace dedup_vmethods {
 
-bool is_removable_copy(const DexMethod* method) {
-  if (root(method) || !can_rename(method) || !method::is_optimizable(method)) {
+bool is_removable_copy(const DexMethod* method,
+                       const method::MethodHandlePins& method_handle_pins) {
+  if (method_handle_pins.root(method) || !can_rename(method) ||
+      !method::is_optimizable(method)) {
     return false;
   }
   const auto* code = method->get_code();
@@ -76,6 +77,7 @@ void find_duplications(
     const DexMethod* root_method,
     DexMethod* survivor,
     const ConcurrentSet<DexMethodRef*>& super_invoked_methods,
+    const method::MethodHandlePins& method_handle_pins,
     std::vector<Duplication>* result) {
   const auto* root_code = root_method->get_code();
   if (root_code == nullptr) {
@@ -90,7 +92,8 @@ void find_duplications(
     const auto* child = child_node->method;
     // The method definition may be deleted after the overriding graph is
     // created, check if it's still a definition.
-    if (!child->is_def() || !dedup_vmethods::is_removable_copy(child)) {
+    if (!child->is_def() ||
+        !dedup_vmethods::is_removable_copy(child, method_handle_pins)) {
       continue;
     }
     if (root_cfg.structural_equals(child->get_code()->cfg())) {
@@ -102,7 +105,7 @@ void find_duplications(
         result->push_back({mutable_child, survivor});
       }
       find_duplications(graph, child, child_survivor, super_invoked_methods,
-                        result);
+                        method_handle_pins, result);
     }
   }
 }
@@ -130,6 +133,7 @@ void publicize_methods(const method_override_graph::Graph* graph,
 uint32_t remove_duplicated_vmethods(
     const Scope& scope,
     const ConcurrentSet<DexMethodRef*>& super_invoked_methods,
+    const method::MethodHandlePins& method_handle_pins,
     method_profiles::MethodProfiles* method_profiles,
     positions::JoinStats* join_stats) {
   uint32_t ret = 0;
@@ -164,7 +168,7 @@ uint32_t remove_duplicated_vmethods(
       }
       std::vector<Duplication> found;
       find_duplications(graph.get(), method, method, super_invoked_methods,
-                        &found);
+                        method_handle_pins, &found);
       // Removal is deferred until every body has been read, so a method
       // already folded away is still a definition here and is reached again.
       std::erase_if(found, [&](const auto& duplication) {
@@ -244,34 +248,15 @@ uint32_t remove_duplicated_vmethods(
 
 namespace dedup_vmethods {
 
-/**
- * Collect all the methods that are called with INVOKE_SUPPER opcode, and
- * those that method handles which call like it name or can run.
- */
 void collect_all_invoke_super_called(
     const Scope& scope, ConcurrentSet<DexMethodRef*>* super_invoked_methods) {
-  walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
-    cfg_adapter::iterate(&code, [&](MethodItemEntry& mie) {
-      for_each_invoke(mie.insn, [&](IROpcode opcode, DexMethodRef* callee_ref,
-                                    const DexMethodHandle* method_handle) {
-        if (opcode != OPCODE_INVOKE_SUPER) {
-          return;
-        }
-        super_invoked_methods->insert(callee_ref);
-        if (method_handle == nullptr) {
-          return;
-        }
-        // Which method such a handle runs depends on which classes declare
-        // the method, and can differ by ART version; removing one of the
-        // methods it can run would change what it runs.
-        for (auto* callee :
-             resolve_method_handle_callees(method_handle, method)) {
-          super_invoked_methods->insert(callee);
+  walk::parallel::opcodes(
+      scope, [](const DexMethod*) { return true; },
+      [&](const DexMethod*, IRInstruction* insn) {
+        if (insn->opcode() == OPCODE_INVOKE_SUPER) {
+          super_invoked_methods->insert(insn->get_method());
         }
       });
-      return cfg_adapter::LOOP_CONTINUE;
-    });
-  });
 }
 
 uint32_t dedup(const DexStoresVector& stores,
@@ -280,8 +265,10 @@ uint32_t dedup(const DexStoresVector& stores,
   auto scope = build_class_scope(stores);
   ConcurrentSet<DexMethodRef*> super_invoked_methods;
   collect_all_invoke_super_called(scope, &super_invoked_methods);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   auto deduplicated_vmethods = remove_duplicated_vmethods(
-      scope, super_invoked_methods, method_profiles, join_stats);
+      scope, super_invoked_methods, method_handle_pins, method_profiles,
+      join_stats);
   TRACE(VM, 2, "deduplicated_vmethods %u\n", deduplicated_vmethods);
   return deduplicated_vmethods;
 }

@@ -89,25 +89,23 @@ class DexType;
  * helpers listed below give part of them. A change that a handle cannot
  * follow is skipped: code that changes a method's prototype, makes it static
  * or deletes it leaves out the pinned methods, and class merging leaves out
- * the pinned classes. A change that a handle can follow, such as
- * renaming a member, retargeting a reference to a deleted method or replacing
- * a type everywhere, is made in every holder of the handle, through
- * MethodHandleRewriter or by renaming the member in place. For a
- * const-method-handle or a bootstrap argument that names `Foo.bar` in
+ * the pinned classes. A change that a handle can follow, such as renaming a
+ * member or replacing a type everywhere, is made in every holder of the
+ * handle, through MethodHandleRewriter or by renaming the member in place.
+ * For a const-method-handle or a bootstrap argument that names `Foo.bar` in
  *
  *   class Foo {
  *     void bar(int unused) {}
  *   }
  *
- * MethodDevirtualizer does not make `bar` static,
- * `remove_unused_args::RemoveArgs` does not remove its unused parameter,
- * the inliner's `delete_methods` does not delete it after inlining every
- * invoke of it, and MergeabilityChecker keeps class merging from merging
- * `Foo`, while Obfuscate may rename `bar`, and the handle names the new
- * name. DedupVirtualMethods may delete an override that duplicates the
- * method it overrides; the handle then keeps the class, name and prototype
- * that it named, and resolves to the inherited method
- * (`method_fixup::fixup_references_to_removed_methods`). When class merging
+ * `remove_unused_args::RemoveArgs` keeps the unused parameter, while
+ * Obfuscate may rename `bar`, and the handle names the new name. A handle
+ * cannot be redirected to another method, as an invoke can: on Android 8.1
+ * and 9 the type of an invoke-instance handle begins with the class that
+ * declares the method it resolves to
+ * (`ClassLinker::ResolveMethodHandleForMethod`; Android 10 takes the class
+ * that the handle names, b/115964401), and what an invoke-direct handle runs
+ * depends on the class of the code that holds it. When class merging
  * replaces a merged class, `type_reference` replaces it in method types and
  * in the prototypes of invoke-polymorphic calls too.
  *

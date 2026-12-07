@@ -172,7 +172,7 @@ EXTRA_iodi_test_DEPENDENCIES = iodi_test-class.dex
 ip_reflection_analysis_test_SOURCES = IPReflectionAnalysisTest.cpp
 EXTRA_ip_reflection_analysis_test_DEPENDENCIES = ip_reflection_analysis_test-class.dex
 
-lift_vmethods_test_SOURCES = LiftVirtualMethodsTest.cpp
+lift_vmethods_test_SOURCES = LiftVirtualMethodsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 EXTRA_lift_vmethods_test_DEPENDENCIES = lift_vmethods_test-class.dex
 
 live_reachability_graph_test_SOURCES = LiveReachabilityGraphTest.cpp

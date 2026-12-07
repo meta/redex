@@ -1291,9 +1291,11 @@ const char* const User_newBase = R"(
    (return-void))
 ))";
 
-// `Sub.m` overrides `Base.m`, and `Sub` is never instantiated, so `Sub.m` is
-// deleted. `user`, or the value of the static field `field` of `User`, holds a
-// method handle of `Sub.m`.
+// `Sub.m` overrides `Base.m`, and `Sub` is never instantiated, so no instance
+// can call `Sub.m`. `user`, or the value of the static field `field` of
+// `User`, holds a method handle of `Sub.m`, which cannot be redirected to
+// `Base.m` as an invoke can: on Android 8.1 and 9 its type would begin with
+// `Base`. So `Sub.m` is not deleted; its body becomes a throw.
 void run_with_handle_of_uncallable_override(DexMethod* user,
                                             DexField* field = nullptr) {
   DexStoresVector dss{DexStore{"test_store"}};
@@ -1309,8 +1311,13 @@ void run_with_handle_of_uncallable_override(DexMethod* user,
 
   auto stats = run_remove_uninstantiables(dss);
 
-  EXPECT_NO_METHOD_DEF("LSub;.m:()V");
-  EXPECT_EQ(1, stats.removed_vmethods);
+  EXPECT_METHOD("LSub;.m:()V",
+                R"((
+                  (load-param-object v0)
+                  (unreachable v1)
+                  (throw v1)
+                ))");
+  EXPECT_EQ(0, stats.removed_vmethods);
 }
 
 // The methods that the method handles in the code of `method` name.
@@ -1324,10 +1331,7 @@ std::vector<DexMethodRef*> method_handle_methods(const DexMethod* method) {
   return methods;
 }
 
-// The handle's type takes its receiver type from the class of the method it
-// names, so it keeps naming `Sub.m`, now through a reference that resolves to
-// `Base.m`, unlike an invoke-virtual, which would name `Base.m`.
-TEST_F(RemoveUninstantiablesTest, DeleteUncallableOverrideThatAHandleNames) {
+TEST_F(RemoveUninstantiablesTest, KeepUncallableOverrideThatAHandleNames) {
   auto* user = assembler::method_from_string(R"(
     (method (public static) "LUser;.handle:()Ljava/lang/invoke/MethodHandle;"
      ((const-method-handle invoke-instance "LSub;.m:()V")
@@ -1340,12 +1344,10 @@ TEST_F(RemoveUninstantiablesTest, DeleteUncallableOverrideThatAHandleNames) {
   auto* sub_m = DexMethod::get_method("LSub;.m:()V");
   ASSERT_NE(nullptr, sub_m);
   EXPECT_EQ(method_handle_methods(user), std::vector<DexMethodRef*>{sub_m});
-  EXPECT_EQ(resolve_method(sub_m, MethodSearch::Virtual),
-            DexMethod::get_method("LBase;.m:()V"));
 }
 
 TEST_F(RemoveUninstantiablesTest,
-       DeleteUncallableOverrideThatACallSiteArgumentNames) {
+       KeepUncallableOverrideThatACallSiteArgumentNames) {
   auto* user = assembler::method_from_string(R"(
     (method (public static) "LUser;.run:()V"
      ((invoke-static () "LUser;.placeholder:()V")
@@ -1366,7 +1368,7 @@ TEST_F(RemoveUninstantiablesTest,
 }
 
 TEST_F(RemoveUninstantiablesTest,
-       DeleteUncallableOverrideThatAStaticFieldValueNames) {
+       KeepUncallableOverrideThatAStaticFieldValueNames) {
   auto* user = assembler::method_from_string(R"(
     (method (public static) "LUser;.run:()V"
      ((return-void)))

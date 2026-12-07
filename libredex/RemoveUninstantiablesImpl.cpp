@@ -15,6 +15,7 @@
 #include "DexUtil.h"
 #include "IRCode.h"
 #include "MethodFixup.h"
+#include "MethodUtil.h"
 #include "NullPointerExceptionUtil.h"
 #include "PassManager.h"
 #include "ScopedCFG.h"
@@ -241,6 +242,13 @@ Stats reduce_uncallable_instance_methods(
   ConcurrentMap<DexClass*, ClassPostProcessing> class_post_processing;
   std::mutex stats_mutex;
   Stats stats;
+  // An uncallable override of a superclass method that a method handle pins is
+  // not deleted, and gets a throwing body instead: deleting it would leave the
+  // handle to resolve to the method that it overrides, which changes its type
+  // on Android 8.1 and 9 (see DexMethodHandle.h). An uncallable method that
+  // overrides no superclass method and implements nothing becomes abstract,
+  // pinned or not: it stays declared, so no handle of it changes.
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   workqueue_run<DexMethod*>(
       [&](DexMethod* method) {
         auto* method_cls = type_class(method->get_class());
@@ -261,7 +269,8 @@ Stats reduce_uncallable_instance_methods(
               });
           std::lock_guard<std::mutex> lock_guard(stats_mutex);
           stats.abstracted_vmethods++;
-        } else if (overridden_method != nullptr && can_delete(method) &&
+        } else if (overridden_method != nullptr &&
+                   method_handle_pins.can_delete(method) &&
                    get_visibility(method) ==
                        get_visibility(overridden_method) &&
                    !is_implementation_method(method)) {

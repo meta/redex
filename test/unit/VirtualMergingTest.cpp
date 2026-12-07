@@ -445,6 +445,39 @@ TEST_F(VirtualMergingTest, DedupKeepsMethodThatAMethodHandleCanRun) {
   EXPECT_NE(get_method(11, "foo"), nullptr);
 }
 
+// `LA11;.foo` has the same code as `LA1;.foo`, but a method handle in a static
+// field value names it, and cannot be redirected to `LA1;.foo`: on Android 8.1
+// and 9 its type would begin with `LA1;`. So `LA11;.foo` stays.
+TEST_F(VirtualMergingTest, DedupKeepsOverrideThatAMethodHandleNames) {
+  const char* code = R"((
+    (load-param-object v1)
+    (const v0 1)
+    (return v0)
+  ))";
+  set_code(1, "foo", assembler::ircode_from_string(code));
+  set_code(11, "foo", assembler::ircode_from_string(code));
+  ClassCreator user(DexType::make_type("LUser;"));
+  user.set_super(type::java_lang_Object());
+  auto* field =
+      DexField::make_field("LUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_INSTANCE,
+                                            "LA11;.foo:()I")));
+  user.add_field(field);
+  stores[0].add_classes({user.create()});
+
+  dedup_vmethods::dedup(stores);
+
+  EXPECT_NE(get_method(11, "foo"), nullptr);
+  EXPECT_EQ(redex::encoded_value_as<DexEncodedValueMethodHandle>(
+                field->get_static_value())
+                ->methodhandle()
+                ->methodref(),
+            get_method(11, "foo"));
+}
+
 // A method handle names `LA1;.foo`. Merging would remove `LA1;.foo`, and the
 // handle cannot be remapped to `LA;.foo` like an invoke-virtual: its method
 // type takes its receiver from the class it names. So `LA1;.foo` stays.

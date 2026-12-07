@@ -12,10 +12,13 @@
 
 namespace method_fixup {
 
-// Makes code, static field values and annotations stop referring to the
-// vmethods that are keys of `removed_vmethods`, which the caller has deleted:
-// invokes name the replacement that each maps to instead, and a method handle
-// of a deleted vmethod names its descriptor through a new reference.
+// Rewrites the invoke-virtual instructions in code that name a vmethod that is
+// a key of `removed_vmethods`, which the caller has deleted, to name the
+// replacement that it maps to, following chains of replacements. The caller
+// deletes no method that a method handle in the whole program pins
+// (`method::MethodHandlePins`): a handle cannot be made to name the
+// replacement, which would change its type on Android 8.1 and 9 (see
+// DexMethodHandle.h).
 void fixup_references_to_removed_methods(
     const Scope& scope,
     UnorderedMap<DexMethodRef*, DexMethodRef*>& removed_vmethods);

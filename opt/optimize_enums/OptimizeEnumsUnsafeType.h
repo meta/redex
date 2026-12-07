@@ -22,13 +22,13 @@ enum class UnsafeType {
   kUnexpectedSynthFields,
   kMultipleCtors,
   kComplexCtor,
-  kUnrenamableDmethod,
-  kUnrenamableVmethod,
+  kKeptDmethod,
+  kKeptVmethod,
   kComplexField,
   kKeptConstantOrSynthField,
   kUsage,
   kUsageUnrenamableFieldType,
-  kUsageUnrenamableMethodRef,
+  kUsageKeptMethodRef,
   kUsageAnnotationMethodRef,
   // Previously called Reason
   kUsageCastWhenReturn,
@@ -79,11 +79,11 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
   case UnsafeType::kComplexCtor:
     os << "ComplexCtor";
     break;
-  case UnsafeType::kUnrenamableDmethod:
-    os << "UnrenamableDmethod";
+  case UnsafeType::kKeptDmethod:
+    os << "KeptDmethod";
     break;
-  case UnsafeType::kUnrenamableVmethod:
-    os << "UnrenamableVmethod";
+  case UnsafeType::kKeptVmethod:
+    os << "KeptVmethod";
     break;
   case UnsafeType::kComplexField:
     os << "ComplexField";
@@ -97,8 +97,8 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
   case UnsafeType::kUsageUnrenamableFieldType:
     os << "UsageUnrenamableFieldType";
     break;
-  case UnsafeType::kUsageUnrenamableMethodRef:
-    os << "UsageUnrenamableMethodRef";
+  case UnsafeType::kUsageKeptMethodRef:
+    os << "UsageKeptMethodRef";
     break;
   case UnsafeType::kUsageAnnotationMethodRef:
     os << "UsageAnnotationMethodRef";

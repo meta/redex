@@ -1329,8 +1329,7 @@ void reject_unsafe_enums(
         auto* elem_type =
             const_cast<DexType*>(type::make_element_type_if_array(type));
         if (candidate_enums->count_unsafe(elem_type) != 0u) {
-          TRACE(ENUM, 5,
-                "Rejecting %s due to !can_rename or usage from annotation",
+          TRACE(ENUM, 5, "Rejecting %s due to a kept or annotation method",
                 SHOW(elem_type));
           reject_fn(elem_type, u);
           rejected_enums.insert(elem_type);
@@ -1338,8 +1337,11 @@ void reject_unsafe_enums(
       }
     };
 
-    if (!can_rename(method)) {
-      reject_proto_types(method, UnsafeType::kUsageUnrenamableMethodRef);
+    // Boxing changes the signature of every method whose prototype names the
+    // enum, which a keep rule forbids even when it lets Redex rename the
+    // method.
+    if (!can_rename(method) || !can_delete(method)) {
+      reject_proto_types(method, UnsafeType::kUsageKeptMethodRef);
       if (!is_static(method) &&
           (candidate_enums->count_unsafe(method->get_class()) != 0u)) {
         rejected_enums.insert(method->get_class());

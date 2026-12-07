@@ -362,19 +362,22 @@ class OptimizeEnums {
         utypes.insert(UnsafeType::kComplexCtor);
       }
 
+      // The transformation deletes the constructor and makes every instance
+      // method static. A keep rule preserves a method's signature for code
+      // Redex does not see, even when it lets Redex rename the method.
       for (const auto& dmethod : cls->get_dmethods()) {
-        if (is_static(dmethod) || method::is_constructor(dmethod)) {
+        if (is_static(dmethod)) {
           continue;
         }
-        if (!can_rename(dmethod)) {
-          utypes.insert(UnsafeType::kUnrenamableDmethod);
+        if (!can_rename(dmethod) || !can_delete(dmethod)) {
+          utypes.insert(UnsafeType::kKeptDmethod);
           break;
         }
       }
 
       for (const auto& vmethod : cls->get_vmethods()) {
-        if (!can_rename(vmethod)) {
-          utypes.insert(UnsafeType::kUnrenamableVmethod);
+        if (!can_rename(vmethod) || !can_delete(vmethod)) {
+          utypes.insert(UnsafeType::kKeptVmethod);
           break;
         }
       }

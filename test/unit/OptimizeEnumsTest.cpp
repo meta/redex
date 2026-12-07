@@ -7965,3 +7965,199 @@ TEST_F(OptimizeEnumsTest, clinitWithReturnInLowestBlockKeepsOtherWrites) {
   ASSERT_NE(outer->get_clinit(), nullptr);
   EXPECT_THAT(outer_method_opcodes("<clinit>"), Contains(OPCODE_SPUT));
 }
+
+namespace {
+
+/* Run the pass on Bar with the keep `rules` applied, after adding
+
+  enum Bar { ...; public int label() { return ordinal(); } }
+  class Holder { static int take(Bar b) { return b.x; } }
+
+Return whether Bar is boxed. */
+bool bar_boxed_with_keep_rules(const std::string& rules) {
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->add_method(assembler::method_from_string(R"(
+    (method (public) "LBar;.label:()I"
+      (
+        (load-param-object v0)
+        (invoke-virtual (v0) "LBar;.ordinal:()I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )"));
+  ClassCreator hc(DexType::make_type("LHolder;"));
+  hc.set_super(type::java_lang_Object());
+  hc.set_access(ACC_PUBLIC);
+  hc.add_method(assembler::method_from_string(R"(
+    (method (static) "LHolder;.take:(LBar;)I"
+      (
+        (load-param-object v0)
+        (iget v0 "LBar;.x:I")
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )"));
+  store.add_classes({hc.create()});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  EXPECT_TRUE(RedexTest::process_and_get_proguard_config(
+                  stores.front().get_dexen(), rules)
+                  ->ok);
+
+  run_optimize_enums_with_entries(stores);
+  return bar->get_super_class() == type::java_lang_Object();
+}
+
+} // namespace
+
+TEST_F(OptimizeEnumsTest, enumWithUnkeptMethodsIsBoxed) {
+  EXPECT_TRUE(bar_boxed_with_keep_rules(""));
+}
+
+// A keep rule preserves a method's signature for code Redex does not see,
+// such as reflection, even when `allowobfuscation` lets Redex rename the
+// method. Boxing Bar would change `take` to take an `Integer`.
+TEST_F(OptimizeEnumsTest, keptRenamableMethodTakingEnumKeepsEnum) {
+  EXPECT_FALSE(bar_boxed_with_keep_rules(R"(
+    -keepclassmembers,allowobfuscation class Holder {
+      static int take(Bar);
+    }
+  )"));
+}
+
+// Boxing Bar would make its instance method `label` static.
+TEST_F(OptimizeEnumsTest, keptRenamableInstanceMethodKeepsEnum) {
+  EXPECT_FALSE(bar_boxed_with_keep_rules(R"(
+    -keepclassmembers,allowobfuscation class Bar {
+      public int label();
+    }
+  )"));
+}
+
+// Boxing Bar would delete its constructor.
+TEST_F(OptimizeEnumsTest, keptConstructorKeepsEnum) {
+  EXPECT_FALSE(bar_boxed_with_keep_rules(R"(
+    -keepclassmembers class Bar {
+      <init>(...);
+    }
+  )"));
+}
+
+namespace {
+
+/* Run the pass with the keep `rules` applied, after adding an enum whose
+constructor takes a Bar it ignores, and a use of its class that keeps it an
+enum:
+
+  enum Outer {
+    A(Bar.Y);
+    private Outer(Bar tag) {}
+  }
+  class User { static Class<?> use_as_class() { return Outer.class; } }
+
+Return Outer's constructor after the pass, or nullptr if it is gone. */
+DexMethod* outer_ctor_after_pass_with_keep_rules(const std::string& rules) {
+  auto store = create_enum_store();
+  ClassCreator cc(DexType::make_type("LOuter;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_field(DexField::make_field("LOuter;.$VALUES:[LOuter;")
+                   ->make_concrete(ACC_PRIVATE | ACC_STATIC | ACC_FINAL |
+                                   ACC_SYNTHETIC));
+  cc.add_field(
+      DexField::make_field("LOuter;.A:LOuter;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ILBar;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-object v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (return-void)))
+  )"));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((sget-object "LBar;.Y:LBar;")
+       (move-result-pseudo-object v0)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v0) "LOuter;.<init>:(Ljava/lang/String;ILBar;)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )"));
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.use_as_class:()Ljava/lang/Class;"
+      ((const-class "LOuter;")
+       (move-result-pseudo-object v0)
+       (return-object v0)))
+  )"));
+  store.add_classes({cc.create(), uc.create()});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  EXPECT_TRUE(RedexTest::process_and_get_proguard_config(
+                  stores.front().get_dexen(), rules)
+                  ->ok);
+
+  run_optimize_enums_with_entries(stores);
+
+  EXPECT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Enum());
+  auto* ctor =
+      DexMethod::get_method("LOuter;.<init>:(Ljava/lang/String;ILBar;)V");
+  return ctor == nullptr ? nullptr : ctor->as_def();
+}
+
+bool bar_is_boxed() {
+  return type_class(DexType::get_type("LBar;"))->get_super_class() ==
+         type::java_lang_Object();
+}
+
+} // namespace
+
+TEST_F(OptimizeEnumsTest, enumInUnkeptConstructorOfAnotherEnumIsBoxed) {
+  outer_ctor_after_pass_with_keep_rules("");
+  EXPECT_TRUE(bar_is_boxed());
+}
+
+// A keep rule keeps Outer's constructor, whose signature names Bar. Boxing Bar
+// would retype it, which the type-reference update cannot do for a method it
+// may not rename.
+TEST_F(OptimizeEnumsTest, enumInKeptConstructorOfAnotherEnumStaysEnum) {
+  auto* ctor = outer_ctor_after_pass_with_keep_rules(R"(
+    -keepclassmembers class Outer {
+      <init>(...);
+    }
+  )");
+  EXPECT_NE(ctor, nullptr);
+  EXPECT_FALSE(bar_is_boxed());
+}
+
+// `allowobfuscation` lets Redex rename the constructor but not change its
+// parameter types.
+TEST_F(OptimizeEnumsTest,
+       enumInRenamableKeptConstructorOfAnotherEnumStaysEnum) {
+  auto* ctor = outer_ctor_after_pass_with_keep_rules(R"(
+    -keepclassmembers,allowobfuscation class Outer {
+      <init>(...);
+    }
+  )");
+  EXPECT_NE(ctor, nullptr);
+  EXPECT_FALSE(bar_is_boxed());
+}

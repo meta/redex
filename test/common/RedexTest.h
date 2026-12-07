@@ -107,7 +107,7 @@ struct RedexTest : public testing::Test {
     return android_sdk + "/platforms/" + android_target + "/android.jar";
   }
 
-  std::unique_ptr<keep_rules::ProguardConfiguration>
+  static std::unique_ptr<keep_rules::ProguardConfiguration>
   process_and_get_proguard_config(const std::vector<DexClasses>& dexen,
                                   const std::string& config) {
     auto pg_config = std::make_unique<keep_rules::ProguardConfiguration>();

@@ -1398,6 +1398,12 @@ bool SharedState::may_be_barrier(const IRInstruction* insn,
       }
     }
 
+    // No other instruction is a barrier, including those that resolve a type
+    // (const-class, check-cast, instance-of, new-array) or may throw. Resolving
+    // a type may run an app-defined ClassLoader's loadClass or findClass; Redex
+    // assumes that code writes no field the app reads and does not synchronize
+    // with app threads. website/docs/fb/faq/specbreaker.md is the source of
+    // truth for this assumption ("Class loading runs no app code").
     return false;
   }
 }

@@ -605,3 +605,33 @@ TEST_F(MethodUtilTest, enum_utils_values_of_input_class_is_not_clinit_benign) {
   EXPECT_FALSE(method::is_clinit_invoked_method_benign(DexMethod::get_method(
       "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;")));
 }
+
+TEST_F(MethodUtilTest, enum_utils_values_is_clinit_benign) {
+  auto make_class = [](std::string_view name, bool recorded) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    auto* cls = creator.create();
+    cls->rstate.set_generated();
+    if (recorded) {
+      enum_utils::record_holder(cls);
+    }
+  };
+  auto values = [](std::string_view cls) {
+    return DexMethod::make_method(std::string(cls) +
+                                  ".values:(I)[Ljava/lang/Integer;");
+  };
+  make_class("Lredex/$EnumUtils;", /* recorded */ true);
+  make_class("Lredex/$EnumUtils$u;", /* recorded */ true);
+  // An input class that only has a holder name.
+  make_class("Lredex/$EnumUtils$u$u;", /* recorded */ false);
+
+  EXPECT_TRUE(
+      method::is_clinit_invoked_method_benign(values("Lredex/$EnumUtils;")));
+  EXPECT_TRUE(
+      method::is_clinit_invoked_method_benign(values("Lredex/$EnumUtils$u;")));
+  EXPECT_FALSE(method::is_clinit_invoked_method_benign(
+      values("Lredex/$EnumUtils$u$u;")));
+  // A method of a holder with that name but another signature.
+  EXPECT_FALSE(method::is_clinit_invoked_method_benign(
+      DexMethod::make_method("Lredex/$EnumUtils;.values:()V")));
+}

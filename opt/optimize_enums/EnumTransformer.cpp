@@ -560,12 +560,9 @@ struct EnumUtil {
                                    uint32_t total_integer_fields) {
     always_assert(!holders.empty());
     auto* cls = holders.front().cls;
-    const auto* name = DexString::make_string("values");
-    auto* integer_array_type = type::make_array_type(INTEGER_TYPE);
-    DexProto* proto = DexProto::make_proto(
-        integer_array_type, DexTypeList::make_type_list({type::_int()}));
-    DexMethod* method = DexMethod::make_method(cls->get_type(), name, proto)
+    DexMethod* method = enum_utils::values_method(cls->get_type())
                             ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    auto* integer_array_type = method->get_proto()->get_rtype();
     method->set_code(std::make_unique<IRCode>(method, 0));
     cls->add_method(method);
     method->set_deobfuscated_name(show_deobfuscated(method));

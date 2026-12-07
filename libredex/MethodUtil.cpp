@@ -218,6 +218,9 @@ bool is_clinit_invoked_method_benign(const DexMethodRef* method_ref) {
   if (name == "clone" || name == "concat" || name == "append") {
     return true;
   }
+  if (enum_utils::is_values_method(method_ref)) {
+    return true;
+  }
 
   // With benign invocations allowed, the static initializer analysis ignores a
   // call of a listed method entirely; it does not inspect the receiver or the
@@ -513,19 +516,9 @@ bool is_clinit_invoked_method_benign(const DexMethodRef* method_ref) {
       // clang-format on
   };
 
-  if (!method_ref->is_def()) {
-    return false;
-  }
-  const auto& deobfuscated_name =
-      method_ref->as_def()->get_deobfuscated_name_or_empty();
-  // `redex.$EnumUtils` is the first holder OptimizeEnumsPass creates; its
-  // `values(int)` only reads the holders' boxed values. An input class with
-  // that name may do anything, so only a holder the pass created counts.
-  if (deobfuscated_name ==
-      "Lredex/$EnumUtils;.values:(I)[Ljava/lang/Integer;") {
-    return enum_utils::is_holder(method_ref->get_class());
-  }
-  return methods.count(deobfuscated_name) != 0u;
+  return method_ref->is_def() &&
+         (methods.count(
+              method_ref->as_def()->get_deobfuscated_name_or_empty()) != 0u);
 }
 
 const DexClass* clinit_may_have_side_effects(

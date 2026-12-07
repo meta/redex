@@ -14,6 +14,7 @@
 
 class DexClass;
 class DexField;
+class DexMethodRef;
 class DexType;
 
 /*
@@ -49,5 +50,12 @@ bool is_holder(const DexType* type);
 
 // The value whose boxed object `field` holds, if it is a holder's fN field.
 std::optional<int32_t> boxed_value(const DexField* field);
+
+// The `values:(I)[Ljava/lang/Integer;` method of `holder`, which returns the
+// boxed values below its argument.
+DexMethodRef* values_method(const DexType* holder);
+
+// Whether `method` is the `values` method of a holder.
+bool is_values_method(const DexMethodRef* method);
 
 } // namespace enum_utils

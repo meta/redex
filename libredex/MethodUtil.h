@@ -50,7 +50,9 @@ bool is_trivial_clinit(const IRCode& code);
  * True if the static initializer analysis (clinit_may_have_side_effects) may
  * ignore a call of this method. A true result does not prove the call is
  * harmless: any method named clone, concat or append is accepted by name
- * alone, whatever its class, app methods included.
+ * alone, whatever its class, app methods included. The `values(int)` method
+ * of every OptimizeEnums holder (`enum_utils::is_values_method`) is accepted
+ * too: it only reads the holders' boxed values.
  *
  * For listed library methods, ignoring the app code they run through
  * callbacks (an override of toString, hashCode or equals, a CharsetProvider,

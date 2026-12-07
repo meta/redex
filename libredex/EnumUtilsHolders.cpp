@@ -89,4 +89,16 @@ std::optional<int32_t> boxed_value(const DexField* field) {
   return static_cast<int32_t>(*value);
 }
 
+DexMethodRef* values_method(const DexType* holder) {
+  return DexMethod::make_method(
+      holder, DexString::make_string("values"),
+      DexProto::make_proto(type::make_array_type(type::java_lang_Integer()),
+                           DexTypeList::make_type_list({type::_int()})));
+}
+
+bool is_values_method(const DexMethodRef* method) {
+  return is_holder(method->get_class()) &&
+         method == values_method(method->get_class());
+}
+
 } // namespace enum_utils

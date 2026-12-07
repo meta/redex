@@ -35,8 +35,12 @@ class Pass : public Configurable {
 
   bool is_analysis_pass() const { return m_kind == ANALYSIS; }
 
-  // The newest dex version whose features this pass handles; PassManager
-  // checks it against the input (see DexVersion.h).
+  // The newest dex version whose features `run_pass` accepts: PassManager
+  // aborts the run on input with a feature of a newer version (see
+  // DexVersion.h). Raising it to dex_version::kMethodHandles or more takes
+  // on the contract in DexMethodHandle.h: each decision to delete a member,
+  // change a prototype, make a method static or merge a class asks
+  // `method::MethodHandlePins`.
   virtual int pass_support_dex_version() { return dex_version::kBaseline; }
 
   bool need_dex_version_support(int input_dex_version,

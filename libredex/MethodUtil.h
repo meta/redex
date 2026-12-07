@@ -15,6 +15,7 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "IROpcode.h"
+#include "ReachableClasses.h"
 #include "WellKnownTypes.h"
 
 namespace method {
@@ -192,6 +193,104 @@ struct MethodHandleFields {
  * annotations in `scope` hold name.
  */
 MethodHandleFields gather_method_handle_fields(const Scope& scope);
+
+/**
+ * The classes, methods and fields that the method handles of a scope pin.
+ * Code that Redex cannot see may use such a member through the handle, as
+ * through reflection, so a pass must not delete a pinned method or field,
+ * make a pinned method static or change its prototype, or merge a pinned
+ * class. `gather_method_handle_pins` gathers it.
+ *
+ * A handle held by code of `caller` (nullptr outside code) pins these
+ * internal members:
+ * - methods: the method that it names, when that method is defined; the
+ *   method that it resolves to (`resolve_call`); every method that calling it
+ *   can run on some ART version (`resolve_method_handle_callees`); and, for a
+ *   handle that calls a method for which `resolve_method_handle_callees` gives
+ *   none, every method that `PossibleCallTargets` visits for a call of its
+ *   opcode that does not resolve;
+ * - fields: the field that it names, when that field is defined, and the
+ *   field that it resolves to (`resolve_field_handle`);
+ * - classes: the class that it names, and the class of the member that it
+ *   resolves to (`resolve_method_handle`, `resolve_field_handle`).
+ *
+ * The value is an immutable snapshot of the scope that it was gathered from;
+ * `can_delete`, `root` and `can_change_signature` read the keep state of the
+ * member when asked. It stays valid until a change to the holders of handles,
+ * to the identity or access of members or to the class hierarchy can change
+ * what a handle resolves to; after such a change, gather it again. A change
+ * that only removes holders of handles leaves it a superset of what the
+ * remaining handles pin, so a decision may go on using it. A handle
+ * that any class holds can name a member of any class, so a decision gathers
+ * it from the whole program, even when it changes only some classes. Gather
+ * it where a decision needs it and keep it no longer than that operation:
+ * never in ReferencedState, RedexContext or a static. Queries are const reads,
+ * safe from parallel walks.
+ */
+class MethodHandlePins {
+ public:
+  // Whether a handle pins `cls`, `method` or `field`. A consumer whose keep
+  // handling differs from that of the queries below asks this: one that
+  // ignores keep rules, tests another keep predicate or transforms kept
+  // members.
+  bool contains(const DexClass* cls) const { return m_classes.count(cls) != 0; }
+  bool contains(const DexMethod* method) const {
+    return m_methods.count(method) != 0;
+  }
+  bool contains(const DexField* field) const {
+    return m_fields.count(field) != 0;
+  }
+
+  // Whether calling a handle may run `method` as its resolved method: a method
+  // that `resolve_method_handle_callees` gives for a handle, or, for a handle
+  // for which it gives none, one that `PossibleCallTargets` visits. Calling an
+  // invoke-instance or invoke-interface handle can also run an override of
+  // such a method, which a caller adds itself if it needs it; as this does
+  // not say which handle a method comes from, adding the overrides of every
+  // such method gives a superset. A pin is not a call: an invoke-direct handle
+  // of `A.m` held by code of `C extends B extends A`, where `B` overrides `m`,
+  // pins `A.m`, but `resolve_method_handle_callees` does not give `A.m`.
+  bool is_callee(const DexMethod* method) const {
+    return m_callees.count(method) != 0;
+  }
+
+  // `::can_delete` of a member that no handle pins.
+  template <class DexMember>
+  bool can_delete(const DexMember* member) const {
+    return ::can_delete(member) && !contains(member);
+  }
+
+  template <class DexMember>
+  bool root(const DexMember* member) const {
+    return !can_delete(member);
+  }
+
+  // `method::can_change_signature` of a method that no handle pins.
+  bool can_change_signature(const DexMethod* method) const {
+    return method::can_change_signature(method) && !contains(method);
+  }
+
+ private:
+  MethodHandlePins() = default;
+  friend MethodHandlePins gather_method_handle_pins(const Scope& scope);
+
+  InsertOnlyConcurrentSet<const DexClass*> m_classes;
+  InsertOnlyConcurrentSet<const DexMethod*> m_methods;
+  InsertOnlyConcurrentSet<const DexMethod*> m_callees;
+  InsertOnlyConcurrentSet<const DexField*> m_fields;
+};
+
+/**
+ * What the method handles that code, static field values and annotations in
+ * `scope` hold pin (see `MethodHandlePins`).
+ *
+ * Redex assumes that every method handle that the program holds was published
+ * (`RedexContext::has_method_handles`): the dex loader, the IR assembler and
+ * MethodHandleRewriter publish theirs. So when none was ever published, this
+ * returns an empty value at once; with `slow_invariants_debug`, it first
+ * asserts that `scope` holds no handle.
+ */
+[[nodiscard]] MethodHandlePins gather_method_handle_pins(const Scope& scope);
 
 using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
 

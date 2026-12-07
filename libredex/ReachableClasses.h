@@ -46,6 +46,9 @@ void init_reachable_classes(const Scope& scope,
 void recompute_reachable_from_xml_layouts(const Scope& scope,
                                           const std::string& apk_dir);
 
+// `can_delete` and `root` read the keep state, which method handles do not
+// set: a decision on input that holds handles (dex 038/039) asks
+// `method::MethodHandlePins`.
 template <class DexMember>
 inline bool can_delete(DexMember* member) {
   return !member->is_external() && member->rstate.can_delete();

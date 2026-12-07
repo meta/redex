@@ -7,8 +7,10 @@
 
 #include "MethodUtil.h"
 
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexAnnotation.h"
+#include "DexMethodHandle.h"
 #include "DexUtil.h"
 #include "EnumUtilsHolders.h"
 #include "IRAssembler.h"
@@ -33,6 +35,26 @@ DexClass* make_class_with_methods(const char* name,
     creator.add_method(assembler::method_from_string(method));
   }
   return creator.create();
+}
+
+// Attaches to `cls` an annotation whose value is `method_handle`.
+void annotate_with_method_handle(DexClass* cls,
+                                 DexMethodHandle* method_handle) {
+  auto annotation = std::make_unique<DexAnnotation>(
+      DexType::make_type("LAnno;"), DAV_RUNTIME);
+  annotation->add_element(
+      "value", std::make_unique<DexEncodedValueMethodHandle>(method_handle));
+  auto annotation_set = std::make_unique<DexAnnotationSet>();
+  annotation_set->add_annotation(std::move(annotation));
+  always_assert(cls->attach_annotation_set(std::move(annotation_set)));
+}
+
+const DexMethod* method_def(const char* method) {
+  return DexMethod::get_method(method)->as_def();
+}
+
+const DexClass* class_def(const char* type) {
+  return type_class(DexType::get_type(type));
 }
 
 } // namespace
@@ -493,6 +515,337 @@ TEST_F(MethodUtilTest, gather_method_handle_fields_named_through_subclass) {
 
   EXPECT_TRUE(fields.contains(DexField::get_field("LBase;.slot:I")->as_def()));
   EXPECT_TRUE(fields.undefined.empty());
+}
+
+// A method handle pins the method that it names wherever it is held: in code,
+// as the bootstrap method and arguments of a call site, in a static field value
+// or in an annotation. An invoke-instance handle that names a method by a
+// subclass also pins the method that it resolves to. Calling each of these
+// handles runs the method that it pins. The handles also pin the classes that
+// they name, `LSub;` among them, which declares no method, and the classes of
+// the methods that they resolve to.
+TEST_F(MethodUtilTest, gather_method_handle_pins_methods_and_classes) {
+  auto* base = make_class_with_methods("LBase;", type::java_lang_Object(), {R"(
+    (method (public) "LBase;.run:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* sub = make_class_with_methods("LSub;", base->get_type(), {});
+  auto* boot = make_class_with_methods("LBoot;", type::java_lang_Object(), {R"(
+    (method (public static) "LBoot;.bootstrap:(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/CallSite;"
+     ((const v0 0) (return-object v0)))
+  )"});
+  auto* foo = make_class_with_methods("LFoo;", type::java_lang_Object(),
+                                      {
+                                          R"(
+    (method (public static) "LFoo;.compute:(I)I" ((load-param v0) (return v0)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.linked:()V" ((return-void)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.stored:()V" ((return-void)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.annotated:()V" ((return-void)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.unnamed:()V" ((return-void)))
+  )",
+                                      });
+  auto* user = make_class_with_methods("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:()V"
+     (
+      (const-method-handle invoke-static "LFoo;.compute:(I)I")
+      (move-result-pseudo-object v0)
+      (const-method-handle invoke-instance "LSub;.run:()V")
+      (move-result-pseudo-object v0)
+      (invoke-static () "LUser;.placeholder:()V")
+      (return-void)
+     )
+    )
+  )"});
+  std::vector<std::unique_ptr<DexEncodedValue>> bootstrap_args;
+  bootstrap_args.push_back(
+      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
+          METHOD_HANDLE_TYPE_INVOKE_STATIC, "LFoo;.linked:()V")));
+  redex::make_invoke_custom(
+      DexMethod::get_method("LUser;.use:()V")->as_def()->get_code(), "run",
+      "()V", std::move(bootstrap_args));
+  user->add_field(
+      DexField::make_field("LUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_STATIC,
+                                            "LFoo;.stored:()V"))));
+  annotate_with_method_handle(
+      user,
+      redex::make_method_handle(METHOD_HANDLE_TYPE_INVOKE_STATIC,
+                                "LFoo;.annotated:()V"));
+
+  auto pins = method::gather_method_handle_pins({base, sub, boot, foo, user});
+
+  const char* bootstrap =
+      "LBoot;.bootstrap:(Ljava/lang/invoke/MethodHandles$Lookup;"
+      "Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+      "Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/CallSite;";
+  for (const auto* method : {
+           "LFoo;.compute:(I)I",
+           "LBase;.run:()V",
+           bootstrap,
+           "LFoo;.linked:()V",
+           "LFoo;.stored:()V",
+           "LFoo;.annotated:()V",
+       }) {
+    EXPECT_TRUE(pins.contains(method_def(method))) << method;
+    EXPECT_TRUE(pins.is_callee(method_def(method))) << method;
+  }
+  EXPECT_FALSE(pins.contains(method_def("LFoo;.unnamed:()V")));
+  EXPECT_FALSE(pins.contains(method_def("LUser;.use:()V")));
+  for (const auto* type : {"LBase;", "LSub;", "LBoot;", "LFoo;"}) {
+    EXPECT_TRUE(pins.contains(class_def(type))) << type;
+  }
+  EXPECT_FALSE(pins.contains(class_def("LUser;")));
+}
+
+// An invoke-direct method handle of `LA;.m` in `LC;`, a subclass of `LB;`,
+// which overrides `m`, names `LA;.m` and runs `LB;.m` on Android 9: it pins
+// both, and only `LB;.m` is a callee. ART versions disagree on what it runs,
+// so it resolves to no method, and of the classes only the one it names is
+// pinned.
+TEST_F(MethodUtilTest, gather_method_handle_pins_invoke_direct) {
+  auto* a = make_class_with_methods("LA;", type::java_lang_Object(), {R"(
+    (method (public) "LA;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* b = make_class_with_methods("LB;", a->get_type(), {R"(
+    (method (public) "LB;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* c = make_class_with_methods("LC;", b->get_type(), {R"(
+    (method (public static) "LC;.use:()V"
+     (
+      (const-method-handle invoke-direct "LA;.m:()V")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )"});
+
+  auto pins = method::gather_method_handle_pins({a, b, c});
+
+  EXPECT_TRUE(pins.contains(method_def("LA;.m:()V")));
+  EXPECT_FALSE(pins.is_callee(method_def("LA;.m:()V")));
+  EXPECT_TRUE(pins.contains(method_def("LB;.m:()V")));
+  EXPECT_TRUE(pins.is_callee(method_def("LB;.m:()V")));
+  EXPECT_FALSE(pins.contains(method_def("LC;.use:()V")));
+  EXPECT_TRUE(pins.contains(a));
+  EXPECT_FALSE(pins.contains(b));
+  EXPECT_FALSE(pins.contains(c));
+}
+
+// class Base extends Missing {} // Missing is not in the input
+// class Sub extends Base { public void m() {} }
+// class Other { public void m() {} }
+// class User { MethodHandle h = <invoke-instance handle of Base.m>; }
+//
+// The handle resolves to no method, so it pins the methods with its name and
+// prototype that may run on a `Base`, and calling it may run them: `Sub.m()`,
+// but not `Other.m()`.
+TEST_F(MethodUtilTest, gather_method_handle_pins_unresolved) {
+  create_object_class();
+  auto* base =
+      make_class_with_methods("LBase;", DexType::make_type("LMissing;"), {});
+  auto* sub = make_class_with_methods("LSub;", base->get_type(), {R"(
+    (method (public) "LSub;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* other =
+      make_class_with_methods("LOther;", type::java_lang_Object(), {R"(
+    (method (public) "LOther;.m:()V" ((load-param-object v0) (return-void)))
+  )"});
+  auto* user = make_class_with_methods("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:()V"
+     (
+      (const-method-handle invoke-instance "LBase;.m:()V")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )"});
+
+  auto pins = method::gather_method_handle_pins({base, sub, other, user});
+
+  EXPECT_TRUE(pins.contains(method_def("LSub;.m:()V")));
+  EXPECT_TRUE(pins.is_callee(method_def("LSub;.m:()V")));
+  EXPECT_FALSE(pins.contains(method_def("LOther;.m:()V")));
+  EXPECT_FALSE(pins.is_callee(method_def("LOther;.m:()V")));
+  EXPECT_TRUE(pins.contains(base));
+  EXPECT_FALSE(pins.contains(sub));
+}
+
+// A field method handle pins its field wherever it is held: in code, in a
+// static field value or in an annotation. A handle that names a field by a
+// subclass pins the field that it resolves to, the class that it names and the
+// class of that field.
+TEST_F(MethodUtilTest, gather_method_handle_pins_fields) {
+  ClassCreator base(DexType::make_type("LFields;"));
+  base.set_super(type::java_lang_Object());
+  for (const auto* field :
+       {"LFields;.read:I", "LFields;.written:I", "LFields;.unnamed:I"}) {
+    base.add_field(
+        DexField::make_field(field)->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  }
+  base.add_field(
+      DexField::make_field("LFields;.annotated:I")->make_concrete(ACC_PUBLIC));
+  auto* base_cls = base.create();
+  ClassCreator sub(DexType::make_type("LSubFields;"));
+  sub.set_super(base_cls->get_type());
+  auto* sub_cls = sub.create();
+
+  ClassCreator user(DexType::make_type("LFieldUser;"));
+  user.set_super(type::java_lang_Object());
+  user.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFieldUser;.use:()V"
+     (
+      (const-method-handle static-get "LSubFields;.read:I")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )"));
+  user.add_field(
+      DexField::make_field("LFieldUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
+          ->make_concrete(
+              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+              std::make_unique<DexEncodedValueMethodHandle>(
+                  redex::make_method_handle(METHOD_HANDLE_TYPE_STATIC_PUT,
+                                            "LFields;.written:I"))));
+  auto* user_cls = user.create();
+  annotate_with_method_handle(
+      user_cls, redex::make_method_handle(METHOD_HANDLE_TYPE_INSTANCE_GET,
+                                          "LFields;.annotated:I"));
+
+  auto pins = method::gather_method_handle_pins({base_cls, sub_cls, user_cls});
+
+  auto pinned = [&](const char* field) {
+    return pins.contains(DexField::get_field(field)->as_def());
+  };
+  EXPECT_TRUE(pinned("LFields;.read:I"));
+  EXPECT_TRUE(pinned("LFields;.written:I"));
+  EXPECT_TRUE(pinned("LFields;.annotated:I"));
+  EXPECT_FALSE(pinned("LFields;.unnamed:I"));
+  EXPECT_FALSE(pinned("LFieldUser;.HANDLE:Ljava/lang/invoke/MethodHandle;"));
+  EXPECT_FALSE(pins.contains(method_def("LFieldUser;.use:()V")));
+  EXPECT_TRUE(pins.contains(base_cls));
+  EXPECT_TRUE(pins.contains(sub_cls));
+  EXPECT_FALSE(pins.contains(user_cls));
+}
+
+// `can_delete`, `root` and `can_change_signature` combine the keep state with
+// the pins: a kept member and a pinned one are roots, a plain one is not. An
+// external method is never deletable, and the pins hold no external member,
+// even one that a handle names.
+TEST_F(MethodUtilTest, gather_method_handle_pins_composed_queries) {
+  ClassCreator lib(DexType::make_type("LLib;"));
+  lib.set_super(type::java_lang_Object());
+  lib.set_external();
+  auto* external =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LLib;.external:()V"));
+  external->set_access(ACC_PUBLIC | ACC_STATIC);
+  external->set_external();
+  lib.add_method(external);
+  lib.create();
+  auto* foo = make_class_with_methods("LFoo;", type::java_lang_Object(),
+                                      {
+                                          R"(
+    (method (public static) "LFoo;.plain:()V" ((return-void)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.kept:()V" ((return-void)))
+  )",
+                                          R"(
+    (method (public static) "LFoo;.pinned:()V" ((return-void)))
+  )",
+                                      });
+  auto* user = make_class_with_methods("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:()V"
+     (
+      (const-method-handle invoke-static "LFoo;.pinned:()V")
+      (move-result-pseudo-object v0)
+      (const-method-handle invoke-static "LLib;.external:()V")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )
+  )"});
+  auto* plain = DexMethod::get_method("LFoo;.plain:()V")->as_def();
+  auto* kept = DexMethod::get_method("LFoo;.kept:()V")->as_def();
+  kept->rstate.set_root();
+  auto* pinned = DexMethod::get_method("LFoo;.pinned:()V")->as_def();
+
+  auto pins = method::gather_method_handle_pins({foo, user});
+
+  EXPECT_FALSE(pins.contains(plain));
+  EXPECT_TRUE(pins.can_delete(plain));
+  EXPECT_FALSE(pins.root(plain));
+  EXPECT_TRUE(pins.can_change_signature(plain));
+
+  EXPECT_FALSE(pins.contains(kept));
+  EXPECT_FALSE(pins.can_delete(kept));
+  EXPECT_TRUE(pins.root(kept));
+  EXPECT_FALSE(pins.can_change_signature(kept));
+
+  EXPECT_TRUE(pins.contains(pinned));
+  EXPECT_TRUE(::can_delete(pinned));
+  EXPECT_FALSE(pins.can_delete(pinned));
+  EXPECT_TRUE(pins.root(pinned));
+  EXPECT_TRUE(method::can_change_signature(pinned));
+  EXPECT_FALSE(pins.can_change_signature(pinned));
+
+  EXPECT_FALSE(pins.contains(external));
+  EXPECT_FALSE(pins.can_delete(external));
+  EXPECT_TRUE(pins.root(external));
+
+  EXPECT_TRUE(pins.contains(foo));
+  EXPECT_FALSE(pins.can_delete(foo));
+  EXPECT_TRUE(pins.can_delete(user));
+}
+
+// When no method handle was ever published, the program holds none, and the
+// pins are empty.
+TEST_F(MethodUtilTest, gather_method_handle_pins_without_handles) {
+  auto* foo = make_class_with_methods("LFoo;", type::java_lang_Object(), {R"(
+    (method (public static) "LFoo;.run:()V"
+     ((invoke-static () "LFoo;.run:()V") (return-void)))
+  )"});
+  ASSERT_FALSE(g_redex->has_method_handles());
+
+  auto pins = method::gather_method_handle_pins({foo});
+
+  EXPECT_FALSE(pins.contains(foo));
+  EXPECT_FALSE(pins.contains(method_def("LFoo;.run:()V")));
+  EXPECT_FALSE(pins.is_callee(method_def("LFoo;.run:()V")));
+}
+
+// A method handle that code holds but that was never published breaks what the
+// collector assumes; with `slow_invariants_debug`, it reports the handle.
+TEST_F(MethodUtilTest, gather_method_handle_pins_rejects_unpublished_handle) {
+  auto* foo = make_class_with_methods("LFoo;", type::java_lang_Object(), {R"(
+    (method (public static) "LFoo;.run:()V" ((return-void)))
+  )"});
+  auto unpublished = std::make_unique<DexMethodHandle>(
+      METHOD_HANDLE_TYPE_INVOKE_STATIC, DexMethod::get_method("LFoo;.run:()V"));
+  auto* code = DexMethod::get_method("LFoo;.run:()V")->as_def()->get_code();
+  code->set_registers_size(1);
+  auto ret = code->begin();
+  code->insert_before(ret, (new IRInstruction(OPCODE_CONST_METHOD_HANDLE))
+                               ->set_methodhandle(unpublished.get()));
+  code->insert_before(
+      ret, (new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT))->set_dest(0));
+  ASSERT_FALSE(g_redex->has_method_handles());
+  const bool slow_invariants = slow_invariants_debug;
+  slow_invariants_debug = true;
+  ScopeGuard restore_slow_invariants{
+      [slow_invariants]() { slow_invariants_debug = slow_invariants; }};
+
+  EXPECT_THROW((void)method::gather_method_handle_pins({foo}), RedexException);
 }
 
 // class Base extends Missing {} // Missing is not in the input

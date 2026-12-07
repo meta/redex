@@ -59,7 +59,11 @@ class DexType;
  * const-method-type) only if `Pass::pass_support_dex_version()` is at least
  * that version; otherwise it aborts the run. A pass that raises its version
  * declares, and nothing checks, that it follows this contract and
- * DexCallSite's.
+ * DexCallSite's, and that each decision it makes to delete a member, change
+ * a method's prototype, make a method static or merge a class asks the
+ * `method::MethodHandlePins` of the scope it decides on; class merging also
+ * keeps the prototype types that
+ * `type_reference::gather_types_pinned_by_method_handle` finds.
  *
  * What a handle accesses: `method_handle_opcode` gives the instruction
  * whose rules the access follows. `resolve_method_handle` gives the method
@@ -79,16 +83,17 @@ class DexType;
  * that calls a handle: a pass may rely on a liberty only if that page states
  * it, and a new liberty is added there first.
  *
- * Members that handles name. This is the current policy, decided in the
- * shared helpers listed below. A change that a handle cannot follow is
- * skipped: code that changes a method's prototype, makes it static or
- * deletes it leaves out the methods that
- * `method::gather_methods_named_by_method_handles` returns, and class
- * merging leaves out the classes that `class_merging::MergeabilityChecker`
- * finds handles referring to. A change that a handle can follow, such as
- * renaming a member, retargeting a reference to a deleted method or
- * replacing a type everywhere, is made in every holder of the handle,
- * through MethodHandleRewriter or by renaming the member in place. For a
+ * Members that handles name. Code that Redex cannot see may use a member
+ * that a handle names, as through reflection. `method::MethodHandlePins`
+ * states which classes, methods and fields the handles of a scope pin; the
+ * helpers listed below give part of them. A change that a handle cannot
+ * follow is skipped: code that changes a method's prototype, makes it static
+ * or deletes it leaves out the pinned methods, or the part of them that the
+ * helper it uses gives, and class merging leaves out the classes that
+ * MergeabilityChecker finds. A change that a handle can follow, such as
+ * renaming a member, retargeting a reference to a deleted method or replacing
+ * a type everywhere, is made in every holder of the handle, through
+ * MethodHandleRewriter or by renaming the member in place. For a
  * const-method-handle or a bootstrap argument that names `Foo.bar` in
  *
  *   class Foo {
@@ -112,15 +117,21 @@ class DexType;
  * it holds, takes field handles into account as well, as constant
  * propagation, FinalInlineV2 and global type analysis do.
  *
- * The helpers do not distinguish the source patterns that produce a handle:
- * - `method::gather_methods_named_by_method_handles`: the methods that
- *   handles name, resolve to or can run;
- * - `method::gather_method_handle_callees`: the methods that calling a
- *   handle can run, which the call graph strategies root;
+ * Neither the pins nor the helpers distinguish the source patterns that
+ * produce a handle. The helpers give the internal members among their results
+ * as part of what the pins hold:
+ * - `method::gather_methods_named_by_method_handles`: the pinned methods,
+ *   but not those that `PossibleCallTargets` adds for a handle for which
+ *   `resolve_method_handle_callees` gives none;
+ * - `method::gather_method_handle_callees`: the methods for which
+ *   `MethodHandlePins::is_callee` holds, but not those that
+ *   `PossibleCallTargets` adds; the call graph strategies root them;
  * - `method::gather_fields_named_by_method_handles` and
- *   `method::gather_method_handle_fields`: the fields that handles name or
- *   resolve to, the latter with those that resolve to no definition;
- * - `class_merging::MergeabilityChecker`: the classes that handles pin.
+ *   `method::gather_method_handle_fields`: the pinned fields, the latter
+ *   with those that resolve to no definition;
+ * - `class_merging::MergeabilityChecker`: among the classes it excludes, the
+ *   pinned classes, except, for a handle in an annotation, the class of the
+ *   member that it resolves to.
  *
  * With desugaring, d8's default, Java and Kotlin lambdas, method
  * references, string concatenation, records and pattern switches compile to

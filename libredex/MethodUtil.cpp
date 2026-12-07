@@ -599,7 +599,138 @@ void walk_method_handles(const Scope& scope, const Fn& f) {
   });
 }
 
+// The rules for what one method handle, held by code of `caller` (nullptr
+// outside code), pins (see `MethodHandlePins`). Each calls `f` on a member
+// that it pins, which may be visited more than once.
+
+// The method that `method_handle` names, when that method is defined, and the
+// method that it resolves to (`resolve_call`). The methods that calling it can
+// run come from `resolve_method_handle_callees`.
+template <typename Fn>
+void for_each_method_named_by_method_handle(
+    const DexMethodHandle* method_handle, const DexMethod* caller, Fn&& f) {
+  if (!DexMethodHandle::isInvokeType(method_handle->type())) {
+    return;
+  }
+  if (auto* method = method_handle->methodref()->as_def()) {
+    f(method);
+  }
+  if (auto* method =
+          resolve_call(method_handle_opcode(method_handle),
+                       method_handle->methodref(), method_handle, caller)) {
+    f(method);
+  }
+}
+
+// For a handle that calls a method for which `resolve_method_handle_callees`
+// gives none (`callees` is its result), every method that `possible_targets`
+// visits for a call of its opcode that does not resolve.
+template <typename Fn>
+void for_each_target_of_unresolved_method_handle(
+    const PossibleCallTargets& possible_targets,
+    const DexMethodHandle* method_handle,
+    const std::vector<DexMethod*>& callees,
+    Fn&& f) {
+  if (DexMethodHandle::isInvokeType(method_handle->type()) && callees.empty()) {
+    possible_targets.for_each(
+        method_handle->methodref(),
+        opcode_to_search(method_handle_opcode(method_handle)),
+        /* resolved */ nullptr, f);
+  }
+}
+
+// The field that `method_handle` names, when that field is defined, and the
+// field that it resolves to (`resolve_field_handle`).
+template <typename Fn>
+void for_each_field_named_by_method_handle(const DexMethodHandle* method_handle,
+                                           Fn&& f) {
+  if (DexMethodHandle::isInvokeType(method_handle->type())) {
+    return;
+  }
+  if (auto* field = method_handle->fieldref()->as_def()) {
+    f(field);
+  }
+  if (auto* field = resolve_field_handle(method_handle)) {
+    f(field);
+  }
+}
+
+// The class that `method_handle` names and the class of the member that it
+// resolves to (`resolve_method_handle`, `resolve_field_handle`).
+template <typename Fn>
+void for_each_class_named_by_method_handle(const DexMethodHandle* method_handle,
+                                           const DexMethod* caller,
+                                           Fn&& f) {
+  if (DexMethodHandle::isInvokeType(method_handle->type())) {
+    f(method_handle->methodref()->get_class());
+    if (const auto* method = resolve_method_handle(method_handle, caller)) {
+      f(method->get_class());
+    }
+    return;
+  }
+  f(method_handle->fieldref()->get_class());
+  if (const auto* field = resolve_field_handle(method_handle)) {
+    f(field->get_class());
+  }
+}
+
 } // namespace
+
+MethodHandlePins gather_method_handle_pins(const Scope& scope) {
+  MethodHandlePins pins;
+  if (!g_redex->has_method_handles()) {
+    if (slow_invariants_debug) {
+      walk_method_handles(
+          scope,
+          [](const DexMethodHandle* method_handle, const DexMethod* caller) {
+            always_assert_log(false,
+                              "Method handle %s, held by %s, was never "
+                              "published",
+                              SHOW(method_handle),
+                              caller == nullptr ? "a value" : SHOW(caller));
+          });
+    }
+    return pins;
+  }
+  PossibleCallTargets possible_targets(scope);
+  auto insert_method = [&pins](const DexMethod* method) {
+    if (!method->is_external()) {
+      pins.m_methods.insert(method);
+    }
+  };
+  auto insert_callee = [&pins](const DexMethod* method) {
+    if (!method->is_external()) {
+      pins.m_methods.insert(method);
+      pins.m_callees.insert(method);
+    }
+  };
+  auto insert_field = [&pins](const DexField* field) {
+    if (!field->is_external()) {
+      pins.m_fields.insert(field);
+    }
+  };
+  auto insert_class = [&pins](const DexType* type) {
+    if (const auto* cls = type_class_internal(type)) {
+      pins.m_classes.insert(cls);
+    }
+  };
+  walk_method_handles(
+      scope,
+      [&](const DexMethodHandle* method_handle, const DexMethod* caller) {
+        for_each_method_named_by_method_handle(method_handle, caller,
+                                               insert_method);
+        auto callees = resolve_method_handle_callees(method_handle, caller);
+        for (const auto* callee : callees) {
+          insert_callee(callee);
+        }
+        for_each_target_of_unresolved_method_handle(
+            possible_targets, method_handle, callees, insert_callee);
+        for_each_field_named_by_method_handle(method_handle, insert_field);
+        for_each_class_named_by_method_handle(method_handle, caller,
+                                              insert_class);
+      });
+  return pins;
+}
 
 InsertOnlyConcurrentSet<const DexMethod*>
 gather_methods_named_by_method_handles(const Scope& scope) {
@@ -608,20 +739,13 @@ gather_methods_named_by_method_handles(const Scope& scope) {
   walk_method_handles(
       scope,
       [&](const DexMethodHandle* method_handle, const DexMethod* caller) {
-        if (!DexMethodHandle::isInvokeType(method_handle->type())) {
-          return;
-        }
-        if (auto* method = method_handle->methodref()->as_def()) {
+        auto insert = [&methods](const DexMethod* method) {
           methods.insert(method);
-        }
-        if (auto* method = resolve_call(method_handle_opcode(method_handle),
-                                        method_handle->methodref(),
-                                        method_handle, caller)) {
-          methods.insert(method);
-        }
+        };
+        for_each_method_named_by_method_handle(method_handle, caller, insert);
         for (auto* callee :
              resolve_method_handle_callees(method_handle, caller)) {
-          methods.insert(callee);
+          insert(callee);
         }
       });
   return methods;
@@ -643,20 +767,17 @@ InsertOnlyConcurrentSet<const DexMethod*> gather_method_handle_callees(
 
 namespace {
 
-// Records in `defined` the field that the field method handle
-// `method_handle` names, when that field is defined, and the field that it
-// resolves to (`resolve_field_handle`); when it resolves to no definition,
-// records the field that it names in `undefined`.
+// Records in `defined` the fields that the field method handle `method_handle`
+// pins (`for_each_field_named_by_method_handle`); when it resolves to no
+// definition, records the field that it names in `undefined`.
 void record_fields_of_method_handle(
     const DexMethodHandle* method_handle,
     InsertOnlyConcurrentSet<const DexField*>* defined,
     InsertOnlyConcurrentSet<const DexFieldRef*>* undefined) {
-  if (auto* field = method_handle->fieldref()->as_def()) {
-    defined->insert(field);
-  }
-  if (auto* field = resolve_field_handle(method_handle)) {
-    defined->insert(field);
-  } else {
+  for_each_field_named_by_method_handle(
+      method_handle,
+      [defined](const DexField* field) { defined->insert(field); });
+  if (resolve_field_handle(method_handle) == nullptr) {
     undefined->insert(method_handle->fieldref());
   }
 }
@@ -713,15 +834,9 @@ InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
   walk_method_handles(
       scope,
       [&](const DexMethodHandle* method_handle, const DexMethod* /* caller */) {
-        if (DexMethodHandle::isInvokeType(method_handle->type())) {
-          return;
-        }
-        if (auto* field = method_handle->fieldref()->as_def()) {
-          fields.insert(field);
-        }
-        if (auto* field = resolve_field_handle(method_handle)) {
-          fields.insert(field);
-        }
+        for_each_field_named_by_method_handle(
+            method_handle,
+            [&fields](const DexField* field) { fields.insert(field); });
       });
   return fields;
 }

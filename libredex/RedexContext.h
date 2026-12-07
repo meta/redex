@@ -179,6 +179,12 @@ struct RedexContext {
   void publish_callsite(DexCallSite* callsite);
   void publish_methodhandle(DexMethodHandle* methodhandle);
 
+  // Whether a method handle was ever published. Redex assumes that every
+  // handle the program holds was published (see
+  // `method::gather_method_handle_pins`), so when this is false the program
+  // holds none.
+  bool has_method_handles() const { return !m_methodhandles.empty(); }
+
   DexClass* type_class(const DexType* t) const;
   DexType* class_type(const DexClass* cls) const;
   template <class TypeClassWalkerFn = void(const DexType*, const DexClass*)>

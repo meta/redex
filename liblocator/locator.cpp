@@ -64,11 +64,29 @@ void Locator::encodeGlobalClassIndex(
     uint32_t globalClassIndex,
     size_t digits,
     char buf[encoded_global_class_index_max]) noexcept {
+  encodeClassIndex(globalClassIndex, digits, 'X', buf);
+}
+
+void Locator::encodeGlobalClassIndex(
+    uint32_t globalClassIndex,
+    size_t digits,
+    char package_letter,
+    char buf[encoded_global_class_index_max]) noexcept {
+  assert(digits <= renamed_class_index_digits_max);
+  assert(isRenamedPackageLetter(package_letter));
+  encodeClassIndex(globalClassIndex, digits, package_letter, buf);
+}
+
+void Locator::encodeClassIndex(
+    uint32_t globalClassIndex,
+    size_t digits,
+    char package_letter,
+    char buf[]) noexcept {
   assert(digits > 0 && digits <= global_class_index_digits_max);
 
   char* pos = buf;
   *pos++ = 'L';
-  *pos++ = 'X';
+  *pos++ = package_letter;
   *pos++ = '/';
 
   uint32_t num = globalClassIndex;

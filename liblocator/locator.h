@@ -13,12 +13,28 @@ namespace facebook {
 //
 // About global class indices
 //
-// A renamed class' type descriptor is of the form "LX/nnnnnn;" where nnnnnn is
-// a base-62 encoding of its "global class index".
+// The functions below write and read the descriptor "L<c>/<digits>;", where
+// <digits> is a base-62 encoding of a "global class index" and <c> is the
+// renamed package letter of the build: one letter in 'S'..'Z', the same for
+// every renamed class of that build. A renamer may put a package prefix in
+// front of the package letter ("Lcom/sdk/X/0Ab;"); such a name is not this
+// descriptor, and the decoders reject it.
 //
-// The X helps our hacked classloader recognize that a
-// class name is the output of the redex renamer and thus will
-// never be found in the Android platform.
+// The one-letter package marks a class as renamed by Redex; the Android
+// platform defines no class in such a package. A reader that does not
+// know the build's letter has to accept the whole range 'S'..'Z', so a class
+// that keeps its own name must not live in such a package. The codec only
+// checks the shape of a descriptor; it cannot tell a renamed class from another
+// class in such a package.
+//
+// Use encodeGlobalClassIndex with a package letter, which writes one to
+// renamed_class_index_digits_max digits, and decodeRenamedClassIndex, which
+// accepts exactly those. The legacy encodeGlobalClassIndex without a letter
+// writes 'X' with up to global_class_index_digits_max digits, and the legacy
+// decodeGlobalClassIndex accepts 'X' with any number of digits. These two must
+// keep that behavior, writing and accepting only 'X', while any Redex flavor
+// (unstable, staging, stable) still calls them; encodeGlobalClassIndex with a
+// package letter and decodeRenamedClassIndex replace them.
 //
 class Locator {
  public:
@@ -51,6 +67,20 @@ class Locator {
   constexpr static const unsigned base = 94;
   constexpr static const unsigned bias = '!'; // 33
 
+  // Decodes "L<c>/<digits>;", after leading '['s, for first_letter <= c <=
+  // last_letter and at most max_digits digits.
+  static inline uint32_t decodeClassIndex(
+      const char* descriptor,
+      char first_letter,
+      char last_letter,
+      size_t max_digits) noexcept;
+
+  static void encodeClassIndex(
+      uint32_t globalClassIndex,
+      size_t digits,
+      char package_letter,
+      char buf[]) noexcept;
+
  public:
   const uint32_t strnr;
   const uint32_t dexnr; // 0 == special
@@ -68,18 +98,53 @@ class Locator {
 
   // We use a base-62 encoding for global class indices.
   constexpr static const uint32_t global_class_index_digits_base = 62;
-  // Encoded global class indices are of the form "LX/000000;" with at most
-  // six digits. A class loader that picks dexes by recognizing renamed names
-  // must accept this many digits, so raising it needs a matching loader
-  // change.
+  // The legacy 'X' encoder writes at most this many digits ("LX/000000;"),
+  // and buffers are sized for it. A class loader that picks dexes by
+  // recognizing renamed names must accept this many digits, so raising it
+  // needs a matching loader change.
   constexpr static const uint32_t global_class_index_digits_max = 6;
   constexpr static const uint32_t encoded_global_class_index_max =
       3 + global_class_index_digits_max + 1 + 1;
+
+  // Names that encodeGlobalClassIndex with a package letter writes, and that
+  // decodeRenamedClassIndex accepts, have one to five digits, so every index
+  // they encode fits in 32 bits and differs from invalid_global_class_index.
+  constexpr static const uint32_t renamed_class_index_digits_max = 5;
+
+  constexpr static const char renamed_package_letter_first = 'S';
+  constexpr static const char renamed_package_letter_last = 'Z';
+  constexpr static bool isRenamedPackageLetter(char c) noexcept {
+    return c >= renamed_package_letter_first &&
+        c <= renamed_package_letter_last;
+  }
+
+  // Writes "L<package_letter>/<digits>;", NUL-terminated, to `buf` with
+  // exactly `digits` base-62 digits, most significant first, zero-padded: index
+  // 657 with 3 digits and letter 'W' gives "LW/0Ab;". The caller must pass
+  // isRenamedPackageLetter(package_letter), 0 < digits <=
+  // renamed_class_index_digits_max, and an index that fits; the encoder does
+  // not check these in release builds.
+  static void encodeGlobalClassIndex(
+      uint32_t globalClassIndex,
+      size_t digits,
+      char package_letter,
+      char buf[encoded_global_class_index_max]) noexcept;
+  // Same, with the package letter 'X' and up to global_class_index_digits_max
+  // digits.
   static void encodeGlobalClassIndex(
       uint32_t globalClassIndex,
       size_t digits,
       char buf[encoded_global_class_index_max]) noexcept;
+
   constexpr static const uint32_t invalid_global_class_index = 0xFFFFFFFF;
+  // Returns the global class index of "L<c>/<digits>;" for any c with
+  // isRenamedPackageLetter(c) and one to renamed_class_index_digits_max
+  // digits, after stripping leading '['s; invalid_global_class_index for any
+  // other descriptor, including other letters ("LJ/N;"), more digits
+  // ("LW/000000;"), a package prefix ("Lcom/X/0Ab;") and trailing characters.
+  static inline uint32_t decodeRenamedClassIndex(
+      const char* descriptor) noexcept;
+  // Same, but accepts only the package letter 'X', with any number of digits.
   static inline uint32_t decodeGlobalClassIndex(
       const char* descriptor) noexcept;
 
@@ -103,20 +168,41 @@ Locator Locator::decodeBackward(const char* endpos) noexcept {
   return Locator(str, dex, cls);
 }
 
+uint32_t Locator::decodeRenamedClassIndex(const char* descriptor) noexcept {
+  return decodeClassIndex(
+      descriptor,
+      renamed_package_letter_first,
+      renamed_package_letter_last,
+      renamed_class_index_digits_max);
+}
+
 uint32_t Locator::decodeGlobalClassIndex(const char* descriptor) noexcept {
+  return decodeClassIndex(descriptor, 'X', 'X', SIZE_MAX);
+}
+
+uint32_t Locator::decodeClassIndex(
+    const char* descriptor,
+    char first_letter,
+    char last_letter,
+    size_t max_digits) noexcept {
   // strip away array
   while (*descriptor == '[')
     ++descriptor;
 
-  // remaining descriptor would have form "LX/nnnnnn;"
-  if (descriptor[0] != 'L' || descriptor[1] != 'X' || descriptor[2] != '/') {
+  // remaining descriptor would have form "L<c>/nnnnnn;"
+  if (descriptor[0] != 'L' || descriptor[1] < first_letter ||
+      descriptor[1] > last_letter || descriptor[2] != '/') {
     return invalid_global_class_index;
   }
   descriptor += 3;
 
   uint64_t value = 0;
+  size_t digits = 0;
   char c = *(descriptor++);
   while (true) {
+    if (++digits > max_digits) {
+      return invalid_global_class_index;
+    }
     if (c >= '0' && c <= '9') {
       value += c - '0';
     } else if (c >= 'A' && c <= 'Z') {

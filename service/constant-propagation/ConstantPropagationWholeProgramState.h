@@ -79,13 +79,13 @@ class WholeProgramState {
       std::shared_ptr<const call_graph::Graph> call_graph)
       : m_call_graph(std::move(call_graph)) {}
 
-  // `method_handle_fields` are those of the whole program; the state tracks
+  // `method_handle_pins` are those of the whole program; the state tracks
   // none of the fields that a method handle names.
   WholeProgramState(const Scope&,
                     const interprocedural::FixpointIterator&,
                     const InsertOnlyConcurrentSet<DexMethod*>&,
                     const UnorderedSet<const DexType*>&,
-                    const method::MethodHandleFields& method_handle_fields,
+                    const method::MethodHandlePins& method_handle_pins,
                     const UnorderedSet<const DexField*>&,
                     std::shared_ptr<const call_graph::Graph> call_graph);
 
@@ -121,7 +121,7 @@ class WholeProgramState {
       const interprocedural::FixpointIterator& fp_iter,
       const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
       const UnorderedSet<const DexType*>& field_blocklist,
-      const method::MethodHandleFields& method_handle_fields,
+      const method::MethodHandlePins& method_handle_pins,
       const UnorderedSet<const DexField*>& definitely_assigned_ifields,
       std::shared_ptr<const call_graph::Graph> call_graph);
 
@@ -257,7 +257,7 @@ class WholeProgramState {
       const Scope& scope,
       const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
       const UnorderedSet<const DexType*>& field_blocklist,
-      const method::MethodHandleFields& method_handle_fields);
+      const method::MethodHandlePins& method_handle_pins);
 
   void collect(
       const Scope& scope,

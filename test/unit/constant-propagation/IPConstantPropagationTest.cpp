@@ -4006,8 +4006,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   fp_iter->set_whole_program_state(std::make_unique<WholeProgramState>(
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
-      UnorderedSet<const DexType*>(),
-      method::gather_method_handle_fields(scope),
+      UnorderedSet<const DexType*>(), method::gather_method_handle_pins(scope),
       UnorderedSet<const DexField*>(),
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
@@ -4523,7 +4522,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
         scope, fp_iter,
         method_override_graph::get_non_true_virtuals(*graph, scope),
         UnorderedSet<const DexType*>(),
-        method::gather_method_handle_fields(scope), definitely_assigned,
+        method::gather_method_handle_pins(scope), definitely_assigned,
         /* call_graph */ nullptr);
   }
 
@@ -4533,7 +4532,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
         scope, fp_iter,
         method_override_graph::get_non_true_virtuals(*graph, scope),
         UnorderedSet<const DexType*>(),
-        method::gather_method_handle_fields(scope), definitely_assigned,
+        method::gather_method_handle_pins(scope), definitely_assigned,
         /* call_graph */ nullptr);
   }
 
@@ -4758,8 +4757,8 @@ FieldSearch search_field_values(InterproceduralConstantPropagationTest* test,
   fp_iter->set_whole_program_state(WholeProgramState::make_field_search_start(
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
-      UnorderedSet<const DexType*>(),
-      method::gather_method_handle_fields(scope), definitely_assigned,
+      UnorderedSet<const DexType*>(), method::gather_method_handle_pins(scope),
+      definitely_assigned,
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
   auto writes = fp_iter->collect_field_writes();

@@ -1109,8 +1109,7 @@ UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
 }
 
 UnorderedSet<const DexField*> get_clinit_only_written_fields(
-    const Scope& scope,
-    const method::MethodHandleFields& method_handle_fields) {
+    const Scope& scope, const method::MethodHandlePins& method_handle_pins) {
   const auto written_outside_clinit =
       get_static_fields_written_outside_clinit(scope);
   UnorderedSet<const DexField*> fields;
@@ -1119,8 +1118,7 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
       // Like a root field, a field that a method handle names, even a get
       // handle, is not confined to the <clinit>: code outside the app may use
       // the handle, as through reflection.
-      if (!is_volatile(field) && field->rstate.can_delete() &&
-          !field->is_external() && !method_handle_fields.contains(field) &&
+      if (!is_volatile(field) && method_handle_pins.can_delete(field) &&
           written_outside_clinit.count(field) == 0) {
         fields.emplace(field);
       }

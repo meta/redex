@@ -160,7 +160,7 @@ WholeProgramState::WholeProgramState(
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const ConcurrentSet<const DexMethod*>& any_init_reachables,
     const EligibleIfields& eligible_ifields,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const bool only_aggregate_safely_inferrable_fields)
     : m_any_init_reachables(&any_init_reachables),
       m_only_aggregate_safely_inferrable_fields(
@@ -172,14 +172,9 @@ WholeProgramState::WholeProgramState(
     }
     // We assume that a field we cannot delete is marked by a Proguard keep rule
     // or an annotation. The reason behind is that the field is referenced by
-    // non-dex code.
-    if (!can_delete(field) || field->is_external() || is_volatile(field)) {
-      return;
-    }
-    // Code outside the app may get or put a field that a method handle names,
-    // as through reflection, whether code, a static field value or an
-    // annotation holds the handle.
-    if (method_handle_fields.contains(field)) {
+    // non-dex code. A field that a method handle names can be got or put
+    // through the handle, which the analysis does not model either.
+    if (!method_handle_pins.can_delete(field) || is_volatile(field)) {
       return;
     }
     m_known_fields.emplace(field);
@@ -209,7 +204,7 @@ WholeProgramState::WholeProgramState(
     const InsertOnlyConcurrentSet<DexMethod*>& non_true_virtuals,
     const ConcurrentSet<const DexMethod*>& any_init_reachables,
     const EligibleIfields& eligible_ifields,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const bool only_aggregate_safely_inferrable_fields,
     std::shared_ptr<const call_graph::Graph> call_graph)
     : WholeProgramState(scope,
@@ -217,7 +212,7 @@ WholeProgramState::WholeProgramState(
                         non_true_virtuals,
                         any_init_reachables,
                         eligible_ifields,
-                        method_handle_fields,
+                        method_handle_pins,
                         only_aggregate_safely_inferrable_fields) {
   m_call_graph = std::move(call_graph);
 }

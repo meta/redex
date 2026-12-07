@@ -84,7 +84,7 @@ class FinalInlinePassV2 : public Pass {
       const XStoreRefs*,
       const constant_propagation::NullCheckMethods& null_check_methods,
       const method_override_graph::Graph& method_override_graph,
-      const method::MethodHandleFields& method_handle_fields,
+      const method::MethodHandlePins& method_handle_pins,
       const Config& config = Config(),
       std::optional<DexStoresVector*> stores = std::nullopt);
   static Stats run_inline_ifields(
@@ -110,7 +110,7 @@ namespace final_inline {
 
 // Simplifies the class initializers of the classes in `clinit_order.ordered`,
 // which must be `init_deps::reverse_tsort_by_clinit_deps(scope)`.
-// `method_handle_fields` are those of the whole program, also when `scope`
+// `method_handle_pins` are those of the whole program, also when `scope`
 // holds only some of its classes.
 constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
@@ -121,7 +121,7 @@ constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const UnorderedSet<std::string>& allowed_opaque_callee_names,
     const constant_propagation::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods);
 

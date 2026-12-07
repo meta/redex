@@ -571,13 +571,14 @@ InsertOnlyConcurrentSet<DexField*> get_ifields_read_in_callees(
 namespace constant_propagation {
 
 UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
-    const Scope& scope,
-    const method::MethodHandleFields& method_handle_fields) {
+    const Scope& scope, const method::MethodHandlePins& method_handle_pins) {
   UnorderedSet<DexField*> ifields_candidates;
   walk::fields(scope, [&](DexField* field) {
-    // Collect instance field candidates that are non external,
-    // and can be deleted.
-    if (is_static(field) || field->is_external() || !can_delete(field) ||
+    // Collect instance field candidates that are non external, and can be
+    // deleted. Code outside the app may get or put a field that a method
+    // handle names, as through reflection, whether code, a static field value
+    // or an annotation holds the handle.
+    if (is_static(field) || !method_handle_pins.can_delete(field) ||
         is_volatile(field)) {
       return;
     }
@@ -625,11 +626,7 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
   });
   UnorderedSet<const DexField*> written_only_by_constructors;
   for (DexField* field : UnorderedIterable(ifields_candidates)) {
-    // Code outside the app may get or put a field that a method handle
-    // names, as through reflection, whether code, a static field value or an
-    // annotation holds the handle.
-    if (invalid_candidates.count(field) == 0u &&
-        !method_handle_fields.contains(field)) {
+    if (invalid_candidates.count(field) == 0u) {
       written_only_by_constructors.emplace(field);
     }
   }
@@ -639,9 +636,9 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
 UnorderedSet<const DexField*> gather_constructor_only_ifields(
     const Scope& scope,
     const local_pointers::ConstructorAccessesMap& constructor_accesses,
-    const method::MethodHandleFields& method_handle_fields) {
+    const method::MethodHandlePins& method_handle_pins) {
   auto constructor_only_ifields =
-      gather_ifields_written_only_by_constructors(scope, method_handle_fields);
+      gather_ifields_written_only_by_constructors(scope, method_handle_pins);
   ConcurrentSet<const DexField*> stored_on_other_objects;
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     if (!method::is_init(method) || method->rstate.no_optimizations()) {

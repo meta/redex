@@ -56,16 +56,15 @@ struct FinalInlineTest : public RedexTest {
     int min_sdk = 0;
     constant_propagation::NullCheckMethods state;
     auto method_override_graph = method_override_graph::build_graph(scope);
-    const auto method_handle_fields =
-        method::gather_method_handle_fields(scope);
+    const auto method_handle_pins = method::gather_method_handle_pins(scope);
     FinalInlinePassV2::run(scope, conf, min_sdk, init_classes_with_side_effects,
                            xstores, state, *method_override_graph,
-                           method_handle_fields);
+                           method_handle_pins);
 
     const auto constructor_only_ifields =
         constant_propagation::gather_constructor_only_ifields(
             scope, local_pointers::analyze_constructors(scope, {}),
-            method_handle_fields);
+            method_handle_pins);
     auto eligible_ifields =
         constant_propagation::gather_safely_inferable_ifield_candidates(
             scope, constructor_only_ifields, {}, *method_override_graph);
@@ -102,7 +101,8 @@ TEST_F(FinalInlineTest, finalFieldOfMultiConstructorClassIsEligible) {
       constant_propagation::gather_safely_inferable_ifield_candidates(
           scope,
           constant_propagation::gather_constructor_only_ifields(
-              scope, local_pointers::analyze_constructors(scope, {}), {}),
+              scope, local_pointers::analyze_constructors(scope, {}),
+              method::gather_method_handle_pins(scope)),
           {}, *method_override_graph::build_graph(scope));
   EXPECT_EQ(eligible.count(count), 1u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
@@ -123,16 +123,16 @@ TEST_F(FinalInlineTest, storeOfExcludedConstructorIsNotConstructorOnly) {
   const Scope scope{cls};
   walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
   const auto analyzed = local_pointers::analyze_constructors(scope, {});
-  EXPECT_EQ(
-      constant_propagation::gather_constructor_only_ifields(scope, analyzed, {})
-          .count(count),
-      1u);
+  EXPECT_EQ(constant_propagation::gather_constructor_only_ifields(
+                scope, analyzed, method::gather_method_handle_pins(scope))
+                .count(count),
+            1u);
   // The constructor's code may differ at runtime.
   ctor->rstate.set_no_optimizations();
-  EXPECT_EQ(
-      constant_propagation::gather_constructor_only_ifields(scope, analyzed, {})
-          .count(count),
-      0u);
+  EXPECT_EQ(constant_propagation::gather_constructor_only_ifields(
+                scope, analyzed, method::gather_method_handle_pins(scope))
+                .count(count),
+            0u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
 }
 
@@ -1764,7 +1764,7 @@ TEST_F(FinalInlineTest, putHandleOutsideSimplifiedClassesWritesField) {
       Scope{cls}, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
       null_check_methods, *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope),
+      method::gather_method_handle_pins(scope),
       init_deps::reverse_tsort_by_clinit_deps(Scope{cls}), &deleted_methods);
 
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
@@ -3527,7 +3527,7 @@ TEST_F(FinalInlineTest, fieldReadByClassInitializerOfOpaqueCalleeNotEncoded) {
       scope, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, {"LBar;.touch:()V"}, null_check_methods,
       *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope),
+      method::gather_method_handle_pins(scope),
       init_deps::reverse_tsort_by_clinit_deps(scope), &deleted_clinits);
 
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
@@ -3743,7 +3743,7 @@ TEST_F(FinalInlineTest, fieldNotReadByInitializerOutsideTheScopeEncoded) {
       scope, init_classes_with_side_effects, /* xstores */ nullptr,
       /* blocklist_types */ {}, /* allowed_opaque_callee_names */ {},
       null_check_methods, *method_override_graph::build_graph(scope),
-      method::gather_method_handle_fields(scope),
+      method::gather_method_handle_pins(scope),
       init_deps::reverse_tsort_by_clinit_deps(scope), &deleted_clinits);
 
   EXPECT_EQ(field_x->get_static_value()->value(), 5);
@@ -3776,7 +3776,7 @@ TEST_F(FinalInlineTest, clinitCycleWithoutRootIsCounted) {
   auto stats = FinalInlinePassV2::run(
       scope, conf, /* min_sdk */ 0, init_classes_with_side_effects,
       /* xstores */ nullptr, null_check_methods, *method_override_graph,
-      method::gather_method_handle_fields(scope));
+      method::gather_method_handle_pins(scope));
 
   EXPECT_EQ(stats.possible_cycles, 1);
   EXPECT_EQ(stats.left_out_classes, 2);

@@ -90,13 +90,13 @@ MaterializeResourceConstantsPass::run_impl(
   const auto clinit_order =
       init_deps::reverse_tsort_by_clinit_deps(apply_scope);
   auto null_check_methods = constant_propagation::NullCheckMethods();
-  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   final_inline::analyze_and_simplify_clinits(
       apply_scope, init_classes_with_side_effects,
       /* xstores= */ nullptr,
       /* blocklist_types= */ {}, /* allowed_opaque_callee_names= */ {},
       null_check_methods, *method_override_graph::build_graph(apply_scope),
-      method_handle_fields, clinit_order, &stats.deleted_clinits);
+      method_handle_pins, clinit_order, &stats.deleted_clinits);
   stats.left_out_classes = clinit_order.left_out.size();
   // The <clinit> of a class left out may store a value other than a field's
   // encoded value, so reads of its fields keep reading them. This is safe only

@@ -19,11 +19,11 @@ namespace constant_propagation {
 // then all come from code that runs while some object of its class is under
 // construction, which is what an aggregation of every store in the program
 // needs. Code outside the app may get or put a field that a method handle
-// names, as through reflection, so the fields that the handles of
-// `method_handle_fields` (those of the whole program) name are not included
+// pins, as through reflection, so the fields that the handles of
+// `method_handle_pins` (those of the whole program) pin are not included
 // either.
 UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
-    const Scope& scope, const method::MethodHandleFields& method_handle_fields);
+    const Scope& scope, const method::MethodHandlePins& method_handle_pins);
 
 // The fields of gather_ifields_written_only_by_constructors that those
 // constructors write only through the object under construction. No other code
@@ -36,7 +36,7 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
 UnorderedSet<const DexField*> gather_constructor_only_ifields(
     const Scope& scope,
     const local_pointers::ConstructorAccessesMap& constructor_accesses,
-    const method::MethodHandleFields& method_handle_fields);
+    const method::MethodHandlePins& method_handle_pins);
 
 // The fields of `candidate_ifields`, one of the sets above, whose values after
 // construction may be inferred from the constructors and used wherever they are

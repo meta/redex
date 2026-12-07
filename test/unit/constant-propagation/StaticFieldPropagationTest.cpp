@@ -168,8 +168,8 @@ TEST_F(StaticFieldTest, ClinitCallsPreserveOnlyInitializerConfinedFields) {
   const auto written_outside_clinit =
       cp::get_static_fields_written_outside_clinit({cls});
   EXPECT_EQ(written_outside_clinit, UnorderedSet<const DexField*>{changed});
-  const auto fields =
-      cp::get_clinit_only_written_fields({cls}, method::MethodHandleFields());
+  const auto fields = cp::get_clinit_only_written_fields(
+      {cls}, method::gather_method_handle_pins({cls}));
   EXPECT_NE(fields.count(fixed), 0);
   EXPECT_EQ(fields.count(changed), 0);
   EXPECT_EQ(fields.count(volatile_value), 0);
@@ -207,15 +207,17 @@ TEST_F(StaticFieldTest, FieldsThatMethodHandlesNameAreNotClinitOnly) {
          (sput v0 "LFoo;.named:I")
          (sput v0 "LFoo;.plain:I")
          (return-void)))
+      (method (public static) "LFoo;.handle:()V"
+        ((const-method-handle static-get "LFoo;.named:I")
+         (move-result-pseudo-object v0)
+         (return-void)))
     )
   )");
   auto* named = DexField::get_field("LFoo;.named:I")->as_def();
   auto* plain = DexField::get_field("LFoo;.plain:I")->as_def();
-  method::MethodHandleFields method_handle_fields;
-  method_handle_fields.defined.insert(named);
 
-  const auto fields =
-      cp::get_clinit_only_written_fields({cls}, method_handle_fields);
+  const auto fields = cp::get_clinit_only_written_fields(
+      {cls}, method::gather_method_handle_pins({cls}));
   EXPECT_EQ(fields.count(named), 0);
   EXPECT_NE(fields.count(plain), 0);
 }

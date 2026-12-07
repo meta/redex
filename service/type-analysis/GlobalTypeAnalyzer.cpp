@@ -476,7 +476,7 @@ std::unique_ptr<GlobalTypeAnalyzer> GlobalTypeAnalysis::analyze(
   });
   find_any_init_reachables(*method_override_graph, scope, cg);
 
-  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   // How each constructor uses `this` does not change between iterations.
   auto constructor_accesses = local_pointers::analyze_constructors(
       scope, local_pointers::get_constructors_keeping_this(scope));
@@ -489,7 +489,7 @@ std::unique_ptr<GlobalTypeAnalyzer> GlobalTypeAnalysis::analyze(
   auto constructor_only_fields =
       m_only_aggregate_safely_inferrable_fields
           ? constant_propagation::gather_constructor_only_ifields(
-                scope, constructor_accesses, method_handle_fields)
+                scope, constructor_accesses, method_handle_pins)
           : UnorderedSet<const DexField*>();
   auto gta = std::make_unique<GlobalTypeAnalyzer>(
       cg, std::move(constructor_accesses), std::move(constructor_only_fields));
@@ -503,7 +503,7 @@ std::unique_ptr<GlobalTypeAnalyzer> GlobalTypeAnalysis::analyze(
         constant_propagation::gather_safely_inferable_ifield_candidates(
             scope,
             constant_propagation::gather_ifields_written_only_by_constructors(
-                scope, method_handle_fields),
+                scope, method_handle_pins),
             {},
             *method_override_graph);
   }
@@ -515,11 +515,11 @@ std::unique_ptr<GlobalTypeAnalyzer> GlobalTypeAnalysis::analyze(
     auto wps = m_use_multiple_callee_callgraph
                    ? std::make_unique<WholeProgramState>(
                          scope, *gta, non_true_virtuals, m_any_init_reachables,
-                         eligible_ifields, method_handle_fields,
+                         eligible_ifields, method_handle_pins,
                          m_only_aggregate_safely_inferrable_fields, cg)
                    : std::make_unique<WholeProgramState>(
                          scope, *gta, non_true_virtuals, m_any_init_reachables,
-                         eligible_ifields, method_handle_fields,
+                         eligible_ifields, method_handle_pins,
                          m_only_aggregate_safely_inferrable_fields);
     trace_whole_program_state(*wps);
     trace_stats(*wps);

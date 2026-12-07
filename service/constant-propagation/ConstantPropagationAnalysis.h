@@ -269,11 +269,11 @@ UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
 
 // Returns the static fields that no code other than their declaring class's
 // <clinit> writes, excluding volatile, external and kept fields and the fields
-// that a method handle names (`method::MethodHandleFields::contains`;
-// `method_handle_fields` are those of the whole program). The returned set must
+// that a method handle names (`method::MethodHandlePins::contains`;
+// `method_handle_pins` are those of the whole program). The returned set must
 // outlive any analyzer state that refers to it.
 UnorderedSet<const DexField*> get_clinit_only_written_fields(
-    const Scope& scope, const method::MethodHandleFields& method_handle_fields);
+    const Scope& scope, const method::MethodHandlePins& method_handle_pins);
 
 class ClinitFieldAnalyzer final
     : public InstructionAnalyzerBase<ClinitFieldAnalyzer,

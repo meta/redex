@@ -88,9 +88,9 @@ class AnalyzerGenerator {
       StringAnalyzerState* string_analyzer_state,
       PackageNameState* package_name_state,
       const NullCheckMethods& null_check_methods,
-      const method::MethodHandleFields& method_handle_fields)
+      const method::MethodHandlePins& method_handle_pins)
       : m_clinit_only_fields(
-            get_clinit_only_written_fields(scope, method_handle_fields)),
+            get_clinit_only_written_fields(scope, method_handle_pins)),
         m_immut_analyzer_state(immut_analyzer_state),
         m_api_level_analyzer_state(api_level_analyzer_state),
         m_string_analyzer_state(string_analyzer_state),
@@ -167,7 +167,7 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
     StringAnalyzerState* string_analyzer_state,
     PackageNameState* package_name_state,
     const NullCheckMethods& null_check_methods) {
-  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   auto method_override_graph = mog::build_graph(scope);
   std::shared_ptr<call_graph::Graph> cg;
   {
@@ -189,7 +189,7 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
       cg,
       AnalyzerGenerator(scope, immut_analyzer_state, api_level_analyzer_state,
                         string_analyzer_state, package_name_state,
-                        null_check_methods, method_handle_fields),
+                        null_check_methods, method_handle_pins),
       cg_for_wps);
   auto non_true_virtuals =
       mog::get_non_true_virtuals(*method_override_graph, scope);
@@ -203,7 +203,7 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
       !search_field_values(scope,
                            WholeProgramState::make_field_search_start(
                                scope, *fp_iter, non_true_virtuals,
-                               m_config.field_blocklist, method_handle_fields,
+                               m_config.field_blocklist, method_handle_pins,
                                definitely_assigned_ifields, cg_for_wps),
                            fp_iter.get())) {
     // Run the bootstrap. All field value and method return values are
@@ -217,7 +217,7 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
     // Build an approximation of all the field values and method return values.
     auto wps = std::make_unique<WholeProgramState>(
         scope, *fp_iter, non_true_virtuals, m_config.field_blocklist,
-        method_handle_fields, definitely_assigned_ifields, cg_for_wps);
+        method_handle_pins, definitely_assigned_ifields, cg_for_wps);
     // If this approximation is not better than the previous one, we are done.
     if (fp_iter->get_whole_program_state().leq(*wps)) {
       break;

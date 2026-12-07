@@ -202,13 +202,13 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     const UnorderedSet<std::string>& allowed_opaque_callee_names,
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods) {
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   cp::WholeProgramState wps(blocklist_types);
   const auto clinit_only_fields =
-      cp::get_clinit_only_written_fields(scope, method_handle_fields);
+      cp::get_clinit_only_written_fields(scope, method_handle_pins);
 
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
@@ -515,14 +515,14 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run(
     const XStoreRefs* xstores,
     const cp::NullCheckMethods& null_check_methods,
     const method_override_graph::Graph& method_override_graph,
-    const method::MethodHandleFields& method_handle_fields,
+    const method::MethodHandlePins& method_handle_pins,
     const Config& config,
     std::optional<DexStoresVector*> stores) {
   size_t deleted_clinits = 0;
   const auto clinit_order = reverse_tsort_by_clinit_deps(scope);
   auto wps = final_inline::analyze_and_simplify_clinits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
-      {}, null_check_methods, method_override_graph, method_handle_fields,
+      {}, null_check_methods, method_override_graph, method_handle_pins,
       clinit_order, &deleted_clinits);
   auto res = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
@@ -569,17 +569,19 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
   XStoreRefs xstores(stores, conf.normal_primary_dex());
   cp::NullCheckMethods null_check_methods;
   // The steps below change method bodies and delete <clinit>s, but never which
-  // virtual methods exist, so one graph serves both field analyses.
+  // virtual methods exist, so one graph serves both field analyses. They may
+  // remove method handles but add none, and keep every field, so the pins stay
+  // a superset of what the remaining handles pin.
   auto method_override_graph = method_override_graph::build_graph(scope);
-  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   auto sfield_stats = run(scope, conf, min_sdk, init_classes_with_side_effects,
                           &xstores, null_check_methods, *method_override_graph,
-                          method_handle_fields, m_config, &stores);
+                          method_handle_pins, m_config, &stores);
   FinalInlinePassV2::Stats ifield_stats{};
   if (m_config.inline_instance_field) {
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(
         scope, local_pointers::analyze_constructors(scope, {}),
-        method_handle_fields);
+        method_handle_pins);
     cp::EligibleIfields eligible_ifields =
         cp::gather_safely_inferable_ifield_candidates(
             scope, constructor_only_ifields, m_config.allowlist_method_names,

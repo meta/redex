@@ -1404,15 +1404,13 @@ void ApkResources::fully_qualify_layout(
 }
 
 namespace {
+// Returns what `read` returns for the binary XML file at `file_path`, or
+// std::nullopt when the file is missing or empty, or when ResXMLTree::setTo
+// rejects it. `read` handles any error it meets while walking the document.
 template <typename ValueType>
-std::optional<ValueType> read_xml_value(
+std::optional<ValueType> read_xml_file(
     const std::string& file_path,
-    const std::string& tag_name,
-    const uint8_t& data_type,
-    const char* attribute_namespace,
-    const std::string& attribute,
-    const std::function<std::optional<ValueType>(android::ResXMLTree&, size_t)>&
-        attribute_reader) {
+    const std::function<std::optional<ValueType>(android::ResXMLTree&)>& read) {
   if (!boost::filesystem::exists(file_path)) {
     return std::nullopt;
   }
@@ -1433,25 +1431,39 @@ std::optional<ValueType> read_xml_value(
             file_path.c_str());
     return std::nullopt;
   }
+  return read(parser);
+}
 
-  const android::String16 tag(tag_name.c_str());
-  android::ResXMLParser::event_code_t event_code;
-  do {
-    event_code = parser.next();
-    if (event_code == android::ResXMLParser::START_TAG) {
-      size_t outLen;
-      auto el_name = android::String16(parser.getElementName(&outLen));
-      if (el_name == tag) {
-        auto idx =
-            find_attribute(parser, attribute_namespace, attribute.c_str());
-        if (idx && parser.getAttributeDataType(*idx) == data_type) {
-          return attribute_reader(parser, *idx);
-        }
-      }
-    }
-  } while ((event_code != android::ResXMLParser::END_DOCUMENT) &&
-           (event_code != android::ResXMLParser::BAD_DOCUMENT));
-  return std::nullopt;
+template <typename ValueType>
+std::optional<ValueType> read_xml_value(
+    const std::string& file_path,
+    const std::string& tag_name,
+    const uint8_t& data_type,
+    const char* attribute_namespace,
+    const std::string& attribute,
+    const std::function<std::optional<ValueType>(android::ResXMLTree&, size_t)>&
+        attribute_reader) {
+  return read_xml_file<ValueType>(
+      file_path, [&](android::ResXMLTree& parser) -> std::optional<ValueType> {
+        const android::String16 tag(tag_name.c_str());
+        android::ResXMLParser::event_code_t event_code;
+        do {
+          event_code = parser.next();
+          if (event_code == android::ResXMLParser::START_TAG) {
+            size_t outLen;
+            auto el_name = android::String16(parser.getElementName(&outLen));
+            if (el_name == tag) {
+              auto idx = find_attribute(parser, attribute_namespace,
+                                        attribute.c_str());
+              if (idx && parser.getAttributeDataType(*idx) == data_type) {
+                return attribute_reader(parser, *idx);
+              }
+            }
+          }
+        } while ((event_code != android::ResXMLParser::END_DOCUMENT) &&
+                 (event_code != android::ResXMLParser::BAD_DOCUMENT));
+        return std::nullopt;
+      });
 }
 } // namespace
 

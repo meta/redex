@@ -796,15 +796,20 @@ bool DeserializeConfigFromPb(const aapt::pb::Configuration& pb_config,
 
 using StyleResource = resources::StyleResource;
 using StyleModificationSpec = resources::StyleModificationSpec;
-std::optional<int32_t> BundleResources::get_min_sdk() {
-  std::string base_manifest = (boost::filesystem::path(m_directory) /
-                               "base/manifest/AndroidManifest.xml")
-                                  .string();
-  std::optional<int32_t> result = std::nullopt;
+
+namespace {
+// Returns the root element of the base module's manifest, or std::nullopt when
+// the base manifest is missing or empty, or its root node is not an element.
+std::optional<aapt::pb::XmlElement> read_base_manifest_root(
+    const std::string& directory) {
+  std::string base_manifest =
+      (boost::filesystem::path(directory) / "base/manifest/AndroidManifest.xml")
+          .string();
   if (!boost::filesystem::exists(base_manifest)) {
-    return result;
+    return std::nullopt;
   }
   TRACE(RES, 1, "Reading proto xml at %s", base_manifest.c_str());
+  std::optional<aapt::pb::XmlElement> root;
   read_protobuf_file_contents(
       base_manifest,
       [&](google::protobuf::io::CodedInputStream& input, size_t /*size*/) {
@@ -813,27 +818,32 @@ std::optional<int32_t> BundleResources::get_min_sdk() {
         always_assert_log(read_finish, "BundleResource failed to read %s",
                           base_manifest.c_str());
         if (pb_node.has_element()) {
-          const auto& manifest_element = pb_node.element();
-          for (const aapt::pb::XmlNode& pb_child : manifest_element.child()) {
-            if (pb_child.node_case() == aapt::pb::XmlNode::NodeCase::kElement) {
-              const auto& pb_element = pb_child.element();
-              if (pb_element.name() == "uses-sdk") {
-                if (has_primitive_attribute(
-                        pb_element,
-                        resources::ANDROID_XML_NAMESPACE,
-                        "minSdkVersion",
-                        aapt::pb::Primitive::kIntDecimalValue)) {
-                  result = std::optional<int32_t>(get_int_attribute_value(
-                      pb_element, resources::ANDROID_XML_NAMESPACE,
-                      "minSdkVersion"));
-                  return;
-                }
-              }
-            }
-          }
+          root = std::move(*pb_node.mutable_element());
         }
       });
-  return result;
+  return root;
+}
+} // namespace
+
+std::optional<int32_t> BundleResources::get_min_sdk() {
+  auto manifest_element = read_base_manifest_root(m_directory);
+  if (!manifest_element) {
+    return std::nullopt;
+  }
+  for (const aapt::pb::XmlNode& pb_child : manifest_element->child()) {
+    if (pb_child.node_case() == aapt::pb::XmlNode::NodeCase::kElement) {
+      const auto& pb_element = pb_child.element();
+      if (pb_element.name() == "uses-sdk" &&
+          has_primitive_attribute(pb_element,
+                                  resources::ANDROID_XML_NAMESPACE,
+                                  "minSdkVersion",
+                                  aapt::pb::Primitive::kIntDecimalValue)) {
+        return get_int_attribute_value(
+            pb_element, resources::ANDROID_XML_NAMESPACE, "minSdkVersion");
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 ManifestClassInfo BundleResources::get_manifest_class_info() {
@@ -850,30 +860,16 @@ ManifestClassInfo BundleResources::get_manifest_class_info() {
 }
 
 std::optional<std::string> BundleResources::get_manifest_package_name() {
-  std::string base_manifest = (boost::filesystem::path(m_directory) /
-                               "base/manifest/AndroidManifest.xml")
-                                  .string();
-  std::optional<std::string> result = std::nullopt;
-  if (!boost::filesystem::exists(base_manifest)) {
-    return result;
+  auto manifest_element = read_base_manifest_root(m_directory);
+  if (!manifest_element) {
+    return std::nullopt;
   }
-  TRACE(RES, 1, "Reading proto xml at %s", base_manifest.c_str());
-  read_protobuf_file_contents(
-      base_manifest,
-      [&](google::protobuf::io::CodedInputStream& input, size_t /*size*/) {
-        aapt::pb::XmlNode pb_node;
-        bool read_finish = pb_node.ParseFromCodedStream(&input);
-        always_assert_log(read_finish, "BundleResource failed to read %s",
-                          base_manifest.c_str());
-        if (pb_node.has_element()) {
-          const auto* pb_attr =
-              find_attribute(pb_node.element(), NO_XML_NAMESPACE, "package");
-          if (pb_attr != nullptr) {
-            result = pb_attr->value();
-          }
-        }
-      });
-  return result;
+  const auto* pb_attr =
+      find_attribute(*manifest_element, NO_XML_NAMESPACE, "package");
+  if (pb_attr == nullptr) {
+    return std::nullopt;
+  }
+  return pb_attr->value();
 }
 
 namespace {

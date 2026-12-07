@@ -305,68 +305,6 @@ TEST_F(MethodUtilTest, gather_method_handle_callees) {
   EXPECT_EQ(callees.size(), 2);
 }
 
-// A field method handle names its field wherever it is held: in code, in a
-// static field value or in an annotation. A handle that names a field by a
-// subclass names the field that it resolves to.
-TEST_F(MethodUtilTest, gather_fields_named_by_method_handles) {
-  ClassCreator base(DexType::make_type("LFields;"));
-  base.set_super(type::java_lang_Object());
-  for (const auto* field :
-       {"LFields;.read:I", "LFields;.written:I", "LFields;.unnamed:I"}) {
-    base.add_field(
-        DexField::make_field(field)->make_concrete(ACC_PUBLIC | ACC_STATIC));
-  }
-  base.add_field(
-      DexField::make_field("LFields;.annotated:I")->make_concrete(ACC_PUBLIC));
-  auto* base_cls = base.create();
-  ClassCreator sub(DexType::make_type("LSubFields;"));
-  sub.set_super(base_cls->get_type());
-  auto* sub_cls = sub.create();
-
-  ClassCreator user(DexType::make_type("LFieldUser;"));
-  user.set_super(type::java_lang_Object());
-  user.add_method(assembler::method_from_string(R"(
-    (method (public static) "LFieldUser;.use:()V"
-     (
-      (const-method-handle static-get "LSubFields;.read:I")
-      (move-result-pseudo-object v0)
-      (const-method-handle invoke-static "LFieldUser;.use:()V")
-      (move-result-pseudo-object v0)
-      (return-void)
-     )
-    )
-  )"));
-  user.add_field(
-      DexField::make_field("LFieldUser;.HANDLE:Ljava/lang/invoke/MethodHandle;")
-          ->make_concrete(
-              ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
-              std::make_unique<DexEncodedValueMethodHandle>(
-                  redex::make_method_handle(METHOD_HANDLE_TYPE_STATIC_PUT,
-                                            "LFields;.written:I"))));
-  auto* user_cls = user.create();
-  auto annotation = std::make_unique<DexAnnotation>(
-      DexType::make_type("LAnno;"), DAV_RUNTIME);
-  annotation->add_element(
-      "value",
-      std::make_unique<DexEncodedValueMethodHandle>(redex::make_method_handle(
-          METHOD_HANDLE_TYPE_INSTANCE_GET, "LFields;.annotated:I")));
-  auto annotation_set = std::make_unique<DexAnnotationSet>();
-  annotation_set->add_annotation(std::move(annotation));
-  ASSERT_TRUE(user_cls->attach_annotation_set(std::move(annotation_set)));
-
-  auto fields = method::gather_fields_named_by_method_handles(
-      {base_cls, sub_cls, user_cls});
-
-  auto named = [&](const char* field) {
-    return fields.count(DexField::get_field(field)->as_def()) != 0;
-  };
-  EXPECT_TRUE(named("LFields;.read:I"));
-  EXPECT_TRUE(named("LFields;.written:I"));
-  EXPECT_TRUE(named("LFields;.annotated:I"));
-  EXPECT_FALSE(named("LFields;.unnamed:I"));
-  EXPECT_EQ(fields.size(), 3);
-}
-
 // Every field method handle names its field, wherever it is held: in code, in
 // a static field value or in an annotation. A handle that calls a method names
 // no field.

@@ -799,6 +799,41 @@ DexClass* make_app_setting(const std::string& app_type,
 
 } // namespace
 
+// A static-put method handle of the R array can store another array after the
+// <clinit>, so the array is unknown; without the handle, it is analyzed.
+TEST_F(RClassTest, arrayNamedByMethodHandleIsReported) {
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/R$styleable_handle;"
+      (field (public static) "Lcom/redextest/R$styleable_handle;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_handle;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f010000))
+          (sput-object v1 "Lcom/redextest/R$styleable_handle;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* setter_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/Setter;"
+      (method (public static) "Lcom/redextest/Setter;.handle:()Ljava/lang/invoke/MethodHandle;"
+        (
+          (const-method-handle static-put "Lcom/redextest/R$styleable_handle;.ids:[I")
+          (move-result-pseudo-object v0)
+          (return-object v0)
+        )
+      )
+    )
+  )");
+
+  EXPECT_TRUE(r_class_arrays_known(global_resources_config, {r_cls}));
+  EXPECT_FALSE(
+      r_class_arrays_known(global_resources_config, {r_cls, setter_cls}));
+}
+
 // Synthetic example of R classes that store into each other's fields, so each
 // starts the other's initializer, in a cycle that no class without
 // dependencies reaches, and neither reads the other:

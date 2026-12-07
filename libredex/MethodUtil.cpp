@@ -828,19 +828,6 @@ gather_possible_targets_of_unknown_calls(const Scope& scope) {
   return targets;
 }
 
-InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
-    const Scope& scope) {
-  InsertOnlyConcurrentSet<const DexField*> fields;
-  walk_method_handles(
-      scope,
-      [&](const DexMethodHandle* method_handle, const DexMethod* /* caller */) {
-        for_each_field_named_by_method_handle(
-            method_handle,
-            [&fields](const DexField* field) { fields.insert(field); });
-      });
-  return fields;
-}
-
 MethodHandleFields gather_method_handle_fields(const Scope& scope) {
   InsertOnlyConcurrentSet<const DexField*> defined;
   InsertOnlyConcurrentSet<const DexFieldRef*> undefined;

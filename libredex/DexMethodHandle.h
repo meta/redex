@@ -126,9 +126,8 @@ class DexType;
  * - `method::gather_method_handle_callees`: the methods for which
  *   `MethodHandlePins::is_callee` holds, but not those that
  *   `PossibleCallTargets` adds; the call graph strategies root them;
- * - `method::gather_fields_named_by_method_handles` and
- *   `method::gather_method_handle_fields`: the pinned fields, the latter
- *   with those that resolve to no definition;
+ * - `method::gather_method_handle_fields`: the pinned fields, with those
+ *   that resolve to no definition;
  * - `class_merging::MergeabilityChecker`: among the classes it excludes, the
  *   pinned classes, except, for a handle in an annotation, the class of the
  *   member that it resolves to.

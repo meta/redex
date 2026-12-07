@@ -803,7 +803,7 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   // reflection.
   const auto written_outside_clinit =
       cp::get_static_fields_written_outside_clinit(scope);
-  const auto method_handle_fields = method::gather_method_handle_fields(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   for (auto* cls : r_classes) {
     for (auto* field : cls->get_sfields()) {
       if (!type::is_array(field->get_type())) {
@@ -813,10 +813,10 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
         return report_unknown_array(
             cls, show(field) + " is stored outside the <clinit> of its class");
       }
-      if (method_handle_fields.contains(field)) {
+      if (method_handle_pins.contains(field)) {
         return report_unknown_array(
             cls, show(field) +
-                     " is named by a method handle, which code outside "
+                     " is pinned by a method handle, which code outside "
                      "the app may use");
       }
     }

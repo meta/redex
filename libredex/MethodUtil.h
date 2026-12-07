@@ -148,17 +148,6 @@ InsertOnlyConcurrentSet<const DexMethod*>
 gather_possible_targets_of_unknown_calls(const Scope& scope);
 
 /**
- * The fields that the method handles in `scope` get or put: for every method
- * handle that code, a static field value or an annotation in `scope` holds, the
- * field that it names and the field that it resolves to
- * (`resolve_field_handle`). Such a handle reads or writes its field without a
- * field instruction, so a pass that learns how a field is used from field
- * instructions alone cannot delete, move or rewrite these fields.
- */
-InsertOnlyConcurrentSet<const DexField*> gather_fields_named_by_method_handles(
-    const Scope& scope);
-
-/**
  * The fields that the field method handles of a program name. Code outside the
  * app can get or put such a field through a handle, as through reflection, so
  * analyses treat these fields like root fields. An analysis that changes only
@@ -170,9 +159,9 @@ struct MethodHandleFields {
   using NamesAndTypes =
       UnorderedMap<const DexString*, UnorderedSet<const DexType*>>;
 
-  // The defined fields that field handles name, found as
-  // `gather_fields_named_by_method_handles` finds them. Ask `contains` whether
-  // a handle can access a given field.
+  // The defined fields that field handles name; among internal fields,
+  // exactly those that `MethodHandlePins` pins. Ask `contains` whether a
+  // handle can access a given field.
   UnorderedSet<const DexField*> defined;
   // The names and types of the fields that handles name but that resolve to no
   // definition: a field of a library class that Redex did not load, for

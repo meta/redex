@@ -77,10 +77,9 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::remove_escaping_instance(
   // A method handle that gets or puts INSTANCE cannot be rewritten into a new
   // instance, and would name the removed field. Code, static field values and
   // annotations can hold one.
-  const auto named_by_method_handles =
-      method::gather_fields_named_by_method_handles(scope);
+  const auto method_handle_pins = method::gather_method_handle_pins(scope);
   for (const auto& [field, _] : UnorderedIterable(concurrent_instance_map)) {
-    if (named_by_method_handles.count(field->as_def()) != 0u) {
+    if (method_handle_pins.contains(field->as_def())) {
       remove_list.insert(field);
     }
   }

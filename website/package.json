@@ -40,7 +40,6 @@
     "@babel/runtime-corejs3": "^7.26.10",
     "@babel/runtime": "^7.26.10",
     "@babel/plugin-transform-modules-systemjs": "^7.29.4",
-    "@docusaurus/**/diff": ">=8.0.3",
     "diff": ">=5.2.2",
     "svgo": ">=3.3.3",
     "lodash": ">=4.18.0",

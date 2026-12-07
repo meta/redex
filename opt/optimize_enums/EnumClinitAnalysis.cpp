@@ -716,9 +716,15 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
                                    ConstantReadSummaries* reads) {
   always_assert(is_enum(cls));
 
-  auto* code = cls->get_clinit()->get_code();
+  // An enum without constants has nothing in <clinit> once its empty values
+  // array is gone, so a pass may have deleted <clinit>.
+  const auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr) {
+    return EnumAttributes();
+  }
+  const auto* code = clinit->get_code();
   always_assert(code->cfg_built());
-  auto& cfg = code->cfg();
+  const auto& cfg = code->cfg();
   // The analysis cannot model such calls in <clinit> or in the constructors it
   // follows, so it leaves the enum unanalyzed.
   const auto& ctors = cls->get_ctors();

@@ -85,6 +85,12 @@ struct Config {
    */
   bool box_enums_with_delegating_ctors{false};
   /**
+   * Whether an enum whose values array was deleted, as RemoveUnusedFieldsPass
+   * does once nothing reads it, may be boxed. A Kotlin enum with `$ENTRIES`
+   * still needs one.
+   */
+  bool box_enums_without_values_array{false};
+  /**
    * The API of the minimum SDK, which decides whether a class may reference an
    * external type it does not reference yet (see RefChecker), or null when its
    * file is missing, which makes every external type unavailable.

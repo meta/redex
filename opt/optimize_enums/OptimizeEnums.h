@@ -47,6 +47,7 @@ class OptimizeEnumsPass : public Pass {
   bool m_box_enums_with_object_fields;
   bool m_box_enums_with_several_ctors;
   bool m_box_enums_with_delegating_ctors;
+  bool m_box_enums_without_values_array;
   std::vector<const DexType*> m_enum_to_integer_allowlist;
 };
 

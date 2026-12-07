@@ -623,6 +623,40 @@ TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
   EXPECT_EQ(baz->get_super_class(), type::java_lang_Enum());
 }
 
+// An enum without <clinit>, as an enum without constants is left once passes
+// delete its empty values array and then the empty <clinit>, is kept.
+TEST_F(OptimizeEnumsTest, enumWithoutClinitIsKept) {
+  DexStoresVector stores({create_enum_store()});
+  ClassCreator cc(DexType::make_type("LNoInit;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LNoInit;.<init>:(Ljava/lang/String;I)V"
+      (
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* no_init = cc.create();
+  no_init->get_ctors().front()->get_code()->build_cfg();
+  stores[0].add_classes({no_init});
+
+  optimize_enums::OptimizeEnumsPass pass;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"] =
+      pass_option("box_enums_without_values_array", true);
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  PassManager manager({&pass}, conf, RedexOptions{});
+  manager.run_passes(stores, conf);
+
+  EXPECT_EQ(no_init->get_super_class(), type::java_lang_Enum());
+}
+
 // One allocation instruction inside a loop can create both a named constant
 // and an extra instance kept only in the values array.
 TEST_F(OptimizeEnumsTest, repeatedAllocationSiteKeepsEnum) {
@@ -846,10 +880,14 @@ constexpr const char* KOTLINC_MODE_ENTRIES_CLINIT_TAIL = R"(
       (return-void)
   )";
 
-void run_optimize_enums_with_entries(DexStoresVector& stores) {
+void run_optimize_enums_with_entries(DexStoresVector& stores,
+                                     Json::Value options = Json::objectValue) {
   optimize_enums::OptimizeEnumsPass pass;
+  if (!options.isMember("support_kt_19_enum_entries")) {
+    options["support_kt_19_enum_entries"] = true;
+  }
   Json::Value conf_obj;
-  conf_obj["OptimizeEnumsPass"]["support_kt_19_enum_entries"] = true;
+  conf_obj["OptimizeEnumsPass"] = options;
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
   PassManager manager({&pass}, conf, RedexOptions{});
@@ -1102,6 +1140,81 @@ TEST_F(OptimizeEnumsTest, valuesArrayPassedAsEnumArrayKeepsEnum) {
   run_optimize_enums_with_entries(stores);
 
   EXPECT_EQ(reg->get_super_class(), type::java_lang_Enum());
+}
+
+// The enum `Flag` that an earlier OptimizeEnums run kept and whose unused
+// `values()` it deleted, which leaves a write-only values array that
+// RemoveUnusedFieldsPass then deletes:
+//
+//   enum Flag { A, B }  // `values()` and `$VALUES` are gone
+DexClass* make_enum_without_values_array() {
+  ClassCreator cc(DexType::make_type("LFlag;"));
+  cc.set_super(type::java_lang_Enum());
+  cc.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  for (const auto* name : {"LFlag;.A:LFlag;", "LFlag;.B:LFlag;"}) {
+    auto* constant = dynamic_cast<DexField*>(DexField::make_field(name));
+    constant->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM);
+    cc.add_field(constant);
+  }
+  cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LFlag;.<init>:(Ljava/lang/String;I)V"
+      (
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+        (return-void)
+      )
+    )
+  )"));
+  cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFlag;.<clinit>:()V"
+     (
+      (const-string "A")
+      (move-result-pseudo-object v1)
+      (const v2 0)
+      (new-instance "LFlag;")
+      (move-result-pseudo-object v3)
+      (invoke-direct (v3 v1 v2) "LFlag;.<init>:(Ljava/lang/String;I)V")
+      (sput-object v3 "LFlag;.A:LFlag;")
+      (const-string "B")
+      (move-result-pseudo-object v1)
+      (const v2 1)
+      (new-instance "LFlag;")
+      (move-result-pseudo-object v4)
+      (invoke-direct (v4 v1 v2) "LFlag;.<init>:(Ljava/lang/String;I)V")
+      (sput-object v4 "LFlag;.B:LFlag;")
+      (return-void)
+     )
+    )
+  )"));
+  auto* flag = cc.create();
+  for (auto* m : flag->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  return flag;
+}
+
+// Nothing reads the deleted values array of `Flag`, so a later run may box the
+// enum.
+TEST_F(OptimizeEnumsTest, secondRunBoxesEnumWithoutValuesArray) {
+  DexStoresVector stores({create_enum_store()});
+  auto* flag = make_enum_without_values_array();
+  stores[0].add_classes({flag});
+  run_optimize_enums_with_entries(
+      stores, pass_option("box_enums_without_values_array", true));
+  EXPECT_EQ(flag->get_super_class(), type::java_lang_Object());
+}
+
+// Without `box_enums_without_values_array`, `Flag` stays an enum for that
+// reason alone.
+TEST_F(OptimizeEnumsTest, enumWithoutValuesArrayStaysEnumWhenOptionIsOff) {
+  DexStoresVector stores({create_enum_store()});
+  auto* flag = make_enum_without_values_array();
+  stores[0].add_classes({flag});
+  run_optimize_enums_with_entries(
+      stores, pass_option("box_enums_without_values_array", false));
+  EXPECT_EQ(flag->get_super_class(), type::java_lang_Enum());
 }
 
 // An `EnumEntries` that the factory builds from the values array and that

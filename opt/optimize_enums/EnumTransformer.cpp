@@ -2199,7 +2199,6 @@ class EnumTransformer final {
       return false;
     });
 
-    always_assert(!synth_fields.empty());
     auto& dmethods = enum_cls->get_dmethods();
     // Delete <init>, values() and valueOf(String) methods, and clean <clinit>.
     std::erase_if(dmethods, [&, this](auto* method) {

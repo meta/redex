@@ -329,7 +329,8 @@ class OptimizeEnums {
       const bool allow_entries =
           support_kt_19_enum_entries &&
           DexType::get_type(optimize_enums::KT_ENUM_ENTRIES_TYPE) != nullptr;
-      if (!only_has_expected_static_synth_fields(cls, allow_entries)) {
+      if (!only_has_expected_static_synth_fields(
+              cls, allow_entries, config.box_enums_without_values_array)) {
         utypes.insert(allow_entries ? UnsafeType::kUnexpectedSynthFields
                                     : UnsafeType::kMoreThanOneSynthField);
       }
@@ -500,14 +501,18 @@ class OptimizeEnums {
  private:
   /**
    * The synthetic static fields must be the values array and, when
-   * `allow_entries`, Kotlin's `$ENTRIES`, each at most once. Boxing deletes
-   * just these, so another one, like javac's `$assertionsDisabled` once the
-   * values array was removed, must keep the enum. Both are recognized by their
-   * types, since shrinkers that ran on a library before Redex may have renamed
-   * them.
+   * `allow_entries`, Kotlin's `$ENTRIES`, which kotlinc builds from the values
+   * array, each at most once. Boxing deletes just these, so another one, like
+   * javac's `$assertionsDisabled` once the values array was removed, must keep
+   * the enum. Both are recognized by their types, since shrinkers that ran on a
+   * library before Redex may have renamed them. When `allow_missing_values`,
+   * an enum without `$ENTRIES` may have no values array: RemoveUnusedFieldsPass
+   * deletes it once nothing reads it, as after an earlier OptimizeEnums run
+   * deleted an unused `values()`.
    */
   bool only_has_expected_static_synth_fields(const DexClass* cls,
-                                             bool allow_entries) {
+                                             bool allow_entries,
+                                             bool allow_missing_values) {
     const auto synth_access = optimize_enums::synth_access();
     bool has_values = false;
     bool has_entries = false;
@@ -524,10 +529,11 @@ class OptimizeEnums {
         return false;
       }
     }
-    if (!has_values) {
+    if (!has_values && (has_entries || !allow_missing_values)) {
       TRACE(ENUM, 2, "No synthetic values field found on %s", SHOW(cls));
+      return false;
     }
-    return has_values;
+    return true;
   }
 
   /**
@@ -989,6 +995,11 @@ void OptimizeEnumsPass::bind_config() {
        "their class without side effects, like the one Kotlin generates for "
        "default arguments. An enum with several constructors that call "
        "Enum.<init> also needs box_enums_with_several_ctors.");
+  bind("box_enums_without_values_array", false,
+       m_box_enums_without_values_array,
+       "Box enums whose values array was deleted, as RemoveUnusedFieldsPass "
+       "does once nothing reads it; Kotlin enums with an entries field still "
+       "need it.");
 }
 
 void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
@@ -1015,6 +1026,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.box_enums_with_object_fields = m_box_enums_with_object_fields;
     config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
     config.box_enums_with_delegating_ctors = m_box_enums_with_delegating_ctors;
+    config.box_enums_without_values_array = m_box_enums_without_values_array;
     const auto min_sdk = mgr.get_redex_options().min_sdk;
     if (conf.get_android_sdk_api_file(min_sdk)) {
       config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);

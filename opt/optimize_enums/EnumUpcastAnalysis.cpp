@@ -680,27 +680,15 @@ class EnumUpcastDetector {
       }
     }
     auto* method = resolve_method(method_ref, MethodSearch::Static);
-    if ((method == nullptr) ||
-        !params_contain_object_type(method, OBJECT_TYPE)) {
-      process_general_invocation(insn, env);
-      return;
-    }
-    auto summary_it = m_config->param_summary_map.find(method);
-    UnorderedSet<uint16_t>* safe_params = nullptr;
-    if (summary_it != m_config->param_summary_map.end()) {
-      auto& summary = summary_it->second;
-      safe_params = &summary.safe_params;
-    }
-
-    auto* const args = method->get_proto()->get_args();
-    auto it = args->begin();
-    for (size_t arg_id = 0; arg_id < insn->srcs_size(); ++arg_id, ++it) {
-      if ((safe_params != nullptr) && (safe_params->count(arg_id) != 0u)) {
-        continue;
+    if ((method != nullptr) &&
+        params_contain_object_type(method, OBJECT_TYPE)) {
+      auto summary_it = m_config->param_summary_map.find(method);
+      if (summary_it != m_config->param_summary_map.end()) {
+        process_general_invocation(insn, env, summary_it->second.safe_params);
+        return;
       }
-      reject_if_inconsistent(insn, env->get(insn->src(arg_id)), *it,
-                             UnsafeType::kUsageCastParameter);
     }
+    process_general_invocation(insn, env);
   }
 
   /**
@@ -791,7 +779,9 @@ class EnumUpcastDetector {
   /**
    * Analyze invoke instruction's arguments, if the type of arguments are not
    * consistent with the method signature, reject these types. The sources in
-   * `unchecked_srcs` are not checked here.
+   * `unchecked_srcs` are not checked here: the instance a candidate's
+   * constructor initializes, or `Object` arguments the callee does not let
+   * escape except by returning them (see `ParamSummary`).
    */
   void process_general_invocation(
       const IRInstruction* insn,

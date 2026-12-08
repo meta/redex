@@ -158,8 +158,10 @@ class Value {
   bool m_narrow_constant{false};
 };
 
-// What the uses of a register require of it: the type each use demands.
-// `meet_with` keeps each demand; `widest()` resolves them into one type.
+// What the uses of a register require of it: the type each use demands, and
+// the register category (a one-register primitive, a wide pair or a
+// reference) of every use and every copy. `meet_with` keeps each demand;
+// `widest()` resolves them into one type.
 class Demand {
  public:
   // No use demands anything.
@@ -167,6 +169,10 @@ class Demand {
   static Demand unknown();
   // A use requiring `t`; unknown for nullptr.
   static Demand of_use(const DexType* t);
+  // A `move`, `move-wide` or `move-object` of the value. It demands no type,
+  // only its register category: ART's verifier rejects a `move` of a
+  // reference and a `move-object` of a primitive.
+  static Demand of_copy(IROpcode op);
 
   void meet_with(const Demand& other);
   // Given this demand on the result of an `and`, `or` or `xor`, the demand it
@@ -177,16 +183,21 @@ class Demand {
   // an `int` demand is met by any integral operand.
   Demand through_bitwise() const;
 
+  // Whether no use demands a type; copies may still demand a category.
   bool is_none() const;
   // The widest type every use accepts; nullptr when a demand is unknown, there
   // is no use, or no one type is accepted by every use: two classes or
-  // categories, or `char` beside `byte` or `short`.
+  // categories, a category some copy does not take, or `char` beside `byte` or
+  // `short`.
   const DexType* widest() const;
+  // Whether `t` is of the register category that every use and copy takes.
+  bool admits_category_of(const DexType* t) const;
   // Whether every use accepts the integral value `value`: every integral type a
   // use needs holds it, so with no use any value is accepted. A use that needs
-  // any other type accepts no integral value. ART would take a constant at a
-  // `float` use, and 0 at a reference use, but this answers no for those too.
-  // When the type a use needs is unknown, nothing is accepted.
+  // any other type, and a copy of a wide pair or a reference, accepts no
+  // integral value. ART would take a constant at a `float` use, and 0 at a
+  // reference use, but this answers no for those too. When the type a use
+  // needs is unknown, nothing is accepted.
   bool accepts(const IntegralType& value) const;
 
  private:
@@ -194,11 +205,15 @@ class Demand {
   uint8_t m_integral{0};
   uint8_t m_primitives{0};
   UnorderedSet<const DexType*> m_references;
+  // Bit k: every use and copy takes a value of the k-th register category.
+  uint8_t m_categories{0b111};
 };
 
 // The type of a value passed into outlined code: the widest type every use
 // accepts, so that the signature does not depend on what one caller holds.
 // When the uses do not determine a type, the type of the value `supply` gives.
+// nullptr when that type is not of the register category every use and copy
+// takes (`Demand::admits_category_of`).
 const DexType* declare_parameter(const Demand& uses,
                                  const std::function<Value()>& supply);
 
@@ -236,6 +251,8 @@ const DexType* declare_parameter(const Demand& uses,
 //    with.
 //  - The uses have no widest type, or the type a use needs is unknown: refuse.
 //    No declared type satisfies the uses.
+//  - Any type above that is not of the register category every use and copy
+//    takes (`Demand::admits_category_of`) is refused too.
 //
 // `supply` gives the value that reaches the register at the call, as the caller
 // holds it; it is called only when the uses do not refuse the value.
@@ -319,7 +336,8 @@ class OutlinerTypeAnalysis {
   // `int` otherwise, and any other producer by its result type.
   art::Value value_of_producers(const UnorderedSet<const IRInstruction*>& defs);
 
-  // What the instructions of `pc` require of the value `reg` holds on entry.
+  // What the instructions of `pc` require of the value `reg` holds on entry,
+  // through moves, each of which demands its register category.
   // `result` is the register the candidate gives back, with its declared type.
   art::Demand demand_in_candidate(
       const PartialCandidate& pc,
@@ -327,7 +345,8 @@ class OutlinerTypeAnalysis {
       const std::optional<std::pair<reg_t, const DexType*>>& result);
 
   // What the uses within `scope` require of the values `seeds` define, through
-  // moves and the bitwise operations that can keep a boolean.
+  // moves, each of which demands its register category, and the bitwise
+  // operations that can keep a boolean.
   art::Demand demand_of_uses(
       const sparta::PatriciaTreeSet<IRInstruction*>& seeds,
       const Membership& scope);

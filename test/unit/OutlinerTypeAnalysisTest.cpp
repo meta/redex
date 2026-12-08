@@ -899,6 +899,20 @@ TEST_F(OutlinerTypeAnalysisTest, demand_accepts) {
 
   const auto unknown = art::Demand::unknown();
   EXPECT_FALSE(unknown.accepts(IT::of(type::_boolean())));
+
+  // A copy demands only its register category: a `move` accepts any integral
+  // value, a `move-object` or a `move-wide` none.
+  EXPECT_TRUE(art::Demand::of_copy(OPCODE_MOVE).accepts(IT::of(type::_int())));
+  EXPECT_FALSE(
+      art::Demand::of_copy(OPCODE_MOVE_OBJECT).accepts(IT::of(type::_int())));
+  EXPECT_FALSE(
+      art::Demand::of_copy(OPCODE_MOVE_OBJECT).accepts(IT::constant(0)));
+  EXPECT_FALSE(
+      art::Demand::of_copy(OPCODE_MOVE_WIDE).accepts(IT::of(type::_int())));
+  auto copied_char = art::Demand::of_use(type::_char());
+  copied_char.meet_with(art::Demand::of_copy(OPCODE_MOVE));
+  EXPECT_TRUE(copied_char.accepts(IT::constant(65)));
+  EXPECT_FALSE(copied_char.accepts(IT::of(type::_byte())));
 }
 
 // A parameter holds the passed values in every order ART may merge them.

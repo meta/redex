@@ -148,6 +148,21 @@ uint8_t primitive_bit(const DexType* t) {
   return 0;
 }
 
+// The bit of the register category that the move `op` copies, in a category
+// mask: a one-register primitive, a wide pair or a reference.
+uint8_t move_category_bit(IROpcode op) {
+  switch (op) {
+  case OPCODE_MOVE:
+    return 1;
+  case OPCODE_MOVE_WIDE:
+    return 2;
+  case OPCODE_MOVE_OBJECT:
+    return 4;
+  default:
+    not_reached_log("not a move: %s", SHOW(op));
+  }
+}
+
 // Sorts `t` into the masks and set that `art::Value` and `art::Demand` keep.
 void add_integral(uint8_t* integral, const DexType* t) {
   *integral |= 1u << integral_index(t);
@@ -437,6 +452,13 @@ Demand Demand::of_use(const DexType* t) {
   }
   Demand d;
   classify(t, &d.m_integral, &d.m_primitives, &d.m_references);
+  d.m_categories = move_category_bit(opcode::move_opcode(t));
+  return d;
+}
+
+Demand Demand::of_copy(IROpcode op) {
+  Demand d;
+  d.m_categories = move_category_bit(op);
   return d;
 }
 
@@ -445,6 +467,7 @@ void Demand::meet_with(const Demand& other) {
   m_integral |= other.m_integral;
   m_primitives |= other.m_primitives;
   insert_unordered_iterable(m_references, other.m_references);
+  m_categories &= other.m_categories;
 }
 
 Demand Demand::through_bitwise() const {
@@ -491,17 +514,19 @@ const DexType* Demand::widest() const {
   if (kinds != 1) {
     return nullptr;
   }
-  if (integral != nullptr) {
-    return integral;
-  }
-  if (m_primitives != 0) {
-    return primitive_dex_type(m_primitives);
-  }
-  return *unordered_any(types);
+  const auto* t = integral != nullptr ? integral
+                  : m_primitives != 0 ? primitive_dex_type(m_primitives)
+                                      : *unordered_any(types);
+  return admits_category_of(t) ? t : nullptr;
+}
+
+bool Demand::admits_category_of(const DexType* t) const {
+  return (m_categories & move_category_bit(opcode::move_opcode(t))) != 0;
 }
 
 bool Demand::accepts(const IntegralType& value) const {
-  if (m_unknown || m_primitives != 0 || !m_references.empty()) {
+  if (m_unknown || m_primitives != 0 || !m_references.empty() ||
+      !admits_category_of(type::_int())) {
     return false;
   }
   for (uint8_t k = 0; k < kNumIntegral; ++k) {
@@ -514,10 +539,11 @@ bool Demand::accepts(const IntegralType& value) const {
 
 const DexType* declare_parameter(const Demand& uses,
                                  const std::function<Value()>& supply) {
-  if (const auto* t = uses.widest()) {
-    return t;
+  const auto* t = uses.widest();
+  if (t == nullptr) {
+    t = supply().upper();
   }
-  return supply().upper();
+  return t != nullptr && uses.admits_category_of(t) ? t : nullptr;
 }
 
 bool accepts_argument(const DexType* parameter, const Value& passed) {
@@ -561,13 +587,17 @@ std::optional<const DexType*> declare_parameter_preferring_supply(
     const Demand& uses, const std::function<Value()>& supply) {
   if (uses.is_none()) {
     const auto value = supply();
+    const DexType* t = nullptr;
     if (const auto integral = value.integral()) {
-      return integral->is_constant() ? type::_int() : integral->type();
+      t = integral->is_constant() ? type::_int() : integral->type();
+    } else if (const auto* upper = value.upper();
+               accepts_argument(upper, value)) {
+      t = upper;
     }
-    if (const auto* t = value.upper(); accepts_argument(t, value)) {
-      return t;
+    if (t == nullptr || !uses.admits_category_of(t)) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    return t;
   }
   // `widest()` is also nullptr when the type a use needs is unknown.
   const auto* widest = uses.widest();
@@ -856,6 +886,8 @@ art::Demand OutlinerTypeAnalysis::demand_in_candidate(
           continue;
         }
         if (opcode::is_a_move(insn->opcode())) {
+          demand_of(insn->src(i))
+              .meet_with(art::Demand::of_copy(insn->opcode()));
           track_dest = true;
           dest_followed = followed.count(insn->src(i)) != 0u;
           continue;
@@ -927,6 +959,8 @@ art::Demand OutlinerTypeAnalysis::demand_of_uses(
         continue;
       }
       if (opcode::is_a_move(use.insn->opcode())) {
+        (followed ? followed_demand : demand)
+            .meet_with(art::Demand::of_copy(use.insn->opcode()));
         workqueue.emplace(use.insn, followed);
         continue;
       }
@@ -1650,7 +1684,6 @@ const DexType* OutlinerTypeAnalysis::get_const_insns_type_demand(
   // No, so...
   // 2. Let's go over all constant-uses, and use our own judgement.
   art::Demand demand;
-  bool not_object{false};
   // Both scan all of `const_insns`, which does not change in the loop below, so
   // each is worth computing at most once. Lazily, because most opcodes reach
   // neither: an eager pair of scans would charge every caller for work the
@@ -1675,11 +1708,13 @@ const DexType* OutlinerTypeAnalysis::get_const_insns_type_demand(
       }
       switch (p.first->opcode()) {
       case OPCODE_MOVE:
-        not_object = true;
-        break;
       case OPCODE_MOVE_WIDE:
+        demand.meet_with(art::Demand::of_copy(p.first->opcode()));
         break;
       case OPCODE_MOVE_OBJECT:
+        // An `Object` use, not a category-only copy: as a copy, a zero that
+        // only a `move-object` reads would get the `int` of the
+        // `is_none()` fallback below.
         demand.meet_with(art::Demand::of_use(type::java_lang_Object()));
         break;
       case OPCODE_IF_EQ:
@@ -1707,12 +1742,7 @@ const DexType* OutlinerTypeAnalysis::get_const_insns_type_demand(
     return (*unordered_any(const_insns))->dest_is_wide() ? type::_long()
                                                          : type::_int();
   }
-  const auto* narrowed_type_demand = demand.widest();
-  if ((narrowed_type_demand != nullptr) &&
-      type::is_object(narrowed_type_demand) && not_object) {
-    return nullptr;
-  }
-  return narrowed_type_demand;
+  return demand.widest();
 }
 
 bool OutlinerTypeAnalysis::is_null_to_art(const IRInstruction* insn,

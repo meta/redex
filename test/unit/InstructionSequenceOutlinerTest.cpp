@@ -577,10 +577,10 @@ TEST_F(InstructionSequenceOutlinerTest,
 // type, and adds that type as a demand on the register that still holds the
 // out-value at the end of the sequence. So `Demand::widest` keeps `LPFSub;`.
 //
-// The `Object` demand is needed. Without it, no use records a demand, because
-// the walk follows a move instead of recording it. `declare_parameter` would
-// then fall back to the supplied value and return `LPFSub;` with or without
-// the result demand.
+// The `Object` demand is needed. Without it, no use demands a type, because
+// the walk records only the register category of a move. `declare_parameter`
+// would then fall back to the supplied value and return `LPFSub;` with or
+// without the result demand.
 //
 // Without the result demand, the outliner emits
 // `LPF;.$outlined$0$...:(Ljava/lang/Object;)LPFSub;`, whose `RETURN_OBJECT v0`
@@ -719,6 +719,123 @@ TEST_F(InstructionSequenceOutlinerTest, BitwiseOfCharsPassesThroughAsInt) {
   ASSERT_EQ(proto->get_args()->size(), 1u) << SHOW(proto);
   EXPECT_EQ(proto->get_args()->at(0), type::_int()) << SHOW(proto);
   EXPECT_EQ(proto->get_rtype(), type::_int()) << SHOW(proto);
+}
+
+// Static methods `m0`... of `LZH;(Ljava/lang/Object;I)V` that share a sequence
+// copying a `const 0` with `move` and then comparing the copy against
+// `comparand`, `v0` (the `Object` parameter) or `v3` (the `int` one). The
+// shared sequence starts before the `move`, so the zero enters the outlined
+// code as an argument. Returns the methods.
+std::vector<DexMethod*> outline_moved_zero(std::vector<DexClass*>* classes,
+                                           const char* comparand) {
+  DexType* holder = DexType::make_type("LZH;");
+  DexClass* holder_cls =
+      create_class(holder, type::java_lang_Object(), {}, ACC_PUBLIC);
+  classes->push_back(holder_cls);
+  for (const auto* field :
+       {"LZH;.f1:Ljava/lang/Object;", "LZH;.f2:Ljava/lang/Object;"}) {
+    holder_cls->add_field(
+        DexField::make_field(field)->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  }
+  std::vector<DexMethod*> methods;
+  for (size_t i = 0; i < 4; i++) {
+    auto name = "m" + std::to_string(i);
+    auto* m = DexMethod::make_method("LZH;." + name + ":(Ljava/lang/Object;I)V")
+                  ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    holder_cls->add_method(m);
+    // A distinct call keeps the `const` out of the shared sequence.
+    std::ostringstream oss;
+    oss << "(\n(load-param-object v0)\n(load-param v3)\n(const v1 0)\n"
+        << "(invoke-static () \"LZH;.mark_" << name << ":()V\")\n";
+    for (int j = 0; j < 7; j++) {
+      oss << "(sput-object v0 \"LZH;.f1:Ljava/lang/Object;\")\n";
+    }
+    oss << "(move v2 v1)\n";
+    for (int j = 0; j < 7; j++) {
+      oss << "(sput-object v0 \"LZH;.f2:Ljava/lang/Object;\")\n";
+    }
+    oss << "(if-eq v2 " << comparand << " :skip)\n";
+    for (int j = 0; j < 3; j++) {
+      oss << "(sput-object v0 \"LZH;.f1:Ljava/lang/Object;\")\n";
+    }
+    oss << "(:skip)\n";
+    for (int j = 0; j < 7; j++) {
+      oss << "(sput-object v0 \"LZH;.f2:Ljava/lang/Object;\")\n";
+    }
+    oss << "(invoke-static () \"LZH;.end_" << name << ":()V\")\n"
+        << "(return-void)\n)";
+    m->set_code(assembler::ircode_from_string(oss.str()));
+    methods.push_back(m);
+  }
+
+  run_passes({new InstructionSequenceOutliner()}, *classes,
+             /* type_check */ true);
+  return methods;
+}
+
+std::vector<const DexMethod*> outlined_callees(DexMethod* m) {
+  std::vector<const DexMethod*> outlined;
+  cfg::ScopedCFG cfg(m->get_code());
+  for (auto& mie : cfg::InstructionIterable(*cfg)) {
+    auto* insn = mie.insn;
+    if (insn->has_method() && insn->get_method()->get_name()->str().find(
+                                  "$outlined") != std::string::npos) {
+      outlined.push_back(insn->get_method()->as_def());
+    }
+  }
+  return outlined;
+}
+
+bool has_opcode(const DexMethod* m, IROpcode op) {
+  cfg::ScopedCFG cfg(const_cast<DexMethod*>(m)->get_code());
+  for (auto& mie : cfg::InstructionIterable(*cfg)) {
+    if (mie.insn->opcode() == op) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A `move` takes a one-register primitive, and an `if-eq` against an `Object`
+// takes a reference. ART accepts a zero as either, but no parameter type is
+// both, so the zero cannot be an argument of code that holds both uses. The
+// `move` and the comparison stay in each caller.
+TEST_F(InstructionSequenceOutlinerTest,
+       MovedZeroComparedToObjectStaysInCaller) {
+  for (auto* m : outline_moved_zero(&m_classes, "v0")) {
+    EXPECT_TRUE(has_opcode(m, OPCODE_MOVE)) << show(m);
+    EXPECT_TRUE(has_opcode(m, OPCODE_IF_EQ)) << show(m);
+    // The stores around them are still outlined.
+    EXPECT_FALSE(outlined_callees(m).empty()) << show(m);
+    for (const auto* callee : outlined_callees(m)) {
+      EXPECT_FALSE(has_opcode(callee, OPCODE_MOVE)) << show(callee);
+      EXPECT_FALSE(has_opcode(callee, OPCODE_IF_EQ)) << show(callee);
+    }
+  }
+}
+
+// The same sequence compared against an `int` is outlined from before the
+// `move` through the comparison: the zero is an `int` argument.
+TEST_F(InstructionSequenceOutlinerTest, MovedZeroComparedToIntIsOutlined) {
+  const DexMethod* shared = nullptr;
+  for (auto* m : outline_moved_zero(&m_classes, "v3")) {
+    EXPECT_FALSE(has_opcode(m, OPCODE_MOVE)) << show(m);
+    EXPECT_FALSE(has_opcode(m, OPCODE_IF_EQ)) << show(m);
+    const DexMethod* comparing = nullptr;
+    for (const auto* callee : outlined_callees(m)) {
+      if (has_opcode(callee, OPCODE_IF_EQ)) {
+        EXPECT_EQ(comparing, nullptr) << show(m);
+        comparing = callee;
+      }
+    }
+    ASSERT_NE(comparing, nullptr) << show(m);
+    if (shared == nullptr) {
+      shared = comparing;
+    }
+    EXPECT_EQ(comparing, shared);
+  }
+  EXPECT_TRUE(has_opcode(shared, OPCODE_MOVE)) << show(shared);
+  EXPECT_EQ(show(shared->get_proto()), "(Ljava/lang/Object;II)V");
 }
 
 // `new C()` leaves the object uninitialized until its constructor runs. ART

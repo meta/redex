@@ -696,8 +696,9 @@ class ColdstartStringsTest : public RedexTest {
 // whose ColdStart value is positive and appears in at least the default 10% of
 // the samples, not the one below that cut-off nor the one that is hot only in
 // another interaction. `profiled` meets the cut-off and `rare` does not.
-// Methods are visited in class order, so `blocks` comes first. A field or
-// method ref brings its class, its type or proto types, and its name.
+// Methods are visited in class order, so `blocks` comes first. The literals of
+// cold-start code come before the type name `profiled` references first. A
+// field or method ref brings its class, its type or proto types, and its name.
 TEST_F(ColdstartStringsTest, PutsColdStartStringsFirstInReferenceOrder) {
   ClassCreator creator(DexType::make_type("LColdStrings;"));
   creator.set_super(type::java_lang_Object());
@@ -733,6 +734,8 @@ TEST_F(ColdstartStringsTest, PutsColdStartStringsFirstInReferenceOrder) {
   )");
   auto* profiled = make("profiled:()V", R"(
     (
+      (new-instance "LColdName;")
+      (move-result-pseudo-object v1)
       (const-string "p_second")
       (move-result-pseudo-object v0)
       (const-string "p_first")
@@ -774,6 +777,7 @@ TEST_F(ColdstartStringsTest, PutsColdStartStringsFirstInReferenceOrder) {
       DexString::get_string("b_hot"),
       DexString::get_string("p_second"),
       DexString::get_string("p_first"),
+      DexString::get_string("LColdName;"),
       DexString::get_string("LColdCallee;"),
       DexString::get_string("Ljava/lang/String;"),
       DexString::get_string("field"),

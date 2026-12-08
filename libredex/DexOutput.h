@@ -266,15 +266,19 @@ class GatheredTypes {
       T cmp = compare_dexstrings);
   std::vector<const DexString*> get_cls_order_dexstring_emitlist();
   std::vector<const DexString*> keep_cls_strings_together_emitlist();
-  // The strings that cold-start code references first, in the order the
-  // dex's classes and their methods first reference them, then all other
-  // strings in the default order. An instruction is cold-start code when its
-  // method's "ColdStart" method profile, or the source block it follows in its
-  // block, appears in at least `method_profile_order.min_appear_percent` of the
+  // The strings that cold-start code references first, then all other strings
+  // in the default order. An instruction is cold-start code when its method's
+  // "ColdStart" method profile, or the source block it follows in its block,
+  // appears in at least `method_profile_order.min_appear_percent` of the
   // samples; the source block must also have a positive "ColdStart" value. Its
   // strings are its own (a `const-string` literal, a call site's or proto's
   // strings), the names of the types it references, and the names and proto
   // strings of the fields and methods it references.
+  //
+  // The `const-string` literals of cold-start code come first, then its other
+  // strings, each in the order the dex's classes and their methods first
+  // reference them. A string that is both a literal and a name goes with the
+  // literals.
   //
   // Requires set_config(), and the lowered IR code of the dex's methods (the
   // dex instructions instruction_lowering leaves in the IRCode), so it must

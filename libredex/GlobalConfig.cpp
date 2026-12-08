@@ -914,8 +914,10 @@ void GlobalConfig::bind_config() {
        "puts the strings that cold-start code references first, where "
        "cold-start code is a method whose `ColdStart` method profile, or a "
        "block whose positive `ColdStart` source-block value, appears in at "
-       "least `method_profile_order.min_appear_percent` of the samples. "
-       "Other values use the normal sorted layout.");
+       "least `method_profile_order.min_appear_percent` of the samples; "
+       "its `const-string` literals come first, then the type, member and "
+       "proto strings it references. Other values use the normal sorted "
+       "layout.");
   bind("write_cfg_each_pass", false, bool_param,
        "With `dump_cfg_classes` set, saves the accumulated control-flow "
        "graph dump to `meta/redex-cfg-dumps.cfg` after each pass instead "

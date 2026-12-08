@@ -213,17 +213,29 @@ GatheredTypes::build_coldstart_strings_map() {
   const size_t sb_interaction =
       g_redex->get_sb_interaction_index(method_profiles::COLD_START);
 
-  UnorderedMap<const DexString*, unsigned int> order;
+  // Each in first-reference order.
+  std::vector<const DexString*> literals;
+  UnorderedSet<const DexString*> seen_literals;
+  std::vector<const DexString*> others;
+  UnorderedSet<const DexString*> seen_others;
   size_t profiled_methods = 0;
   size_t coldstart_insns = 0;
   std::vector<const DexString*> strings;
   auto visit_insn = [&](const DexInstruction* insn) {
     ++coldstart_insns;
+    if (insn->has_string()) {
+      const auto* literal =
+          static_cast<const DexOpcodeString*>(insn)->get_string();
+      if (seen_literals.insert(literal).second) {
+        literals.push_back(literal);
+      }
+    }
     strings.clear();
     gather_insn_strings(insn, strings);
     for (const auto* s : strings) {
-      const auto index = static_cast<unsigned int>(order.size());
-      order.emplace(s, index);
+      if (seen_others.insert(s).second) {
+        others.push_back(s);
+      }
     }
   };
 
@@ -275,10 +287,23 @@ GatheredTypes::build_coldstart_strings_map() {
     });
   }
 
+  // A string that cold-start code loads as a literal goes with the literals
+  // even where it is also a name.
+  UnorderedMap<const DexString*, unsigned int> order;
+  auto append = [&order](const std::vector<const DexString*>& group) {
+    for (const auto* s : group) {
+      const auto index = static_cast<unsigned int>(order.size());
+      order.emplace(s, index);
+    }
+  };
+  append(literals);
+  append(others);
+
   TRACE(CUSTOMSORT, 1,
-        "found %zu cold-start strings in %zu instructions, %zu methods "
-        "profiled at >= %.1f%% appearance",
-        order.size(), coldstart_insns, profiled_methods, min_appear_percent);
+        "found %zu cold-start strings, %zu of them literals, in %zu "
+        "instructions, %zu methods profiled at >= %.1f%% appearance",
+        order.size(), literals.size(), coldstart_insns, profiled_methods,
+        min_appear_percent);
   return order;
 }
 

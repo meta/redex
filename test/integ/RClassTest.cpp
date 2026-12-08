@@ -597,6 +597,29 @@ TEST_F(RClassTest, arrayUnknownAfterCallIsReported) {
   )"));
 }
 
+// The R class reader gives the analyzer no `CallsRunningNoAppCode`, so a call
+// of a method of a class missing from the input counts as one that may replace
+// the array: its value is unknown, as after a call into app code.
+TEST_F(RClassTest, arrayUnknownAfterCallToMissingClassIsReported) {
+  EXPECT_FALSE(analyze_r_class_arrays(instrumented_global_resources_config, R"(
+    (class (public final) "Lcom/redextest/R$styleable_lib;"
+      (field (public static) "Lcom/redextest/R$styleable_lib;.ids:[I")
+      (method (static constructor)
+        "Lcom/redextest/R$styleable_lib;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f010000))
+          (sput-object v1 "Lcom/redextest/R$styleable_lib;.ids:[I")
+          (invoke-static () "Lcom/lib/Tracker;.track:()V")
+          (return-void)
+        )
+      )
+    )
+  )"));
+}
+
 TEST_F(RClassTest, eitherOfTwoArraysIsReported) {
   EXPECT_FALSE(analyze_r_class_arrays(global_resources_config, R"(
     (class (public final) "Lcom/redextest/R$styleable_either;"

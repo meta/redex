@@ -2663,6 +2663,240 @@ TEST_F(InterproceduralConstantPropagationTest, constantFieldAfterClinit) {
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// an override in the app:
+//   enum Mode {
+//     FAST { public String toString() { Foo.x = 2; return "fast"; } }
+//   }
+//   class Foo {
+//     static int x;
+//     static int corge;
+//     static { Mode m = Mode.FAST; x = 1; m.toString(); corge = x; }
+//   }
+// `Mode.toString` resolves to `Enum.toString`, of a class that is not part of
+// the app, but the call runs the override, which writes 2 to `x`, so `corge` is
+// not known to be 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenByOverrideInTheAppIsUnknownInClinit) {
+  ClassCreator enum_creator(type::java_lang_Enum());
+  enum_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  enum_creator.set_super(type::java_lang_Object());
+  enum_creator.set_external();
+  auto* to_string = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/Enum;.toString:()Ljava/lang/String;"));
+  to_string->set_access(ACC_PUBLIC);
+  to_string->set_virtual(true);
+  to_string->set_external();
+  enum_creator.add_method(to_string);
+  enum_creator.create();
+  auto* mode = assembler::class_from_string(R"(
+    (class (public abstract) "LMode;" extends "Ljava/lang/Enum;")
+  )");
+  auto* fast = assembler::class_from_string(R"(
+    (class (final) "LMode$1;" extends "LMode;"
+      (method (public constructor) "LMode$1;.<init>:()V"
+        (
+          (load-param-object v0)
+          (return-void)
+        )
+      )
+      (method (public) "LMode$1;.toString:()Ljava/lang/String;"
+        (
+          (load-param-object v0)
+          (const v1 2)
+          (sput v1 "LFoo;.x:I")
+          (const-string "fast")
+          (move-result-pseudo-object v1)
+          (return-object v1)
+        )
+      )
+    )
+  )");
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (field (public static) "LFoo;.corge:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        (
+          (new-instance "LMode$1;")
+          (move-result-pseudo-object v1)
+          (invoke-direct (v1) "LMode$1;.<init>:()V")
+          (const v0 1)
+          (sput v0 "LFoo;.x:I")
+          (invoke-virtual (v1) "LMode;.toString:()Ljava/lang/String;")
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFoo;.corge:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+  fast->find_method_from_simple_deobfuscated_name("toString")
+      ->rstate.set_root();
+
+  Scope scope{mode, fast, foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* corge = DexField::get_field("LFoo;.corge:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(corge), ConstantValue::top());
+}
+
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code (liberty "Static Initializers"), so the effects of app code it runs
+// may not happen:
+//   class Foo {
+//     static int x;
+//     static int corge;
+//     static { Setter s = new Setter(); x = 1; Lib.call(s); corge = x; }
+//   }
+//   class Setter implements Runnable { public void run() { Foo.x = 2; } }
+// `Lib.call` may run `Setter.run`, which writes 2 to `x`, but `corge` is 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenByCallbackFromExternalMethodKeepsItsValueInClinit) {
+  ClassCreator lib_creator(DexType::make_type("LLib;"));
+  lib_creator.set_access(ACC_PUBLIC);
+  lib_creator.set_super(type::java_lang_Object());
+  lib_creator.set_external();
+  auto* call = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LLib;.call:(Ljava/lang/Runnable;)V"));
+  call->set_access(ACC_PUBLIC | ACC_STATIC);
+  call->set_virtual(false);
+  call->set_external();
+  lib_creator.add_method(call);
+  lib_creator.create();
+  auto* setter = assembler::class_from_string(R"(
+    (class (public) "LSetter;" implements "Ljava/lang/Runnable;"
+      (method (public constructor) "LSetter;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+      (method (public) "LSetter;.run:()V"
+        (
+          (load-param-object v1)
+          (const v0 2)
+          (sput v0 "LFoo;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (field (public static) "LFoo;.corge:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        (
+          (new-instance "LSetter;")
+          (move-result-pseudo-object v1)
+          (invoke-direct (v1) "LSetter;.<init>:()V")
+          (const v0 1)
+          (sput v0 "LFoo;.x:I")
+          (invoke-static (v1) "LLib;.call:(Ljava/lang/Runnable;)V")
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFoo;.corge:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+  setter->find_method_from_simple_deobfuscated_name("run")->rstate.set_root();
+
+  Scope scope{setter, foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* corge = DexField::get_field("LFoo;.corge:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
+}
+
+// Java:
+//   class Foo {
+//     static int x;
+//     static int corge;
+//     static {
+//       x = 1;
+//       Object lock = new Object();
+//       long start = System.currentTimeMillis();
+//       corge = x;
+//     }
+//     static void reset() { x = 0; }
+//   }
+// `Object.<init>` and `System.currentTimeMillis` run no app code, so they
+// cannot write `x`, and `corge` is 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldNotWrittenByCallsThatRunNoAppCodeKeepsItsValueInClinit) {
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (field (public static) "LFoo;.corge:I")
+      (method (public static) "LFoo;.reset:()V"
+        (
+          (const v0 0)
+          (sput v0 "LFoo;.x:I")
+          (return-void)
+        )
+      )
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LFoo;.x:I")
+          (new-instance "Ljava/lang/Object;")
+          (move-result-pseudo-object v1)
+          (invoke-direct (v1) "Ljava/lang/Object;.<init>:()V")
+          (invoke-static () "Ljava/lang/System;.currentTimeMillis:()J")
+          (move-result-wide v2)
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFoo;.corge:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+  foo->find_method_from_simple_deobfuscated_name("reset")->rstate.set_root();
+
+  Scope scope{foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* corge = DexField::get_field("LFoo;.corge:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
+}
+
 TEST_F(InterproceduralConstantPropagationTest,
        nonConstantFieldDueToInvokeInClinit) {
   auto* cls_ty = DexType::make_type("LFoo;");

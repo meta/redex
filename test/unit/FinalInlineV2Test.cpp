@@ -4885,3 +4885,272 @@ TEST_F(FinalInlineTest, fieldReadThroughMethodNotOptimizedNotEncoded) {
 
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
+
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// an override in the app:
+//   enum Mode {
+//     FAST { public String toString() { Foo.x = 2; return "fast"; } }
+//   }
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static { Mode m = Mode.FAST; x = 1; m.toString(); Y = x; }
+//   }
+// `Mode.toString` resolves to `Enum.toString`, of a class that is not part of
+// the app, but the call runs the override, which writes 2 to `x`, so Y is not
+// known to be 1.
+TEST_F(FinalInlineTest, fieldWrittenByOverrideInTheAppNotFolded) {
+  create_enum();
+
+  ClassCreator mode_cc(DexType::make_type("LMode;"));
+  mode_cc.set_super(type::java_lang_Enum());
+  mode_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT | ACC_ENUM);
+  mode_cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LMode;.<init>:(Ljava/lang/String;I)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (load-param v2)
+      (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator fast_cc(DexType::make_type("LMode$1;"));
+  fast_cc.set_super(DexType::make_type("LMode;"));
+  fast_cc.set_access(ACC_FINAL | ACC_ENUM);
+  fast_cc.add_method(assembler::method_from_string(R"(
+    (method (constructor) "LMode$1;.<init>:()V"
+     (
+      (load-param-object v0)
+      (const-string "FAST")
+      (move-result-pseudo-object v1)
+      (const v2 0)
+      (invoke-direct (v0 v1 v2) "LMode;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  fast_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LMode$1;.toString:()Ljava/lang/String;"
+     (
+      (load-param-object v0)
+      (const v1 2)
+      (sput v1 "LFoo;.x:I")
+      (const-string "fast")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+     )
+    )
+  )"));
+
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (new-instance "LMode$1;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "LMode$1;.<init>:()V")
+      (const v0 1)
+      (sput v0 "LFoo;.x:I")
+      (invoke-virtual (v1) "LMode;.toString:()Ljava/lang/String;")
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.Y:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({mode_cc.create(), fast_cc.create(), foo}, nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+  // The read of `x` after the call still reads the field.
+  bool reads_x = false;
+  for (const auto& mie : InstructionIterable(foo->get_clinit()->get_code())) {
+    reads_x = reads_x || (opcode::is_an_sget(mie.insn->opcode()) &&
+                          mie.insn->get_field() == field_x);
+  }
+  EXPECT_TRUE(reads_x);
+}
+
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code (liberty "Static Initializers"), so the effects of app code it runs
+// may not happen:
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static { Setter s = new Setter(); x = 1; Lib.call(s); Y = x; }
+//   }
+//   class Setter implements Runnable { public void run() { Foo.x = 2; } }
+// `Lib.call` may run `Setter.run`, which writes 2 to `x`, but Y is folded to
+// 1.
+TEST_F(FinalInlineTest, fieldWrittenByCallbackFromExternalMethodFolded) {
+  ClassCreator lib_creator(DexType::make_type("LLib;"));
+  lib_creator.set_access(ACC_PUBLIC);
+  lib_creator.set_super(type::java_lang_Object());
+  lib_creator.set_external();
+  auto* call = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LLib;.call:(Ljava/lang/Runnable;)V"));
+  call->set_access(ACC_PUBLIC | ACC_STATIC);
+  call->set_virtual(false);
+  call->set_external();
+  lib_creator.add_method(call);
+  lib_creator.create();
+
+  ClassCreator setter_creator(DexType::make_type("LSetter;"));
+  setter_creator.set_super(type::java_lang_Object());
+  setter_creator.add_interface(DexType::make_type("Ljava/lang/Runnable;"));
+  setter_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LSetter;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void)
+     )
+    )
+  )"));
+  setter_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LSetter;.run:()V"
+     (
+      (load-param-object v1)
+      (const v0 2)
+      (sput v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* setter = setter_creator.create();
+
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (new-instance "LSetter;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "LSetter;.<init>:()V")
+      (const v0 1)
+      (sput v0 "LFoo;.x:I")
+      (invoke-static (v1) "LLib;.call:(Ljava/lang/Runnable;)V")
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.Y:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({setter, foo}, nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 1);
+}
+
+// A native method of the app is app code: through JNI it may write
+// any field that other code also writes, here `x`, which `reset` writes:
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static { x = 1; Bar.update(); Y = x; }
+//   }
+//   class Bar {
+//     static native void update();
+//     static void reset() { Foo.x = 0; }
+//   }
+TEST_F(FinalInlineTest, fieldWrittenByNativeMethodOfTheAppNotFolded) {
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  bar_creator.add_method(
+      DexMethod::make_method("LBar;.update:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                          /* is_virtual */ false));
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBar;.reset:()V"
+     (
+      (const v0 0)
+      (sput v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* bar = bar_creator.create();
+
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "LFoo;.x:I")
+      (invoke-static () "LBar;.update:()V")
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.Y:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({bar, foo}, nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}
+
+// Java:
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static {
+//       x = 1;
+//       Object lock = new Object();
+//       long start = System.currentTimeMillis();
+//       Y = x;
+//     }
+//     static void reset() { x = 0; }
+//   }
+// `Object.<init>` and `System.currentTimeMillis` run no app code, so they
+// cannot write `x`, and Y is 1.
+TEST_F(FinalInlineTest, fieldNotWrittenByCallsThatRunNoAppCodeKeepsItsValue) {
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "LFoo;.x:I")
+      (new-instance "Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "Ljava/lang/Object;.<init>:()V")
+      (invoke-static () "Ljava/lang/System;.currentTimeMillis:()J")
+      (move-result-wide v2)
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v0)
+      (sput v0 "LFoo;.Y:I")
+      (return-void)
+     )
+    )
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.reset:()V"
+     (
+      (const v0 0)
+      (sput v0 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({foo}, nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 1);
+}

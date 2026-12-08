@@ -23,6 +23,7 @@
 #include "KotlinNullCheckMethods.h"
 #include "MethodUtil.h"
 
+class CallsRunningNoAppCode;
 class DexMethodRef;
 
 namespace constant_propagation {
@@ -251,13 +252,20 @@ class LocalArrayAnalyzer final
 // State for tracking a class's static fields during its <clinit>.
 struct ClinitFieldAnalyzerState {
   const DexType* class_under_init;
-  // If this is nullptr, calls invalidate all tracked fields.
+  // If this is nullptr, a call that may run app code invalidates all tracked
+  // fields.
   const UnorderedSet<const DexField*>* clinit_only_fields;
+  // The calls that run no app code, which write none of the tracked fields.
+  // If this is nullptr, every call may write them.
+  const CallsRunningNoAppCode* calls_running_no_app_code;
 
   explicit ClinitFieldAnalyzerState(
       const DexType* type = nullptr,
-      const UnorderedSet<const DexField*>* fields = nullptr)
-      : class_under_init(type), clinit_only_fields(fields) {}
+      const UnorderedSet<const DexField*>* fields = nullptr,
+      const CallsRunningNoAppCode* calls = nullptr)
+      : class_under_init(type),
+        clinit_only_fields(fields),
+        calls_running_no_app_code(calls) {}
 };
 
 // Returns the static fields that code other than their declaring class's

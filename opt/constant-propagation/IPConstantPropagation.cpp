@@ -72,6 +72,11 @@ namespace {
 
 class AnalyzerGenerator {
   UnorderedSet<const DexField*> m_clinit_only_fields;
+  // m_calls_running_no_app_code refers to this graph, which is kept alive
+  // here because the FixpointIterator that owns this generator outlives
+  // PassImpl::analyze(), which builds the graph.
+  std::shared_ptr<const method_override_graph::Graph> m_method_override_graph;
+  CallsRunningNoAppCode m_calls_running_no_app_code;
   ImmutableAttributeAnalyzerState* m_immut_analyzer_state;
   ApiLevelAnalyzerState* m_api_level_analyzer_state;
   BoxedBooleanAnalyzerState m_boxed_boolean_analyzer_state{};
@@ -83,6 +88,7 @@ class AnalyzerGenerator {
  public:
   explicit AnalyzerGenerator(
       const Scope& scope,
+      std::shared_ptr<const method_override_graph::Graph> method_override_graph,
       ImmutableAttributeAnalyzerState* immut_analyzer_state,
       ApiLevelAnalyzerState* api_level_analyzer_state,
       StringAnalyzerState* string_analyzer_state,
@@ -91,6 +97,8 @@ class AnalyzerGenerator {
       const method::MethodHandlePins& method_handle_pins)
       : m_clinit_only_fields(
             get_clinit_only_written_fields(scope, method_handle_pins)),
+        m_method_override_graph(std::move(method_override_graph)),
+        m_calls_running_no_app_code(*m_method_override_graph),
         m_immut_analyzer_state(immut_analyzer_state),
         m_api_level_analyzer_state(api_level_analyzer_state),
         m_string_analyzer_state(string_analyzer_state),
@@ -125,7 +133,8 @@ class AnalyzerGenerator {
     return std::make_unique<IntraproceduralAnalysis>(
         std::move(wps_accessor), code.cfg(),
         CombinedAnalyzer(
-            ClinitFieldAnalyzerState(class_under_init, &m_clinit_only_fields),
+            ClinitFieldAnalyzerState(class_under_init, &m_clinit_only_fields,
+                                     &m_calls_running_no_app_code),
             m_immut_analyzer_state, wps_accessor_ptr,
             m_enum_field_analyzer_state, m_boxed_boolean_analyzer_state,
             m_string_analyzer_state, nullptr, *m_api_level_analyzer_state,
@@ -168,7 +177,8 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
     PackageNameState* package_name_state,
     const NullCheckMethods& null_check_methods) {
   const auto method_handle_pins = method::gather_method_handle_pins(scope);
-  auto method_override_graph = mog::build_graph(scope);
+  std::shared_ptr<const mog::Graph> method_override_graph =
+      mog::build_graph(scope);
   std::shared_ptr<call_graph::Graph> cg;
   {
     cg = m_config.use_multiple_callee_callgraph
@@ -187,9 +197,10 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
   m_stats.callgraph_callsites = cg_stats.num_callsites;
   auto fp_iter = std::make_unique<FixpointIterator>(
       cg,
-      AnalyzerGenerator(scope, immut_analyzer_state, api_level_analyzer_state,
-                        string_analyzer_state, package_name_state,
-                        null_check_methods, method_handle_pins),
+      AnalyzerGenerator(scope, method_override_graph, immut_analyzer_state,
+                        api_level_analyzer_state, string_analyzer_state,
+                        package_name_state, null_check_methods,
+                        method_handle_pins),
       cg_for_wps);
   auto non_true_virtuals =
       mog::get_non_true_virtuals(*method_override_graph, scope);

@@ -16,6 +16,8 @@
 #include "ConstantPropagationTestUtil.h"
 #include "Creators.h"
 #include "IRAssembler.h"
+#include "MethodOverrideGraph.h"
+#include "Purity.h"
 
 struct StaticFieldTest : public ConstantPropagationTest {
  public:
@@ -222,7 +224,112 @@ TEST_F(StaticFieldTest, FieldsThatMethodHandlesNameAreNotClinitOnly) {
   EXPECT_NE(fields.count(plain), 0);
 }
 
-TEST_F(StaticFieldTest, ClinitOpaqueCallsPreserveStaticValues) {
+// A call that runs no app code, such as `Object.<init>`,
+// `System.currentTimeMillis`, or `Enum.toString` on an app enum that does not
+// override it, cannot write the fields, so they keep their values. A call that
+// may dispatch to a method of the app makes the fields that code other than
+// the <clinit> writes unknown: a call of the interface method `Runnable.run`,
+// whose implementations are never all known, a call of `Enum.toString` on an
+// app enum whose constant `Mode$1` overrides it, or one on any `Enum`, which
+// may be a class of the app with a supertype missing from the input.
+TEST_F(StaticFieldTest,
+       ClinitCallsThatMayRunAppCodeInvalidateFieldsWrittenElsewhere) {
+  ClassCreator enum_creator(type::java_lang_Enum());
+  enum_creator.set_super(type::java_lang_Object());
+  enum_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  enum_creator.set_external();
+  auto* enum_to_string = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/Enum;.toString:()Ljava/lang/String;"));
+  enum_to_string->set_access(ACC_PUBLIC);
+  enum_to_string->set_virtual(true);
+  enum_to_string->set_external();
+  enum_creator.add_method(enum_to_string);
+  enum_creator.create();
+  ClassCreator runnable_creator(DexType::make_type("Ljava/lang/Runnable;"));
+  runnable_creator.set_super(type::java_lang_Object());
+  runnable_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  runnable_creator.set_external();
+  auto* run_method = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/Runnable;.run:()V"));
+  run_method->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  run_method->set_virtual(true);
+  run_method->set_external();
+  runnable_creator.add_method(run_method);
+  runnable_creator.create();
+  auto* mode = assembler::class_from_string(R"(
+    (class (public abstract) "LMode;" extends "Ljava/lang/Enum;")
+  )");
+  auto* fast = assembler::class_from_string(R"(
+    (class (final) "LMode$1;" extends "LMode;"
+      (method (public) "LMode$1;.toString:()Ljava/lang/String;"
+        ((load-param-object v0)
+         (const-string "fast")
+         (move-result-pseudo-object v0)
+         (return-object v0)))
+    )
+  )");
+  auto* plain = assembler::class_from_string(R"(
+    (class (public final) "LPlain;" extends "Ljava/lang/Enum;"
+    )
+  )");
+  auto* cls = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static final) "LFoo;.fixed:I")
+      (field (public static) "LFoo;.changed:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        ((const v0 7)
+         (sput v0 "LFoo;.fixed:I")
+         (sput v0 "LFoo;.changed:I")
+         (return-void)))
+      (method (public constructor) "LFoo;.<init>:()V"
+        ((load-param-object v0)
+         (const v1 8)
+         (sput v1 "LFoo;.changed:I")
+         (return-void)))
+    )
+  )");
+  auto* fixed = DexField::get_field("LFoo;.fixed:I")->as_def();
+  auto* changed = DexField::get_field("LFoo;.changed:I")->as_def();
+  const auto fields = cp::get_clinit_only_written_fields(
+      {cls}, method::gather_method_handle_pins({cls}));
+
+  const Scope scope{mode, fast, plain, cls};
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  const CallsRunningNoAppCode calls(*method_override_graph);
+  auto run = [&](IROpcode op, const char* method) {
+    IRInstruction insn(op);
+    insn.set_method(DexMethod::make_method(method));
+    ConstantEnvironment env;
+    env.set(fixed, SignedConstantDomain(7));
+    env.set(changed, SignedConstantDomain(7));
+    EXPECT_FALSE(cp::ClinitFieldAnalyzer::analyze_invoke(
+        cp::ClinitFieldAnalyzerState(cls->get_type(), &fields, &calls), &insn,
+        &env));
+    EXPECT_EQ(env.get<SignedConstantDomain>(fixed).get_constant(), 7);
+    return env.get(changed);
+  };
+
+  EXPECT_EQ(run(OPCODE_INVOKE_DIRECT, "Ljava/lang/Object;.<init>:()V"),
+            ConstantValue(SignedConstantDomain(7)));
+  EXPECT_EQ(
+      run(OPCODE_INVOKE_STATIC, "Ljava/lang/System;.currentTimeMillis:()J"),
+      ConstantValue(SignedConstantDomain(7)));
+  EXPECT_TRUE(
+      run(OPCODE_INVOKE_INTERFACE, "Ljava/lang/Runnable;.run:()V").is_top());
+  EXPECT_EQ(run(OPCODE_INVOKE_VIRTUAL, "LPlain;.toString:()Ljava/lang/String;"),
+            ConstantValue(SignedConstantDomain(7)));
+  EXPECT_TRUE(run(OPCODE_INVOKE_VIRTUAL, "LMode;.toString:()Ljava/lang/String;")
+                  .is_top());
+  EXPECT_TRUE(run(OPCODE_INVOKE_VIRTUAL,
+                  "Ljava/lang/Enum;.toString:()Ljava/lang/String;")
+                  .is_top());
+}
+
+// With no `CallsRunningNoAppCode`, every call may write the field, including
+// a call of an external method (`LExternal;`) and an unresolved call through a
+// class missing from the input (`LUnknown;`).
+TEST_F(StaticFieldTest,
+       ClinitCallsToExternalOrUnresolvedMethodsInvalidateStaticValues) {
   ClassCreator creator(DexType::make_type("LExternal;"));
   creator.set_super(type::java_lang_Object());
   creator.set_external();
@@ -245,8 +352,9 @@ TEST_F(StaticFieldTest, ClinitOpaqueCallsPreserveStaticValues) {
     EXPECT_FALSE(cp::ClinitFieldAnalyzer::analyze_invoke(
         cp::ClinitFieldAnalyzerState(field->get_class()), &insn, &env));
 
-    EXPECT_EQ(env.get<SignedConstantDomain>(field).get_constant(), 7);
+    EXPECT_TRUE(env.get(field).is_top());
   }
+  // Outside a class initializer, no static field is tracked.
   IRInstruction insn(OPCODE_INVOKE_CUSTOM);
   ConstantEnvironment env;
   env.set(field, SignedConstantDomain(7));

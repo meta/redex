@@ -16,8 +16,12 @@ namespace definitely_assigned_ifields {
 // before reading them or letting `this` escape, so that no read ordered after
 // construction sees their default value. A read that races with construction
 // still could; Redex assumes it does not ("Fields that every constructor sets"
-// in website/docs/fb/faq/specbreaker.md). This method assumes that cfgs have
-// been built, and exit-blocks calculated.
+// in website/docs/fb/faq/specbreaker.md). So could a read of an object created
+// without a constructor (`Unsafe.allocateInstance`, JNI `AllocObject`); Redex
+// assumes every object of an app class ran one ("Objects created without a
+// constructor" there), except for fields that a keep rule stops Redex from
+// deleting or renaming, which are never in the set. This method assumes that
+// cfgs have been built, and exit-blocks calculated.
 UnorderedSet<const DexField*> get_definitely_assigned_ifields(
     const Scope& scope);
 } // namespace definitely_assigned_ifields

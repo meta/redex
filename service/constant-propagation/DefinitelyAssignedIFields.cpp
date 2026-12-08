@@ -337,6 +337,10 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
       return;
     }
     auto definitely_assigned_ifields = cls->get_ifields();
+    // Reflection or native code may create an object of the class without a
+    // constructor and set the fields it finds by name, which keep rules mark;
+    // no constructor decides the value of such a field ("Objects created
+    // without a constructor" in website/docs/fb/faq/specbreaker.md).
     std::erase_if(definitely_assigned_ifields, [&](const auto* f) {
       return !can_delete(f) || !can_rename(f);
     });

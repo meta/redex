@@ -140,7 +140,10 @@ bool bind_result(const ConstantValue& value, ConstantEnvironment* env) {
 bool is_eligible_ifield(const DexField* field) {
   return !is_static(field) && !field->is_external() && can_delete(field) &&
          !is_volatile(field) &&
-         // A transient field may be null after deserialization.
+         // Java serialization and, by default, Gson skip transient fields, so
+         // one may hold its default in an object they created without a
+         // constructor ("Objects created without a constructor" in
+         // website/docs/fb/faq/specbreaker.md).
          !is_transient(field);
 }
 
@@ -157,9 +160,10 @@ void initialize_ifields(
     }
     // For instance fields that every constructor stores before any read, code
     // ordered after a constructor's store cannot see the initial 0 value, so we
-    // don't include it. A read that races with construction could see it; Redex
-    // assumes it does not ("Fields that every constructor sets" in
-    // website/docs/fb/faq/specbreaker.md).
+    // don't include it. A read that races with construction could see it, and
+    // so could a read of an object created without a constructor; Redex assumes
+    // neither happens ("Fields that every constructor sets" and "Objects
+    // created without a constructor" in website/docs/fb/faq/specbreaker.md).
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);

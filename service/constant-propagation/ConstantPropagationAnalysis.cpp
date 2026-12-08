@@ -1166,10 +1166,11 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
     env->clear_field_environment();
     return false;
   }
-  // As in StaticFieldReadAnalysis, external cross-class calls are assumed not
-  // to modify the tracked fields. An unresolved call through an internal class
-  // is not external: it can run internal code, e.g. the implementations of an
-  // interface method declared in an undefined superinterface.
+  // Calls into classes that are not part of the app (`is_external_call`) are
+  // assumed not to modify the tracked fields. An unresolved call through a
+  // class of the app is not external: it can run methods of the app, e.g. the
+  // implementations of an interface method declared in a superinterface
+  // missing from the input.
   auto* callee_ref = insn->get_method();
   if (state.class_under_init != callee_ref->get_class() &&
       is_external_call(callee_ref,

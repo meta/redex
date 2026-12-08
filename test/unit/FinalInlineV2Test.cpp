@@ -74,6 +74,73 @@ struct FinalInlineTest : public RedexTest {
     walk::code(scope, [&](DexMethod*, IRCode& code) { code.clear_cfg(); });
   }
 
+  // Creates the interface `Comparator`, which is not part of the app, and its
+  // app implementation
+  //   class ByMode implements Comparator<String> {
+  //     public int compare(String a, String b) { return Foo.MODE; }
+  //   }
+  static DexClass* create_by_mode() {
+    ClassCreator comparator_cc(DexType::make_type("Ljava/util/Comparator;"));
+    comparator_cc.set_super(type::java_lang_Object());
+    comparator_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    comparator_cc.set_external();
+    auto* compare = dynamic_cast<DexMethod*>(
+        DexMethod::make_method("Ljava/util/Comparator;.compare:(Ljava/lang/"
+                               "Object;Ljava/lang/Object;)I"));
+    compare->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+    compare->set_virtual(true);
+    compare->set_external();
+    comparator_cc.add_method(compare);
+    comparator_cc.create();
+
+    ClassCreator by_mode_cc(DexType::make_type("LByMode;"));
+    by_mode_cc.set_super(type::java_lang_Object());
+    by_mode_cc.add_interface(DexType::make_type("Ljava/util/Comparator;"));
+    by_mode_cc.add_method(assembler::method_from_string(R"(
+      (method (public constructor) "LByMode;.<init>:()V"
+       (
+        (load-param-object v0)
+        (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+        (return-void)
+       )
+      )
+    )"));
+    by_mode_cc.add_method(assembler::method_from_string(R"(
+      (method (public) "LByMode;.compare:(Ljava/lang/Object;Ljava/lang/Object;)I"
+       (
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param-object v2)
+        (sget "LFoo;.MODE:I")
+        (move-result-pseudo v3)
+        (return v3)
+       )
+      )
+    )"));
+    return by_mode_cc.create();
+  }
+
+  // Creates the class `Enum`, which is not part of the app, with its
+  // constructor and `toString`.
+  static void create_enum() {
+    ClassCreator enum_cc(type::java_lang_Enum());
+    enum_cc.set_super(type::java_lang_Object());
+    enum_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+    enum_cc.set_external();
+    auto* enum_init = dynamic_cast<DexMethod*>(DexMethod::make_method(
+        "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V"));
+    enum_init->set_access(ACC_PROTECTED | ACC_CONSTRUCTOR);
+    enum_init->set_external();
+    enum_cc.add_method(enum_init);
+    auto* enum_to_string = dynamic_cast<DexMethod*>(DexMethod::make_method(
+        "Ljava/lang/Enum;.toString:()Ljava/lang/String;"));
+    enum_to_string->set_access(ACC_PUBLIC);
+    enum_to_string->set_virtual(true);
+    enum_to_string->set_external();
+    enum_cc.add_method(enum_to_string);
+    enum_cc.create();
+  }
+
   std::unique_ptr<ClassCreator> m_cc;
 };
 
@@ -1009,6 +1076,260 @@ TEST_F(FinalInlineTest, unknownCalleeReadsFieldMissingSuperclass) {
   ASSERT_NE(cls->get_clinit(), nullptr);
   EXPECT_EQ(assembler::to_s_expr(cls->get_clinit()->get_code()), original);
   EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}
+
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// an override in the app:
+//   enum Mode {
+//     FAST { public String toString() { Bar.seen = Foo.x; return "fast"; } }
+//   }
+//   class Foo {
+//     static int x;
+//     static { Mode.FAST.toString(); x = 5; } // the override reads 0
+//   }
+// `Mode.toString` resolves to `Enum.toString`, of a class that is not part of
+// the app.
+TEST_F(FinalInlineTest, fieldReadByOverrideInTheAppNotEncoded) {
+  create_enum();
+
+  ClassCreator mode_cc(DexType::make_type("LMode;"));
+  mode_cc.set_super(type::java_lang_Enum());
+  mode_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT | ACC_ENUM);
+  mode_cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LMode;.<init>:(Ljava/lang/String;I)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (load-param v2)
+      (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator fast_cc(DexType::make_type("LMode$1;"));
+  fast_cc.set_super(DexType::make_type("LMode;"));
+  fast_cc.set_access(ACC_FINAL | ACC_ENUM);
+  fast_cc.add_method(assembler::method_from_string(R"(
+    (method (constructor) "LMode$1;.<init>:()V"
+     (
+      (load-param-object v0)
+      (const-string "FAST")
+      (move-result-pseudo-object v1)
+      (const v2 0)
+      (invoke-direct (v0 v1 v2) "LMode;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  fast_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LMode$1;.toString:()Ljava/lang/String;"
+     (
+      (load-param-object v0)
+      (sget "LFoo;.x:I")
+      (move-result-pseudo v1)
+      (sput v1 "LBar;.seen:I")
+      (const-string "fast")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+     )
+    )
+  )"));
+  ClassCreator bar_cc(DexType::make_type("LBar;"));
+  bar_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.seen:I", &bar_cc);
+
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (new-instance "LMode$1;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LMode$1;.<init>:()V")
+      (invoke-virtual (v0) "LMode;.toString:()Ljava/lang/String;")
+      (const v1 5)
+      (sput v1 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* cls = m_cc->create();
+
+  run({mode_cc.create(), fast_cc.create(), bar_cc.create(), cls},
+      /* xstores */ nullptr);
+  ASSERT_NE(cls->get_clinit(), nullptr);
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
+}
+
+// A call of `Enum.toString` on an app enum runs no app code when no class of
+// that enum overrides it:
+//   enum Mode { FAST {} }
+//   class Foo {
+//     static int x;
+//     static { Mode.FAST.toString(); x = 5; }
+//   }
+// A `Mode` is a `Mode` or a `Mode$1`, and neither overrides `toString`, so
+// `x` is encoded.
+TEST_F(FinalInlineTest, fieldWrittenAfterEnumToStringOfAppEnumEncoded) {
+  create_enum();
+  ClassCreator mode_cc(DexType::make_type("LMode;"));
+  mode_cc.set_super(type::java_lang_Enum());
+  mode_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT | ACC_ENUM);
+  mode_cc.add_method(assembler::method_from_string(R"(
+    (method (private constructor) "LMode;.<init>:(Ljava/lang/String;I)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (load-param v2)
+      (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator fast_cc(DexType::make_type("LMode$1;"));
+  fast_cc.set_super(DexType::make_type("LMode;"));
+  fast_cc.set_access(ACC_FINAL | ACC_ENUM);
+  fast_cc.add_method(assembler::method_from_string(R"(
+    (method (constructor) "LMode$1;.<init>:()V"
+     (
+      (load-param-object v0)
+      (const-string "FAST")
+      (move-result-pseudo-object v1)
+      (const v2 0)
+      (invoke-direct (v0 v1 v2) "LMode;.<init>:(Ljava/lang/String;I)V")
+      (return-void)
+     )
+    )
+  )"));
+
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (new-instance "LMode$1;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LMode$1;.<init>:()V")
+      (invoke-virtual (v0) "LMode;.toString:()Ljava/lang/String;")
+      (const v1 5)
+      (sput v1 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* cls = m_cc->create();
+
+  run({mode_cc.create(), fast_cc.create(), cls}, /* xstores */ nullptr);
+  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+}
+
+// A virtual call of a method that nothing can override, here one of the final
+// class `StringBuilder`, which is not part of the app, runs no app code:
+//   class Foo {
+//     static int x;
+//     static { new StringBuilder().toString(); x = 5; }
+//   }
+TEST_F(FinalInlineTest, fieldWrittenAfterCallOnExternalFinalClassEncoded) {
+  ClassCreator builder_cc(DexType::make_type("Ljava/lang/StringBuilder;"));
+  builder_cc.set_super(type::java_lang_Object());
+  builder_cc.set_access(ACC_PUBLIC | ACC_FINAL);
+  builder_cc.set_external();
+  auto* builder_init = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/StringBuilder;.<init>:()V"));
+  builder_init->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+  builder_init->set_external();
+  builder_cc.add_method(builder_init);
+  auto* builder_to_string = dynamic_cast<DexMethod*>(DexMethod::make_method(
+      "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;"));
+  builder_to_string->set_access(ACC_PUBLIC);
+  builder_to_string->set_virtual(true);
+  builder_to_string->set_external();
+  builder_cc.add_method(builder_to_string);
+  builder_cc.create();
+
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (new-instance "Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "Ljava/lang/StringBuilder;.<init>:()V")
+      (invoke-virtual (v0) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+      (const v1 5)
+      (sput v1 "LFoo;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+}
+
+// Redex assumes that a method of a class that is not part of the app runs no
+// app code, so app code that one runs may see the value the class initializer
+// writes after the call (liberty "Static Initializers"). `MODE` is a static
+// final field, whose reads elsewhere FinalInline replaces by the value it
+// encodes:
+//   class ByMode implements Comparator<String> {
+//     public int compare(String a, String b) { return Foo.MODE; }
+//   }
+//   class Foo {
+//     static final int MODE;
+//     static {
+//       List<String> list = Arrays.asList("b", "a");
+//       Collections.sort(list, new ByMode());
+//       MODE = 5;
+//     }
+//   }
+// So `MODE` is encoded as 5, and the read in `ByMode.compare` is replaced by
+// 5, although Java requires it to read 0.
+TEST_F(FinalInlineTest, staticFinalReadByCallbackFromExternalMethodFolded) {
+  auto* by_mode = create_by_mode();
+
+  auto* field_mode = create_field_with_zero_value(
+      "LFoo;.MODE:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+     (
+      (const v0 2)
+      (new-array v0 "[Ljava/lang/String;")
+      (move-result-pseudo-object v0)
+      (const v3 0)
+      (const-string "b")
+      (move-result-pseudo-object v4)
+      (aput-object v4 v0 v3)
+      (const v3 1)
+      (const-string "a")
+      (move-result-pseudo-object v4)
+      (aput-object v4 v0 v3)
+      (invoke-static (v0) "Ljava/util/Arrays;.asList:([Ljava/lang/Object;)Ljava/util/List;")
+      (move-result-object v0)
+      (new-instance "LByMode;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "LByMode;.<init>:()V")
+      (invoke-static (v0 v1) "Ljava/util/Collections;.sort:(Ljava/util/List;Ljava/util/Comparator;)V")
+      (const v2 5)
+      (sput v2 "LFoo;.MODE:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* cls = m_cc->create();
+
+  run({by_mode, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_mode->get_static_value()->value(), 5);
+  auto* compare = DexMethod::get_method(
+                      "LByMode;.compare:(Ljava/lang/Object;Ljava/lang/"
+                      "Object;)I")
+                      ->as_def();
+  bool reads_mode = false;
+  for (const auto& mie : InstructionIterable(compare->get_code())) {
+    reads_mode = reads_mode || (opcode::is_an_sget(mie.insn->opcode()) &&
+                                mie.insn->get_field() == field_mode);
+  }
+  EXPECT_FALSE(reads_mode);
 }
 
 TEST_F(FinalInlineTest, dominatedSget) {
@@ -3103,7 +3424,9 @@ TEST_F(FinalInlineTest, staticFieldReadAnalysisAnalyzesSharedCalleesOnce) {
   Scope scope{cls};
   walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
   auto graph = constant_propagation::build_class_init_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(graph, {});
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  constant_propagation::StaticFieldReadAnalysis analysis(
+      graph, *method_override_graph, {});
 
   auto reads = analysis.analyze(cls->get_clinit());
 
@@ -3140,7 +3463,9 @@ TEST_F(FinalInlineTest, staticFieldReadAnalysisFollowsDeepCallChains) {
   Scope scope{cls};
   walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
   auto graph = constant_propagation::build_class_init_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(graph, {});
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  constant_propagation::StaticFieldReadAnalysis analysis(
+      graph, *method_override_graph, {});
 
   auto reads = analysis.analyze(cls->get_clinit());
 
@@ -4291,8 +4616,9 @@ TEST_F(FinalInlineTest, staticFinalReadAfterItsInitializerWritesItInlined) {
 
 // `LFoo;.<clinit>` calls the native method `nativeNoop` twice before it
 // assigns 5 to `x`. The first call finalizes `nativeNoop`; the second reads
-// its summary, which must exist for a method without code, so `x` is encoded.
-TEST_F(FinalInlineTest, nativeCalleeCalledTwiceInClassInitializerEncoded) {
+// its summary, which must exist for a method without code. A native method
+// may read any field, so `x` is not encoded.
+TEST_F(FinalInlineTest, nativeCalleeCalledTwiceInClassInitializerNotEncoded) {
   auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
   m_cc->add_method(assembler::method_from_string(R"(
     (method (public static constructor) "LFoo;.<clinit>:()V"
@@ -4313,7 +4639,7 @@ TEST_F(FinalInlineTest, nativeCalleeCalledTwiceInClassInitializerEncoded) {
 
   run({cls}, /* xstores */ nullptr);
 
-  EXPECT_EQ(field_x->get_static_value()->value(), 5);
+  EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
 
 // Java:

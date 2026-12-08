@@ -18,7 +18,9 @@ class FinalInlineAnalysisTest : public RedexIntegrationTest {};
 TEST_F(FinalInlineAnalysisTest, test_all) {
   auto scope = build_class_scope(stores);
   auto call_graph = constant_propagation::build_class_init_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(call_graph, {});
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  constant_propagation::StaticFieldReadAnalysis analysis(
+      call_graph, *method_override_graph, {});
 
   std::vector<std::pair<std::string, size_t>> expected_entries{
       {"Lcom/facebook/redextest/InitReadsNothing;.<clinit>:()V", 0},

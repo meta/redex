@@ -212,7 +212,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
 
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
-  cp::StaticFieldReadAnalysis analysis(graph, allowed_opaque_callee_names);
+  cp::StaticFieldReadAnalysis analysis(graph, method_override_graph,
+                                       allowed_opaque_callee_names);
 
   for (DexClass* cls : clinit_order.ordered) {
     auto* clinit = cls->get_clinit();

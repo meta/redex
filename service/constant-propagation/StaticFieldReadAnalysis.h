@@ -16,6 +16,7 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "MethodOverrideGraph.h"
+#include "Purity.h"
 
 class IRInstruction;
 
@@ -49,8 +50,12 @@ class StaticFieldReadAnalysis {
     Result read_during_clinit;
   };
 
+  // `method_override_graph` must cover the whole app, as
+  // `CallsRunningNoAppCode` requires, also when `call_graph` covers only some
+  // of its classes.
   StaticFieldReadAnalysis(
       const call_graph::Graph& call_graph,
+      const method_override_graph::Graph& method_override_graph,
       const UnorderedSet<std::string>& allowed_opaque_callee_names);
 
   // The static fields that `method` and the code it runs may read: the
@@ -74,6 +79,7 @@ class StaticFieldReadAnalysis {
   UnorderedSet<const DexMethod*> m_finalized;
   size_t m_num_method_analyses{0};
   UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
+  CallsRunningNoAppCode m_calls_running_no_app_code;
 
   Result analyze(const DexMethod* method,
                  UnorderedSet<const DexMethod*>& pending_methods);

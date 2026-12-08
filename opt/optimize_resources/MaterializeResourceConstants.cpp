@@ -95,7 +95,7 @@ MaterializeResourceConstantsPass::run_impl(
       apply_scope, init_classes_with_side_effects,
       /* xstores= */ nullptr,
       /* blocklist_types= */ {}, /* allowed_opaque_callee_names= */ {},
-      null_check_methods, *method_override_graph::build_graph(apply_scope),
+      null_check_methods, *method_override_graph::build_graph(scope),
       method_handle_pins, clinit_order, &stats.deleted_clinits);
   stats.left_out_classes = clinit_order.left_out.size();
   // The <clinit> of a class left out may store a value other than a field's

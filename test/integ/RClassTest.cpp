@@ -756,6 +756,96 @@ TEST_F(RClassTest, materializeDoesNotAbortOnRClassInitCycle) {
       reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$attr;.z:I"));
 }
 
+// Synthetic example of an R class whose initializer, in an instrumented
+// build (`cleanup_r_class_rewriting` off), calls app code that calls a method
+// of a class that is not part of the app, which an enum constant of the app
+// overrides:
+//   enum Loud { HIGH { public String toString() { return "" + R.id.x; } } }
+//   class Hook { static void track() { Loud.HIGH.toString(); } }
+//   class R {
+//     static class id {
+//       static final int x;
+//       static { Hook.track(); x = 0x7f010000; }
+//     }
+//   }
+// The override reads x before the initializer writes it, so x stays
+// unencoded, although the pass simplifies only the initializers of R
+// classes. The fixture leaves `HIGH` unassigned: it checks what the analysis
+// assumes the call may run.
+TEST_F(RClassTest, materializeKeepsFieldReadByAppOverrideUnencoded) {
+  ClassCreator enum_creator(type::java_lang_Enum());
+  enum_creator.set_super(type::java_lang_Object());
+  enum_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  enum_creator.set_external();
+  auto* to_string = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/Enum;.toString:()Ljava/lang/String;"));
+  to_string->set_access(ACC_PUBLIC);
+  to_string->set_virtual(true);
+  to_string->set_external();
+  enum_creator.add_method(to_string);
+  enum_creator.create();
+
+  auto* loud = assembler::class_from_string(R"(
+    (class (public abstract) "Lcom/redextest/en/Loud;"
+      extends "Ljava/lang/Enum;"
+      (field (public static final)
+        "Lcom/redextest/en/Loud;.HIGH:Lcom/redextest/en/Loud;")
+    )
+  )");
+  auto* loud_high = assembler::class_from_string(R"(
+    (class (final) "Lcom/redextest/en/Loud$1;"
+      extends "Lcom/redextest/en/Loud;"
+      (method (public)
+        "Lcom/redextest/en/Loud$1;.toString:()Ljava/lang/String;"
+        (
+          (load-param-object v1)
+          (sget "Lcom/redextest/en/R$id;.x:I")
+          (move-result-pseudo v0)
+          (const-string "HIGH")
+          (move-result-pseudo-object v0)
+          (return-object v0)
+        )
+      )
+    )
+  )");
+  auto* hook = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/en/Hook;"
+      (method (public static) "Lcom/redextest/en/Hook;.track:()V"
+        (
+          (sget-object "Lcom/redextest/en/Loud;.HIGH:Lcom/redextest/en/Loud;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0)
+            "Lcom/redextest/en/Loud;.toString:()Ljava/lang/String;")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_id = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/en/R$id;"
+      (field (public static final) "Lcom/redextest/en/R$id;.x:I")
+      (method (static constructor) "Lcom/redextest/en/R$id;.<clinit>:()V"
+        (
+          (invoke-static () "Lcom/redextest/en/Hook;.track:()V")
+          (const v1 2130771968)
+          (sput v1 "Lcom/redextest/en/R$id;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{loud, loud_high, hook, r_id};
+  prepare_methods_for_test(scope);
+  resources::RClassReader r_class_reader(instrumented_global_resources_config);
+
+  MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true);
+
+  const auto* x_value = DexField::get_field("Lcom/redextest/en/R$id;.x:I")
+                            ->as_def()
+                            ->get_static_value();
+  EXPECT_TRUE(x_value == nullptr || x_value->value() == 0);
+}
+
 // An R class whose <clinit> was loaded without its code, as a verifier that
 // loads dex files without ballooning them does, has arrays the analysis cannot
 // read. Reading them is a misuse, not a complete result with no arrays.

@@ -54,8 +54,9 @@ call_graph::Graph build_class_init_graph(const Scope& scope) {
 
 StaticFieldReadAnalysis::StaticFieldReadAnalysis(
     const call_graph::Graph& call_graph,
+    const method_override_graph::Graph& method_override_graph,
     const UnorderedSet<std::string>& allowed_opaque_callee_names)
-    : m_graph(call_graph) {
+    : m_graph(call_graph), m_calls_running_no_app_code(method_override_graph) {
 
   // By default, the analysis gives up when it sees a true virtual callee.
   // However, we can allow some methods to be treated as if no field is read
@@ -72,6 +73,14 @@ StaticFieldReadAnalysis::StaticFieldReadAnalysis(
  * This analysis is an interprocedural analysis that collects all static field
  * reads from the current method, the methods it calls and the class
  * initializers its instructions start.
+ *
+ * A call into a class that is not part of the app (`is_external_call`) may
+ * read any static field unless it runs no app code (`CallsRunningNoAppCode`):
+ * Redex assumes that methods of classes that are not part of the app run none
+ * and read no static field of the app themselves (liberty "Static
+ * Initializers"), but a virtual or interface call of one may dispatch to a
+ * method of the app that overrides it. A native method of the app may read any
+ * static field, through JNI.
  */
 
 StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
@@ -109,8 +118,8 @@ StaticFieldReadAnalysis::Result StaticFieldReadAnalysis::analyze(
       // The public `analyze` marks every method it is given as finalized, even
       // one without code, and later answers it with `m_summaries.at`, so the
       // method needs an entry.
-      m_summaries[m] = Result{};
-      return Result{};
+      m_summaries[m] = is_native(m) ? Result::top() : Result();
+      return m_summaries.at(m);
     }
     return std::nullopt;
   };
@@ -258,13 +267,15 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
     if (!keep_going) {
       return;
     }
-    // Like the callee of an invoke, a method that is external or allowed to
-    // be opaque is assumed to read none of the fields.
-    auto reads_nothing = [&](const DexMethod* callee) {
+    // A call into a class that is not part of the app (`is_external_call`),
+    // or of a resolved method that is not concrete, may read any field, unless
+    // the call runs no app code. An unresolved call through a class of the app
+    // is not external: it can run methods of the app, e.g. the implementations
+    // of an interface method declared in a superinterface missing from the
+    // input.
+    auto is_external_callee = [&](const DexMethod* callee) {
       return is_external_call(method_ref, callee) ||
-             (callee != nullptr &&
-              (!callee->is_concrete() ||
-               m_allowed_opaque_callees.count(callee) != 0u));
+             (callee != nullptr && !callee->is_concrete());
     };
     auto give_up = [&]() {
       TRACE(FINALINLINE, 2, "%s has opaque callees %s", SHOW(method),
@@ -275,13 +286,23 @@ bool StaticFieldReadAnalysis::for_each_method_set_run_by(
     // True if the caller need not analyze `callee`: it is assumed to read
     // nothing, or the call is now taken to read any field (`give_up`). A
     // method excluded from optimization may run other code at run time than
-    // the code Redex sees, so it may read any field.
+    // the code Redex sees, so it may read any field. A method allowed to be
+    // opaque is assumed to read none of the fields.
     auto skip_unseen = [&](const DexMethod* callee) {
       if (callee != nullptr && callee->rstate.no_optimizations()) {
         give_up();
         return true;
       }
-      return reads_nothing(callee);
+      if (callee != nullptr && m_allowed_opaque_callees.count(callee) != 0u) {
+        return true;
+      }
+      if (is_external_callee(callee)) {
+        if (!m_calls_running_no_app_code.contains(op, method_ref, callee)) {
+          give_up();
+        }
+        return true;
+      }
+      return false;
     };
     bool dispatches =
         opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op);

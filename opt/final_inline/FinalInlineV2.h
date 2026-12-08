@@ -110,8 +110,8 @@ namespace final_inline {
 
 // Simplifies the class initializers of the classes in `clinit_order.ordered`,
 // which must be `init_deps::reverse_tsort_by_clinit_deps(scope)`.
-// `method_handle_pins` are those of the whole program, also when `scope`
-// holds only some of its classes.
+// `method_handle_pins` and `method_override_graph` are those of the whole
+// program, also when `scope` holds only some of its classes.
 constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,
     const init_classes::InitClassesWithSideEffects&

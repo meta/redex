@@ -910,8 +910,12 @@ void GlobalConfig::bind_config() {
        "Changes where string data sits in each dex, not the sorted "
        "string ID table. `class_order` puts type and static-initializer "
        "strings ahead of other method strings for locality; "
-       "`class_strings` puts class descriptors first. Other values use "
-       "the normal sorted layout.");
+       "`class_strings` puts class descriptors first; `coldstart_strings` "
+       "puts the strings that cold-start code references first, where "
+       "cold-start code is a method whose `ColdStart` method profile, or a "
+       "block whose positive `ColdStart` source-block value, appears in at "
+       "least `method_profile_order.min_appear_percent` of the samples. "
+       "Other values use the normal sorted layout.");
   bind("write_cfg_each_pass", false, bool_param,
        "With `dump_cfg_classes` set, saves the accumulated control-flow "
        "graph dump to `meta/redex-cfg-dumps.cfg` after each pass instead "

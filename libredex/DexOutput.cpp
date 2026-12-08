@@ -150,6 +150,145 @@ GatheredTypes::keep_cls_strings_together_emitlist() {
       CustomSort<DexString, cmp_dstring>(m_cls_strings, compare_dexstrings));
 }
 
+namespace {
+
+bool is_coldstart_source_block(const SourceBlock* sb,
+                               size_t interaction,
+                               float min_appear_percent) {
+  for (; sb != nullptr; sb = sb->next.get()) {
+    if (interaction >= sb->vals_size) {
+      continue;
+    }
+    const auto& val = sb->get_at(interaction);
+    if (val && val->val > 0 && val->appear100 >= min_appear_percent) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void gather_insn_strings(const DexInstruction* insn,
+                         std::vector<const DexString*>& strings) {
+  insn->gather_strings(strings);
+  std::vector<const DexType*> types;
+  insn->gather_types(types);
+  std::vector<DexFieldRef*> fields;
+  insn->gather_fields(fields);
+  std::vector<DexMethodRef*> methods;
+  insn->gather_methods(methods);
+  // A dex field or method instruction gathers no types, unlike an
+  // IRInstruction: the types of its ref are added here.
+  for (const auto* field : fields) {
+    field->gather_types_shallow(types);
+  }
+  for (const auto* method : methods) {
+    method->gather_types_shallow(types);
+  }
+  for (const auto* type : types) {
+    strings.push_back(type->get_name());
+  }
+  for (const auto* field : fields) {
+    field->gather_strings_shallow(strings);
+  }
+  for (const auto* method : methods) {
+    method->gather_strings_shallow(strings);
+  }
+}
+
+} // namespace
+
+UnorderedMap<const DexString*, unsigned int>
+GatheredTypes::build_coldstart_strings_map() {
+  redex_assert(m_config != nullptr);
+  const auto& coldstart_stats =
+      m_config->get_method_profiles().method_stats(method_profiles::COLD_START);
+  const auto& global_config = m_config->get_global_config();
+  float min_appear_percent = MethodProfileOrderingConfig().min_appear_percent;
+  if (global_config.has_config_by_name("method_profile_order")) {
+    min_appear_percent = global_config
+                             .get_config_by_name<MethodProfileOrderingConfig>(
+                                 "method_profile_order")
+                             ->min_appear_percent;
+  }
+  const size_t sb_interaction =
+      g_redex->get_sb_interaction_index(method_profiles::COLD_START);
+
+  UnorderedMap<const DexString*, unsigned int> order;
+  size_t profiled_methods = 0;
+  size_t coldstart_insns = 0;
+  std::vector<const DexString*> strings;
+  auto visit_insn = [&](const DexInstruction* insn) {
+    ++coldstart_insns;
+    strings.clear();
+    gather_insn_strings(insn, strings);
+    for (const auto* s : strings) {
+      const auto index = static_cast<unsigned int>(order.size());
+      order.emplace(s, index);
+    }
+  };
+
+  for (const auto* cls : *m_classes) {
+    std::vector<const DexClass*> v{cls};
+    walk::methods(v, [&](DexMethod* m) {
+      auto* code = m->get_code();
+      if (code == nullptr) {
+        return;
+      }
+      auto it = coldstart_stats.find(m);
+      const bool profiled = it != coldstart_stats.end() &&
+                            it->second.appear_percent >= min_appear_percent;
+      profiled_methods += profiled ? 1 : 0;
+      // Dex output sees lowered code: dex instructions in the linear list.
+      // The source block in effect is the last one before the instruction in
+      // its block; a label, a try marker, a catch marker or a terminal
+      // instruction ends the block.
+      redex_assert(!code->cfg_built());
+      const SourceBlock* sb = nullptr;
+      for (const auto& mie : *code) {
+        switch (mie.type) {
+        case MFLOW_TARGET:
+        case MFLOW_TRY:
+        case MFLOW_CATCH:
+          sb = nullptr;
+          break;
+        case MFLOW_SOURCE_BLOCK:
+          sb = mie.src_block.get();
+          break;
+        case MFLOW_OPCODE:
+          not_reached_log("%s is not lowered", SHOW(m));
+        case MFLOW_DEX_OPCODE: {
+          if (profiled || is_coldstart_source_block(sb, sb_interaction,
+                                                    min_appear_percent)) {
+            visit_insn(mie.dex_insn);
+          }
+          const auto op = mie.dex_insn->opcode();
+          if (dex_opcode::is_branch(op) || dex_opcode::is_return(op) ||
+              op == DOPCODE_THROW) {
+            sb = nullptr;
+          }
+          break;
+        }
+        default:
+          break;
+        }
+      }
+    });
+  }
+
+  TRACE(CUSTOMSORT, 1,
+        "found %zu cold-start strings in %zu instructions, %zu methods "
+        "profiled at >= %.1f%% appearance",
+        order.size(), coldstart_insns, profiled_methods, min_appear_percent);
+  return order;
+}
+
+std::vector<const DexString*>
+GatheredTypes::get_coldstart_strings_first_emitlist() {
+  auto coldstart_strings = build_coldstart_strings_map();
+  return get_dexstring_emitlist(CustomSort<DexString, cmp_dstring>(
+      coldstart_strings, compare_dexstrings));
+}
+
 std::vector<DexMethodHandle*> GatheredTypes::get_dexmethodhandle_emitlist() {
   return m_lmethodhandle;
 }
@@ -818,6 +957,10 @@ void DexOutput::generate_string_data(SortMode mode) {
   } else if (mode == SortMode::CLASS_STRINGS) {
     TRACE(CUSTOMSORT, 2, "using class names pack for string pool sorting");
     string_order = m_gtypes->keep_cls_strings_together_emitlist();
+  } else if (mode == SortMode::COLDSTART_STRINGS) {
+    TRACE(CUSTOMSORT, 2,
+          "using cold-start strings first for string pool sorting");
+    string_order = m_gtypes->get_coldstart_strings_first_emitlist();
   } else {
     TRACE(CUSTOMSORT, 2, "using default string pool sorting");
     string_order = m_gtypes->get_dexstring_emitlist();
@@ -1049,6 +1192,10 @@ void DexOutput::generate_code_items(const std::vector<SortMode>& mode) {
     case SortMode::CLASS_STRINGS:
       TRACE(CUSTOMSORT, 2,
             "Unsupported bytecode sorting method SortMode::CLASS_STRINGS");
+      break;
+    case SortMode::COLDSTART_STRINGS:
+      TRACE(CUSTOMSORT, 2,
+            "Unsupported bytecode sorting method SortMode::COLDSTART_STRINGS");
       break;
     case SortMode::METHOD_SIMILARITY:
       TRACE(CUSTOMSORT, 2, "using method similarity order");
@@ -3144,6 +3291,8 @@ SortMode get_string_sort_mode(ConfigFiles& conf) {
     string_sort_mode = SortMode::CLASS_STRINGS;
   } else if (sort_strings == "class_order") {
     string_sort_mode = SortMode::CLASS_ORDER;
+  } else if (sort_strings == "coldstart_strings") {
+    string_sort_mode = SortMode::COLDSTART_STRINGS;
   }
   return string_sort_mode;
 }
@@ -3199,7 +3348,8 @@ void write_classes_to_multiple_dexes(
   if (std::find(code_sort_mode.begin(), code_sort_mode.end(),
                 SortMode::METHOD_SIMILARITY) != code_sort_mode.end() ||
       std::find(code_sort_mode.begin(), code_sort_mode.end(),
-                SortMode::METHOD_PROFILED_ORDER) != code_sort_mode.end()) {
+                SortMode::METHOD_PROFILED_ORDER) != code_sort_mode.end() ||
+      string_sort_mode == SortMode::COLDSTART_STRINGS) {
     conf.get_method_profiles();
   }
 

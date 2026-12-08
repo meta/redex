@@ -37,6 +37,8 @@ using dexmethodhandle_to_idx = UnorderedMap<DexMethodHandle*, uint32_t>;
 enum class SortMode {
   CLASS_ORDER,
   CLASS_STRINGS,
+  // String data only: see GatheredTypes::get_coldstart_strings_first_emitlist.
+  COLDSTART_STRINGS,
   CLINIT_FIRST,
   METHOD_COLDSTART_ORDER,
   METHOD_PROFILED_ORDER,
@@ -253,6 +255,7 @@ class GatheredTypes {
   void build_cls_load_map();
   void build_cls_map();
   void build_method_map();
+  UnorderedMap<const DexString*, unsigned int> build_coldstart_strings_map();
 
  public:
   explicit GatheredTypes(DexClasses* classes);
@@ -263,6 +266,21 @@ class GatheredTypes {
       T cmp = compare_dexstrings);
   std::vector<const DexString*> get_cls_order_dexstring_emitlist();
   std::vector<const DexString*> keep_cls_strings_together_emitlist();
+  // The strings that cold-start code references first, in the order the
+  // dex's classes and their methods first reference them, then all other
+  // strings in the default order. An instruction is cold-start code when its
+  // method's "ColdStart" method profile, or the source block it follows in its
+  // block, appears in at least `method_profile_order.min_appear_percent` of the
+  // samples; the source block must also have a positive "ColdStart" value. Its
+  // strings are its own (a `const-string` literal, a call site's or proto's
+  // strings), the names of the types it references, and the names and proto
+  // strings of the fields and methods it references.
+  //
+  // Requires set_config(), and the lowered IR code of the dex's methods (the
+  // dex instructions instruction_lowering leaves in the IRCode), so it must
+  // run between instruction lowering and syncing the code to dex code, as
+  // dex output does.
+  std::vector<const DexString*> get_coldstart_strings_first_emitlist();
   std::vector<DexMethod*> get_dexmethod_emitlist();
   std::vector<DexMethodHandle*> get_dexmethodhandle_emitlist();
   std::vector<DexCallSite*> get_dexcallsite_emitlist();

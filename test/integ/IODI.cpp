@@ -242,6 +242,7 @@ class IODITest : public ::testing::Test {
       case SortMode::CLINIT_FIRST:
         return "clinit_order";
       case SortMode::CLASS_STRINGS:
+      case SortMode::COLDSTART_STRINGS:
       case SortMode::DEFAULT:
         return "default";
       }

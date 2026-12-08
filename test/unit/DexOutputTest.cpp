@@ -6,6 +6,7 @@
  */
 
 #include "DexOutput.h"
+#include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexAnnotation.h"
 #include "DexCallSite.h"
@@ -17,10 +18,12 @@
 #include "IODIPlan.h"
 #include "IRAssembler.h"
 #include "InstructionLowering.h"
+#include "MethodProfiles.h"
 #include "RedexOptions.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "TypeUtil.h"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -679,5 +682,113 @@ TEST_F(CallSiteOrderTest, NumbersCallSitesAndHandlesInReferenceOrder) {
   for (size_t i = 0; i < n; ++i) {
     EXPECT_EQ(dodx.callsiteidx(referenced[i]), i);
     EXPECT_EQ(dodx.methodhandleidx(referenced[i]->method_handle()), i);
+  }
+}
+
+class ColdstartStringsTest : public RedexTest {
+ public:
+  void SetUp() override {
+    g_redex->set_sb_interaction_index({{"Other", 0}, {"ColdStart", 1}});
+  }
+};
+
+// `blocks` is not in the method profile, so only its blocks count: the one
+// whose ColdStart value is positive and appears in at least the default 10% of
+// the samples, not the one below that cut-off nor the one that is hot only in
+// another interaction. `profiled` meets the cut-off and `rare` does not.
+// Methods are visited in class order, so `blocks` comes first. A field or
+// method ref brings its class, its type or proto types, and its name.
+TEST_F(ColdstartStringsTest, PutsColdStartStringsFirstInReferenceOrder) {
+  ClassCreator creator(DexType::make_type("LColdStrings;"));
+  creator.set_super(type::java_lang_Object());
+  auto make = [&](const std::string& name, const std::string& body) {
+    auto* method = DexMethod::make_method("LColdStrings;." + name)
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    method->set_code(assembler::ircode_from_string(body));
+    creator.add_method(method);
+    return method;
+  };
+  make("blocks:(Z)V", R"(
+    (
+      (load-param v1)
+      (.src_block "LColdStrings;.blocks:(Z)V" 0 (1.0 50.0) (1.0 50.0))
+      (if-eqz v1 :rare)
+      (.src_block "LColdStrings;.blocks:(Z)V" 1 (0.0 0.0) (1.0 50.0))
+      (const-string "b_hot")
+      (move-result-pseudo-object v0)
+      (return-void)
+      (:rare)
+      (.src_block "LColdStrings;.blocks:(Z)V" 2 (1.0 50.0) (1.0 5.0))
+      (const-string "b_rare")
+      (move-result-pseudo-object v0)
+      (if-eqz v1 :cold)
+      (.src_block "LColdStrings;.blocks:(Z)V" 3 (0.0 0.0) (0.0 0.0))
+      (return-void)
+      (:cold)
+      (.src_block "LColdStrings;.blocks:(Z)V" 4 (1.0 50.0) (0.0 0.0))
+      (const-string "b_cold")
+      (move-result-pseudo-object v0)
+      (return-void)
+    )
+  )");
+  auto* profiled = make("profiled:()V", R"(
+    (
+      (const-string "p_second")
+      (move-result-pseudo-object v0)
+      (const-string "p_first")
+      (move-result-pseudo-object v0)
+      (sget-object "LColdCallee;.field:Ljava/lang/String;")
+      (move-result-pseudo-object v0)
+      (invoke-static () "LColdCallee;.callee:()I")
+      (return-void)
+    )
+  )");
+  auto* rare = make("rare:()V", R"(
+    (
+      (const-string "rare")
+      (move-result-pseudo-object v0)
+      (return-void)
+    )
+  )");
+  DexClasses classes{creator.create()};
+
+  ConfigFiles config{Json::Value(Json::objectValue)};
+  config.parse_global_config();
+  method_profiles::Stats profiled_stats;
+  profiled_stats.appear_percent = 50;
+  method_profiles::Stats rare_stats;
+  rare_stats.appear_percent = 5;
+  config.get_method_profiles() = method_profiles::MethodProfiles::initialize(
+      method_profiles::COLD_START,
+      {{profiled, profiled_stats}, {rare, rare_stats}});
+
+  // Dex output sees the code lowered to dex instructions.
+  for (auto* m : classes[0]->get_dmethods()) {
+    instruction_lowering::lower(m);
+  }
+  GatheredTypes gtypes(&classes);
+  gtypes.set_config(&config);
+  auto order = gtypes.get_coldstart_strings_first_emitlist();
+
+  std::vector<const DexString*> expected_prefix{
+      DexString::get_string("b_hot"),
+      DexString::get_string("p_second"),
+      DexString::get_string("p_first"),
+      DexString::get_string("LColdCallee;"),
+      DexString::get_string("Ljava/lang/String;"),
+      DexString::get_string("field"),
+      DexString::get_string("I"),
+      DexString::get_string("callee")};
+  ASSERT_GE(order.size(), expected_prefix.size());
+  EXPECT_EQ(std::vector<const DexString*>(
+                order.begin(), order.begin() + expected_prefix.size()),
+            expected_prefix);
+  EXPECT_TRUE(std::is_sorted(order.begin() + expected_prefix.size(),
+                             order.end(), compare_dexstrings));
+  for (const auto* s : {"b_rare", "b_cold", "rare"}) {
+    EXPECT_NE(std::find(order.begin() + expected_prefix.size(), order.end(),
+                        DexString::get_string(s)),
+              order.end())
+        << s;
   }
 }

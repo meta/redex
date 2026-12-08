@@ -17,6 +17,19 @@ class RegAllocPass : public Pass {
  public:
   RegAllocPass() : Pass("RegAllocPass") {}
 
+  // Types the operands of invoke-polymorphic and invoke-custom by their
+  // call-site prototypes, gives them contiguous registers when they need the
+  // range form, and treats const-method-handle and const-method-type as
+  // object constants. It needs nothing else for dex 037 or 038: it types the
+  // operands of invoke-super and invoke-static to an interface method from
+  // the method reference like those of other method invokes, allocates an
+  // interface's default and static methods like any other code, and never
+  // reads the encoded values of static fields or annotations, where dex 038
+  // allows method handles and method types.
+  int pass_support_dex_version() override {
+    return dex_version::kConstMethodHandles;
+  }
+
   std::string get_config_doc() override {
     return "Assigns virtual registers to Dex registers, placing parameters "
            "at the end of each method's register frame and inserting moves "

@@ -35,12 +35,19 @@ class Pass : public Configurable {
 
   bool is_analysis_pass() const { return m_kind == ANALYSIS; }
 
-  // The newest dex version whose features `run_pass` accepts: PassManager
-  // aborts the run on input with a feature of a newer version (see
-  // DexVersion.h). Raising it to dex_version::kMethodHandles or more takes
-  // on the contract in DexMethodHandle.h: each decision to delete a member,
-  // change a prototype, make a method static or merge a class asks
-  // `method::MethodHandlePins`.
+  // The highest dex version whose input features this pass handles correctly:
+  // the features that DexVersion.h lists for each version up to it.
+  // PassManager aborts before calling `run_pass` on input of a later version in
+  // which its feature scan finds a feature of any version from dex 037 through
+  // the input's version; the known gaps in DexVersion.h say what the scan
+  // misses and what else it counts. Raising it to dex_version::kMethodHandles
+  // or more takes on the contract in DexMethodHandle.h: each decision to delete
+  // a member, change a prototype, make a method static or merge a class asks
+  // `method::MethodHandlePins`. A pass that returns
+  // dex_version::kConstMethodHandles claims the input features through dex 039.
+  // Raise it to dex 039 only together with adding the pass to
+  // test/instr/MethodHandleExecTest.config, whose test runs a dex 039 app on
+  // ART after the listed passes optimize it together.
   virtual int pass_support_dex_version() { return dex_version::kBaseline; }
 
   bool need_dex_version_support(int input_dex_version,

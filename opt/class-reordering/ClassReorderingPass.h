@@ -14,6 +14,12 @@ class ClassReorderingPass : public Pass {
  public:
   ClassReorderingPass() : Pass("ClassReorderingPass") {}
 
+  // Orders classes by their class hierarchy alone and never reads code, so no
+  // dex 037 to 039 feature changes what it does.
+  int pass_support_dex_version() override {
+    return dex_version::kConstMethodHandles;
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

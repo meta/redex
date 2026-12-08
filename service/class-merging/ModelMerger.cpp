@@ -10,6 +10,7 @@
 #include "AtomicStatCounter.h"
 #include "CFGMutation.h"
 #include "ClassAssemblingUtils.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "ConstructorAnalysis.h"
 #include "Creators.h" // NOLINT
@@ -320,6 +321,27 @@ DexMethod* create_instanceof_method(const DexType* merger_type,
   return mc.create();
 }
 
+// The mergers whose mergeables some `instance-of` in scope tests for. Only
+// they need a `$instanceof` stub: a stub without a site would have no caller.
+InsertOnlyConcurrentSet<const DexType*> collect_instance_of_mergers(
+    const Scope& scope,
+    const UnorderedMap<const DexType*, DexType*>& mergeable_to_merger) {
+  InsertOnlyConcurrentSet<const DexType*> mergers;
+  walk::parallel::code(scope, [&](DexMethod* /*caller*/, IRCode& code) {
+    always_assert(code.cfg_built());
+    for (const auto& mie : cfg::InstructionIterable(code.cfg())) {
+      if (mie.insn->opcode() != OPCODE_INSTANCE_OF) {
+        continue;
+      }
+      auto it = mergeable_to_merger.find(mie.insn->get_type());
+      if (it != mergeable_to_merger.end()) {
+        mergers.insert(it->second);
+      }
+    }
+  });
+  return mergers;
+}
+
 void update_instance_of(
     const Scope& scope,
     const UnorderedMap<const DexType*, DexType*>& mergeable_to_merger,
@@ -436,9 +458,14 @@ void update_refs_to_mergeable_types(
     update_instance_of_no_type_tag(scope, mergeable_to_merger);
     return;
   }
+  const auto instance_of_mergers =
+      collect_instance_of_mergers(scope, mergeable_to_merger);
   UnorderedMap<const DexType*, DexMethod*> merger_to_instance_of_meth;
   for (const auto* merger : mergers) {
     const auto* type = merger->type;
+    if (instance_of_mergers.count(type) == 0) {
+      continue;
+    }
     auto* type_tag_field = type_tag_fields.at(merger);
     auto* instance_of_meth = create_instanceof_method(type, type_tag_field);
     instance_of_meth->get_code()->build_cfg();

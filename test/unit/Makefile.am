@@ -60,6 +60,7 @@ check_PROGRAMS = \
     class_merging_default_method_test \
     class_merging_fields_test \
     class_merging_hot_cold_grouping_test \
+    class_merging_instance_of_test \
     class_merging_method_handle_test \
     class_merging_models_test \
     class_merging_relaxed_init_test \
@@ -394,6 +395,9 @@ class_merging_fields_test_SOURCES = \
 
 class_merging_hot_cold_grouping_test_SOURCES = \
     ClassMergingHotColdGroupingTest.cpp ScopeHelper.cpp
+
+class_merging_instance_of_test_SOURCES = \
+    ClassMergingInstanceOfTest.cpp ScopeHelper.cpp
 
 class_merging_method_handle_test_SOURCES = \
     ClassMergingMethodHandleTest.cpp ScopeHelper.cpp \

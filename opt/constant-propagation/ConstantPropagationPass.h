@@ -16,6 +16,19 @@ class ConstantPropagationPass : public Pass {
  public:
   ConstantPropagationPass() : Pass("ConstantPropagationPass") {}
 
+  // Treats the results of invoke-polymorphic, invoke-custom,
+  // const-method-handle and const-method-type as unknown: it never folds these
+  // instructions or replaces them with constants. It needs nothing else for
+  // dex 037 or 038: it analyzes an interface's default and static methods
+  // like any other method (and, with `track_constructor_fields`, a class's
+  // constructors together); a call to an interface method, including through
+  // invoke-super or invoke-static, gets an unknown result like any other call
+  // it does not model; and it never reads the encoded values of static fields
+  // or annotations, where dex 038 allows method handles and method types.
+  int pass_support_dex_version() override {
+    return dex_version::kConstMethodHandles;
+  }
+
   std::string get_config_doc() override {
     return "Uses values known within a method to prune unreachable branches "
            "and switch cases, skip branches with known outcomes, and replace "

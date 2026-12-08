@@ -706,6 +706,101 @@ TEST_F(LocalDceTryTest, invoked_static_method_with_pure_external_barrier) {
   EXPECT_CODE_EQ(ircode, expected_code.get());
 }
 
+TEST_F(LocalDceTryTest, side_effecting_enum_to_string) {
+  auto* enum_cls =
+      create_external_class(type::java_lang_Enum(), type::java_lang_Object(),
+                            {}, ACC_PUBLIC | ACC_ABSTRACT);
+  auto* string_proto = DexProto::make_proto(type::java_lang_String(),
+                                            DexTypeList::make_type_list({}));
+  const auto add_external_method = [&](const char* name,
+                                       DexAccessFlags access) {
+    auto* method = DexMethod::make_method_downcast(
+        type::java_lang_Enum(), DexString::make_string(name), string_proto);
+    method->set_access(access);
+    method->set_virtual(true);
+    method->set_external();
+    enum_cls->add_method(method);
+    return method;
+  };
+  auto* to_string = add_external_method("toString", ACC_PUBLIC);
+  add_external_method("name", ACC_PUBLIC | ACC_FINAL);
+
+  auto* color_cls = create_internal_class(DexType::make_type("LColor;"),
+                                          type::java_lang_Enum(), {},
+                                          ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+  auto* counter = DexField::make_field("LColor;.counter:I")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  color_cls->add_field(counter);
+  auto* override =
+      DexMethod::make_method("LColor;.toString:()Ljava/lang/String;")
+          ->make_concrete(ACC_PUBLIC, true);
+  override->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (sget "LColor;.counter:I")
+      (move-result-pseudo v1)
+      (add-int/lit v1 v1 1)
+      (sput v1 "LColor;.counter:I")
+      (const-string "red")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+    )
+  )"));
+  color_cls->add_method(override);
+  override->get_code()->build_cfg();
+
+  Scope scope{type_class(type::java_lang_Object()), enum_cls, color_cls};
+  auto override_graph = method_override_graph::build_graph(scope);
+  const auto pure_methods = get_pure_methods();
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  method::ClInitHasNoSideEffectsPredicate clinit_has_no_side_effects =
+      [&](const DexType* type) {
+        return init_classes_with_side_effects.refine(type) == nullptr;
+      };
+  UnorderedSet<const DexMethod*> no_side_effects_methods;
+  compute_no_side_effects_methods(scope, override_graph.get(),
+                                  clinit_has_no_side_effects, pure_methods,
+                                  &no_side_effects_methods);
+  EXPECT_EQ(no_side_effects_methods.count(to_string), 0u);
+  EXPECT_EQ(no_side_effects_methods.count(override), 0u);
+
+  UnorderedMap<const DexMethod*, CseUnorderedLocationSet> conditionally_pure;
+  compute_conditionally_pure_methods(scope, override_graph.get(),
+                                     clinit_has_no_side_effects, pure_methods,
+                                     &conditionally_pure);
+  EXPECT_EQ(conditionally_pure.count(to_string), 0u);
+  EXPECT_EQ(conditionally_pure.count(override), 0u);
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "Ljava/lang/Enum;.name:()Ljava/lang/String;")
+      (invoke-virtual (v0) "Ljava/lang/Enum;.toString:()Ljava/lang/String;")
+      (invoke-virtual (v0) "LColor;.toString:()Ljava/lang/String;")
+      (return-void)
+    )
+  )");
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "Ljava/lang/Enum;.toString:()Ljava/lang/String;")
+      (invoke-virtual (v0) "LColor;.toString:()Ljava/lang/String;")
+      (return-void)
+    )
+  )");
+  auto dce_pure_methods = pure_methods;
+  for (const auto* method : UnorderedIterable(no_side_effects_methods)) {
+    dce_pure_methods.insert(const_cast<DexMethod*>(method));
+  }
+  code->build_cfg();
+  LocalDce(&init_classes_with_side_effects, dce_pure_methods,
+           override_graph.get())
+      .dce(code.get());
+  code->clear_cfg();
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
 TEST_F(LocalDceTryTest, new_instances_infinite_loop) {
   auto code = assembler::ircode_from_string(R"(
     (

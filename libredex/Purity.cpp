@@ -164,7 +164,6 @@ static const std::string_view pure_method_names[] = {
     "Ljava/lang/Enum;.equals:(Ljava/lang/Object;)Z",
     "Ljava/lang/Enum;.name:()Ljava/lang/String;",
     "Ljava/lang/Enum;.ordinal:()I",
-    "Ljava/lang/Enum;.toString:()Ljava/lang/String;",
     "Ljava/lang/Float;.doubleValue:()D",
     "Ljava/lang/Float;.floatToRawIntBits:(F)I",
     "Ljava/lang/Float;.floatValue:()F",

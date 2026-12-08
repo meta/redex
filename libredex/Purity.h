@@ -94,6 +94,9 @@ CseLocation get_read_location(const IRInstruction* insn);
  *                      of boxing certain values)
  * - may throw trivial exceptions such as null-pointer exception that
  *   generally shouldn't be caught, or return normally
+ * - cannot be overridden: each is static, final or declared by a final class,
+ *   so a call of one runs that method and no other. `Enum.toString` is not
+ *   listed, since an enum, or one of its constants, may override it.
  *
  * If their outputs are not used, pure method invocations can be removed by DCE.
  * Redundant invocations with same incoming arguments can be eliminated by CSE.

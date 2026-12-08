@@ -6,8 +6,12 @@
  */
 
 #include <cmath>
+#include <functional>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <random>
+#include <string>
+#include <vector>
 
 #include "DexAsm.h"
 #include "DexInstruction.h"
@@ -1874,4 +1878,247 @@ TEST_F(RegAllocTest, ZeroCopiedIntoJoinWithInt) {
       )
     ))");
   allocate_and_type_check(method);
+}
+
+namespace {
+
+/*
+ * Random methods `LFoo;.<name>:(ILjava/lang/Object;)V` over the registers
+ * v0-v3, with the int argument in v4 and the reference argument in v5, built
+ * from straight code, if-else joins on a null test or a comparison of two
+ * registers, loops and try regions with handlers. Each register holds a zero,
+ * an int, a reference, or a join of these; the generator emits only what the
+ * DEX verifiers accept: an int use reads no reference, a reference use no
+ * int, and a comparison two values of one kind.
+ */
+class ShapeGenerator {
+ public:
+  explicit ShapeGenerator(uint32_t seed) : m_rng(seed) {}
+
+  std::string method(const std::string& name) {
+    m_labels = 0;
+    m_handlers.clear();
+    m_in_try = false;
+    State state(kRegs, 0);
+    std::string body = segment(&state, 0);
+    std::string code = "(method (public static) \"LFoo;." + name +
+                       ":(ILjava/lang/Object;)V\" ((load-param v4) "
+                       "(load-param-object v5) " +
+                       body + " (return-void)";
+    for (const auto& handler : m_handlers) {
+      code += " " + handler;
+    }
+    return code + "))";
+  }
+
+ private:
+  static constexpr int kRegs = 4;
+  enum Content : uint8_t { kZero = 1, kInt = 2, kRef = 4, kUndefined = 8 };
+  using State = std::vector<uint8_t>;
+
+  static State join(const State& a, const State& b) {
+    State out(a.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      out[i] = a[i] | b[i];
+      if ((a[i] == 0) != (b[i] == 0)) {
+        out[i] |= kUndefined;
+      }
+    }
+    return out;
+  }
+  static bool usable(uint8_t c) {
+    return c != 0 && (c & kUndefined) == 0 &&
+           (c & (kInt | kRef)) != (kInt | kRef);
+  }
+  static bool as_int(uint8_t c) { return usable(c) && (c & kRef) == 0; }
+  static bool as_ref(uint8_t c) { return usable(c) && (c & kInt) == 0; }
+  static std::string reg(int r) { return "v" + std::to_string(r); }
+  int pick(int n) {
+    return std::uniform_int_distribution<int>(0, n - 1)(m_rng);
+  }
+  int pick_reg(const State& state, const std::function<bool(uint8_t)>& ok) {
+    std::vector<int> regs;
+    for (int r = 0; r < kRegs; ++r) {
+      if (ok(state[r])) {
+        regs.push_back(r);
+      }
+    }
+    return regs.empty() ? -1 : regs[pick(static_cast<int>(regs.size()))];
+  }
+
+  std::string segment(State* state, int depth) {
+    std::string code;
+    const int length = 2 + pick(5);
+    for (int i = 0; i < length; ++i) {
+      code += " " + step(state, depth);
+      if (m_in_try) {
+        m_region = join(m_region, *state);
+      }
+    }
+    return code;
+  }
+
+  std::string step(State* state, int depth) {
+    const int r = pick(kRegs);
+    switch (pick(depth < 2 ? 14 : 11)) {
+    case 0:
+    case 1:
+      (*state)[r] = kZero;
+      return "(const " + reg(r) + " 0)";
+    case 2:
+      (*state)[r] = kInt;
+      return "(const " + reg(r) + " 7)";
+    case 3:
+      (*state)[r] = kInt;
+      return "(move " + reg(r) + " v4)";
+    case 4:
+      (*state)[r] = kRef;
+      return "(move-object " + reg(r) + " v5)";
+    case 5: {
+      const int s = pick_reg(*state, as_ref);
+      if (s < 0) {
+        return "";
+      }
+      (*state)[r] = (*state)[s];
+      return "(move-object " + reg(r) + " " + reg(s) + ")";
+    }
+    case 6: {
+      const int s = pick_reg(*state, as_int);
+      if (s < 0) {
+        return "";
+      }
+      if (pick(2) == 0) {
+        (*state)[r] = (*state)[s];
+        return "(move " + reg(r) + " " + reg(s) + ")";
+      }
+      (*state)[r] = kInt;
+      return "(add-int " + reg(r) + " " + reg(s) + " " + reg(s) + ")";
+    }
+    case 7: {
+      const int s = pick_reg(*state, as_int);
+      return s < 0 ? ""
+                   : "(invoke-static (" + reg(s) + ") \"LFoo;.useInt:(I)V\")";
+    }
+    case 8: {
+      const int s = pick_reg(*state, as_ref);
+      return s < 0 ? ""
+                   : "(invoke-static (" + reg(s) +
+                         ") \"LFoo;.useObj:(Ljava/lang/Object;)V\")";
+    }
+    case 9: {
+      const int a = pick_reg(*state, as_int);
+      const int b = pick_reg(*state, as_ref);
+      return a < 0 || b < 0 ? ""
+                            : "(invoke-static (" + reg(a) + " " + reg(b) +
+                                  ") \"LFoo;.useBoth:(ILjava/lang/Object;)V\")";
+    }
+    case 10: {
+      if (m_in_try) {
+        return "";
+      }
+      const auto id = std::to_string(m_labels++);
+      m_region = *state;
+      m_in_try = true;
+      const auto region = segment(state, depth + 1);
+      m_in_try = false;
+      State handler = m_region;
+      m_handlers.push_back("(.catch (c" + id + "))" +
+                           segment(&handler, depth + 1) + " (return-void)");
+      return "(.try_start c" + id + ")" + region + " (.try_end c" + id + ")";
+    }
+    case 11:
+    case 12: {
+      const auto id = std::to_string(m_labels++);
+      std::string condition = "(if-eqz v4 :else" + id + ")";
+      const int kind = pick(3);
+      if (kind == 1) {
+        const int s = pick_reg(*state, usable);
+        if (s >= 0) {
+          condition = "(if-nez " + reg(s) + " :else" + id + ")";
+        }
+      } else if (kind == 2) {
+        const auto ok = pick(2) == 0 ? as_int : as_ref;
+        const int a = pick_reg(*state, ok);
+        const int b = pick_reg(*state, ok);
+        if (a >= 0 && b >= 0) {
+          condition = std::string(pick(2) == 0 ? "(if-eq " : "(if-ne ") +
+                      reg(a) + " " + reg(b) + " :else" + id + ")";
+        }
+      }
+      State other = *state;
+      const auto then_code = segment(state, depth + 1);
+      const auto else_code = segment(&other, depth + 1);
+      *state = join(*state, other);
+      return condition + then_code + " (goto :end" + id + ") (:else" + id +
+             ")" + else_code + " (:end" + id + ")";
+    }
+    default: {
+      const auto id = std::to_string(m_labels++);
+      State head = *state;
+      const std::mt19937 saved = m_rng;
+      const int labels = m_labels;
+      const size_t handlers = m_handlers.size();
+      const State region = m_region;
+      // Regenerate the body from the loop head's state until that state is a
+      // fixpoint, so that the body emitted reads only what reaches it on every
+      // iteration. The join only adds facts, so this terminates.
+      std::string body;
+      for (;;) {
+        m_rng = saved;
+        m_labels = labels;
+        m_handlers.resize(handlers);
+        m_region = region;
+        State end = head;
+        body = segment(&end, depth + 1);
+        auto next = join(head, end);
+        if (next == head) {
+          break;
+        }
+        head = next;
+      }
+      *state = head;
+      return "(:top" + id + ")" + body +
+             " (add-int/lit v4 v4 -1) (if-nez v4 :top" + id + ")";
+    }
+    }
+  }
+
+  std::mt19937 m_rng;
+  int m_labels{0};
+  std::vector<std::string> m_handlers;
+  bool m_in_try{false};
+  State m_region;
+};
+
+} // namespace
+
+// Random shapes of zeros, ints and references, joined across if-else joins,
+// null tests, comparisons, loops and try regions, copied with moves and read
+// by int and reference uses: IRTypeChecker accepts every method,
+// RegAllocPass's allocator allocates it, and IRTypeChecker accepts the result.
+TEST_F(RegAllocTest, ZeroRandomShapesAllocate) {
+  // The input type check accepts a zero read both as an int and as a
+  // reference only with this option.
+  g_redex->polymorphic_zero_constants = true;
+  constexpr int kShapes = 4000;
+  ShapeGenerator generator(/* seed */ 20261205);
+  size_t split_count = 0;
+  size_t copy_count = 0;
+  for (int i = 0; i < kShapes; ++i) {
+    const auto text = generator.method("shape" + std::to_string(i));
+    auto* method = assembler::method_from_string(text);
+    method->get_code()->build_cfg();
+    IRTypeChecker input_checker(method);
+    input_checker.run();
+    ASSERT_TRUE(input_checker.good()) << input_checker.what() << "\n" << text;
+    const auto stats = graph_coloring::allocate({}, method);
+    split_count += stats.split_zero_live_ranges_count;
+    copy_count += stats.zero_copies_turned_into_constants_count;
+    IRTypeChecker checker(method);
+    checker.run();
+    ASSERT_TRUE(checker.good()) << checker.what() << "\n" << text;
+  }
+  // The generator makes live ranges that need both steps.
+  EXPECT_GT(split_count, 0u);
+  EXPECT_GT(copy_count, 0u);
 }

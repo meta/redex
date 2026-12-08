@@ -1539,6 +1539,16 @@ class DedupBlocksImpl {
       // shouldn't happen, but we are not going to fight that here
       return true;
     }
+    // Replay the surviving block (the lowest id, as for liveness) from the
+    // joined entry state: the separate live-in checks below cannot detect an
+    // `if-eq` or `if-ne` whose two operands join to different kinds, such as an
+    // int compared with 0 in one block and 0 compared with a reference in
+    // another.
+    auto replayed_env = joined_env;
+    type_inference->analyze_node(*blocks.begin(), &replayed_env);
+    if (replayed_env.is_bottom()) {
+      return true;
+    }
     // Let's see if any of the type environments of the existing blocks
     // match, considering the live-in registers. If so, we know that things will
     // verify after deduping.

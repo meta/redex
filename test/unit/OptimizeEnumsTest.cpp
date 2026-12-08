@@ -3266,7 +3266,7 @@ size_t constants_with_code_before_slow(
   add_external_method(
       sc, "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;",
       ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
-  add_external_method(sc, "Ljava/lang/String;.toUpperCase:()Ljava/lang/String;",
+  add_external_method(sc, "Ljava/lang/String;.trim:()Ljava/lang/String;",
                       ACC_PUBLIC, /* is_virtual */ true);
   sc.set_external();
   sc.create();
@@ -3524,13 +3524,12 @@ TEST_F(OptimizeEnumsTest, clinitAnalysisAcceptsCallOfSoleImplementation) {
             2);
 }
 
-// `SLOW("fast".toUpperCase())`: `String.toUpperCase()` is pure, so it runs no
-// app code.
+// `SLOW(" fast ".trim())`: `String.trim()` is pure, so it runs no app code.
 TEST_F(OptimizeEnumsTest, clinitAnalysisAcceptsPureLibraryCall) {
   EXPECT_EQ(constants_with_code_before_slow(R"(
-              (const-string "fast")
+              (const-string " fast ")
               (move-result-pseudo-object v0)
-              (invoke-virtual (v0) "Ljava/lang/String;.toUpperCase:()Ljava/lang/String;")
+              (invoke-virtual (v0) "Ljava/lang/String;.trim:()Ljava/lang/String;")
               (move-result-object v0)
               (sput-object v0 "LMode;.sink:Ljava/lang/Object;")
             )"),

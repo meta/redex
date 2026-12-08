@@ -1646,6 +1646,63 @@ TEST_F(CommonSubexpressionEliminationTest, cmp) {
   test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str, 0);
 }
 
+TEST_F(CommonSubexpressionEliminationTest, random_calls_are_distinct) {
+  const auto* code_str = R"(
+    (
+      (invoke-static () "Ljava/lang/Math;.random:()D")
+      (move-result-wide v0)
+      (invoke-static () "Ljava/lang/Math;.random:()D")
+      (move-result-wide v2)
+      (cmpg-double v4 v0 v2)
+      (if-eqz v4 :equal)
+      (const v4 1)
+      (return v4)
+      (:equal)
+      (const v4 0)
+      (return v4)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
+}
+
+TEST_F(CommonSubexpressionEliminationTest, property_reads_observe_changes) {
+  const auto* code_str = R"(
+    (
+      (load-param-object v0)
+      (load-param-object v1)
+      (invoke-static (v0) "Ljava/lang/Boolean;.getBoolean:(Ljava/lang/String;)Z")
+      (move-result v2)
+      (invoke-static (v0 v1) "Ljava/lang/System;.setProperty:(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+      (move-result-object v3)
+      (invoke-static (v0) "Ljava/lang/Boolean;.getBoolean:(Ljava/lang/String;)Z")
+      (move-result v3)
+      (xor-int v4 v2 v3)
+      (return v4)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
+}
+
+TEST_F(CommonSubexpressionEliminationTest,
+       default_locale_reads_observe_changes) {
+  for (const auto* name : {"toLowerCase", "toUpperCase"}) {
+    const std::string invoke =
+        std::string("(invoke-virtual (v0) \"Ljava/lang/String;.") + name +
+        ":()Ljava/lang/String;\")";
+    const std::string code_str =
+        "((load-param-object v0) (load-param-object v1) " + invoke +
+        " (move-result-object v2) "
+        "(invoke-static (v1) "
+        "\"Ljava/util/Locale;.setDefault:(Ljava/util/Locale;)V\") " +
+        invoke +
+        " (move-result-object v3) "
+        "(invoke-static (v2 v3) "
+        "\"LCompare;.compare:(Ljava/lang/String;Ljava/lang/String;)I\") "
+        "(move-result v4) (return v4))";
+    test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
+  }
+}
+
 TEST_F(CommonSubexpressionEliminationTest, pure_methods) {
   const auto* code_str = R"(
     (

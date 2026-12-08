@@ -94,6 +94,7 @@ class Allocator {
     // Legalization copies, not spill moves; excluded from moves_inserted().
     size_t split_check_cast_result_live_ranges_count{0};
     // Legalization rewrites, not spill moves; see ZeroLiveRanges.h.
+    size_t zero_copies_turned_into_constants_count{0};
     size_t split_zero_live_ranges_count{0};
     size_t moves_coalesced{0};
     size_t params_spill_early{0};

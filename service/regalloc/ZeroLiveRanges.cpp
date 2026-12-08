@@ -52,6 +52,15 @@
  * provided each definition other than `const 0` that reaches a use writes the
  * use's kind. A range where one does not keeps its shape, and
  * interference::GraphBuilder still rejects it.
+ *
+ * The allocator types a move's destination by its opcode (`move`: NORMAL,
+ * `move-object`: OBJECT), so a copy of a zero is a definition of one kind,
+ * which a read of the other kind defeats. turn_zero_copies_into_constants()
+ * runs first: a `move` or `move-object` whose source only `const 0`s define,
+ * looking through moves, and whose destination's live range has no single
+ * type, becomes a `const 0`,
+ * which split_zero_live_ranges() then handles like any other. A copy or
+ * `const 0` of a zero left without a read is deleted.
  */
 
 namespace regalloc {
@@ -59,12 +68,17 @@ namespace regalloc {
 namespace {
 
 AccumulatingTimer s_split_timer("split_zero_live_ranges");
+AccumulatingTimer s_copies_timer("turn_zero_copies_into_constants");
 
 using live_range::Def;
 using live_range::Use;
 
 bool is_zero_const(const IRInstruction* insn) {
   return insn->opcode() == OPCODE_CONST && insn->get_literal() == 0;
+}
+
+bool is_narrow_move(const IRInstruction* insn) {
+  return insn->opcode() == OPCODE_MOVE || insn->opcode() == OPCODE_MOVE_OBJECT;
 }
 
 // Whether the instruction accepts an int and a reference in each source:
@@ -252,6 +266,94 @@ void apply_split(const DefsAndUses& range,
 }
 
 } // namespace
+
+size_t turn_zero_copies_into_constants(cfg::ControlFlowGraph& cfg) {
+  auto timer_scope = s_copies_timer.scope();
+  auto conflicting = find_conflicting_live_ranges(cfg);
+  if (conflicting.empty()) {
+    return 0;
+  }
+  UnorderedSet<reg_t> conflicting_regs;
+  insert_unordered_iterable(conflicting_regs, conflicting);
+
+  std::vector<cfg::InstructionIterator> candidates;
+  auto ii = cfg::InstructionIterable(cfg);
+  for (auto it = ii.begin(); it != ii.end(); ++it) {
+    if (is_zero_const(it->insn) || is_narrow_move(it->insn)) {
+      candidates.push_back(it);
+    }
+  }
+  // The zeros: `const 0`s, and moves whose source only `const 0`s define,
+  // looking through moves, around loops too.
+  auto origins = live_range::MoveAwareChains(cfg).get_use_def_chains();
+  UnorderedSet<const IRInstruction*> zeros;
+  for (const auto& it : candidates) {
+    auto* insn = it->insn;
+    if (is_zero_const(insn)) {
+      zeros.insert(insn);
+      continue;
+    }
+    const auto& defs = origins.at(Use{insn, 0});
+    if (std::all_of(defs.begin(), defs.end(), is_zero_const)) {
+      zeros.insert(insn);
+    }
+  }
+
+  // The moves of a zero into a conflicting live range become `const 0`, which
+  // reads nothing; a zero, or a copy of one, whose every read is such a move
+  // or goes away, goes away too.
+  UnorderedSet<const IRInstruction*> turned;
+  for (const auto& it : candidates) {
+    auto* insn = it->insn;
+    if (is_narrow_move(insn) && zeros.contains(insn) &&
+        conflicting_regs.contains(insn->dest())) {
+      turned.insert(insn);
+    }
+  }
+  if (turned.empty()) {
+    return 0;
+  }
+  // A second analysis: the cleanup needs each move's own reads, which
+  // MoveAwareChains does not record, as it does not treat a move as a
+  // definition. It runs only once some move is turned.
+  auto def_uses = live_range::Chains(cfg).get_def_use_chains();
+  UnorderedSet<const IRInstruction*> removed;
+  auto is_dropped = [&](const Use& use) {
+    return turned.contains(use.insn) || removed.contains(use.insn);
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto& it : candidates) {
+      auto* insn = it->insn;
+      if (!zeros.contains(insn) || removed.contains(insn)) {
+        continue;
+      }
+      auto du_it = def_uses.find(insn);
+      if (du_it != def_uses.end() && !du_it->second.empty() &&
+          unordered_all_of(du_it->second, is_dropped)) {
+        removed.insert(insn);
+        changed = true;
+      }
+    }
+  }
+
+  cfg::CFGMutation mutation(cfg);
+  size_t turned_count{0};
+  for (const auto& it : candidates) {
+    auto* insn = it->insn;
+    if (removed.contains(insn)) {
+      mutation.remove(it);
+    } else if (turned.contains(insn)) {
+      mutation.replace(it,
+                       {(new IRInstruction(OPCODE_CONST))
+                            ->set_dest(insn->dest())
+                            ->set_literal(0)});
+      ++turned_count;
+    }
+  }
+  mutation.flush();
+  return turned_count;
+}
 
 size_t split_zero_live_ranges(cfg::ControlFlowGraph& cfg) {
   auto timer_scope = s_split_timer.scope();

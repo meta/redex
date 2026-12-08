@@ -1750,3 +1750,128 @@ TEST_F(RegAllocTest, SplitZeroLeavesNonZeroIntReadAsReference) {
   auto expected_code = assembler::ircode_from_string(source);
   EXPECT_CODE_EQ(expected_code.get(), code.get());
 }
+
+// A move that only copies a zero into a live range read as both kinds
+// becomes a `const 0`, and the zero it copied, now unused, goes away.
+TEST_F(RegAllocTest, TurnZeroCopyIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (move-object v1 v0)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 0);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v1 0)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A chain of copies of a zero ends in a `const 0`, and the copies and the
+// zero it started from, now unread, go away.
+TEST_F(RegAllocTest, TurnZeroCopyChainIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (move-object v1 v0)
+      (move-object v2 v1)
+      (invoke-static (v2 v2) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v2 0)
+      (invoke-static (v2 v2) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// Copies of a zero passed around a loop are zeros too: the move into the
+// live range read both ways becomes a `const 0`, and the zero and the copy
+// that fed it around the loop go away.
+TEST_F(RegAllocTest, TurnZeroCopyAroundLoopIntoConstant) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v0 0)
+      (:loop)
+      (move-object v1 v0)
+      (move-object v0 v1)
+      (if-nez v2 :loop)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 1);
+  code->clear_cfg();
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (:loop)
+      (const v1 0)
+      (if-nez v2 :loop)
+      (invoke-static (v1 v1) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A move whose source may hold something other than a zero stays, even when
+// its destination's live range has no single type.
+TEST_F(RegAllocTest, TurnZeroCopyKeepsMoveOfNonZero) {
+  const auto* source = R"(
+    (
+      (load-param v2)
+      (if-eqz v2 :zero)
+      (move v1 v2)
+      (:join)
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:zero)
+      (const v1 0)
+      (invoke-static (v1) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (goto :join)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  code->build_cfg();
+  EXPECT_EQ(turn_zero_copies_into_constants(code->cfg()), 0);
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A `const 0` read as a reference and copied with `move-object` into a
+// register that joins an int.
+TEST_F(RegAllocTest, ZeroCopiedIntoJoinWithInt) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (if-eqz v1 :other)
+        (move-object v2 v0)
+        (goto :join)
+        (:other)
+        (move v2 v1)
+        (:join)
+        (invoke-static (v2) "LFoo;.takeInt:(I)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}

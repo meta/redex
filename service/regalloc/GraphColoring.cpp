@@ -306,6 +306,8 @@ Allocator::Stats& Allocator::Stats::operator+=(const Allocator::Stats& that) {
   split_moves += that.split_moves;
   split_check_cast_result_live_ranges_count +=
       that.split_check_cast_result_live_ranges_count;
+  zero_copies_turned_into_constants_count +=
+      that.zero_copies_turned_into_constants_count;
   split_zero_live_ranges_count += that.split_zero_live_ranges_count;
   moves_coalesced += that.moves_coalesced;
   params_spill_early += that.params_spill_early;

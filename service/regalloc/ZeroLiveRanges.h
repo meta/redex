@@ -15,8 +15,15 @@ class ControlFlowGraph;
 
 namespace regalloc {
 
-// Runs after live-range renumbering, before the interference graph is built;
-// ZeroLiveRanges.cpp states the design.
+// Both run after live-range renumbering, before the interference graph is
+// built, in this order; ZeroLiveRanges.cpp states their design.
+
+// Turns each `move` or `move-object` whose source only `const 0`s define,
+// looking through moves, and whose destination's live range has no single
+// RegisterType, into `const 0`,
+// and deletes each copy or `const 0` of a zero this leaves without a read.
+// Returns the number of moves turned into `const 0`.
+size_t turn_zero_copies_into_constants(cfg::ControlFlowGraph& cfg);
 
 // Splits each live range whose uses need both a non-reference (NORMAL: an int
 // or a float) and a reference (OBJECT) register (see

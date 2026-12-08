@@ -51,6 +51,8 @@ Allocator::Stats allocate(
     auto& cfg = code->cfg();
     auto split_check_cast_result_live_ranges_count =
         regalloc::split_check_cast_result_live_ranges(cfg);
+    auto zero_copies_turned_into_constants_count =
+        regalloc::turn_zero_copies_into_constants(cfg);
     auto split_zero_live_ranges_count = regalloc::split_zero_live_ranges(cfg);
     Allocator allocator(allocator_config);
     allocator.allocate(cfg, is_static);
@@ -60,6 +62,8 @@ Allocator::Stats allocate(
     auto stats = allocator.get_stats();
     stats.split_check_cast_result_live_ranges_count =
         split_check_cast_result_live_ranges_count;
+    stats.zero_copies_turned_into_constants_count =
+        zero_copies_turned_into_constants_count;
     stats.split_zero_live_ranges_count = split_zero_live_ranges_count;
     return stats;
   } catch (const std::exception& e) {

@@ -238,12 +238,19 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * is a documented liberty (see is_clinit_invoked_method_benign). Beyond that,
  * this is somewhat optimistic, and not currently conservative.
  * TODO: Make this less optimistic and more precise.
+ *
+ * A call of one of `pure_methods` (get_pure_methods in Purity.h) has no side
+ * effect, whatever `allow_benign_method_invocations` says: such a method
+ * writes nothing that other code can observe, runs no app code, and cannot be
+ * overridden, so the call runs it and nothing else. Null means that no method
+ * is known to be pure.
  */
 const DexClass* clinit_may_have_side_effects(
     const DexClass* cls,
     bool allow_benign_method_invocations,
     const ClInitHasNoSideEffectsPredicate* clinit_has_no_side_effects = nullptr,
-    const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals = nullptr);
+    const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals = nullptr,
+    const UnorderedSet<DexMethodRef*>* pure_methods = nullptr);
 
 /**
  * Check that the method contains no invoke-super instruction; this is a

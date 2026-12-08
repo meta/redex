@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ConcurrentContainers.h"
+#include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "IRInstruction.h"
 #include "MethodOverrideGraph.h"
@@ -30,6 +31,8 @@ class InitClassesWithSideEffects {
   std::atomic<size_t> m_trivial_init_classes{0};
   InitClasses m_empty_init_classes;
   bool m_create_init_class_insns;
+  // Calls of these have no side effects (get_pure_methods).
+  UnorderedSet<DexMethodRef*> m_pure_methods;
 
   const InitClasses* compute(
       const DexClass* cls,

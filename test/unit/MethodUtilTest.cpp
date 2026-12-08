@@ -14,7 +14,9 @@
 #include "DexUtil.h"
 #include "EnumUtilsHolders.h"
 #include "IRAssembler.h"
+#include "InitClassesWithSideEffects.h"
 #include "ProguardConfiguration.h"
+#include "Purity.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -142,6 +144,110 @@ TEST_F(MethodUtilTest, clinitWithDynamicInvokeMayHaveSideEffects) {
   redex::make_invoke_custom(custom->get_clinit()->get_code(), "run", "()V");
   EXPECT_NE(method::clinit_may_have_side_effects(
                 custom, /* allow_benign_method_invocations */ false),
+            nullptr);
+}
+
+// `static final Byte B = 1;` boxes with `Byte.valueOf`, a pure method: it
+// writes nothing, runs no app code and cannot be overridden, so the static
+// initializer has no side effect. A call of a library method that is not pure,
+// `System.gc()`, may have one.
+TEST_F(MethodUtilTest, clinitCallingOnlyPureMethodsHasNoSideEffects) {
+  auto make_class = [](const char* name, const std::string& body) {
+    auto* clinit = assembler::method_from_string(
+        std::string(R"((method (public static constructor) ")") + name +
+        R"(.<clinit>:()V" )" + body + ")");
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_field(
+        DexField::make_field(std::string(name) + ".B:Ljava/lang/Byte;")
+            ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL));
+    creator.add_method(clinit);
+    return creator.create();
+  };
+  auto* pure = make_class("LPure;", R"(
+    (
+      (const v0 1)
+      (invoke-static (v0) "Ljava/lang/Byte;.valueOf:(B)Ljava/lang/Byte;")
+      (move-result-object v0)
+      (sput-object v0 "LPure;.B:Ljava/lang/Byte;")
+      (return-void)
+    )
+  )");
+  auto* impure = make_class("LImpure;", R"(
+    (
+      (invoke-static () "Ljava/lang/System;.gc:()V")
+      (return-void)
+    )
+  )");
+  const auto pure_methods = get_pure_methods();
+  ASSERT_EQ(pure_methods.count(DexMethod::get_method(
+                "Ljava/lang/Byte;.valueOf:(B)Ljava/lang/Byte;")),
+            1u);
+  for (bool allow_benign : {false, true}) {
+    EXPECT_EQ(method::clinit_may_have_side_effects(
+                  pure, allow_benign, /* clinit_has_no_side_effects */ nullptr,
+                  /* non_true_virtuals */ nullptr, &pure_methods),
+              nullptr);
+    EXPECT_EQ(method::clinit_may_have_side_effects(
+                  impure, allow_benign,
+                  /* clinit_has_no_side_effects */ nullptr,
+                  /* non_true_virtuals */ nullptr, &pure_methods),
+              impure);
+  }
+  // Without the pure methods, nothing is known about the call.
+  EXPECT_EQ(method::clinit_may_have_side_effects(
+                pure, /* allow_benign_method_invocations */ true),
+            pure);
+
+  // InitClassesWithSideEffects uses the pure methods: initializing `LPure;`
+  // needs no init-class, initializing `LImpure;` does.
+  Scope scope{pure, impure};
+  init_classes::InitClassesWithSideEffects init_classes(
+      scope, /* create_init_class_insns */ true);
+  EXPECT_EQ(init_classes.refine(pure->get_type()), nullptr);
+  EXPECT_EQ(init_classes.refine(impure->get_type()), impure->get_type());
+}
+
+// `static final String NAME = name(Mode.A);` with
+// `static <E extends Enum<E>> String name(E e) { return e.toString(); }`
+// inlined calls `Enum.toString`, which an enum or one of its constants may
+// override with code that writes another class's field, so the call may have a
+// side effect. `Enum.name` is final, so a call of it runs the pure library
+// method. StaticReloPassV2 runs the analysis without the benign methods.
+TEST_F(MethodUtilTest, clinitCallingOverridableEnumToStringMayHaveSideEffects) {
+  auto make_class = [](const char* name, const char* callee) {
+    auto* clinit = assembler::method_from_string(
+        std::string(R"((method (public static constructor) ")") + name +
+        R"(.<clinit>:()V"
+          (
+            (sget-object "LMode;.A:LMode;")
+            (move-result-pseudo-object v0)
+            (invoke-virtual (v0) ")" +
+        callee + R"(")
+            (return-void)
+          )
+        ))");
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_method(clinit);
+    return creator.create();
+  };
+  auto* to_string = make_class(
+      "LToString;", "Ljava/lang/Enum;.toString:()Ljava/lang/String;");
+  auto* name =
+      make_class("LName;", "Ljava/lang/Enum;.name:()Ljava/lang/String;");
+  const method::ClInitHasNoSideEffectsPredicate mode_has_no_side_effects =
+      [](const DexType* type) { return type == DexType::get_type("LMode;"); };
+  const auto pure_methods = get_pure_methods();
+  EXPECT_EQ(method::clinit_may_have_side_effects(
+                to_string, /* allow_benign_method_invocations */ false,
+                &mode_has_no_side_effects, /* non_true_virtuals */ nullptr,
+                &pure_methods),
+            to_string);
+  EXPECT_EQ(method::clinit_may_have_side_effects(
+                name, /* allow_benign_method_invocations */ false,
+                &mode_has_no_side_effects, /* non_true_virtuals */ nullptr,
+                &pure_methods),
             nullptr);
 }
 

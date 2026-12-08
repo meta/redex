@@ -25,6 +25,7 @@ class ClInitSideEffectsAnalysis {
   bool m_allow_benign_method_invocations;
   const method::ClInitHasNoSideEffectsPredicate* m_clinit_has_no_side_effects;
   const InsertOnlyConcurrentSet<DexMethod*>* m_non_true_virtuals;
+  const UnorderedSet<DexMethodRef*>* m_pure_methods;
   UnorderedSet<DexMethodRef*> m_active;
   UnorderedSet<const DexType*> m_initialized;
 
@@ -32,10 +33,12 @@ class ClInitSideEffectsAnalysis {
   explicit ClInitSideEffectsAnalysis(
       bool allow_benign_method_invocations,
       const method::ClInitHasNoSideEffectsPredicate* clinit_has_no_side_effects,
-      const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals)
+      const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals,
+      const UnorderedSet<DexMethodRef*>* pure_methods)
       : m_allow_benign_method_invocations(allow_benign_method_invocations),
         m_clinit_has_no_side_effects(clinit_has_no_side_effects),
-        m_non_true_virtuals(non_true_virtuals) {}
+        m_non_true_virtuals(non_true_virtuals),
+        m_pure_methods(pure_methods) {}
 
   const DexClass* run(const DexClass* cls) {
     std::stack<const DexClass*> stack;
@@ -100,6 +103,10 @@ class ClInitSideEffectsAnalysis {
   bool invoke_may_have_side_effects(DexMethod* effective_caller,
                                     IRInstruction* insn) {
     auto* method_ref = insn->get_method();
+    if ((m_pure_methods != nullptr) &&
+        m_pure_methods->count(method_ref) != 0u) {
+      return false;
+    }
     if (m_allow_benign_method_invocations &&
         method::is_clinit_invoked_method_benign(method_ref)) {
       return false;
@@ -525,10 +532,11 @@ const DexClass* clinit_may_have_side_effects(
     const DexClass* cls,
     bool allow_benign_method_invocations,
     const ClInitHasNoSideEffectsPredicate* clinit_has_no_side_effects,
-    const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals) {
+    const InsertOnlyConcurrentSet<DexMethod*>* non_true_virtuals,
+    const UnorderedSet<DexMethodRef*>* pure_methods) {
   ClInitSideEffectsAnalysis analysis(allow_benign_method_invocations,
                                      clinit_has_no_side_effects,
-                                     non_true_virtuals);
+                                     non_true_virtuals, pure_methods);
   return analysis.run(cls);
 }
 

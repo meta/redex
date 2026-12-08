@@ -8,6 +8,7 @@
 #include "InitClassesWithSideEffects.h"
 
 #include "MethodUtil.h"
+#include "Purity.h"
 #include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -25,7 +26,7 @@ const InitClasses* InitClassesWithSideEffects::compute(
         InitClasses classes;
         const auto* refined_cls = method::clinit_may_have_side_effects(
             cls, /* allow_benign_method_invocations */ true,
-            &clinit_has_no_side_effects, non_true_virtuals);
+            &clinit_has_no_side_effects, non_true_virtuals, &m_pure_methods);
         if (refined_cls == nullptr) {
         } else if (refined_cls != cls) {
           classes = *compute(refined_cls, clinit_has_no_side_effects,
@@ -52,7 +53,8 @@ InitClassesWithSideEffects::InitClassesWithSideEffects(
     const Scope& scope,
     bool create_init_class_insns,
     const method_override_graph::Graph* method_override_graph)
-    : m_create_init_class_insns(create_init_class_insns) {
+    : m_create_init_class_insns(create_init_class_insns),
+      m_pure_methods(get_pure_methods()) {
   Timer t("InitClassesWithSideEffects");
   std::unique_ptr<InsertOnlyConcurrentSet<DexMethod*>> non_true_virtuals;
   if (method_override_graph != nullptr) {

@@ -15,6 +15,7 @@
 #include "DexUtil.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "Purity.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "Trace.h"
@@ -261,6 +262,7 @@ namespace static_relo_v2 {
 std::vector<DexClass*> StaticReloPassV2::gen_candidates(const Scope& scope) {
   std::vector<DexClass*> candidate_classes;
   ClassHierarchy ch = build_type_hierarchy(scope);
+  const auto pure_methods = get_pure_methods();
   walk::classes(scope, [&](DexClass* cls) {
     if (!cls->is_external() && get_children(ch, cls->get_type()).empty() &&
         !is_interface(cls) && cls->get_ifields().empty() &&
@@ -272,7 +274,9 @@ std::vector<DexClass*> StaticReloPassV2::gen_candidates(const Scope& scope) {
         }
       }
       if (method::clinit_may_have_side_effects(
-              cls, /* allow_benign_method_invocations */ false) != nullptr) {
+              cls, /* allow_benign_method_invocations */ false,
+              /* clinit_has_no_side_effects */ nullptr,
+              /* non_true_virtuals */ nullptr, &pure_methods) != nullptr) {
         TRACE(STATIC_RELO, 9, "%s class initializer may have side effects",
               SHOW(cls));
         return;

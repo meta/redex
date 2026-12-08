@@ -852,7 +852,9 @@ class DedupBlocksImpl {
           // canon is now reached by the union of predecessors, so the counts
           // accumulate (SUM). `add` also maxes `appear100` (a probability,
           // never summed).
-          if (source_blocks::add_source_blocks_pairwise(canon, block)) {
+          if (g_redex->disable_violation_fixes
+                  ? source_blocks::max_source_blocks_pairwise(canon, block)
+                  : source_blocks::add_source_blocks_pairwise(canon, block)) {
             continue;
           }
           auto num_sb = source_blocks::gather_source_blocks(block).size();
@@ -864,13 +866,20 @@ class DedupBlocksImpl {
             // pair 1:1 -- add the duplicate's first SB to canon's first, then
             // broadcast its last SB across canon's remaining tail (approximate,
             // inherited from the prior `max` code).
-            source_blocks::get_first_source_block(canon)->add(
-                *source_blocks::get_first_source_block(block));
+            auto combine = [](SourceBlock* into, const SourceBlock& from) {
+              if (g_redex->disable_violation_fixes) {
+                into->max(from);
+              } else {
+                into->add(from);
+              }
+            };
+            combine(source_blocks::get_first_source_block(canon),
+                    *source_blocks::get_first_source_block(block));
             auto last_source_block =
                 *source_blocks::get_last_source_block(block);
             for (size_t source_blk_idx = 1; source_blk_idx < num_canon_sb;
                  source_blk_idx++) {
-              canon_source_blocks[source_blk_idx]->add(last_source_block);
+              combine(canon_source_blocks[source_blk_idx], last_source_block);
             }
           }
         }
@@ -1208,7 +1217,7 @@ class DedupBlocksImpl {
     auto head = first_non_remark(split_block);
     if (head == split_block->end() || head->type != MFLOW_SOURCE_BLOCK) {
       copy_last_source_block(block, split_block);
-    } else {
+    } else if (!g_redex->disable_violation_fixes) {
       copy_first_source_block(block, split_block);
     }
   }

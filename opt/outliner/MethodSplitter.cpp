@@ -435,6 +435,9 @@ bool may_have_run(const cfg::Block* b, size_t i) {
 void normalize_shared_source_blocks(const SplittableClosure& sc,
                                     cfg::ControlFlowGraph& host_cfg,
                                     cfg::ControlFlowGraph& split_cfg) {
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
   const auto host_reached = host_cfg.visit();
   const auto split_reached = split_cfg.visit();
   auto is_shared = [&](const cfg::Block* b) {
@@ -1260,8 +1263,10 @@ SplitMethod SplitMethod::create(
   // `source_blocks::is_not_cold` reads it as unprofiled, and the inliner then
   // treats the whole split as not cold and refuses to fold cold callees into
   // it.
-  if (auto sb = make_synthetic_sb(launchpad_template, split_method,
-                                  splittable_closure.hot_split_kind)) {
+  if (auto sb = g_redex->disable_violation_fixes
+                    ? nullptr
+                    : make_synthetic_sb(launchpad_template, split_method,
+                                        splittable_closure.hot_split_kind)) {
     split_entry_block->insert_before(split_entry_block->end(), std::move(sb));
   }
   // When splitting many cases out of a switch, we keep the positions of the

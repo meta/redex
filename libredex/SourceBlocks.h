@@ -22,6 +22,7 @@
 #include "DeterministicContainers.h"
 #include "IRCode.h"
 #include "IRList.h"
+#include "RedexContext.h"
 #include "SourceBlocksUtils.h"
 
 class DexClass;
@@ -349,6 +350,12 @@ bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b);
  * carry different numbers of source blocks.
  */
 bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
+
+/**
+ * Like `add_source_blocks_pairwise`, but takes the larger of each pair of
+ * values (see `SourceBlock::max`).
+ */
+bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
 
 template <typename Fn>
 inline void foreach_source_block(cfg::Block* b, const Fn& fn) {
@@ -728,7 +735,7 @@ inline void normalize(SourceBlock* sb, size_t idx, float factor) {
       // factor still yields a hard zero (cold caller zeroes the inlined body),
       // and a NaN factor still yields "none" -- `factor > 0` excludes both.
       if (val && was_positive && factor > 0.0f &&
-          val->val < kMinPositiveCount) {
+          val->val < kMinPositiveCount && !g_redex->disable_violation_fixes) {
         val->val = kMinPositiveCount;
       }
     }
@@ -769,7 +776,9 @@ inline void normalize(ControlFlowGraph& cfg,
     // NaN is passed through rather than collapsed by std::min's ordering, so
     // an unprofiled dominating block still yields "no data" instead of 1.
     const float f = get_factor(dominating, dominated, i);
-    factors.push_back(std::isnan(f) ? f : std::min(f, 1.0f));
+    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes
+                          ? f
+                          : std::min(f, 1.0f));
   }
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](auto* sb) {

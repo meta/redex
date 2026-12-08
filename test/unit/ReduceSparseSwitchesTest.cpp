@@ -15,6 +15,7 @@
 #include "ClassReorderingPass.h"
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DeterministicContainers.h"
 #include "RClass.h"
@@ -2044,6 +2045,50 @@ TEST_F(ReduceSparseSwitchesTest, expand_sparse_mixed_source_blocks) {
 
   auto expected = assembler::ircode_from_string(expected_str);
   EXPECT_CODE_EQ(expected.get(), method->get_code());
+}
+
+// With `disable_violation_fixes` set, an expanded switch's fall-through block
+// takes the MAX of the later targets' counts (3), as before it summed them (5).
+TEST_F(ReduceSparseSwitchesTest, expand_sparse_maxes_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* method = assembler::method_from_string(std::string("") + R"(
+    (method (public static) ")LtestClass;.testMethodMax(:(I)V"
+      (
+        (load-param v0)
+
+        (.src_block "LtestClass;.testMethodMax(:(I)V" 1 (6.0 1.0))
+        (switch v0 (:L0 :L1 :L2))
+        (return-void)
+
+        (:L0 0)
+        (.src_block "LtestClass;.testMethodMax(:(I)V" 2 (1.0 1.0))
+        (return-void)
+        (:L1 11)
+        (.src_block "LtestClass;.testMethodMax(:(I)V" 3 (2.0 1.0))
+        (return-void)
+        (:L2 222)
+        (.src_block "LtestClass;.testMethodMax(:(I)V" 4 (3.0 1.0))
+        (return-void)
+      )
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto stats = ReduceSparseSwitchesPass::expand_transformation(code->cfg());
+  code->clear_cfg();
+  EXPECT_EQ(stats.expanded_transformations, 1);
+
+  const SourceBlock* first_synthetic = nullptr;
+  for (const auto& mie : *code) {
+    if (mie.type == MFLOW_SOURCE_BLOCK &&
+        mie.src_block->id == SourceBlock::kSyntheticId) {
+      first_synthetic = mie.src_block.get();
+      break;
+    }
+  }
+  ASSERT_NE(first_synthetic, nullptr);
+  EXPECT_FLOAT_EQ(first_synthetic->get_val(0).value_or(-1.0f), 3.0f);
 }
 
 TEST_F(ReduceSparseSwitchesTest,

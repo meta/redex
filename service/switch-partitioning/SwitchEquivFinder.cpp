@@ -518,7 +518,7 @@ std::vector<cfg::Edge*> SwitchEquivFinder::find_leaves() {
   // non-sensical data in C where @3 (hot) goes directly to @5 (cold). Thus, we
   // want to disable this behavior for everything except for instrumented
   // builds.
-  if (g_redex->instrument_mode) {
+  if (g_redex->instrument_mode || g_redex->disable_violation_fixes) {
     for (auto& [blk, source_blocks] :
          UnorderedIterable(source_blocks_to_move)) {
       auto it_insert = source_blocks::find_first_block_insert_point(blk);

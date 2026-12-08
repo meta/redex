@@ -13,6 +13,7 @@
 #include "KotlinLambdaAnalyzer.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -219,8 +220,10 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::transform(
         IRInstruction* init_isn = new IRInstruction(OPCODE_INVOKE_DIRECT);
         init_isn->set_method(init)->set_srcs_size(1)->set_src(
             0, move_result_it->insn->dest());
-        auto* sb = source_blocks::get_last_source_block_before(
-            insn_it.block(), insn_it.unwrap());
+        auto* sb = g_redex->disable_violation_fixes
+                       ? nullptr
+                       : source_blocks::get_last_source_block_before(
+                             insn_it.block(), insn_it.unwrap());
         std::vector<MethodItemEntry> replacement;
         replacement.emplace_back(new_isn);
         replacement.emplace_back(mov_result);
@@ -231,7 +234,9 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::transform(
         if (sb != nullptr) {
           replacement.emplace_back(source_blocks::clone_as_synthetic(sb));
         }
-        init_insns_to_fix.push_back(init_isn);
+        if (!g_redex->disable_violation_fixes) {
+          init_insns_to_fix.push_back(init_isn);
+        }
         m.replace_mie(insn_it, std::move(replacement));
         m.remove(move_result_it);
         stats.kotlin_new_inserted++;

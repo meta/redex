@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "DexStore.h"
@@ -856,6 +857,43 @@ TEST_F(SourceBlocksTest, normalize_cfg_clamps_factor_at_one) {
                                       /*interactions=*/1);
 
   EXPECT_EQ(get_blocks_as_txt(bar_cfg.blocks()), before);
+}
+
+// With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as
+// before the clamp was added: the entry's 1.0 becomes the dominating 1000.
+TEST_F(SourceBlocksTest, normalize_cfg_does_not_clamp_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* bar_method = create_method("LBar");
+  bar_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :true)
+      (goto :end)
+
+      (:true)
+      (const v1 1)
+
+      (:end)
+      (return-void)
+    )
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+  auto bar_profile = single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))");
+  auto res = insert_source_blocks(bar_method, &bar_cfg, bar_profile,
+                                  /*serialize=*/true);
+  EXPECT_TRUE(res.profile_success);
+
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(
+      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(1000, 0.1)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
+
+  auto* entry_sb = source_blocks::get_first_source_block(bar_cfg.entry_block());
+  ASSERT_NE(entry_sb, nullptr);
+  EXPECT_FLOAT_EQ(entry_sb->get_val(0).value_or(-1.0f), 1000.0f);
 }
 
 // A zero factor must survive the floor: inlining a HOT callee into a COLD

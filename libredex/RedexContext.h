@@ -251,6 +251,12 @@ struct RedexContext {
   // This is for convenience.
   bool instrument_mode{false};
   bool slow_invariants_debug{false};
+  // Set by the `disable_violation_fixes` option, to measure what the
+  // source-block fixes made after D81553183 (September 5, 2025) are worth.
+  // Each such fix keeps its earlier behaviour behind a check of this flag, and
+  // `preserve_count_integrity` is cleared, since count-integrity handling came
+  // later too. Fixes made after the checks were added are not undone unless
+  // they check it as well.
   bool disable_violation_fixes{false};
 
   // Off by default while the corrected behaviour is being measured; a

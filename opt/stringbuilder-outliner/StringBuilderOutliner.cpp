@@ -17,6 +17,7 @@
 #include "MethodProfiles.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "RedexContext.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
@@ -336,6 +337,25 @@ void Outliner::apply_changes(
 }
 
 void Outliner::set_hot_method_from_callsite() {
+  if (g_redex->disable_violation_fixes) {
+    // The max of the entry source blocks of the hot methods that call `target`
+    for (const auto& [target, sources] :
+         UnorderedIterable(m_target_to_source_map)) {
+      std::vector<SourceBlock*> sbs;
+      for (auto* source : sources) {
+        if (source_blocks::method_is_hot(source)) {
+          sbs.push_back(source_blocks::get_first_source_block(
+              source->get_code()->cfg().entry_block()));
+        }
+      }
+      if (!sbs.empty()) {
+        source_blocks::insert_synthetic_source_blocks_in_method(target, [&]() {
+          return source_blocks::clone_as_synthetic(sbs.front(), target, sbs);
+        });
+      }
+    }
+    return;
+  }
   for (const auto& [target, snapshots] :
        UnorderedIterable(m_target_to_callsite_source_blocks)) {
     std::vector<SourceBlock*> source_blocks_callsites;

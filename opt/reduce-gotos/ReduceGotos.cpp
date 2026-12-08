@@ -439,7 +439,10 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
         // its SB, while the clones carry none -- leaving is_hot inconsistent
         // with is_not_cold/maybe_hot). Verbatim is correct for appear100
         // (MAX-union across the N clones).
-        if (auto* template_sb = source_blocks::get_first_source_block(b)) {
+        if (auto* template_sb =
+                g_redex->disable_violation_fixes
+                    ? nullptr
+                    : source_blocks::get_first_source_block(b)) {
           auto new_sb = source_blocks::clone_as_synthetic(template_sb);
           for (size_t i = 0; i < n_slots; ++i) {
             const double share = share_of(src, i);
@@ -497,7 +500,8 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
     // count(idom(b))` assumption that is false for loop headers.
     if (n_slots > 0 && !b->preds().empty()) {
       source_blocks::apportion::shrink_by_departed(b, leaving_share);
-    } else if (!insns_to_add.empty() && !b->preds().empty()) {
+    } else if (!insns_to_add.empty() && !b->preds().empty() &&
+               !g_redex->disable_violation_fixes) {
       auto doms = dominators::SimpleFastDominators<cfg::GraphInterface>(cfg);
       auto* idom = doms.get_idom(b);
       if (idom != nullptr) {

@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <utility>
 
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DedupBlocks.h"
 #include "DexAsm.h"
@@ -2469,6 +2470,56 @@ TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsBySum) {
   auto* sb = source_blocks::get_first_source_block(survivors[0]);
   ASSERT_NE(sb, nullptr);
   EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1.0f), 13.0f); // SUM, not MAX (10)
+}
+
+// With `disable_violation_fixes` set, the fold keeps the MAX (10) of the merged
+// duplicates, as it did before it summed them.
+TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsByMaxWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto input_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :left)
+      (goto :right)
+      (:left)
+      (const v1 1)
+      (goto :middle)
+      (:right)
+      (const v1 1)
+      (:middle)
+      (return-void)
+    )
+  )");
+  auto* method = get_fresh_method("DedupMergesSourceBlockCountsByMax");
+  method->set_deobfuscated_name(show(method));
+  method->set_code(std::move(input_code));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto arms = v1_defining_blocks(cfg);
+  ASSERT_EQ(arms.size(), 2u);
+  std::sort(arms.begin(), arms.end(),
+            [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+  const std::array<float, 2> vals = {10.0f, 3.0f};
+  for (size_t i = 0; i < 2; i++) {
+    auto sb = std::make_unique<SourceBlock>(
+        method->get_deobfuscated_name_or_null(), arms[i]->id(),
+        std::vector<SourceBlock::Val>{SourceBlock::Val(vals[i], 100.0f)});
+    source_blocks::impl::BlockAccessor::push_source_block(arms[i],
+                                                          std::move(sb));
+  }
+
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+
+  auto survivors = v1_defining_blocks(cfg);
+  ASSERT_EQ(survivors.size(), 1u);
+  auto* sb = source_blocks::get_first_source_block(survivors[0]);
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1.0f), 10.0f);
 }
 
 // Binary-NFC: on today's 0/1 data the same merge preserves support (`add>0` iff

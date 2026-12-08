@@ -214,6 +214,12 @@ std::unique_ptr<SourceBlock> get_template_source_block(
   if (entries.empty()) {
     return nullptr;
   }
+  if (g_redex->disable_violation_fixes) {
+    // Fold every callee into the first callee's own entry source block
+    for (auto* sb : entries) {
+      entries.front()->max(*sb);
+    }
+  }
   if (g_redex->preserve_count_integrity) {
     // The dispatch is entered once for each case that would have been taken,
     // so its entry runs about the SUM of the callees' counts. MAX was right

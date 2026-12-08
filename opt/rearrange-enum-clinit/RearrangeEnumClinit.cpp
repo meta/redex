@@ -23,6 +23,7 @@
 #include "LiveRange.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "RedexContext.h"
 #include "ScopedCFG.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -253,7 +254,7 @@ struct Rearranger {
     // NEW_ARRAY is throwable — insert a source block after its
     // MOVE_RESULT_PSEUDO to cover the new throw-delineated segment.
     auto* first_sb = source_blocks::get_first_source_block(b);
-    if (first_sb != nullptr) {
+    if (first_sb != nullptr && !g_redex->disable_violation_fixes) {
       auto mrp_it = new_array_it;
       --mrp_it;
       source_blocks::impl::BlockAccessor::insert_source_block_after(
@@ -553,7 +554,7 @@ struct Rearranger {
       // to cover the segment up to APUT_OBJECT.
       auto* sb = source_blocks::find_between(
           IRList::reverse_iterator(insert_after_it), b->rend());
-      if (sb != nullptr) {
+      if (sb != nullptr && !g_redex->disable_violation_fixes) {
         source_blocks::impl::BlockAccessor::insert_source_block_after(
             b, insert_after_it, source_blocks::clone_as_synthetic(sb));
       }

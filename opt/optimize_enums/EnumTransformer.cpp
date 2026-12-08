@@ -199,7 +199,11 @@ struct EnumUtil {
           } else if (prev_sb != nullptr) {
             // Distinct candidate methods' source blocks accumulate into the one
             // substitute method, so their counts must sum (appear100 maxes).
-            value->add(*prev_sb);
+            if (g_redex->disable_violation_fixes) {
+              value->max(*prev_sb);
+            } else {
+              value->add(*prev_sb);
+            }
           }
         });
   }

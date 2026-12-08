@@ -14,6 +14,21 @@ class CopyPropagationPass : public Pass {
  public:
   CopyPropagationPass() : Pass("CopyPropagationPass") {}
 
+  // Never shares the result of a const-method-handle or const-method-type
+  // between loads (get_src_value gives neither a reusable value), and takes
+  // the operand widths of invoke-polymorphic and invoke-custom from their
+  // call-site prototypes, before and after register allocation; after it, it
+  // leaves the registers of their range forms in place, as for every opcode
+  // with a range form. It needs nothing else for dex 037 or 038: it rewrites
+  // one method at a time, so an interface's default and static methods are code
+  // like any other; invoke-super and invoke-static to an interface method take
+  // their operand widths from the method reference like other method invokes;
+  // and it never reads the encoded values of static fields or annotations,
+  // where dex 038 allows method handles and method types.
+  int pass_support_dex_version() override {
+    return dex_version::kConstMethodHandles;
+  }
+
   std::string get_config_doc() override {
     return "Within each method, tracks which registers are known to hold the "
            "same value and deletes writes that store a value the destination "

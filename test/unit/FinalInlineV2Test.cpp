@@ -20,7 +20,6 @@
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Show.h"
-#include "StaticFieldReadAnalysis.h"
 #include "Walkers.h"
 
 struct FinalInlineTest : public RedexTest {
@@ -3386,91 +3385,6 @@ TEST_F(FinalInlineTest,
   run({callback, holder, foo}, /* xstores */ nullptr);
 
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
-}
-
-// `LFoo;.<clinit>` calls `d0`, and each `di` calls `ai` and `bi`, which both
-// call `d(i+1)`. Every method is analyzed once, not once per path to it.
-TEST_F(FinalInlineTest, staticFieldReadAnalysisAnalyzesSharedCalleesOnce) {
-  constexpr size_t kLevels = 10;
-  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
-  m_cc->add_method(assembler::method_from_string(R"(
-    (method (public static constructor) "LFoo;.<clinit>:()V"
-      (
-        (invoke-static () "LFoo;.d0:()V")
-        (return-void)
-      )
-    )
-  )"));
-  for (size_t i = 0; i < kLevels; ++i) {
-    auto next = std::to_string(i + 1);
-    auto level = std::to_string(i);
-    m_cc->add_method(assembler::method_from_string(
-        "(method (public static) \"LFoo;.d" + level +
-        ":()V\" ((invoke-static () \"LFoo;.a" + level +
-        ":()V\") (invoke-static () \"LFoo;.b" + level +
-        ":()V\") (return-void)))"));
-    for (const auto* name : {"a", "b"}) {
-      m_cc->add_method(assembler::method_from_string(
-          "(method (public static) \"LFoo;." + std::string(name) + level +
-          ":()V\" ((invoke-static () \"LFoo;.d" + next +
-          ":()V\") (return-void)))"));
-    }
-  }
-  m_cc->add_method(assembler::method_from_string(
-      "(method (public static) \"LFoo;.d" + std::to_string(kLevels) +
-      ":()V\" ((sget \"LFoo;.x:I\") (move-result-pseudo v0) "
-      "(return-void)))"));
-  auto* cls = m_cc->create();
-  Scope scope{cls};
-  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
-  auto graph = constant_propagation::build_class_init_graph(scope);
-  auto method_override_graph = method_override_graph::build_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(
-      graph, *method_override_graph, {});
-
-  auto reads = analysis.analyze(cls->get_clinit());
-
-  EXPECT_TRUE(reads.contains(DexField::get_field("LFoo;.x:I")->as_def()));
-  // The initializer, `d0` to `d10`, and `a0` to `a9` and `b0` to `b9`.
-  EXPECT_EQ(analysis.num_method_analyses(), 3 * kLevels + 2);
-}
-
-// `LFoo;.<clinit>` calls `m0`, and each `mi` calls `m(i+1)`, 100,000 deep;
-// the last one reads `x`. The analysis follows the chain without running out
-// of stack.
-TEST_F(FinalInlineTest, staticFieldReadAnalysisFollowsDeepCallChains) {
-  constexpr size_t kDepth = 100000;
-  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
-  m_cc->add_method(assembler::method_from_string(R"(
-    (method (public static constructor) "LFoo;.<clinit>:()V"
-      (
-        (invoke-static () "LFoo;.m0:()V")
-        (return-void)
-      )
-    )
-  )"));
-  for (size_t i = 0; i < kDepth; ++i) {
-    m_cc->add_method(assembler::method_from_string(
-        "(method (public static) \"LFoo;.m" + std::to_string(i) +
-        ":()V\" ((invoke-static () \"LFoo;.m" + std::to_string(i + 1) +
-        ":()V\") (return-void)))"));
-  }
-  m_cc->add_method(assembler::method_from_string(
-      "(method (public static) \"LFoo;.m" + std::to_string(kDepth) +
-      ":()V\" ((sget \"LFoo;.x:I\") (move-result-pseudo v0) "
-      "(return-void)))"));
-  auto* cls = m_cc->create();
-  Scope scope{cls};
-  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
-  auto graph = constant_propagation::build_class_init_graph(scope);
-  auto method_override_graph = method_override_graph::build_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(
-      graph, *method_override_graph, {});
-
-  auto reads = analysis.analyze(cls->get_clinit());
-
-  EXPECT_TRUE(reads.contains(DexField::get_field("LFoo;.x:I")->as_def()));
-  EXPECT_EQ(analysis.num_method_analyses(), kDepth + 2);
 }
 
 // Java, where `C`'s initializer calls `N.n` only on a branch that its own

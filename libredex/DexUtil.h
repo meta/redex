@@ -51,6 +51,18 @@ const DexType* get_init_class_type_trigger(const IRInstruction* insn);
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 
 /**
+ * The classes whose initialization has started whenever `method` runs.
+ * Whenever code of a class runs, the initialization of the class and of its
+ * superclasses has completed or is in progress on the current thread. Its
+ * superinterfaces are initialized after its superclass, so a superclass
+ * initializer can run its code before them. An interface has started
+ * initializing when one of its static methods runs, not when a default method
+ * does.
+ */
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    const DexMethod* method);
+
+/**
  * The class initializers that `insn` in `method` may run by initializing a
  * class: those of the class it demands and of the classes initialized with it
  * (its superclasses and its superinterfaces that declare default methods). A

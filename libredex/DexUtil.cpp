@@ -124,14 +124,8 @@ std::vector<const DexClass*> get_classes_initialized_with(
   return classes;
 }
 
-/*
- * Whenever code of a class runs, the initialization of the class and of its
- * superclasses has completed or is in progress on the current thread. Its
- * superinterfaces are initialized after its superclass, so a superclass
- * initializer can run its code before them. An interface has started
- * initializing when one of its static methods runs, not when a default method
- * does.
- */
+} // namespace
+
 UnorderedSet<const DexClass*> get_classes_started_initializing(
     const DexMethod* method) {
   UnorderedSet<const DexClass*> started;
@@ -147,8 +141,6 @@ UnorderedSet<const DexClass*> get_classes_started_initializing(
   }
   return started;
 }
-
-} // namespace
 
 std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
                                            const IRInstruction* insn) {

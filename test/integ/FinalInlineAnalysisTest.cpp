@@ -11,7 +11,7 @@
 #include "DexClass.h"
 #include "RedexTest.h"
 #include "Show.h"
-#include "StaticFieldReadAnalysis.h"
+#include "StaticFieldAccessAnalysis.h"
 
 class FinalInlineAnalysisTest : public RedexIntegrationTest {};
 
@@ -19,7 +19,7 @@ TEST_F(FinalInlineAnalysisTest, test_all) {
   auto scope = build_class_scope(stores);
   auto call_graph = constant_propagation::build_class_init_graph(scope);
   auto method_override_graph = method_override_graph::build_graph(scope);
-  constant_propagation::StaticFieldReadAnalysis analysis(
+  constant_propagation::StaticFieldAccessAnalysis analysis(
       call_graph, *method_override_graph, {});
 
   std::vector<std::pair<std::string, size_t>> expected_entries{
@@ -39,7 +39,7 @@ TEST_F(FinalInlineAnalysisTest, test_all) {
   for (const auto& entry : expected_entries) {
     DexMethod* method = DexMethod::get_method(entry.first)->as_def();
     ASSERT_TRUE(method) << entry.first << " not found.";
-    auto actual = analysis.analyze(method);
+    auto actual = analysis.analyze_reads(method);
     ASSERT_FALSE(actual.is_bottom())
         << "Result for method " << entry.first << " is bottom.";
     ASSERT_FALSE(actual.is_top())

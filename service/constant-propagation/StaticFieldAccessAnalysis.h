@@ -1,0 +1,190 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#pragma once
+
+#include <array>
+#include <string>
+
+#include <sparta/PatriciaTreeSet.h>
+#include <sparta/PatriciaTreeSetAbstractDomain.h>
+
+#include "CallGraph.h"
+#include "ClassInitStrategy.h"
+#include "DeterministicContainers.h"
+#include "DexClass.h"
+#include "MethodOverrideGraph.h"
+#include "Purity.h"
+
+class IRInstruction;
+
+namespace constant_propagation {
+
+/*
+ * The static fields that a method and the code it runs -- the methods it
+ * calls and the class initializers it starts -- may read, or may write.
+ *
+ * These may read any of the fields: a call into a class that is not part of
+ * the app (`is_external_call`) unless it runs no app code
+ * (`CallsRunningNoAppCode`), which Redex assumes of methods of classes that
+ * are not part of the app (liberty "Static Initializers") but not of a call
+ * that may dispatch to a method of the app that overrides one; a native method
+ * of the app, through JNI; a method excluded from optimization, since it may
+ * run other code at run time than the code Redex sees; and code decided at run
+ * time. A method allowed to be opaque is assumed to read none.
+ *
+ * For writes, every kind of code above, and methods allowed to be opaque, may
+ * write any field: the analysis does not look at their code, so a write
+ * summary that reaches one is top. A call that runs no app code writes none
+ * of them; the class initializers it may start count separately.
+ *
+ * Not thread-safe: summaries are computed on demand and memoized.
+ */
+class StaticFieldAccessAnalysis {
+ public:
+  using Result = sparta::PatriciaTreeSetAbstractDomain<const DexField*>;
+
+  /*
+   * Where the static fields of a class may be read while its initializer runs.
+   *
+   * `at_insn`: for each instruction of the initializer, the fields of the
+   * class that the code it runs (the methods it calls and the class
+   * initializers it starts) may read. For a field that only the initializer
+   * writes (`get_clinit_only_written_fields`), that code sees its value on
+   * entry to the instruction. Instructions whose code reads none of the
+   * class's fields are left out. The keys point into the initializer's code,
+   * so the map is valid only until that code changes.
+   *
+   * `read_during_clinit`: the fields that must stay unencoded. These are the
+   * fields in `at_insn` plus the ones the initializer reads itself, since any
+   * of these reads may run before the initializer writes the field, and
+   * encoding the field would change the default value that read sees.
+   * Keeping a field unencoded only when such a read can actually precede the
+   * write would take a dominance check, and static fields are rarely read
+   * while their class initializer runs, so it is not attempted.
+   */
+  struct ClinitReads {
+    UnorderedMap<const IRInstruction*, Result> at_insn;
+    Result read_during_clinit;
+  };
+
+  /*
+   * For each invoke instruction in a class initializer, the fields of its
+   * class that the called code may write; top if it may run code whose writes
+   * the analysis cannot see. An instruction that is not a key, such as one
+   * added after the analysis, may run any code. The keys are valid while the
+   * initializer's code is unchanged.
+   */
+  using ClinitWrites = UnorderedMap<const IRInstruction*, Result>;
+
+  // `method_override_graph` must cover the whole app, as
+  // `CallsRunningNoAppCode` requires, also when `call_graph` covers only some
+  // of its classes.
+  StaticFieldAccessAnalysis(
+      const call_graph::Graph& call_graph,
+      const method_override_graph::Graph& method_override_graph,
+      const UnorderedSet<std::string>& allowed_opaque_callee_names);
+
+  // The static fields that `method` and the code it runs may read.
+  Result analyze_reads(const DexMethod* method);
+
+  // How many times the analysis has analyzed the code of a method.
+  size_t num_method_analyses() const { return m_num_method_analyses; }
+
+  // The static fields of `cls` that the class initializers that run before its
+  // own, those of its superclasses and of its superinterfaces that declare
+  // default methods, may read.
+  Result analyze_reads_before_clinit(const DexClass* cls);
+
+  // Requires `cls` to have a class initializer with code.
+  ClinitReads analyze_clinit_reads(const DexClass* cls);
+
+  // Requires `cls` to have a class initializer with code.
+  ClinitWrites analyze_clinit_writes(const DexClass* cls);
+
+ private:
+  enum class Access : size_t { Read = 0, Write = 1 };
+
+  using ClinitSet = sparta::PatriciaTreeSet<const DexMethod*>;
+  using TypeSet = sparta::PatriciaTreeSet<const DexType*>;
+
+  /*
+   * What a method and the code it runs may access. For reads, `fields`
+   * includes what the class initializers it starts read, and `starts` is
+   * empty. For writes, `fields` holds only what the method and its callees
+   * write, and `starts` the class initializers that they may start: whether
+   * such an initializer runs depends on which classes have started
+   * initializing, so the writes of the initializers are added per context
+   * (`writes_in_context`).
+   */
+  struct Summary {
+    Result fields;
+    ClinitSet starts;
+
+    bool operator==(const Summary& other) const {
+      return fields == other.fields && starts.equals(other.starts);
+    }
+  };
+
+  struct Summaries {
+    UnorderedMap<const DexMethod*, Summary> results;
+    UnorderedSet<const DexMethod*> finalized;
+  };
+
+  // The fields that a class initializer and the initializers it may start,
+  // transitively, write, regardless of which classes have started
+  // initializing, and those initializers' classes.
+  struct Reach {
+    Result fields;
+    TypeSet classes;
+  };
+
+  const call_graph::Graph& m_graph;
+  std::array<Summaries, 2> m_summaries;
+  UnorderedMap<const DexMethod*, Reach> m_reaches;
+  size_t m_num_method_analyses{0};
+  UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
+  CallsRunningNoAppCode m_calls_running_no_app_code;
+
+  Summary analyze(const DexMethod* method, Access access);
+
+  Summary analyze(const DexMethod* method,
+                  Access access,
+                  UnorderedSet<const DexMethod*>& pending_methods);
+
+  // What the code `insn` in `method` runs may access.
+  Summary analyze_code_run_by(const DexMethod* method,
+                              const IRInstruction* insn,
+                              Access access);
+
+  // The fields that the code of `summary` and the class initializers it
+  // starts may write, when the classes in `started` have started
+  // initializing: their initializers do not run again.
+  Result writes_in_context(const Summary& summary,
+                           const UnorderedSet<const DexClass*>& started);
+
+  const Reach& get_reach(const DexMethod* clinit);
+
+  // Calls `f(methods, deferred)` on the sets of methods that `insn` in
+  // `method` may run whose accesses the analysis can see: first the class
+  // initializers it may start, then its callees, until `f` returns false.
+  // `deferred` is true for the class initializers when writes are analyzed:
+  // the caller records them instead of joining their writes. Returns false if
+  // `insn` may run code whose accesses are unknown: code decided at run time,
+  // or, for writes, code the analysis cannot see. If `f` stops first, it
+  // returns true without looking at the rest, which is safe because every
+  // caller's `f` stops only once its result is top.
+  template <typename F>
+  bool for_each_method_set_run_by(const DexMethod* method,
+                                  const IRInstruction* insn,
+                                  Access access,
+                                  F&& f);
+};
+
+call_graph::Graph build_class_init_graph(const Scope& scope);
+
+} // namespace constant_propagation

@@ -368,8 +368,9 @@ ReadInitializers get_initializers_of_r_classes_read_by(
 // its code here. The call sites of a method are found when it is reached, and
 // summaries are shared per strongly connected group of methods.
 //
-// Deliberately more conservative than StaticFieldReadAnalysis's reach model:
-// every call into code outside the app counts as unknown here.
+// Deliberately more conservative than StaticFieldAccessAnalysis's reach
+// model: every call into a class that is not part of the app counts as
+// unknown here.
 // Unifying the two models is T300575684.
 class InitializerReach {
  public:

@@ -26,7 +26,7 @@
 #include "Resolver.h"
 #include "Show.h"
 #include "Shrinker.h"
-#include "StaticFieldReadAnalysis.h"
+#include "StaticFieldAccessAnalysis.h"
 #include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -158,7 +158,7 @@ void encode_values(DexClass* cls,
 // instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
 // has run on `cfg`.
 void join_values_seen_during_clinit(
-    const cp::StaticFieldReadAnalysis::ClinitReads& reads,
+    const cp::StaticFieldAccessAnalysis::ClinitReads& reads,
     const cp::intraprocedural::FixpointIterator& fp_iter,
     const cfg::ControlFlowGraph& cfg,
     cp::ConstantFieldPartition* values) {
@@ -214,8 +214,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
 
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
-  cp::StaticFieldReadAnalysis analysis(graph, method_override_graph,
-                                       allowed_opaque_callee_names);
+  cp::StaticFieldAccessAnalysis analysis(graph, method_override_graph,
+                                         allowed_opaque_callee_names);
 
   for (DexClass* cls : clinit_order.ordered) {
     auto* clinit = cls->get_clinit();
@@ -250,7 +250,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         // fields in `reads.at_insn` as they are, so the values this
         // constant-propagation run computed for them are the values those
         // reads see.
-        const auto reads = analysis.analyze_clinit(cls);
+        const auto reads = analysis.analyze_clinit_reads(cls);
         join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
 
         // Generate the new encoded_values and, if needed, re-run the analysis.

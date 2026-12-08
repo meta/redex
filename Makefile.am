@@ -290,7 +290,7 @@ libredex_la_SOURCES = \
 	service/constant-propagation/ObjectDomain.cpp \
 	service/constant-propagation/SignDomain.cpp \
 	service/constant-propagation/SignedConstantDomain.cpp \
-	service/constant-propagation/StaticFieldReadAnalysis.cpp \
+	service/constant-propagation/StaticFieldAccessAnalysis.cpp \
 	service/copy-propagation/AliasedRegisters.cpp \
 	service/copy-propagation/CanonicalizeLocks.cpp \
 	service/copy-propagation/CopyPropagation.cpp \

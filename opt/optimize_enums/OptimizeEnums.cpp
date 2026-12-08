@@ -1033,6 +1033,7 @@ void OptimizeEnumsPass::run_pass(DexStoresVector& stores,
     config.box_enums_with_several_ctors = m_box_enums_with_several_ctors;
     config.box_enums_with_delegating_ctors = m_box_enums_with_delegating_ctors;
     config.box_enums_without_values_array = m_box_enums_without_values_array;
+    config.create_init_class_insns = conf.create_init_class_insns();
     const auto min_sdk = mgr.get_redex_options().min_sdk;
     if (conf.get_android_sdk_api_file(min_sdk)) {
       config.min_sdk_api = &conf.get_android_sdk_api(min_sdk);

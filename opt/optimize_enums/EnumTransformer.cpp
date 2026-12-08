@@ -9,6 +9,7 @@
 
 #include <vector>
 
+#include "AtomicStatCounter.h"
 #include "CFGMutation.h"
 #include "ControlFlow.h"
 #include "Creators.h"
@@ -20,6 +21,7 @@
 #include "DexUtil.h"
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
+#include "InitClassesWithSideEffects.h"
 #include "LiveRange.h"
 #include "MethodUtil.h"
 #include "Mutators.h"
@@ -48,6 +50,8 @@
  *                    Ljava/lang/Integer;.intValue:()I
  *  -- invoke-static LCandidateEnum;.values():[LCandidateEnum; =>
  *                   LEnumUtils;.values(I)[Integer
+ *       preceded by `init-class LCandidateEnum;` when its initializer may
+ *       have effects outside its class (see `init_enum_insns`).
  *  -- invoke-virtual LCandidateEnum;.compareTo:(Object)I =>
  *                    Ljava/lang/Integer;.compareTo:(Integer)I
  *  -- invoke-virtual LCandidateEnum;.equals:(Object)Z =>
@@ -55,7 +59,7 @@
  *  -- sget-object LCandidateEnum;.f:LCandidateEnum; =>
  *                 LEnumUtils;.f?:Ljava/lang/Integer;
  *       or construct a new integer if the enum is allowed to be optimized
- *       unsafely.
+ *       unsafely, preceded by `init-class LCandidateEnum;` as for `values()`.
  *  -- invoke-virtual LCandidateEnum;.name:()String =>
  *                    LCandidateEnum;.redex$OE$name:(Integer)String
  *  -- invoke-virtual LCandidateEnum;.hashCode:()I =>
@@ -732,9 +736,11 @@ class CodeTransformer final {
  public:
   CodeTransformer(const EnumAttributeMap& m_enum_attributes_map,
                   EnumUtil* enum_util,
+                  const init_classes::InitClassesWithSideEffects& init_classes,
                   DexMethod* method)
       : m_enum_attributes_map(m_enum_attributes_map),
         m_enum_util(enum_util),
+        m_init_classes(init_classes),
         m_method(method) {}
 
   void run() {
@@ -778,6 +784,8 @@ class CodeTransformer final {
     }
     insert_integer_casts(cfg, casts);
   }
+
+  size_t get_init_class_insns() const { return m_init_class_insns; }
 
  private:
   /**
@@ -964,10 +972,31 @@ class CodeTransformer final {
   }
 
   /**
+   * The instructions that initialize `enum_type` where a rewritten instruction
+   * did: a read of one of its constants or a call of its `values()`. Their
+   * replacements read a `$EnumUtils` holder or call its `values(int)`, which
+   * initialize only that holder. An initializer that has no effect outside its
+   * class may be skipped (specbreaker.md, "Static Initializers"); any other
+   * keeps running, through an `init-class` (InitClassesWithSideEffects, as
+   * FinalInlinePassV2 keeps the initialization of the fields it folds).
+   * Inside the enum's own methods, InitClassLoweringPass prunes it.
+   */
+  std::vector<IRInstruction*> init_enum_insns(const DexType* enum_type) {
+    auto* init_class = m_init_classes.create_init_class_insn(enum_type);
+    if (init_class == nullptr) {
+      return {};
+    }
+    ++m_init_class_insns;
+    return {init_class};
+  }
+
+  /**
    * If the field is a candidate enum field,
    * sget-object LCandidateEnum;.f:LCandidateEnum; =>
+   *   (init_enum_insns)
    *   sget-object LEnumUtils;.f?:Integer
    * or
+   *   (init_enum_insns)
    *   const v_ordinal #??
    *   invoke-static v_ordinal Integer.valueOf:(I)Integer
    */
@@ -985,16 +1014,16 @@ class CodeTransformer final {
       return;
     }
     uint32_t ordinal = constants.at(field).ordinal;
+    auto new_insns = init_enum_insns(field->get_type());
     if (ordinal < m_enum_util->m_config.max_enum_size) {
       auto* new_field = m_enum_util->m_fields.at(constants.at(field).ordinal);
-      auto* new_insn = dasm(OPCODE_SGET_OBJECT, new_field);
-      m_replacements.emplace_back(cfg, block, mie, new_insn);
+      new_insns.push_back(dasm(OPCODE_SGET_OBJECT, new_field));
+      m_replacements.emplace_back(cfg, block, mie, new_insns);
     } else {
       always_assert(
           m_enum_util->m_config.breaking_reference_equality_allowlist.count(
               field->get_type()));
       auto ordinal_reg = allocate_temp();
-      std::vector<IRInstruction*> new_insns;
       new_insns.push_back(
           dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}}));
       new_insns.push_back(dasm(OPCODE_INVOKE_STATIC,
@@ -1035,6 +1064,7 @@ class CodeTransformer final {
   /**
    * If LCandidateEnum; is a candidate enum class,
    * invoke-static LCandidateEnum;.values:()[LCandidateEnum; =>
+   *   (init_enum_insns)
    *   const vn, xxx
    *   invoke-static vn LEnumUtils;.values:(I)[Integer
    */
@@ -1050,7 +1080,7 @@ class CodeTransformer final {
       auto reg = allocate_temp();
       uint64_t enum_size = attributes_it->second.m_constants_map.size();
       always_assert(enum_size);
-      std::vector<IRInstruction*> new_insns;
+      auto new_insns = init_enum_insns(container);
       new_insns.push_back(
           dasm(OPCODE_CONST,
                {{VREG, reg}, {LITERAL, static_cast<int64_t>(enum_size)}}));
@@ -1354,6 +1384,8 @@ class CodeTransformer final {
 
   const EnumAttributeMap& m_enum_attributes_map;
   EnumUtil* m_enum_util;
+  const init_classes::InitClassesWithSideEffects& m_init_classes;
+  size_t m_init_class_insns{0};
   DexMethod* m_method;
   std::vector<InsnReplacement> m_replacements;
   // The verifier's types before each instruction, while run() rewrites them.
@@ -1430,6 +1462,16 @@ class EnumTransformer final {
 
   void run() {
     auto scope = build_class_scope(m_stores);
+    // Which enum initializers may have effects outside their class, decided
+    // on the cleaned `<clinit>`s that the enums keep, before any instruction
+    // is rewritten.
+    init_classes::InitClassesWithSideEffects init_classes(
+        scope, m_enum_util->m_config.create_init_class_insns,
+        m_enum_util->m_config.override_graph);
+    m_enums_with_clinit_side_effects =
+        unordered_count_if(m_enum_attributes_map, [&](const auto& entry) {
+          return init_classes.refine(entry.first) != nullptr;
+        });
     // Update all the instructions.
     walk::parallel::code(
         scope,
@@ -1451,8 +1493,9 @@ class EnumTransformer final {
             m_enum_util->m_instance_methods.insert(method);
           }
           CodeTransformer code_updater(m_enum_attributes_map, m_enum_util.get(),
-                                       method);
+                                       init_classes, method);
           code_updater.run();
+          m_init_class_insns += code_updater.get_init_class_insns();
         });
     create_substitute_methods(m_enum_util->m_substitute_methods);
     auto instance_methods = unordered_to_ordered(
@@ -1486,6 +1529,10 @@ class EnumTransformer final {
   uint32_t get_enum_objs_count() { return m_enum_objs; }
   size_t get_enum_attributes_map_size() { return m_enum_attributes_map.size(); }
   size_t get_eliminated_kotlin_enum_classes() { return m_kotlin_enum_classes; }
+  size_t get_enums_with_clinit_side_effects() const {
+    return m_enums_with_clinit_side_effects;
+  }
+  size_t get_init_class_insns() const { return m_init_class_insns; }
 
  private:
   /**
@@ -2374,6 +2421,10 @@ class EnumTransformer final {
   UnorderedMap<const DexFieldRef*, DexField*> m_stored_field_arrays;
   std::unique_ptr<EnumUtil> m_enum_util;
   size_t m_kotlin_enum_classes{0};
+  // Boxed enums whose static initializer may have effects outside their class.
+  size_t m_enums_with_clinit_side_effects{0};
+  // `init-class` instructions that keep those initializers running.
+  AtomicStatCounter<size_t> m_init_class_insns{0};
 };
 } // namespace
 
@@ -2409,6 +2460,9 @@ Stats transform_enums(PassManager& mgr,
   stats.num_int_objs = transformer.get_int_objs_count();
   mgr.incr_metric("num_enum_utils_holders",
                   transformer.get_enum_utils_holders_count());
+  mgr.incr_metric("num_boxed_enums_with_clinit_side_effects",
+                  transformer.get_enums_with_clinit_side_effects());
+  mgr.incr_metric("num_init_class_insns", transformer.get_init_class_insns());
   return stats;
 }
 } // namespace optimize_enums

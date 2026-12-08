@@ -112,6 +112,15 @@ struct Config {
    * to know which methods a virtual call may run.
    */
   const method_override_graph::Graph* override_graph{nullptr};
+  /**
+   * Whether the transformation may create `init-class` instructions (the
+   * global `create_init_class_insns` option). A rewritten read of a boxed
+   * constant, or call of `values()`, no longer initializes its enum; with this
+   * set, it keeps that initialization with an `init-class` when the enum's
+   * initializer may have effects outside its class
+   * (InitClassesWithSideEffects).
+   */
+  bool create_init_class_insns{true};
   ConcurrentSet<const DexType*> candidate_enums;
 
   explicit Config(uint32_t max_size) : max_enum_size(max_size) {}

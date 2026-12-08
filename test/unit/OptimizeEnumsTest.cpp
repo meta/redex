@@ -8742,3 +8742,192 @@ TEST_F(OptimizeEnumsTest,
   EXPECT_FALSE(is_public(bar));
   expect_only_accessible_classes_called(show);
 }
+
+namespace {
+
+// Runs OptimizeEnumsPass with `options` on the Bar store plus
+// `class Side { static int mark; }` and `LUser;` with `user`. When
+// `clinit_writes_side` is set, Bar's <clinit> also ends with `Side.mark = 1;`,
+// an effect outside Bar:
+//
+//   enum Bar { Y, Z; static { Side.mark = 1; } }
+//
+// Returns the pass's metrics.
+UnorderedMap<std::string, int64_t> run_pass_with_bar_user(
+    DexMethod* user,
+    bool clinit_writes_side,
+    const Json::Value& options = Json::objectValue) {
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  add_generated_methods(bar);
+  ClassCreator sc(DexType::make_type("LSide;"));
+  sc.set_super(type::java_lang_Object());
+  sc.set_access(ACC_PUBLIC);
+  auto* mark = DexField::make_field("LSide;.mark:I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  sc.add_field(mark);
+  store.add_classes({sc.create()});
+  if (clinit_writes_side) {
+    auto& cfg = bar->get_clinit()->get_code()->cfg();
+    auto tmp = cfg.allocate_temp();
+    for (auto* block : cfg.blocks()) {
+      auto last = block->get_last_insn();
+      if (last != block->end() &&
+          opcode::is_return_void(last->insn->opcode())) {
+        auto* one = (new IRInstruction(OPCODE_CONST))->set_literal(1);
+        one->set_dest(tmp);
+        auto* put = (new IRInstruction(OPCODE_SPUT))->set_field(mark);
+        put->set_src(0, tmp);
+        cfg.insert_before(block->to_cfg_instruction_iterator(last), {one, put});
+      }
+    }
+  }
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(user);
+  store.add_classes({uc.create()});
+  for (auto* m : bar->get_all_methods()) {
+    if (!m->get_code()->cfg_built()) {
+      m->get_code()->build_cfg();
+    }
+  }
+  user->get_code()->build_cfg();
+  return run_optimize_enums(std::move(store), options);
+}
+
+// The types that the init-class instructions of `method` initialize.
+std::vector<const DexType*> init_class_types(const DexMethod* method) {
+  std::vector<const DexType*> types;
+  for (const auto& mie : InstructionIterable(*method->get_code())) {
+    if (mie.insn->opcode() == IOPCODE_INIT_CLASS) {
+      types.push_back(mie.insn->get_type());
+    }
+  }
+  return types;
+}
+
+// The opcodes of `method`, in order.
+std::vector<IROpcode> method_opcodes(const DexMethod* method) {
+  std::vector<IROpcode> opcodes;
+  for (const auto& mie : InstructionIterable(*method->get_code())) {
+    opcodes.push_back(mie.insn->opcode());
+  }
+  return opcodes;
+}
+
+// `static int read() { return Bar.<constant> != null ? Side.mark : -1; }`
+DexMethod* make_read_of_bar(const std::string& constant) {
+  return assembler::method_from_string(R"(
+    (method (public static) "LUser;.read:()I"
+      (
+        (sget-object "LBar;.)" + constant +
+                                       R"(:LBar;")
+        (move-result-pseudo-object v0)
+        (if-eqz v0 :absent)
+        (sget "LSide;.mark:I")
+        (move-result-pseudo v1)
+        (return v1)
+        (:absent)
+        (const v1 -1)
+        (return v1)
+      )
+    )
+  )");
+}
+
+} // namespace
+
+// `static int read() { return Bar.Y != null ? Side.mark : -1; }` returns 1:
+// the read of `Bar.Y` initializes Bar, whose <clinit> sets `Side.mark`. The
+// boxed read initializes only the holder of the boxed values, so it must
+// initialize Bar first, or `read()` returns 0.
+TEST_F(OptimizeEnumsTest, clinitEffectOutsideClassRunsAtConstantRead) {
+  auto* read = make_read_of_bar("Y");
+  auto metrics = run_pass_with_bar_user(read, /* clinit_writes_side */ true);
+  ASSERT_TRUE(bar_is_boxed());
+  EXPECT_THAT(init_class_types(read),
+              ::testing::ElementsAre(DexType::get_type("LBar;")));
+  EXPECT_THAT(method_opcodes(read),
+              ::testing::ElementsAre(IOPCODE_INIT_CLASS, OPCODE_SGET_OBJECT,
+                                     IOPCODE_MOVE_RESULT_PSEUDO_OBJECT,
+                                     OPCODE_IF_EQZ, OPCODE_SGET,
+                                     IOPCODE_MOVE_RESULT_PSEUDO, OPCODE_RETURN,
+                                     OPCODE_CONST, OPCODE_RETURN));
+  EXPECT_EQ(metrics["num_boxed_enums_with_clinit_side_effects"], 1);
+  EXPECT_GE(metrics["num_init_class_insns"], 1);
+  auto* clinit = type_class(DexType::get_type("LBar;"))->get_clinit();
+  ASSERT_NE(clinit, nullptr);
+  std::vector<const DexFieldRef*> clinit_stores;
+  for (const auto& mie : InstructionIterable(*clinit->get_code())) {
+    if (mie.insn->opcode() == OPCODE_SPUT) {
+      clinit_stores.push_back(mie.insn->get_field());
+    }
+  }
+  EXPECT_THAT(clinit_stores,
+              ::testing::ElementsAre(DexField::get_field("LSide;.mark:I")));
+}
+
+// A read of `Bar.Z`, ordinal 1, which is not below `max_enum_size`, so the
+// allowlisted Bar boxes it with `Integer.valueOf(1)`, initializes Bar too.
+TEST_F(OptimizeEnumsTest, clinitEffectOutsideClassRunsAtValueOfConstantRead) {
+  auto* read = make_read_of_bar("Z");
+  Json::Value options;
+  options["max_enum_size"] = 1;
+  options["break_reference_equality_allowlist"].append("LBar;");
+  run_pass_with_bar_user(read, /* clinit_writes_side */ true, options);
+  ASSERT_TRUE(bar_is_boxed());
+  EXPECT_THAT(init_class_types(read),
+              ::testing::ElementsAre(DexType::get_type("LBar;")));
+  auto opcodes = method_opcodes(read);
+  ASSERT_GE(opcodes.size(), 3u);
+  EXPECT_THAT(std::vector<IROpcode>(opcodes.begin(), opcodes.begin() + 3),
+              ::testing::ElementsAre(IOPCODE_INIT_CLASS, OPCODE_CONST,
+                                     OPCODE_INVOKE_STATIC));
+  std::vector<const DexMethodRef*> callees;
+  for (const auto& mie : InstructionIterable(*read->get_code())) {
+    if (mie.insn->has_method()) {
+      callees.push_back(mie.insn->get_method());
+    }
+  }
+  EXPECT_THAT(callees,
+              ::testing::ElementsAre(method::java_lang_Integer_valueOf()));
+}
+
+// `static int count() { return Bar.values().length; }` initializes Bar
+// through `values()`, which the boxed call to the holder's `values(int)`
+// must keep.
+TEST_F(OptimizeEnumsTest, clinitEffectOutsideClassRunsAtValuesCall) {
+  auto* count = assembler::method_from_string(R"(
+    (method (public static) "LUser;.count:()I"
+      (
+        (invoke-static () "LBar;.values:()[LBar;")
+        (move-result-object v0)
+        (array-length v0)
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )");
+  run_pass_with_bar_user(count, /* clinit_writes_side */ true);
+  ASSERT_TRUE(bar_is_boxed());
+  EXPECT_THAT(init_class_types(count),
+              ::testing::ElementsAre(DexType::get_type("LBar;")));
+  auto opcodes = method_opcodes(count);
+  ASSERT_GE(opcodes.size(), 3u);
+  EXPECT_THAT(std::vector<IROpcode>(opcodes.begin(), opcodes.begin() + 3),
+              ::testing::ElementsAre(IOPCODE_INIT_CLASS, OPCODE_CONST,
+                                     OPCODE_INVOKE_STATIC));
+}
+
+// Without an effect outside Bar, skipping Bar's initialization is a liberty
+// (specbreaker.md, "Static Initializers"): the boxed read initializes nothing
+// else.
+TEST_F(OptimizeEnumsTest, clinitWithoutEffectOutsideClassAddsNoInitClass) {
+  auto* read = make_read_of_bar("Y");
+  auto metrics = run_pass_with_bar_user(read, /* clinit_writes_side */ false);
+  ASSERT_TRUE(bar_is_boxed());
+  EXPECT_THAT(init_class_types(read), ::testing::IsEmpty());
+  EXPECT_EQ(metrics["num_boxed_enums_with_clinit_side_effects"], 0);
+  EXPECT_EQ(metrics["num_init_class_insns"], 0);
+}

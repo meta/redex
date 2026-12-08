@@ -5,12 +5,19 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <json/json.h>
 
 #include "Creators.h"
 #include "DexClass.h"
+#include "DexOutput.h"
+#include "DexPosition.h"
 #include "IRAssembler.h"
 #include "RedexException.h"
 #include "RedexTest.h"
@@ -18,6 +25,7 @@
 
 using ::testing::AllOf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::StartsWith;
 using ::testing::ThrowsMessage;
 
@@ -56,6 +64,22 @@ class RenameClassesV2Test : public RedexIntegrationTest {
                                        DexType::make_type(type_name))
                       ->make_concrete(ACC_STATIC);
     renamable->add_field(field);
+  }
+
+  // Writes the first dex as the dex writer of a Redex run does, and returns
+  // the class rename map that it wrote.
+  std::string write_class_rename_map() {
+    auto& dex = stores.at(0).get_dexen().at(0);
+    std::unique_ptr<PositionMapper> mapper(PositionMapper::make(""));
+    write_classes_to_dex(get_configfiles_out_dir() + "/classes.dex", &dex,
+                         std::make_shared<GatheredTypes>(&dex), 0,
+                         &stores.at(0).get_name(), 0, *conf, mapper.get(),
+                         DebugInfoKind::NoCustomSymbolication, nullptr, nullptr,
+                         nullptr, "dex\n035");
+    std::ifstream in(conf->metafile("redex-class-rename-map.txt"));
+    std::stringstream map;
+    map << in.rdbuf();
+    return map.str();
   }
 
   // Adds an empty class named `descriptor` to the first dex.
@@ -149,6 +173,76 @@ TEST_F(RenameClassesV2Test, KeptClassInOtherOneLetterPackageIsFine) {
   run_renamer(pass_config);
   EXPECT_EQ(kept->str(), kKept);
   EXPECT_THAT(renamable->str(), StartsWith("LX/"));
+}
+
+TEST_F(RenameClassesV2Test, PinnedLetter) {
+  add_field_of_type("[Lcom/facebook/redextest/RenameClassesV2Renamable;");
+  Json::Value pass_config;
+  pass_config["package_letter"] = "Y";
+  run_renamer(pass_config);
+  EXPECT_THAT(renamable->str(), StartsWith("LY/"));
+  EXPECT_THAT(renamable->get_sfields().at(0)->get_type()->str(),
+              StartsWith("[LY/"));
+}
+
+TEST_F(RenameClassesV2Test, PinnedLetterKeepsClassRenameMapFormat) {
+  // A Redex run records every input class's name before the first pass.
+  renamable->set_deobfuscated_name(renamable->get_name());
+  Json::Value pass_config;
+  pass_config["package_letter"] = "W";
+  run_renamer(pass_config);
+  const auto map = write_class_rename_map();
+  // Only class entries and their indented member lines, as with X.
+  ASSERT_FALSE(map.empty());
+  EXPECT_THAT(map, Not(HasSubstr("#")));
+  EXPECT_THAT(map, HasSubstr("com.facebook.redextest.RenameClassesV2Renamable "
+                             "-> W."));
+}
+
+TEST_F(RenameClassesV2Test, PinnedLetterWithInputNamedLikeAGeneratedNameFails) {
+  // With the letter T, the pass could give LT/0; to another class.
+  add_class("LT/0;");
+  Json::Value pass_config;
+  pass_config["package_letter"] = "T";
+  EXPECT_THAT([&] { run_renamer(pass_config); },
+              reserved_package_failure("LT/0;"));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
+class RenameClassesV2CollisionAvoidanceTest
+    : public RenameClassesV2Test,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(RenameClassesV2CollisionAvoidanceTest, PinnedLetter) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "Y";
+  pass_config["avoid_type_lookup_table_collisions"] = GetParam();
+  run_renamer(pass_config);
+  EXPECT_THAT(renamable->str(), StartsWith("LY/"));
+}
+
+TEST_P(RenameClassesV2CollisionAvoidanceTest, DefaultLetterWithPackagePrefix) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "X";
+  pass_config["package_prefix"] = "com/example/sdk/";
+  pass_config["avoid_type_lookup_table_collisions"] = GetParam();
+  run_renamer(pass_config);
+  EXPECT_THAT(renamable->str(), StartsWith("Lcom/example/sdk/X/"));
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithout,
+                         RenameClassesV2CollisionAvoidanceTest,
+                         ::testing::Bool());
+
+TEST_F(RenameClassesV2Test, PinnedLetterWithPackagePrefixFails) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "W";
+  pass_config["package_prefix"] = "com/example/sdk/";
+  EXPECT_THAT(
+      [&] { run_renamer(pass_config); },
+      ThrowsMessage<RedexException>(HasSubstr(
+          "package_prefix must be empty when package_letter is not X")));
+  EXPECT_EQ(renamable->str(), kRenamable);
 }
 
 } // namespace

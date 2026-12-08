@@ -14,6 +14,16 @@
 #include "RedexResources.h"
 #include "VerifyUtil.h"
 
+namespace {
+
+// The renamed package letter that the test's Redex config selects.
+std::string package_letter() {
+  const char* letter = std::getenv("package_letter");
+  return letter == nullptr ? "X" : letter;
+}
+
+} // namespace
+
 void verify_layout(const std::string& filename) {
   resources::StringOrReferenceSet classes;
   std::unordered_multimap<std::string, resources::StringOrReference>
@@ -26,7 +36,7 @@ void verify_layout(const std::string& filename) {
       << "Expected 1 View in layout file: " << filename;
   auto cls_name = *unordered_any(classes);
   EXPECT_FALSE(cls_name.is_reference());
-  EXPECT_EQ(cls_name.str.find("X."), 0)
+  EXPECT_EQ(cls_name.str.find(package_letter() + "."), 0)
       << "Got unexpected class name in layout: " << cls_name.str;
 }
 
@@ -67,7 +77,7 @@ TEST_F(PreVerify, RenameClassesV2ArrayTypeWithoutLowerDimension) {
 TEST_F(PostVerify, RenameClassesV2ArrayTypeWithoutLowerDimension) {
   const auto* type = get_instance_of_type(classes);
   ASSERT_NE(type, nullptr);
-  EXPECT_EQ(type->str().find("[[LX/"), 0)
+  EXPECT_EQ(type->str().find("[[L" + package_letter() + "/"), 0)
       << "Got unexpected array type name: " << type->str();
 }
 

@@ -511,6 +511,11 @@ class that extends or implements one, are renamed despite these rules. When
 the pass renames a class that resource XML names, it writes the new name
 where the XML spells the name out.
 
+The one-letter package of the new names is `X` by default. `package_letter`
+selects another letter from `S` to `Z`; such a letter requires an empty
+`package_prefix`. The rename maps do not name the letter: tools have to take
+it from the top-level one-letter package of the renamed names.
+
 The pass reserves every one-letter top-level package from `S` to `Z`,
 subpackages included, for its own names, so that tools can recognize a renamed
 name without knowing which letter the build used. So the pass fails when a

@@ -339,6 +339,7 @@ libredex_la_SOURCES = \
 	service/regalloc/RegisterType.cpp \
 	service/regalloc/Split.cpp \
 	service/regalloc/VirtualRegistersFile.cpp \
+	service/regalloc/ZeroLiveRanges.cpp \
 	service/regalloc-fast/LinearScan.cpp \
 	service/regalloc-fast/LiveInterval.cpp \
 	service/remove_redundant_check_casts/CheckCastAnalysis.cpp \

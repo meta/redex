@@ -28,6 +28,7 @@
 #include "Show.h"
 #include "Transform.h"
 #include "VirtualRegistersFile.h"
+#include "ZeroLiveRanges.h"
 
 using namespace regalloc;
 
@@ -1357,4 +1358,232 @@ TEST_F(RegAllocTest, NoOverwriteThis) {
 )");
   method->get_code()->clear_cfg();
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// Splits the zero live ranges of `code` after width-aware renumbering and
+// returns the number of ranges split.
+static size_t renumber_and_split_zero_live_ranges(IRCode* code) {
+  code->build_cfg();
+  live_range::renumber_registers(code, /* width_aware */ true);
+  auto split_count = regalloc::split_zero_live_ranges(code->cfg());
+  code->clear_cfg();
+  return split_count;
+}
+
+// A `const 0` stored as null and then copied with `move`, as a pass that
+// hoists an instruction past a comparison of the zero copies it to keep it.
+TEST_F(RegAllocTest, ZeroStoredAsNullThenCopiedWithMove) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (load-param-object v2)
+      (const v0 0)
+      (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+      (move v4 v0)
+      (const v0 1)
+      (if-eq v4 v2 :t)
+      (add-int v3 v0 v1)
+      (return v3)
+      (:t)
+      (mul-int v3 v0 v1)
+      (return v3)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param-object v1)
+      (const v2 0)
+      (const v7 0)
+      (sput-object v7 "LFoo;.o:Ljava/lang/Object;")
+      (move v3 v2)
+      (const v4 1)
+      (if-eq v3 v1 :t)
+      (add-int v5 v4 v0)
+      (return v5)
+      (:t)
+      (mul-int v6 v4 v0)
+      (return v6)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A `const 0` that meets the int 5 at one call and a reference at another
+// joins all three definitions into one live range, which needs both kinds of
+// register.
+TEST_F(RegAllocTest, SplitZeroJoiningIntAndReference) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (load-param v2)
+      (if-eqz v1 :zero)
+      (if-eqz v2 :obj)
+      (const v0 5)
+      (goto :int)
+      (:obj)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (goto :ref)
+      (:zero)
+      (const v0 0)
+      (if-eqz v2 :ref)
+      (:int)
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:ref)
+      (if-eqz v0 :end)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (:end)
+      (return-void)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (if-eqz v0 :zero)
+      (if-eqz v1 :obj)
+      (const v2 5)
+      (:int)
+      (invoke-static (v2) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:zero)
+      (const v2 0)
+      (const v3 0)
+      (if-eqz v1 :ref)
+      (goto :int)
+      (:obj)
+      (sget-object "LFoo;.o:Ljava/lang/Object;")
+      (move-result-pseudo-object v3)
+      (:ref)
+      (if-eqz v3 :end)
+      (invoke-static (v3) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (:end)
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A `const 0` read as an int and as a reference and compared with an int:
+// the comparison reads the zero's int register and keeps the int it
+// compares.
+TEST_F(RegAllocTest, SplitZeroComparedWithInt) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (const v0 0)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (if-eq v1 v0 :yes)
+      (const v2 0)
+      (return v2)
+      (:yes)
+      (const v2 1)
+      (return v2)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (const v1 0)
+      (const v4 0)
+      (invoke-static (v4) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (if-eq v0 v1 :yes)
+      (const v2 0)
+      (return v2)
+      (:yes)
+      (const v3 1)
+      (return v3)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// A comparison operand reached by an int reads the int register, whatever
+// reaches the other operand: here the result of an `aget-object` from a null
+// array, which verifiers type as null.
+TEST_F(RegAllocTest, SplitZeroComparedWithNullArrayElement) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v3)
+      (const v0 0)
+      (if-eqz v3 :ref)
+      (if-ltz v3 :join)
+      (const v0 5)
+      (:join)
+      (const v1 0)
+      (aget-object v1 v3)
+      (move-result-pseudo-object v2)
+      (if-eq v2 v0 :yes)
+      (const v4 1)
+      (return v4)
+      (:yes)
+      (const v4 2)
+      (return v4)
+      (:ref)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return v0)
+    ))");
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (const v1 0)
+      (const v6 0)
+      (if-eqz v0 :ref)
+      (if-ltz v0 :join)
+      (const v1 5)
+      (:join)
+      (const v2 0)
+      (aget-object v2 v0)
+      (move-result-pseudo-object v3)
+      (if-eq v3 v1 :yes)
+      (const v4 1)
+      (return v4)
+      (:yes)
+      (const v5 2)
+      (return v5)
+      (:ref)
+      (invoke-static (v6) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return v1)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// Live ranges that each have one type stay as they are.
+TEST_F(RegAllocTest, SplitZeroKeepsSingleTypeLiveRanges) {
+  const auto* source = R"(
+    (
+      (const v0 0)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (const v1 0)
+      (move v2 v1)
+      (invoke-static (v2) "LFoo;.takeInt:(I)V")
+      (return-void)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// An int that is not a zero, read both as an int and as a reference, is code
+// no verifier accepts: its live range keeps its shape.
+TEST_F(RegAllocTest, SplitZeroLeavesNonZeroIntReadAsReference) {
+  const auto* source = R"(
+    (
+      (const v0 5)
+      (invoke-static (v0) "LFoo;.takeInt:(I)V")
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return-void)
+    ))";
+  auto code = assembler::ircode_from_string(source);
+  EXPECT_EQ(renumber_and_split_zero_live_ranges(code.get()), 0);
+  auto expected_code = assembler::ircode_from_string(source);
+  EXPECT_CODE_EQ(expected_code.get(), code.get());
 }

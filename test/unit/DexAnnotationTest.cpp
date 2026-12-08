@@ -5,7 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <array>
 #include <gtest/gtest.h>
+#include <new>
 
 #include "Creators.h"
 #include "DexAnnotation.h"
@@ -163,4 +165,19 @@ TEST_F(DexAnnotationTest, ShowDeobfuscatedMethodHandleAndCallSite) {
             "CALLSITE: METHODHANDLE=" + show(bootstrap) +
                 " METHODNAME=run METHODTYPE=()Lcom/fb/MyThing; ARGS=[" +
                 shown_method_handle + ", (Lcom/fb/MyThing;)V]");
+}
+
+// The score orders the directories DexOutput writes, so it must not depend on
+// what the memory a directory is constructed in held before.
+TEST_F(DexAnnotationTest, DirectoryWithoutAnnotationsScoresZero) {
+  DexAnnotationSet empty;
+  alignas(DexAnnotationDirectory)
+      std::array<unsigned char, sizeof(DexAnnotationDirectory)>
+          storage{};
+  storage.fill(0x7f);
+  auto* directory = new (storage.data())
+      DexAnnotationDirectory(&empty, nullptr, nullptr, nullptr);
+  EXPECT_EQ(directory->anno_count(), 0);
+  EXPECT_EQ(directory->viz_score(), 0.0);
+  directory->~DexAnnotationDirectory();
 }

@@ -611,7 +611,8 @@ class DexAnnotationDirectory {
                          std::unique_ptr<DexFieldAnnotations> f,
                          std::unique_ptr<DexMethodAnnotations> m,
                          std::unique_ptr<DexMethodParamAnnotations> mp)
-      : m_class(c),
+      : m_viz(0),
+        m_class(c),
         m_field(std::move(f)),
         m_method(std::move(m)),
         m_method_param(std::move(mp)),
@@ -623,6 +624,9 @@ class DexAnnotationDirectory {
     calc_internals();
   }
 
+  // The share of this directory's annotations that are runtime-visible, 0 when
+  // it holds none (its sets may all be empty). DexOutput writes directories in
+  // increasing order of it.
   double viz_score() const { return m_viz; }
 
   /* Encoded sizes */

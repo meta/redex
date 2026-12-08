@@ -1406,7 +1406,10 @@ void DexOutput::generate_annotations() {
       ad_to_classnum[ad] = static_cast<int>(i);
     }
   }
-  std::sort(lad.begin(), lad.end(), annotation_cmp);
+  // The annotation sets, xref lists and directories are laid out in this
+  // order. Equal scores keep class order, so the layout depends only on the
+  // classes.
+  std::stable_sort(lad.begin(), lad.end(), annotation_cmp);
   for (auto* ad : lad) {
     ad->sort_members();
   }

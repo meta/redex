@@ -9,6 +9,8 @@
 #include "Creators.h"
 #include "DexAnnotation.h"
 #include "DexCallSite.h"
+#include "DexDefs.h"
+#include "DexIdx.h"
 #include "DexLoader.h"
 #include "DexPosition.h"
 #include "IODIMetadata.h"
@@ -22,8 +24,10 @@
 #include <cstring>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <json/reader.h>
 #include <json/value.h>
+#include <map>
 #include <optional>
 
 class IODIMetadataTest : public RedexTest {};
@@ -247,6 +251,84 @@ TEST_F(DexIoTest, RejectsWriteFailureBeforeWritingSymbolFiles) {
   EXPECT_FALSE(redex::exists(config.metafile("redex-full-rename-map.txt")));
 }
 #endif
+
+namespace {
+
+// The annotations_off of each class def of a written dex, by class descriptor.
+std::map<std::string, uint32_t> read_annotations_offsets(
+    const std::string& filename) {
+  std::ifstream input(filename, std::ios::binary);
+  const std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
+                                std::istreambuf_iterator<char>());
+  const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
+  const auto* hdr = reinterpret_cast<const dex_header*>(data);
+  DexIdx idx(hdr);
+  const auto* class_defs =
+      reinterpret_cast<const dex_class_def*>(data + hdr->class_defs_off);
+  std::map<std::string, uint32_t> offsets;
+  for (uint32_t i = 0; i < hdr->class_defs_size; ++i) {
+    offsets.emplace(idx.get_typeidx(class_defs[i].typeidx)->str(),
+                    class_defs[i].annotations_off);
+  }
+  return offsets;
+}
+
+DexClass* make_class_with_annotations(
+    std::string_view descriptor,
+    const std::vector<std::pair<std::string_view, DexAnnotationVisibility>>&
+        annotations) {
+  ClassCreator creator(DexType::make_type(descriptor));
+  creator.set_super(type::java_lang_Object());
+  auto* cls = creator.create();
+  auto set = std::make_unique<DexAnnotationSet>();
+  for (const auto& [type, visibility] : annotations) {
+    set->add_annotation(
+        std::make_unique<DexAnnotation>(DexType::make_type(type), visibility));
+  }
+  EXPECT_TRUE(cls->attach_annotation_set(std::move(set)));
+  return cls;
+}
+
+} // namespace
+
+// D8 writes an empty class annotation set for some classes whose annotations
+// are all on members; once a pass removes those members, the class's
+// annotation directory holds no annotation. Directories are written in
+// increasing order of the share of their annotations that are runtime-visible,
+// equal shares in class order. A directory without annotations has no
+// runtime-visible one, so here it comes first, followed by the build-visible
+// directories in class order. There are 20 of those: an unstable sort can
+// reorder that many equal shares (libstdc++ sorts up to 16 elements by
+// insertion, which happens to keep them in order).
+TEST_F(DexIoTest, WritesAnnotationDirectoryWithoutAnnotationsInDefinedOrder) {
+  constexpr size_t num_build_visible = 20;
+  classes.push_back(make_class_with_annotations(
+      "LRuntimeVisible;", {{"LRuntimeAnno;", DAV_RUNTIME}}));
+  classes.push_back(make_class_with_annotations("LEmpty;", {}));
+  std::vector<std::string> expected_order{"LEmpty;"};
+  for (size_t i = 0; i < num_build_visible; ++i) {
+    const auto suffix = std::to_string(i);
+    expected_order.push_back("LBuildVisible" + suffix + ";");
+    const auto annotation = "LBuildAnno" + suffix + ";";
+    classes.push_back(make_class_with_annotations(expected_order.back(),
+                                                  {{annotation, DAV_BUILD}}));
+  }
+  expected_order.emplace_back("LRuntimeVisible;");
+
+  auto temp = redex::make_tmp_dir("dex-io-%%%%-%%%%");
+  redex::create_directories(temp.path + "/meta");
+  ConfigFiles config(Json::Value(Json::objectValue), temp.path);
+  const auto filename = temp.path + "/output.dex";
+  make_output(filename, config)->write();
+
+  const auto offsets = read_annotations_offsets(filename);
+  ASSERT_EQ(offsets.size(), expected_order.size());
+  EXPECT_NE(offsets.at("LEmpty;"), 0u);
+  for (size_t i = 1; i < expected_order.size(); ++i) {
+    EXPECT_LT(offsets.at(expected_order[i - 1]), offsets.at(expected_order[i]))
+        << expected_order[i - 1] << " should come before " << expected_order[i];
+  }
+}
 
 TEST(DexOutput, checkMethodInstructionSizeLimit) {
 

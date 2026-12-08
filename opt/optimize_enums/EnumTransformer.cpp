@@ -32,6 +32,7 @@
 #include "Trace.h"
 #include "TypeInference.h"
 #include "TypeReference.h"
+#include "TypeUtil.h"
 #include "UsedVarsAnalysis.h"
 #include "Walkers.h"
 
@@ -104,6 +105,11 @@ struct EnumUtil {
   // Store methods for getting instance fields to be generated later.
   InsertOnlyConcurrentMap<DexFieldRef*, DexMethodRef*>
       m_get_instance_field_methods;
+
+  // Store non-public candidate enums whose helpers, or methods made static,
+  // are called from methods of another package, so that they are made public
+  // later.
+  InsertOnlyConcurrentSet<DexClass*> m_classes_to_make_public;
 
   DexMethodRef* m_values_method_ref = nullptr;
   size_t m_num_holders{0};
@@ -765,6 +771,9 @@ class CodeTransformer final {
     // thus invalidating iterators into the CFG. See the comment on the
     // insertion methods in ControlFlow.h for more details.
     for (const auto& info : m_replacements) {
+      for (const auto* insn : info.replacements) {
+        make_public_if_inaccessible(insn);
+      }
       cfg.replace_insns(info.original_insn, info.replacements);
     }
     insert_integer_casts(cfg, casts);
@@ -1262,6 +1271,27 @@ class CodeTransformer final {
                          ->set_opcode(OPCODE_INVOKE_STATIC)
                          ->set_method(method);
     m_replacements.emplace_back(cfg, block, mie, new_insn);
+  }
+
+  /**
+   * A call to a helper on the enum class, or to an enum method made static, can
+   * replace a use that never named the enum, such as `String.valueOf(e)` or
+   * `((Enum<?>) e).toString()` in another package. A method can call a method
+   * of a class only if the class is public or in the caller's package, so the
+   * enum becomes public when neither holds. The called methods themselves
+   * are public: the helpers are created public, and the only enum method
+   * reached without naming the enum is an override of `Enum.toString()`, which
+   * Java and Kotlin keep public.
+   */
+  void make_public_if_inaccessible(const IRInstruction* insn) {
+    if (!insn->has_method()) {
+      return;
+    }
+    auto* cls = type_class(insn->get_method()->get_class());
+    if (cls != nullptr && is_a_candidate(cls->get_type()) &&
+        !type::can_access(m_method, cls)) {
+      m_enum_util->m_classes_to_make_public.insert(cls);
+    }
   }
 
   /**
@@ -2313,7 +2343,8 @@ class EnumTransformer final {
    * Change candidates' superclass from Enum to Object and drop their
    * interfaces: their methods are static now, so the class no longer
    * implements them, and the usage analysis rejected every enum that code
-   * uses as one of its interfaces.
+   * uses as one of its interfaces. Make public each candidate that a method
+   * of another package calls after the rewrite.
    */
   void post_update_enum_classes(Scope& scope) {
     for (auto* cls : scope) {
@@ -2328,6 +2359,9 @@ class EnumTransformer final {
       // Interfaces' static initializers may then never run: a Redex liberty.
       cls->set_interfaces(DexTypeList::make_type_list({}));
       cls->set_access(cls->get_access() & ~ACC_ENUM);
+      if (m_enum_util->m_classes_to_make_public.count(cls) != 0u) {
+        set_public(cls);
+      }
     }
   }
 

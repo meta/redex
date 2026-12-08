@@ -8584,3 +8584,162 @@ TEST_F(OptimizeEnumsTest,
   EXPECT_NE(ctor, nullptr);
   EXPECT_FALSE(bar_is_boxed());
 }
+
+namespace {
+// Runs the pass on Bar, made package-private and given its own `toString()`,
+// a public class Factory whose `make` returns `Bar.Y`, and a public class
+// `show_class` whose `show` calls `make` and then runs the code `format` on the
+// result, which ends by returning a String, for example the code javac and d8
+// emit for
+//
+//   public static String show() { return String.valueOf(Factory.make()); }
+//
+// Returns `show` after the pass.
+DexMethod* run_pass_on_formatter_of_package_private_enum(
+    const std::string& show_class, const std::string& format) {
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->set_access(ACC_FINAL | ACC_ENUM);
+  bar->add_method(assembler::method_from_string(R"(
+    (method (public) "LBar;.toString:()Ljava/lang/String;"
+      (
+        (load-param-object v0)
+        (const-string "bar")
+        (move-result-pseudo-object v1)
+        (return-object v1)
+      )
+    )
+  )"));
+
+  ClassCreator fc(DexType::make_type("LFactory;"));
+  fc.set_super(type::java_lang_Object());
+  fc.set_access(ACC_PUBLIC);
+  fc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFactory;.make:()LBar;"
+      (
+        (sget-object "LBar;.Y:LBar;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )"));
+
+  ClassCreator sc(DexType::make_type(show_class));
+  sc.set_super(type::java_lang_Object());
+  sc.set_access(ACC_PUBLIC);
+  sc.add_method(assembler::method_from_string(
+      "(method (public static) \"" + show_class +
+      ".show:()Ljava/lang/String;\" ("
+      "(invoke-static () \"LFactory;.make:()LBar;\")"
+      "(move-result-object v0)" +
+      format + "))"));
+  auto* show_cls = sc.create();
+  store.add_classes({fc.create(), show_cls});
+
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+
+  auto* show = only(show_cls->get_dmethods());
+  show->get_code()->build_cfg();
+  return show;
+}
+
+constexpr const char* kStringValueOf = R"(
+  (invoke-static (v0) "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;")
+  (move-result-object v1)
+  (return-object v1)
+)";
+
+constexpr const char* kStringConcatenation = R"(
+  (new-instance "Ljava/lang/StringBuilder;")
+  (move-result-pseudo-object v1)
+  (invoke-direct (v1) "Ljava/lang/StringBuilder;.<init>:()V")
+  (const-string "k=")
+  (move-result-pseudo-object v2)
+  (invoke-virtual (v1 v2) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+  (invoke-virtual (v1 v0) "Ljava/lang/StringBuilder;.append:(Ljava/lang/Object;)Ljava/lang/StringBuilder;")
+  (invoke-virtual (v1) "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;")
+  (move-result-object v1)
+  (return-object v1)
+)";
+
+constexpr const char* kEnumToString = R"(
+  (invoke-virtual (v0) "Ljava/lang/Enum;.toString:()Ljava/lang/String;")
+  (move-result-object v1)
+  (return-object v1)
+)";
+
+// The runtime lets a method call a method of a class only when the class is
+// public or in the caller's own package; otherwise the call throws
+// IllegalAccessError.
+void expect_only_accessible_classes_called(const DexMethod* method) {
+  for (const auto& mie :
+       cfg::ConstInstructionIterable(method->get_code()->cfg())) {
+    if (!mie.insn->has_method()) {
+      continue;
+    }
+    const auto* cls = type_class(mie.insn->get_method()->get_class());
+    if (cls == nullptr) {
+      continue;
+    }
+    EXPECT_TRUE(is_public(cls) ||
+                type::same_package(method->get_class(), cls->get_type()))
+        << show(mie.insn) << "\n"
+        << show(method->get_code()->cfg());
+  }
+}
+} // namespace
+
+// `String.valueOf(Factory.make())` in package `q` becomes a call to a helper
+// on Bar once Bar is boxed, so Bar must become public for `q` to call it.
+TEST_F(OptimizeEnumsTest, packagePrivateEnumFormattedInAnotherPackageIsPublic) {
+  auto* show =
+      run_pass_on_formatter_of_package_private_enum("Lq/Show;", kStringValueOf);
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_FALSE(is_enum(bar));
+  EXPECT_TRUE(is_public(bar));
+  expect_only_accessible_classes_called(show);
+}
+
+// `"k=" + Factory.make()` in package `q` appends the enum through
+// `StringBuilder.append(Object)`, which becomes a call to the same helper.
+TEST_F(OptimizeEnumsTest,
+       packagePrivateEnumConcatenatedInAnotherPackageIsPublic) {
+  auto* show = run_pass_on_formatter_of_package_private_enum(
+      "Lq/Show;", kStringConcatenation);
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_FALSE(is_enum(bar));
+  EXPECT_TRUE(is_public(bar));
+  expect_only_accessible_classes_called(show);
+}
+
+// `Enum<?> e = Factory.make(); return e.toString();` in package `q` calls
+// Bar's own `toString()`, which the pass makes static, so Bar must become
+// public for `q` to call it.
+TEST_F(OptimizeEnumsTest,
+       packagePrivateEnumOwnToStringCalledFromAnotherPackageIsPublic) {
+  auto* show =
+      run_pass_on_formatter_of_package_private_enum("Lq/Show;", kEnumToString);
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_FALSE(is_enum(bar));
+  EXPECT_TRUE(is_public(bar));
+  expect_only_accessible_classes_called(show);
+}
+
+// In Bar's own package, `show` may call Bar's helpers, so Bar keeps its
+// access.
+TEST_F(OptimizeEnumsTest,
+       packagePrivateEnumFormattedInItsPackageStaysPackagePrivate) {
+  auto* show =
+      run_pass_on_formatter_of_package_private_enum("LShow;", kStringValueOf);
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_FALSE(is_enum(bar));
+  EXPECT_FALSE(is_public(bar));
+  expect_only_accessible_classes_called(show);
+}

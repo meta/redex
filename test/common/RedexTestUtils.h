@@ -20,6 +20,7 @@
 #include "Debug.h"
 #include "DexAnnotation.h"
 #include "DexDefs.h"
+#include "DexOpcodeDefs.h"
 
 class DexCallSite;
 class DexClass;
@@ -79,6 +80,12 @@ bool are_files_equal(const std::string&, const std::string&);
 // that code read into different RedexContexts can be compared. The code must
 // not have its CFG built.
 std::map<std::string, std::vector<std::string>> show_instructions_by_method(
+    const std::vector<DexClass*>& classes);
+
+// How often each opcode occurs in the dex code of the methods of `classes`.
+// The methods must not have been converted to IR: unlike IR, dex code tells
+// the fixed and range forms of an instruction apart.
+std::map<DexOpcode, size_t> count_dex_opcodes(
     const std::vector<DexClass*>& classes);
 
 // A method handle of kind `type` for the method or field `ref`, published to

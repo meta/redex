@@ -10,6 +10,7 @@
 #include "Debug.h"
 #include "DexCallSite.h"
 #include "DexClass.h"
+#include "DexInstruction.h"
 #include "DexMethodHandle.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
@@ -53,6 +54,25 @@ std::map<std::string, std::vector<std::string>> show_instructions_by_method(
     }
   }
   return result;
+}
+
+std::map<DexOpcode, size_t> count_dex_opcodes(
+    const std::vector<DexClass*>& classes) {
+  std::map<DexOpcode, size_t> counts;
+  for (const auto* cls : classes) {
+    for (const auto* method : cls->get_all_methods()) {
+      always_assert_log(method->get_code() == nullptr, "%s has IR code",
+                        SHOW(method));
+      const auto* code = method->get_dex_code();
+      if (code == nullptr) {
+        continue;
+      }
+      for (const auto* insn : code->get_instructions()) {
+        ++counts[insn->opcode()];
+      }
+    }
+  }
+  return counts;
 }
 
 DexMethodHandle* make_method_handle(MethodHandleType type,

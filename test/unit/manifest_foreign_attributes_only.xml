@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Attributes Android reads in the android namespace appear here only in
-  another namespace, so Android sees no minimum SDK, no application class
-  and no exported value.
+  another namespace, so Android sees no minimum SDK, no version name, no
+  application class and no exported value.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:foo="http://example.com/foo"
-    package="com.a">
+    package="com.a"
+    foo:versionName="591.1.0">
 
   <uses-sdk foo:minSdkVersion="15" android:targetSdkVersion="29" />
 

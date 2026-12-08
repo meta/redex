@@ -604,6 +604,18 @@ class ResourceTableFile {
 class AndroidResources {
  public:
   virtual std::optional<int32_t> get_min_sdk() = 0;
+  // The `android:versionName` on the root element of the app's (base)
+  // manifest, as the string aapt compiled, such as "590.0.0.0.0".
+  // std::nullopt when:
+  // - there is no manifest, or, in an APK, its root element is not
+  //   <manifest>;
+  // - the root element has no string versionName in the android namespace
+  //   (a resource reference such as "@string/version" counts as none); or
+  // - a bundle keeps only the raw text, and that text would be a reference
+  //   (its first non-whitespace character is '@' or '?') or has a backslash
+  //   or a double quote, which aapt's string syntax uses for escapes and
+  //   quoting and Redex does not interpret.
+  virtual std::optional<std::string> get_version_name() = 0;
 
   virtual ManifestClassInfo get_manifest_class_info() = 0;
   virtual std::optional<std::string> get_manifest_package_name() = 0;

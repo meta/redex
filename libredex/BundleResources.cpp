@@ -872,6 +872,36 @@ std::optional<std::string> BundleResources::get_manifest_package_name() {
   return pb_attr->value();
 }
 
+std::optional<std::string> BundleResources::get_version_name() {
+  auto manifest_element = read_base_manifest_root(m_directory);
+  if (!manifest_element) {
+    return std::nullopt;
+  }
+  const auto* attr = find_attribute(
+      *manifest_element, resources::ANDROID_XML_NAMESPACE, "versionName");
+  if (attr == nullptr) {
+    return std::nullopt;
+  }
+  if (attr->compiled_item().has_str()) {
+    return attr->compiled_item().str().value();
+  }
+  if (attr->has_compiled_item()) {
+    return std::nullopt;
+  }
+  // Without a compiled item, the attribute has only its raw text. Text whose
+  // first non-whitespace character is '@' or '?' is a reference, and aapt's
+  // string syntax uses backslashes and double quotes for escapes and quoting.
+  // Redex does not reimplement that syntax, so such text gives std::nullopt.
+  const auto& raw = attr->value();
+  const auto start = raw.find_first_not_of(" \t\n\v\f\r");
+  if ((start != std::string::npos &&
+       (raw[start] == '@' || raw[start] == '?')) ||
+      raw.find_first_of("\\\"") != std::string::npos) {
+    return std::nullopt;
+  }
+  return raw;
+}
+
 namespace {
 void apply_rename_map(const std::map<std::string, std::string>& rename_map,
                       aapt::pb::XmlNode* node,

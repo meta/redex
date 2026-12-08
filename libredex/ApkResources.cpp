@@ -1476,6 +1476,49 @@ std::optional<int32_t> ApkResources::get_min_sdk() {
       });
 }
 
+std::optional<std::string> ApkResources::get_version_name() {
+  return read_xml_file<std::string>(
+      m_manifest,
+      [](android::ResXMLTree& parser) -> std::optional<std::string> {
+        android::ResXMLParser::event_code_t event_code;
+        do {
+          event_code = parser.next();
+        } while (event_code != android::ResXMLParser::START_TAG &&
+                 event_code != android::ResXMLParser::END_DOCUMENT &&
+                 event_code != android::ResXMLParser::BAD_DOCUMENT);
+        if (event_code != android::ResXMLParser::START_TAG) {
+          return std::nullopt;
+        }
+        size_t len;
+        const char16_t* element_name = parser.getElementName(&len);
+        if (element_name == nullptr || android::String16(element_name, len) !=
+                                           android::String16("manifest")) {
+          return std::nullopt;
+        }
+        auto idx = find_attribute(parser, resources::ANDROID_XML_NAMESPACE,
+                                  "versionName");
+        if (!idx || parser.getAttributeDataType(*idx) !=
+                        android::Res_value::TYPE_STRING) {
+          return std::nullopt;
+        }
+        // The typed value holds the string as aapt compiled it, with its
+        // escapes processed; an attribute need not keep its raw text.
+        // aapt writes a UTF-8 pool in modified UTF-8, which encodes a
+        // character beyond U+FFFF as two three-byte surrogates. Reading the
+        // string as UTF-16 and converting that gives standard UTF-8, the
+        // encoding a bundle uses. The conversion takes the string's length
+        // instead of stopping at a NUL, so an embedded U+0000 survives.
+        size_t len16;
+        const char16_t* chars =
+            parser.getStrings().stringAt(parser.getAttributeData(*idx), &len16);
+        if (chars == nullptr) {
+          return std::nullopt;
+        }
+        android::String8 value(chars, len16);
+        return std::string(value.string(), value.size());
+      });
+}
+
 ManifestClassInfo ApkResources::get_manifest_class_info() {
   std::string manifest =
       (boost::filesystem::path(m_directory) / "AndroidManifest.xml").string();

@@ -114,6 +114,7 @@ class BundleResources : public AndroidResources {
       : AndroidResources(directory) {}
   ~BundleResources() override;
   std::optional<int32_t> get_min_sdk() override;
+  std::optional<std::string> get_version_name() override;
   ManifestClassInfo get_manifest_class_info() override;
   std::optional<std::string> get_manifest_package_name() override;
   UnorderedSet<std::string> get_service_loader_classes() override;

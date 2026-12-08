@@ -195,6 +195,8 @@ TEST(ApkResources, TestReadManifest) {
 
         auto package_name = resources->get_manifest_package_name();
         EXPECT_STREQ(package_name->c_str(), "com.fb.bundles");
+
+        EXPECT_EQ(resources->get_version_name(), "1.0");
       });
 }
 
@@ -230,6 +232,7 @@ TEST(ApkResources, ManifestAttributesInOtherNamespacesAreIgnored) {
   run_with_manifest(
       "foreign_attributes_only_manifest_path", [](ApkResources* resources) {
         EXPECT_EQ(resources->get_min_sdk(), std::nullopt);
+        EXPECT_EQ(resources->get_version_name(), std::nullopt);
         auto manifest_info = resources->get_manifest_class_info();
         EXPECT_EQ(manifest_info.application_classes.size(), 0);
         ASSERT_EQ(manifest_info.component_tags.size(), 1);
@@ -237,6 +240,204 @@ TEST(ApkResources, ManifestAttributesInOtherNamespacesAreIgnored) {
         EXPECT_EQ(activity.classname, "Lcom/a/MainActivity;");
         EXPECT_EQ(activity.is_exported, BooleanXMLAttribute::Undefined);
       });
+}
+
+namespace {
+
+// Edits the start tags, end tags and attributes of a binary XML file in place.
+class XmlEditor : public arsc::SimpleXmlParser {
+ public:
+  std::function<void(XmlEditor&, android::ResXMLTree_attrExt*)> on_start_tag =
+      [](XmlEditor&, android::ResXMLTree_attrExt*) {};
+  std::function<void(XmlEditor&, android::ResXMLTree_endElementExt*)>
+      on_end_tag = [](XmlEditor&, android::ResXMLTree_endElementExt*) {};
+  std::function<void(
+      XmlEditor&, android::ResXMLTree_attrExt*, android::ResXMLTree_attribute*)>
+      on_attribute = [](XmlEditor&,
+                        android::ResXMLTree_attrExt*,
+                        android::ResXMLTree_attribute*) {};
+
+  // The string at `ref` in the file's string pool.
+  std::string str(const android::ResStringPool_ref& ref) {
+    return str(dtohl(ref.index));
+  }
+  std::string str(uint32_t index) {
+    return arsc::get_string_from_pool(global_strings(), index);
+  }
+
+  // Overwrites the `pos`th character of the short string at `index` in the
+  // file itself; global_strings() is a copy.
+  void set_char(uint32_t index, size_t pos, char16_t c) {
+    auto* base = reinterpret_cast<char*>(m_pool);
+    auto* offsets =
+        reinterpret_cast<uint32_t*>(base + dtohs(m_pool->header.headerSize));
+    char* chars = base + dtohl(m_pool->stringsStart) + dtohl(offsets[index]);
+    if (global_strings().isUTF8()) {
+      // One byte each for the UTF-16 and UTF-8 lengths of a short string.
+      chars[2 + pos] = static_cast<char>(c);
+    } else {
+      // One unit for the length of a short string.
+      reinterpret_cast<char16_t*>(chars)[1 + pos] = htods(c);
+    }
+  }
+
+  bool visit_global_strings(android::ResStringPool_header* pool) override {
+    m_pool = pool;
+    return arsc::SimpleXmlParser::visit_global_strings(pool);
+  }
+
+  // The index of `s` in the file's string pool, which must hold it.
+  uint32_t index_of(const std::string& s) {
+    android::String16 s16(s.c_str());
+    ssize_t index = global_strings().indexOfString(s16.string(), s16.size());
+    EXPECT_GE(index, 0) << "no string " << s;
+    return htodl(static_cast<uint32_t>(index));
+  }
+
+  bool visit_start_tag(android::ResXMLTree_node* node,
+                       android::ResXMLTree_attrExt* extension) override {
+    on_start_tag(*this, extension);
+    return arsc::SimpleXmlParser::visit_start_tag(node, extension);
+  }
+  bool visit_end_tag(android::ResXMLTree_node* node,
+                     android::ResXMLTree_endElementExt* extension) override {
+    on_end_tag(*this, extension);
+    return arsc::SimpleXmlParser::visit_end_tag(node, extension);
+  }
+  bool visit_attribute(android::ResXMLTree_node* node,
+                       android::ResXMLTree_attrExt* extension,
+                       android::ResXMLTree_attribute* attribute) override {
+    on_attribute(*this, extension, attribute);
+    return arsc::SimpleXmlParser::visit_attribute(node, extension, attribute);
+  }
+
+  // Copies the sample APK's binary manifest into `dir`, edited in place.
+  void edit_sample_manifest(const std::string& dir) {
+    auto manifest = dir + "/AndroidManifest.xml";
+    redex::copy_file(get_env("test_manifest_path"), manifest);
+    auto file = RedexMappedFile::open(manifest, /* read_only= */ false);
+    ASSERT_TRUE(visit(file.data(), file.size()));
+  }
+
+ private:
+  android::ResStringPool_header* m_pool{nullptr};
+};
+
+} // namespace
+
+TEST(ApkResources, TestReadVersionNameWithoutRawText) {
+  // aapt keeps an attribute's raw text only optionally; the typed value holds
+  // the compiled string.
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  XmlEditor editor;
+  editor.on_attribute = [](XmlEditor& e, android::ResXMLTree_attrExt*,
+                           android::ResXMLTree_attribute* attribute) {
+    if (e.str(attribute->name) == "versionName") {
+      attribute->rawValue.index = htodl(static_cast<uint32_t>(-1));
+    }
+  };
+  editor.edit_sample_manifest(tmp_dir.path);
+  EXPECT_EQ(ApkResources(tmp_dir.path).get_version_name(), "1.0");
+}
+
+TEST(ApkResources, TestReadVersionNameKeepsEmbeddedNul) {
+  // "1.0" becomes "1", U+0000, "0" in place in the file's string pool.
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  XmlEditor editor;
+  editor.on_attribute = [](XmlEditor& e, android::ResXMLTree_attrExt*,
+                           android::ResXMLTree_attribute* attribute) {
+    if (e.str(attribute->name) == "versionName") {
+      ASSERT_EQ(e.str(attribute->typedValue.data), "1.0");
+      e.set_char(dtohl(attribute->typedValue.data), 1, 0);
+    }
+  };
+  editor.edit_sample_manifest(tmp_dir.path);
+  EXPECT_EQ(ApkResources(tmp_dir.path).get_version_name(),
+            std::string("1\0"
+                        "0",
+                        3));
+}
+
+TEST(ApkResources, TestReadVersionNameBeyondBmp) {
+  // "1.0" becomes "1.0" followed by U+1F600, in a UTF-8 pool as aapt writes
+  // it: modified UTF-8, where U+1F600 is the two three-byte surrogates
+  // ED A0 BD ED B8 80. The version name comes back in standard UTF-8, as a
+  // bundle holds it.
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  std::optional<uint32_t> version_idx;
+  XmlEditor editor;
+  editor.on_attribute = [&](XmlEditor& e, android::ResXMLTree_attrExt*,
+                            android::ResXMLTree_attribute* attribute) {
+    if (e.str(attribute->name) == "versionName") {
+      version_idx = dtohl(attribute->typedValue.data);
+    }
+  };
+  editor.edit_sample_manifest(tmp_dir.path);
+  ASSERT_TRUE(version_idx.has_value());
+  const auto& pool = editor.global_strings();
+  ASSERT_EQ(arsc::get_string_from_pool(pool, *version_idx), "1.0");
+  arsc::ResStringPoolBuilder builder(android::ResStringPool_header::UTF8_FLAG);
+  for (size_t i = 0; i < pool.size(); ++i) {
+    if (i == *version_idx) {
+      builder.add_string(std::string("1.0\xED\xA0\xBD\xED\xB8\x80"));
+    } else {
+      builder.add_string(pool, i);
+    }
+  }
+  auto manifest = tmp_dir.path + "/AndroidManifest.xml";
+  std::string bytes;
+  {
+    std::ifstream in(manifest, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  android::Vector<char> out;
+  arsc::replace_xml_string_pool(
+      reinterpret_cast<android::ResChunk_header*>(bytes.data()), bytes.size(),
+      builder, &out);
+  {
+    std::ofstream os(manifest, std::ios::binary | std::ios::trunc);
+    os.write(out.array(), static_cast<std::streamsize>(out.size()));
+  }
+  EXPECT_EQ(ApkResources(tmp_dir.path).get_version_name(),
+            "1.0\xF0\x9F\x98\x80");
+}
+
+TEST(ApkResources, TestReadVersionNameOnlyFromRootElement) {
+  // The root element's versionName loses its namespace, and the first child,
+  // <instrumentation android:name=... >, becomes
+  // <manifest android:versionName=... >.
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  XmlEditor editor;
+  size_t start_tags = 0;
+  editor.on_start_tag = [&](XmlEditor& e,
+                            android::ResXMLTree_attrExt* extension) {
+    if (++start_tags == 2) {
+      ASSERT_EQ(e.str(extension->name), "instrumentation");
+      extension->name.index = e.index_of("manifest");
+    }
+  };
+  editor.on_end_tag = [](XmlEditor& e,
+                         android::ResXMLTree_endElementExt* extension) {
+    if (e.str(extension->name) == "instrumentation") {
+      extension->name.index = e.index_of("manifest");
+    }
+  };
+  editor.on_attribute = [&](XmlEditor& e, android::ResXMLTree_attrExt*,
+                            android::ResXMLTree_attribute* attribute) {
+    if (start_tags == 1 && e.str(attribute->name) == "versionName") {
+      attribute->ns.index = htodl(static_cast<uint32_t>(-1));
+    } else if (start_tags == 2 && e.str(attribute->name) == "name") {
+      attribute->name.index = e.index_of("versionName");
+    }
+  };
+  editor.edit_sample_manifest(tmp_dir.path);
+  EXPECT_EQ(ApkResources(tmp_dir.path).get_version_name(), std::nullopt);
+}
+
+TEST(ApkResources, TestReadVersionNameWithoutManifest) {
+  auto tmp_dir = redex::make_tmp_dir("ApkResourcesTest%%%%%%%%");
+  ApkResources resources(tmp_dir.path);
+  EXPECT_EQ(resources.get_version_name(), std::nullopt);
 }
 
 TEST(ApkResources, ReadLayoutResolveRefs) {

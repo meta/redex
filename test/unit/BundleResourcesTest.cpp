@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "BundleResources.h"
+#include "BundleTestUtils.h"
 #include "RedexResources.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -183,6 +184,77 @@ TEST_F(BundleResourcesTest, TestReadManifest) {
 
   auto package_name = resources.get_manifest_package_name();
   EXPECT_STREQ(package_name->c_str(), "com.fb.bundles");
+
+  EXPECT_EQ(resources.get_version_name(), "1.0");
+}
+
+using redex::make_bundle_with_manifest_attributes;
+using redex::version_name_attribute;
+
+TEST(BundleResources, TestReadVersionNameOnlyInAndroidNamespace) {
+  auto custom =
+      version_name_attribute("http://schemas.example.com/custom", "591.1.0");
+  auto android =
+      version_name_attribute(resources::ANDROID_XML_NAMESPACE, "590.1");
+  auto both = make_bundle_with_manifest_attributes({custom, android});
+  EXPECT_EQ(BundleResources(both.path).get_version_name(), "590.1");
+  auto only_custom = make_bundle_with_manifest_attributes({custom});
+  EXPECT_EQ(BundleResources(only_custom.path).get_version_name(), std::nullopt);
+}
+
+TEST(BundleResources, TestReadVersionNameFromCompiledString) {
+  auto android = version_name_attribute(resources::ANDROID_XML_NAMESPACE, "");
+  android.mutable_compiled_item()->mutable_str()->set_value("590.1");
+  auto tmp_dir = make_bundle_with_manifest_attributes({android});
+  EXPECT_EQ(BundleResources(tmp_dir.path).get_version_name(), "590.1");
+}
+
+TEST(BundleResources, TestReadCompiledVersionNameAsItIs) {
+  for (const std::string& value :
+       {std::string("590.1\"rc"), std::string("590.1\\rc"),
+        std::string("590\0rc", 6)}) {
+    auto android = version_name_attribute(resources::ANDROID_XML_NAMESPACE, "");
+    android.mutable_compiled_item()->mutable_str()->set_value(value);
+    auto tmp_dir = make_bundle_with_manifest_attributes({android});
+    EXPECT_EQ(BundleResources(tmp_dir.path).get_version_name(), value);
+  }
+}
+
+TEST(BundleResources, TestReadVersionNameBeyondBmp) {
+  // A bundle holds strings in standard UTF-8: U+1F600 is F0 9F 98 80.
+  const std::string value = "1.0\xF0\x9F\x98\x80";
+  auto raw = version_name_attribute(resources::ANDROID_XML_NAMESPACE, value);
+  auto raw_dir = make_bundle_with_manifest_attributes({raw});
+  EXPECT_EQ(BundleResources(raw_dir.path).get_version_name(), value);
+  auto compiled = version_name_attribute(resources::ANDROID_XML_NAMESPACE, "");
+  compiled.mutable_compiled_item()->mutable_str()->set_value(value);
+  auto compiled_dir = make_bundle_with_manifest_attributes({compiled});
+  EXPECT_EQ(BundleResources(compiled_dir.path).get_version_name(), value);
+}
+
+TEST(BundleResources, TestReadVersionNameRejectsRawTextAaptWouldChange) {
+  for (const char* value :
+       {"59\\u00300", "\"590.1\"", "@string/v", "?attr/v", " @string/v"}) {
+    auto android =
+        version_name_attribute(resources::ANDROID_XML_NAMESPACE, value);
+    auto tmp_dir = make_bundle_with_manifest_attributes({android});
+    EXPECT_EQ(BundleResources(tmp_dir.path).get_version_name(), std::nullopt)
+        << value;
+  }
+}
+
+TEST(BundleResources, TestReadVersionNameRejectsReference) {
+  auto android =
+      version_name_attribute(resources::ANDROID_XML_NAMESPACE, "@string/v");
+  android.mutable_compiled_item()->mutable_ref()->set_id(0x7f010000);
+  auto tmp_dir = make_bundle_with_manifest_attributes({android});
+  EXPECT_EQ(BundleResources(tmp_dir.path).get_version_name(), std::nullopt);
+}
+
+TEST(BundleResources, TestReadVersionNameWithoutManifest) {
+  auto tmp_dir = redex::make_tmp_dir("BundleResourcesTest%%%%%%%%");
+  BundleResources resources(tmp_dir.path);
+  EXPECT_EQ(resources.get_version_name(), std::nullopt);
 }
 
 namespace {
@@ -220,6 +292,7 @@ TEST(BundleResourcesManifest, ManifestAttributesInOtherNamespacesAreIgnored) {
     auto resources = make_bundle_with_manifest(
         tmp_dir, "foreign_attributes_only_manifest_path");
     EXPECT_EQ(resources.get_min_sdk(), std::nullopt);
+    EXPECT_EQ(resources.get_version_name(), std::nullopt);
     auto manifest_info = resources.get_manifest_class_info();
     EXPECT_EQ(manifest_info.application_classes.size(), 0);
     ASSERT_EQ(manifest_info.component_tags.size(), 1);

@@ -26,10 +26,11 @@
 /*
  * MOG-backed implementation. Scopes are derived from MethodOverrideGraph (the
  * shared override representation redex already builds) via the rooted-query
- * helpers, instead of a bespoke signature-map. MOG supplies the override family
- * and interface attribution; the class hierarchy is used only for the two
- * things MOG does not encode: member ORDER (legacy hierarchy pre-order) and
+ * helpers. MOG supplies the override family; the class hierarchy supplies the
+ * two things MOG does not encode: member ORDER (hierarchy pre-order) and
  * ESCAPED (propagation through a branch touching an unresolvable interface).
+ * A scope's interface set comes from the members' classes' interface lists plus
+ * the inherited interface obligations MOG records (see collect_interfaces).
  * For examples of scope membership and member order, see
  * test/unit/VirtualScopesTest.cpp.
  */
@@ -60,20 +61,18 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
   mog::GraphConfig cfg;
   cfg.include_miranda = true;
   // Mirandas here are consumed only for `scope`'s own hierarchy, so restrict
-  // synthesis to scope U external -- matching the locality of legacy
-  // ClassScopes(scope) and avoiding make_method_downcast side effects on other
-  // stores' classes.
+  // synthesis to scope U external, which avoids make_method_downcast side
+  // effects on other stores' classes.
   cfg.miranda_within_scope = true;
   auto graph = mog::build_graph(scope, cfg);
   const ClassHierarchy hierarchy = build_type_hierarchy(scope);
 
-  // Global class-hierarchy pre-order index (legacy member order). This mirrors
-  // legacy build_class_scopes(java.lang.Object): a DFS from Object over
-  // build_type_hierarchy(scope) -- which is the internal scope PLUS every
-  // external class in the redex context (build_external_hierarchy folds all
-  // is_external() classes from g_redex into the hierarchy) -- visiting children
-  // in TypeSet (dextypes_comparator) order. The dfs_order keys are therefore
-  // exactly the set of types legacy roots scopes for.
+  // Global class-hierarchy pre-order index, which orders scope members: a DFS
+  // from java.lang.Object over build_type_hierarchy(scope) -- which is the
+  // internal scope PLUS every external class in the redex context
+  // (build_external_hierarchy folds all is_external() classes from g_redex into
+  // the hierarchy) -- visiting children in TypeSet (dextypes_comparator) order.
+  // The dfs_order keys are also the set of types that scopes are built for.
   UnorderedMap<const DexType*, size_t> dfs_order;
   for (const auto* t : ::graph::preorder_sort<ClassHierarchyGraph>(hierarchy)) {
     dfs_order.emplace(t, dfs_order.size());
@@ -105,8 +104,7 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
       return false;
     };
     // Seed from EVERY type in build_type_hierarchy(scope) -- internal scope
-    // classes and external (runtime-jar) ancestors alike -- exactly as legacy
-    // load_interfaces runs per node over the full hierarchy. Seeding only from
+    // classes and external (runtime-jar) ancestors alike. Seeding only from
     // internal `scope` would miss an internal mergeable that inherits escape
     // from an external ancestor implementing an unresolvable interface.
     //
@@ -158,8 +156,8 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
                              std::vector<DexMethod*> family,
                              const DexTypeSetC& intfs) {
     // `root` (the topmost dispatch root) stays methods[0]; sort the remaining
-    // members by hierarchy pre-order. Sorting the whole vector would sink an
-    // external root (no dfs_order -> max) to the end -- legacy keeps it first.
+    // members by hierarchy pre-order. Sorting the whole vector would instead
+    // sink an external root (no dfs_order -> max) to the end.
     if (family.size() > 1) {
       std::sort(family.begin() + 1, family.end(),
                 [&](const DexMethod* a, const DexMethod* b) {
@@ -175,9 +173,8 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
       if (m->is_def()) {
         vs->m_has_def = true;
       }
-      // legacy sets VirtualFlags::ESCAPED per member; a scope is escaped if any
-      // member's class is in the escaped set (branch touching an unresolvable
-      // interface).
+      // A scope is escaped if any member's class is in the escaped set (branch
+      // touching an unresolvable interface).
       if (escaped.count(m->get_class()) != 0) {
         vs->m_escaped = true;
       }
@@ -185,10 +182,10 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
     for (const auto* i : intfs) {
       vs->m_interfaces.insert(i);
     }
-    // legacy is_non_virtual_scope == TOP_DEF|FINAL: a lone root, no interface,
-    // not escaped. Restricted to internal-rooted scopes: a scope rooted at an
-    // external method (e.g. a java.lang.Object method) stays a plain virtual
-    // scope rather than being classified non-virtual.
+    // Non-virtual: a lone root, no interface, not escaped. Restricted to
+    // internal-rooted scopes: a scope rooted at an external method (e.g. a
+    // java.lang.Object method) stays a plain virtual scope rather than being
+    // classified non-virtual.
     const auto* root_cls = type_class(root->get_class());
     const bool root_internal = root_cls != nullptr && !root_cls->is_external();
     vs->m_non_virtual = root_internal && family.size() == 1 && intfs.empty() &&
@@ -197,12 +194,12 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
     m_storage.push_back(std::move(vs));
   };
 
-  // Legacy interface attribution (VirtualScope.cpp load_interface_methods): a
-  // scope's interface set is the union, over every family member's class, of
-  // the transitive super-interface closure of that class's directly-declared
-  // interfaces, restricted to interfaces that themselves DECLARE a vmethod of
-  // the scope's signature. MOG's get_implemented_interfaces yields only the
-  // single directly-overridden interface method, not this closure.
+  // Interface attribution: a scope's interface set is the union, over every
+  // family member's class, of the transitive super-interface closure of that
+  // class's directly-declared interfaces, restricted to interfaces that
+  // themselves DECLARE a vmethod of the scope's signature. MOG's
+  // get_implemented_interfaces yields only the single directly-overridden
+  // interface method, not this closure.
   const auto collect_interfaces = [&](const std::vector<DexMethod*>& family,
                                       DexTypeSetC& intfs) {
     const auto* name = family[0]->get_name();
@@ -269,12 +266,11 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
     const auto* r = mog::find_class_dispatch_root(*graph, m);
     groups[r].push_back(m);
   };
-  // Process exactly the type set legacy does: the build_type_hierarchy(scope)
-  // nodes, i.e. dfs_order's keys (this-store internal classes PLUS all
-  // is_external() classes in the redex context, but NOT other stores' internal
-  // classes). MOG's synthesize_miranda_nodes walks ALL of g_redex including
-  // other-store internals, so gate both real vmethods and miranda nodes on
-  // membership in this set to avoid pulling in types legacy never roots.
+  // Process only the build_type_hierarchy(scope) nodes, i.e. dfs_order's keys
+  // (this-store internal classes PLUS all is_external() classes in the redex
+  // context, but NOT other stores' internal classes). Miranda nodes are gated
+  // on membership in this set too, so no scope gets rooted at a type outside
+  // it.
   for (auto&& entry : UnorderedIterable(dfs_order)) {
     const auto* cls = type_class(entry.first);
     if (cls == nullptr || is_interface(cls)) {
@@ -304,13 +300,12 @@ VirtualScopes::VirtualScopes(const Scope& scope) {
     add_scope(root_m->get_class(), root_m, std::move(family), intfs);
   }
 
-  // Order the scopes within each type to match legacy get(type)
-  // (get_root_scopes): class scopes rooted at a real def come first in the
-  // type's vmethod declaration order, then pure-miranda scopes in
-  // get_rooted_interface_scope order -- the type's directly-declared interfaces
-  // in list order, each interface's own vmethods before its super-interfaces
-  // (pre-order DFS, first encounter wins). `groups` is keyed by
-  // dexmethods_comparator, which is NOT the legacy order.
+  // Order the scopes within each type: class scopes rooted at a real def come
+  // first in the type's vmethod declaration order, then pure-miranda scopes in
+  // interface order -- the type's directly-declared interfaces in list order,
+  // each interface's own vmethods before its super-interfaces (pre-order DFS,
+  // first encounter wins). `groups` is keyed by dexmethods_comparator, which is
+  // not this order.
   for (auto&& [type, scopes] : UnorderedIterable(m_by_root)) {
     const auto* cls = type_class(type);
     UnorderedMap<const DexMethod*, size_t> vindex;

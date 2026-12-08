@@ -253,15 +253,14 @@ TEST_F(VirtualScopesTest, TransitiveSuperInterfacesReported) {
   EXPECT_EQ(s->implemented_interfaces().count(base->get_type()), 1u);
 }
 
-// methods() must reproduce the legacy signature-map order: the root's top def
-// first, then a pre-order DFS of the override tree with siblings visited in
-// ascending defining-class type order. MOG stores children in an UnorderedBag,
-// so without imposing this order the result would be nondeterministic and leak
-// into ClassMerging output. The hierarchy here distinguishes DFS from a flat
-// type sort: A{m}; B extends A; E extends B; D extends A. Pre-order DFS yields
-// [A, B, E, D] (B's subtree before sibling D), whereas a flat sort by type
-// would give [A, B, D, E].
-TEST_F(VirtualScopesTest, MethodsFollowLegacyPreorderDfsOrder) {
+// methods() must follow this order: the root's top def first, then a pre-order
+// DFS of the override tree with siblings visited in ascending defining-class
+// type order. MOG stores children in an UnorderedBag, so without imposing this
+// order the result would be nondeterministic and leak into ClassMerging output.
+// The hierarchy here distinguishes DFS from a flat type sort: A{m}; B extends
+// A; E extends B; D extends A. Pre-order DFS yields [A, B, E, D] (B's subtree
+// before sibling D), whereas a flat sort by type would give [A, B, D, E].
+TEST_F(VirtualScopesTest, MethodsFollowPreorderDfsOrder) {
   auto scope = create_empty_scope();
   auto* a = make_class(scope, "LA;", type::java_lang_Object());
   auto* am = create_empty_method(a, "m", void_proto());
@@ -284,10 +283,9 @@ TEST_F(VirtualScopesTest, MethodsFollowLegacyPreorderDfsOrder) {
   EXPECT_EQ(methods[3], dm); // D last
 }
 
-// The shapes below were found on a real app (b4a) while migrating consumers off
-// the legacy virtual-scope machinery. Each one distinguishes a scope layout
-// that the simpler shapes above do not reach, so they are kept as regression
-// cover.
+// The shapes below were found on a real app. Each one distinguishes a scope
+// layout that the simpler shapes above do not reach, so they are kept as
+// regression cover.
 
 // androidx MenuBuilder/SubMenuBuilder: the root implements the interface and
 // defines the method, and a subclass overrides it. Both belong to one scope.
@@ -360,12 +358,10 @@ TEST_F(VirtualScopesTest, SubclassDeclaresSubIntfAndOverrides) {
 //
 // `DexClass::remove_method` only erases the method from the class's vmethod
 // list: the DexMethod stays interned, keeps is_def(), and is still returned by
-// `DexMethod::get_method`. The legacy machinery reached interface obligations
-// through that global lookup and so resurrected such methods as scope members;
-// VirtualScopes walks only live vmethods. Excluding them is correct -- a method
-// in no class's method list is not in the dex and cannot be dispatched -- and
-// this difference was the entire measured size delta of the VirtualRenamer
-// migration.
+// `DexMethod::get_method`, so a scope built through that global lookup would
+// resurrect such methods as members. VirtualScopes walks only live vmethods.
+// Excluding them is correct -- a method in no class's method list is not in the
+// dex and cannot be dispatched.
 TEST_F(VirtualScopesTest, DetachedMethodIsNotAScopeMember) {
   auto scope = create_empty_scope();
   auto* i = make_intf(scope, "LI;");
@@ -376,7 +372,7 @@ TEST_F(VirtualScopesTest, DetachedMethodIsNotAScopeMember) {
   auto* dm = create_empty_method(d, "m", void_proto());
 
   d->remove_method(dm);
-  // Still interned and still findable -- this is what legacy picked up.
+  // Still interned and still findable through the global lookup.
   ASSERT_TRUE(dm->is_def());
   ASSERT_EQ(
       DexMethod::get_method(d->get_type(), dm->get_name(), dm->get_proto()),

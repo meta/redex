@@ -922,8 +922,8 @@ void Model::map_fields(MergerType& merger,
  * belong to the mergeable types.
  */
 void Model::collect_methods() {
-  // Shared across all ModelSpecs (built once per pass), so specs see the same
-  // pre-merge scope -- matching legacy's single shared ClassScopes.
+  // Shared across all ModelSpecs (built once per pass), so every spec sees the
+  // same pre-merge scope.
   const auto& vscopes = m_vscopes;
   // distribute_virtual_methods cache; keyed by VirtualScope* from `vscopes`, so
   // it shares `vscopes`'s lifetime and is threaded through the recursion below
@@ -1090,8 +1090,7 @@ void Model::add_interface_scope(MergerType& merger,
         for (const auto* vmeth : intf_scope.methods()) {
           // Skip synthetic miranda placeholders (!is_def()) -- they are not
           // real methods to merge and would crash downstream consumers (e.g.
-          // ModelMethodMerger::fix_visibility). Matches legacy
-          // add_interface_scope.
+          // ModelMethodMerger::fix_visibility).
           if (!vmeth->is_def()) {
             continue;
           }

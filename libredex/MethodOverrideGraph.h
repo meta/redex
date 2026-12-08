@@ -71,9 +71,9 @@ struct GraphConfig {
   // types for consumers like MethodProfiles). When true, synthesis is
   // restricted to classes in the build `scope` plus external classes -- i.e.
   // the build_type_hierarchy(scope) node set -- so no DexMethodRef is
-  // materialized for other stores' internal classes. This matches the locality
-  // of legacy ClassScopes(scope); set it when the graph's mirandas are only
-  // consumed for `scope`'s own hierarchy (e.g. VirtualScopes).
+  // materialized for other stores' internal classes. Set it when the graph's
+  // mirandas are only consumed for `scope`'s own hierarchy (e.g.
+  // VirtualScopes).
   bool miranda_within_scope{false};
 };
 

@@ -19,8 +19,8 @@
 
 class MultiMethodInliner;
 
-// Orders scopes by their top def, mirroring legacy `virtualscopes_comparator`,
-// so `MergeablePairsByVirtualScope` iterates deterministically.
+// Orders scopes by their top def, so `MergeablePairsByVirtualScope` iterates
+// deterministically.
 struct virtual_scope_comparator {
   bool operator()(const virtual_scope::VirtualScope* a,
                   const virtual_scope::VirtualScope* b) const {

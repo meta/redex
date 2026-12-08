@@ -27,9 +27,8 @@
 namespace {
 
 /**
- * Legacy `can_rename_scope`: a scope is renamable only if it is not escaped (no
- * member's branch touches an unresolvable interface) and every member method
- * can be renamed.
+ * A scope is renamable only if it is not escaped (no member's branch touches an
+ * unresolvable interface) and every member method can be renamed.
  */
 bool can_rename_scope(const virtual_scope::VirtualScope* scope) {
   if (scope->escaped()) {

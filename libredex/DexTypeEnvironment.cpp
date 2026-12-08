@@ -41,7 +41,8 @@ bool implements(const DexClass* cls, const DexType* intf) {
  * walks only the super class chain, so it cannot answer this.
  *
  * TypeSystem::get_implemented_interfaces computes the same thing, but building
- * a TypeSystem builds ClassScopes, which is far too expensive to do per join.
+ * a TypeSystem walks the whole scope, which is far too expensive to do per
+ * join.
  */
 void collect_interfaces(const DexType* type,
                         UnorderedSet<const DexType*>* out) {

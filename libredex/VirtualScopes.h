@@ -25,13 +25,14 @@ class Graph;
  *
  * Behavior is pinned per shape by test/unit/VirtualScopesTest.
  *
- * Terminology (unchanged):
+ * Terminology:
  *  - virtual scope: the virtual methods sharing one signature connected through
  *    class-hierarchy overriding, anchored at a `root` type.
- *  - the scope's methods: the DexMethods in that chain, in legacy order (root's
- *    top def first, then a pre-order DFS of overrides, siblings by type name).
- *    `methods()[0]` may be a synthetic non-def "miranda" placeholder when the
- *    scope is an interface obligation the root declares but does not define.
+ *  - the scope's methods: the DexMethods in that chain, the root's top def
+ *    first, then the overrides in a pre-order DFS of the class hierarchy,
+ *    siblings by type name. `methods()[0]` may be a synthetic non-def "miranda"
+ *    placeholder when the scope is an interface obligation the root declares
+ *    but does not define.
  *  - top def: `methods()[0]`.
  */
 namespace virtual_scope {
@@ -41,8 +42,8 @@ class VirtualScope {
   // The type this scope is anchored at.
   const DexType* root() const { return m_root; }
 
-  // The methods in the scope, in legacy order. `methods()[0]` is `top_def()`
-  // and may be a synthetic miranda placeholder.
+  // The methods in the scope, in the order described above. `methods()[0]` is
+  // `top_def()` and may be a synthetic miranda placeholder.
   const std::vector<const DexMethod*>& methods() const { return m_methods; }
 
   // The method anchoring the scope (`methods()[0]`); may be a non-def miranda.
@@ -54,24 +55,21 @@ class VirtualScope {
     return m_interfaces;
   }
 
-  // Does this scope contribute to interface resolution? (legacy
-  // `is_impl_scope`)
+  // Does this scope contribute to interface resolution?
   bool implements_interface() const { return !m_interfaces.empty(); }
 
-  // Does the scope contain at least one real method definition? Matches legacy
-  // `VirtualScope::has_def` -- any member `is_def()`, abstract methods
-  // included.
+  // Does the scope contain at least one method definition? True if any member
+  // `is_def()`, abstract methods included.
   bool has_def() const { return m_has_def; }
 
-  // A single non-interface method introducing its signature with no overrides
-  // -- devirtualizable. Exactly legacy `is_non_virtual_scope`: the scope's top
-  // method's flags are precisely `TOP_DEF|FINAL` (computed during the build).
+  // A single method introducing its signature with no overrides --
+  // devirtualizable: the scope has one member, is rooted at an internal class,
+  // implements no interface and is not escaped.
   bool is_effectively_final() const { return m_non_virtual; }
 
   // True if any member method may escape -- its class (or an ancestor /
   // descendant) implements an unresolvable interface, so the whole branch is
-  // poisoned. Mirrors legacy per-method `VirtualFlags::ESCAPED`; obfuscation's
-  // renamer treats an escaped scope as not renamable.
+  // poisoned. Obfuscation's renamer treats an escaped scope as not renamable.
   bool escaped() const { return m_escaped; }
 
  private:

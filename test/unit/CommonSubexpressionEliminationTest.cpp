@@ -2650,8 +2650,6 @@ TEST_F(CommonSubexpressionEliminationTest,
   test(Scope{type_class(type::java_lang_Object()), cls}, code_str, code_str, 0);
 }
 
-// Each load of a method type constant is its own value, even of the same
-// prototype: ART may create a new MethodType object for it.
 TEST_F(CommonSubexpressionEliminationTest, distinctMethodTypeConstants) {
   const auto* code_str = R"(
     (
@@ -2678,6 +2676,9 @@ TEST_F(CommonSubexpressionEliminationTest, distinctMethodHandleConstants) {
   test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
 }
 
+// A pass may merge loads of one constant (see "Object identity" in
+// DexMethodHandle.h), so CSE reuses the first load's result for the second,
+// and the comparison is known to hold.
 TEST_F(CommonSubexpressionEliminationTest, sameMethodTypeConstants) {
   const auto* code_str = R"(
     (
@@ -2693,12 +2694,21 @@ TEST_F(CommonSubexpressionEliminationTest, sameMethodTypeConstants) {
       (return v2)
     )
   )";
-  test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
+  const auto* expected_str = R"(
+    (
+      (const-method-type "(I)V")
+      (move-result-pseudo-object v0)
+      (move-object v3 v0)
+      (const-method-type "(I)V")
+      (move-result-pseudo-object v1)
+      (move-object v1 v3)
+      (const v2 1)
+      (return v2)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str, 3);
 }
 
-// ART creates a new MethodHandle object each time it resolves a method handle,
-// so two loads of the same handle compare unequal. As in code loaded from DEX,
-// both instructions hold the same method handle object.
 TEST_F(CommonSubexpressionEliminationTest, sameMethodHandleConstants) {
   const auto* code_str = R"(
     (
@@ -2714,6 +2724,21 @@ TEST_F(CommonSubexpressionEliminationTest, sameMethodHandleConstants) {
       (return v2)
     )
   )";
+  const auto* expected_str = R"(
+    (
+      (const-method-handle invoke-static "LBar;.a:()V")
+      (move-result-pseudo-object v0)
+      (move-object v3 v0)
+      (const-method-handle invoke-static "LBar;.a:()V")
+      (move-result-pseudo-object v1)
+      (move-object v1 v3)
+      (const v2 1)
+      (return v2)
+    )
+  )";
+  // Makes every const-method-handle in `code` hold the first one's handle
+  // object, as DexIdx does for the instructions that name one method handle
+  // item of a dex file.
   auto share_method_handle = [](IRCode* code) {
     DexMethodHandle* method_handle = nullptr;
     for (auto& mie : InstructionIterable(code)) {
@@ -2727,10 +2752,32 @@ TEST_F(CommonSubexpressionEliminationTest, sameMethodHandleConstants) {
       }
     }
   };
-  test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0,
+  test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str, 3,
        /* is_static */ true, /* is_init_or_clinit */ false,
        /* declaring_type */ nullptr, DexTypeList::make_type_list({}),
        /* finalish_field_names */ {}, share_method_handle);
+}
+
+// The IR parser makes a new handle object for each instruction, so these
+// equal handles are two DexMethodHandle objects. CSE keeps both loads, as for
+// duplicate method handle items, which the dex format says "logically
+// correspond to different method handle instances".
+TEST_F(CommonSubexpressionEliminationTest, equalDistinctMethodHandleObjects) {
+  const auto* code_str = R"(
+    (
+      (const-method-handle invoke-static "LBar;.a:()V")
+      (move-result-pseudo-object v0)
+      (const-method-handle invoke-static "LBar;.a:()V")
+      (move-result-pseudo-object v1)
+      (if-eq v0 v1 :same)
+      (const v2 0)
+      (return v2)
+      (:same)
+      (const v2 1)
+      (return v2)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object())}, code_str, code_str, 0);
 }
 
 // interface I { void m(); }

@@ -122,6 +122,8 @@ struct IRValue {
     const DexFieldRef* field;
     const DexMethodRef* method;
     const DexOpcodeData* data;
+    const DexMethodHandle* methodhandle;
+    const DexProto* proto;
 
     // By setting positional_insn to the pointer of an instruction, it
     // effectively makes the "value" unique (as unique as the instruction),
@@ -984,12 +986,6 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
     case OPCODE_NEW_ARRAY:
     case OPCODE_NEW_INSTANCE:
     case OPCODE_FILLED_NEW_ARRAY:
-    // ART creates a new MethodHandle object each time it resolves a method
-    // handle, and the MethodType it caches for a prototype can be evicted and
-    // created again, so two loads of the same constant need not yield the same
-    // object.
-    case OPCODE_CONST_METHOD_HANDLE:
-    case OPCODE_CONST_METHOD_TYPE:
     // Calls with unknown targets.
     case OPCODE_INVOKE_CUSTOM:
     case OPCODE_INVOKE_POLYMORPHIC:
@@ -1035,6 +1031,16 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
       value.string = insn->get_string();
     } else if (insn->has_data()) {
       value.data = insn->get_data();
+    } else if (insn->has_methodhandle()) {
+      // A pass may merge loads of one constant (see "Object identity" in
+      // DexMethodHandle.h), so loads of one DexMethodHandle object, or of one
+      // prototype, get one value. Equal handles held as two DexMethodHandle
+      // objects get two values, like the handles of duplicate method handle
+      // items, which the dex format says "logically correspond to different
+      // method handle instances".
+      value.methodhandle = insn->get_methodhandle();
+    } else if (insn->has_proto()) {
+      value.proto = insn->get_proto();
     }
     return value;
   }

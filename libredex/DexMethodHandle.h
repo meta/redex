@@ -39,6 +39,16 @@ class DexType;
  * originals stay distinct. A member renamed in place is renamed in every handle
  * whose reference is that member.
  *
+ * Object identity. The const-method-handle loads of one DexMethodHandle
+ * object, and the const-method-type loads of one DexProto, load one constant.
+ * The dex format does not say whether two loads of one constant yield one
+ * run-time object; the JVM specification requires them to (JVMS 5.4.3). So no
+ * specification lets code depend on two loads yielding two objects, and a pass
+ * may merge such loads into one, as CSE does, which takes no semantic liberty.
+ * A pass must not split one load into several: as the dex format does not
+ * promise one object either, a value could then compare unequal to a copy of
+ * itself. Equal handles held as two DexMethodHandle objects are two constants.
+ *
  * Method types are DexProto values, held by const-method-type (dex 039),
  * call sites, static field values and annotations. invoke-polymorphic
  * (dex 038) names a signature-polymorphic method, such as

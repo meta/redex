@@ -14,6 +14,7 @@
 #include "DexClass.h"
 #include "DexInstruction.h"
 #include "DexLoader.h"
+#include "DexVersion.h"
 #include "IRCode.h"
 #define IS_REDEX_TEST_LIBRARY
 #include "RedexTest.h"
@@ -27,15 +28,23 @@ ResourceFiles decode_resource_paths(const char* location);
 // test.
 std::string writable_copy(const std::string& path, redex::TempDir& dir);
 
-struct PreVerify : public RedexTest {
+// The classes of the dex file before Redex (PreVerify) or after it
+// (PostVerify). Loading fails if the file's dex version is above
+// `kMaxDexVersion`; PreVerify and PostVerify accept only dex 035.
+template <int kMaxDexVersion>
+struct PreVerifyUpTo : public RedexTest {
+  // Declared before `classes`, whose initializer sets it.
+  int dex_version{0};
   DexClasses classes;
   ResourceFiles resources;
-  PreVerify()
+  PreVerifyUpTo()
       : classes(load_classes_from_dex(
             DexLocation::make_location("", std::getenv("dex_pre")),
             /*stats=*/nullptr,
-            /*input_dex_version*/ nullptr,
-            /* balloon */ false)),
+            &dex_version,
+            /* balloon */ false,
+            /* throw_on_balloon_error */ true,
+            /* support_dex_version */ kMaxDexVersion)),
         resources(
             decode_resource_paths(std::getenv("extracted_resources_pre"))) {}
 
@@ -48,15 +57,22 @@ struct PreVerify : public RedexTest {
   redex::TempDir m_writable_resources;
 };
 
-struct PostVerify : public RedexTest {
+using PreVerify = PreVerifyUpTo<dex_version::kBaseline>;
+
+template <int kMaxDexVersion>
+struct PostVerifyUpTo : public RedexTest {
+  // Declared before `classes`, whose initializer sets it.
+  int dex_version{0};
   DexClasses classes;
   ResourceFiles resources;
-  PostVerify()
+  PostVerifyUpTo()
       : classes(load_classes_from_dex(
             DexLocation::make_location("", std::getenv("dex_post")),
             /*stats=*/nullptr,
-            /*input_dex_version*/ nullptr,
-            /* balloon */ false)),
+            &dex_version,
+            /* balloon */ false,
+            /* throw_on_balloon_error */ true,
+            /* support_dex_version */ kMaxDexVersion)),
         resources(
             decode_resource_paths(std::getenv("extracted_resources_post"))) {}
 
@@ -68,6 +84,8 @@ struct PostVerify : public RedexTest {
   }
   redex::TempDir m_writable_resources;
 };
+
+using PostVerify = PostVerifyUpTo<dex_version::kBaseline>;
 
 // \returns -1 if no class with \name is found. Otherwise, \returns the the
 // class's idx in \classes list.

@@ -54,6 +54,7 @@ check_PROGRAMS = \
     reflection_analysis_test \
     resolve_refs_test \
     remove_unreachable_test \
+    rename_classes_v2_test \
     result_propagation_test \
     strip_debug_info_test \
     type_analysis_transform_test \
@@ -108,6 +109,7 @@ TESTS = \
     reachability_test \
     reflection_analysis_test \
     remove_unreachable_test \
+    rename_classes_v2_test \
     result_propagation_test \
     strip_debug_info_test \
     type_analysis_transform_test \
@@ -216,6 +218,9 @@ EXTRA_resolve_refs_test_DEPENDENCIES = resolve_refs_test-class.dex
 
 remove_unreachable_test_SOURCES = RemoveUnreachableTest.cpp
 EXTRA_remove_unreachable_test_DEPENDENCIES = remove_unreachable_test-class.dex
+
+rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
+EXTRA_rename_classes_v2_test_DEPENDENCIES = rename_classes_v2_test-class.dex
 
 result_propagation_test_SOURCES = ResultPropagationTest.cpp
 EXTRA_result_propagation_test_DEPENDENCIES = result_propagation_test-class.dex
@@ -355,6 +360,9 @@ resolve_refs_test-class.jar: ResolveRefsTest.java
 	$(create_jar)
 
 remove_unreachable_test-class.jar: RemoveUnreachableForNameTest.java RemoveUnreachableTest.java
+	$(create_jar)
+
+rename_classes_v2_test-class.jar: RenameClassesV2Test.java
 	$(create_jar)
 
 result_propagation_test-class.jar: ResultPropagation.java

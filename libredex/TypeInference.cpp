@@ -13,6 +13,7 @@
 
 #include "AnnoUtils.h"
 #include "Debug.h"
+#include "RedexContext.h"
 #include "Show.h"
 #include "Trace.h"
 #include "TypeUtil.h"
@@ -179,6 +180,11 @@ IntTypeLattice int_type_lattice({IntType::BOTTOM, IntType::INT, IntType::CHAR,
 
 void set_type(TypeEnvironment* state, reg_t reg, const TypeDomain& type) {
   state->set_type(reg, type);
+}
+
+// See "ZERO stays both the int 0 and null" in TypeInference.h.
+bool is_zero(const TypeEnvironment& state, reg_t reg) {
+  return state.get_type(reg) == TypeDomain(IRType::ZERO);
 }
 
 void set_integral(
@@ -396,6 +402,18 @@ std::optional<const DexType*> TypeInference::get_return_typedef_anno(
   return all_overrides_agree ? annotation : std::nullopt;
 }
 
+TypeInference::TypeInference(
+    const cfg::ControlFlowGraph& cfg,
+    bool skip_check_cast_upcasting,
+    UnorderedSet<const DexType*> annotations,
+    const method_override_graph::Graph* method_override_graph)
+    : ir_analyzer::BaseIRAnalyzer<TypeEnvironment>(cfg),
+      m_cfg(cfg),
+      m_skip_check_cast_upcasting(skip_check_cast_upcasting),
+      m_polymorphic_zero_constants(g_redex->polymorphic_zero_constants),
+      m_annotations(std::move(annotations)),
+      m_method_override_graph(method_override_graph) {}
+
 TypeDomain TypeInference::refine_type(const TypeDomain& type,
                                       IRType expected,
                                       IRType const_type,
@@ -403,7 +421,9 @@ TypeDomain TypeInference::refine_type(const TypeDomain& type,
   auto refined_type = type.meet(TypeDomain(expected));
   // A constant read where the context fixes its type is lifted to that type.
   // Only a context that determines the type fully fixes it, i.e., not a scalar
-  // type (SCALAR/SCALAR1/SCALAR2).
+  // type (SCALAR/SCALAR1/SCALAR2). With polymorphic_zero_constants,
+  // refine_integral and refine_reference never get here for ZERO: see "ZERO
+  // stays both the int 0 and null" in TypeInference.h.
   if (type.leq(TypeDomain(const_type)) && expected != scalar_type) {
     return refined_type.is_bottom() ? refined_type : TypeDomain(expected);
   }
@@ -459,6 +479,9 @@ void TypeInference::refine_wide_type(TypeEnvironment* state,
 }
 
 void TypeInference::refine_reference(TypeEnvironment* state, reg_t reg) const {
+  if (m_polymorphic_zero_constants && is_zero(*state, reg)) {
+    return;
+  }
   refine_type(state,
               reg,
               /* expected */ IRType::REFERENCE);
@@ -475,6 +498,9 @@ void TypeInference::refine_scalar(TypeEnvironment* state, reg_t reg) const {
 }
 
 void TypeInference::refine_integral(TypeEnvironment* state, reg_t reg) const {
+  if (m_polymorphic_zero_constants && is_zero(*state, reg)) {
+    return;
+  }
   refine_type(state, reg, /* expected */ IRType::INT);
   const std::optional<const DexType*> annotation = state->get_annotation(reg);
   const auto anno = DexAnnoType(annotation);

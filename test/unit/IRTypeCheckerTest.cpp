@@ -910,6 +910,55 @@ TEST_F(IRTypeCheckerTest, zeroOrReference) {
   EXPECT_EQ(IRType::BOTTOM, checker.get_type(insns[8], 1));
 }
 
+// `const v0 0` is the int 0 and null at once. Reading it as an int or as a
+// reference does not change v0's type in any Android verifier (Dalvik or ART),
+// so with polymorphic_zero_constants v0 can then be used in the other role.
+TEST_F(IRTypeCheckerTest, zeroReadAsIntIsStillNull) {
+  g_redex->polymorphic_zero_constants = true;
+  using namespace dex_asm;
+  std::vector<IRInstruction*> insns = {
+      dasm(OPCODE_CONST, {0_v, 0_L}),
+      dasm(OPCODE_ADD_INT, {1_v, 0_v, 5_v}),
+      dasm(OPCODE_RETURN_OBJECT, {0_v}),
+  };
+  add_code_ret_obj(insns);
+  IRTypeChecker checker(m_method_ret_obj);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+  EXPECT_EQ(IRType::ZERO, checker.get_type(insns[2], 0));
+}
+
+// Without polymorphic_zero_constants, the int read makes v0 an INT.
+TEST_F(IRTypeCheckerTest, zeroReadAsIntIsNoLongerNullByDefault) {
+  using namespace dex_asm;
+  std::vector<IRInstruction*> insns = {
+      dasm(OPCODE_CONST, {0_v, 0_L}),
+      dasm(OPCODE_ADD_INT, {1_v, 0_v, 5_v}),
+      dasm(OPCODE_RETURN_OBJECT, {0_v}),
+  };
+  add_code_ret_obj(insns);
+  IRTypeChecker checker(m_method_ret_obj);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_EQ(IRType::INT, checker.get_type(insns[2], 0));
+}
+
+TEST_F(IRTypeCheckerTest, zeroReadAsReferenceIsStillAnInt) {
+  g_redex->polymorphic_zero_constants = true;
+  auto insns = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (invoke-static (v0) "Lbar;.take:(Ljava/lang/Object;)V")
+      (add-int v1 v0 v5)
+      (return v1)
+    )
+  )");
+  add_code(std::move(insns));
+  IRTypeChecker checker(m_method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+}
+
 // Dalvik's verifier types a constant read as a float as FLOAT, so the type
 // checker does too: the zero is no longer null afterwards.
 TEST_F(IRTypeCheckerTest, zeroReadAsFloatIsNoLongerNull) {
@@ -927,6 +976,25 @@ TEST_F(IRTypeCheckerTest, zeroReadAsFloatIsNoLongerNull) {
   EXPECT_THAT(checker.what(),
               HasSubstr("for register v0: expected type REF, but found FLOAT "
                         "instead"));
+}
+
+// An int read leaves the zero ZERO, so a later float read is still accepted:
+// Dalvik refines a zero to FLOAT only on the float read, and ART never
+// refines on a read.
+TEST_F(IRTypeCheckerTest, zeroReadAsIntThenAsFloat) {
+  g_redex->polymorphic_zero_constants = true;
+  auto insns = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (add-int v1 v0 v5)
+      (add-float v2 v0 v13)
+      (return v1)
+    )
+  )");
+  add_code(std::move(insns));
+  IRTypeChecker checker(m_method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
 }
 
 /**

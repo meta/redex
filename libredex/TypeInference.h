@@ -68,24 +68,37 @@
  * 32-bit register, we need two mirror sets of distinct types for a pair of
  * registers holding a wide value.
  *
- * A typed read of a constant refines it to the type the instruction expects:
- * after `add-int v1, v0, v2`, a constant in v0 is an INT and can no longer be
- * read as a float or a reference. Dalvik's verifier does the same, except that
- * it leaves 0 unrefined on an int or reference read, and 1 on an int read;
- * ART's never refines a register on a read. The stricter rule keeps Redex from
- * coming to rely on those liberties.
+ * A typed read of a nonzero constant refines it to the type the instruction
+ * expects: after `add-int v1, v0, v2`, a constant in v0 is an INT and can no
+ * longer be read as a float. Dalvik's verifier does the same, except that it
+ * leaves 1 unrefined on an int read; ART's never refines a register on a
+ * read. The stricter rule keeps Redex from coming to rely on those liberties.
+ *
+ * With the global option polymorphic_zero_constants (RedexContext), ZERO
+ * stays both the int 0 and null: an int or reference read leaves it ZERO,
+ * because neither Dalvik's nor ART's verifier changes its type there. So
+ * after
+ *
+ *   const v0, 0
+ *   add-int v1, v0, v2
+ *
+ * v0 can still be stored to an object field, and after a reference read it
+ * can still be added. A float read refines it to FLOAT, as Dalvik does.
+ * Without the option, an int or reference read refines ZERO like any other
+ * constant.
  *
  * The inference sets DexTypeDomain IS_NULL only for a zero OPCODE_CONST,
  * IOPCODE_R_CONST or IOPCODE_INJECTION_ID and for the dummy result of
  * IOPCODE_UNREACHABLE, all of type ZERO. A REFERENCE register can still carry
- * it: refine_reference lifts ZERO to REFERENCE without clearing it, and a
- * check-cast that m_skip_check_cast_upcasting treats as an upcast (to an
+ * it: a check-cast that m_skip_check_cast_upcasting treats as an upcast (to an
  * interface, or to a base class of its source's type) copies its source's
- * DexTypeDomain to its REFERENCE result. A ZERO register can also lose it: a
- * scalar read, such as a `move` or the value of an `aput`, resets its
- * DexTypeDomain. So for a ZERO or REFERENCE register, test nullness with
- * DexTypeDomain::is_null, not with ZERO. if-eqz and if-nez refine neither
- * domain on their branches.
+ * DexTypeDomain to its REFERENCE result, and, without
+ * polymorphic_zero_constants, refine_reference lifts ZERO to REFERENCE without
+ * clearing it. A ZERO register can also lose it: a scalar read, such as a
+ * `move` or the value of an `aput`, resets its DexTypeDomain, and so does a
+ * static-field store when the inference tracks typedef annotations. So for a
+ * ZERO or REFERENCE register, test nullness with DexTypeDomain::is_null, not
+ * with ZERO. if-eqz and if-nez refine neither domain on their branches.
  *
  * The SCALAR types are required to handle array access operations properly.
  * Although most aget-* operations are typed, this is not the case for aget (the
@@ -314,12 +327,7 @@ class TypeInference final
       const cfg::ControlFlowGraph& cfg,
       bool skip_check_cast_upcasting = false,
       UnorderedSet<const DexType*> annotations = UnorderedSet<const DexType*>(),
-      const method_override_graph::Graph* method_override_graph = nullptr)
-      : ir_analyzer::BaseIRAnalyzer<TypeEnvironment>(cfg),
-        m_cfg(cfg),
-        m_skip_check_cast_upcasting(skip_check_cast_upcasting),
-        m_annotations(std::move(annotations)),
-        m_method_override_graph(method_override_graph) {}
+      const method_override_graph::Graph* method_override_graph = nullptr);
 
   void run(const DexMethod* dex_method);
 
@@ -368,6 +376,7 @@ class TypeInference final
   const cfg::ControlFlowGraph& m_cfg;
   UnorderedMap<const IRInstruction*, TypeEnvironment> m_type_envs;
   const bool m_skip_check_cast_upcasting;
+  const bool m_polymorphic_zero_constants;
   const UnorderedSet<const DexType*> m_annotations;
   const method_override_graph::Graph* m_method_override_graph;
   const DexMethod* m;

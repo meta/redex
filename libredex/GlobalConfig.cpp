@@ -850,6 +850,11 @@ void GlobalConfig::bind_config() {
        "Lists class descriptor prefixes such as `Lcom/example/legacy/`. "
        "Methods in matching classes and their subclasses are marked to "
        "be skipped by optimizations such as inlining into those methods.");
+  bind("polymorphic_zero_constants", false, bool_param,
+       "Keeps a `const 0` both the int 0 and null after an int or reference "
+       "read, as Android's verifiers do, so passes still know the register "
+       "is null and may emit code that reads one zero both ways. When off, "
+       "the first such read makes the zero an int or a reference.");
   bind("preserve_count_integrity", false, bool_param,
        "Use this with block-level profiles that contain execution "
        "counts. When supported rewrites copy or combine blocks, Redex "

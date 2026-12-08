@@ -792,8 +792,9 @@ class CodeTransformer final {
   void require_integer(IRInstruction* insn, src_index_t src_index) {
     const auto reg = insn->src(src_index);
     const auto& verifier_env = m_verifier_envs->at(insn);
-    // A `const 0` stays null to the verifier even after a use as a reference
-    // makes TypeInference call it one.
+    // A `const 0` stays null to the verifier even after TypeInference calls it
+    // a reference: without polymorphic_zero_constants, a use as a reference
+    // does; with it, a check-cast to an interface or a base class can.
     if (!verifier_env.get_type(reg).equals(
             type_inference::TypeDomain(IRType::REFERENCE)) ||
         verifier_env.get_type_domain(reg).is_null()) {

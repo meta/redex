@@ -855,6 +855,10 @@ bool ConfigFiles::disable_violation_fixes() const {
   return m_json.get("disable_violation_fixes", false);
 }
 
+bool ConfigFiles::polymorphic_zero_constants() const {
+  return m_json.get("polymorphic_zero_constants", false);
+}
+
 bool ConfigFiles::preserve_count_integrity() const {
   return m_json.get("preserve_count_integrity", false);
 }

@@ -275,6 +275,7 @@ struct ConfigFiles {
   bool enforce_class_order() const;
 
   bool disable_violation_fixes() const;
+  bool polymorphic_zero_constants() const;
   bool preserve_count_integrity() const;
 
   // If true, classes.dex is treated like any other dex file in the root of

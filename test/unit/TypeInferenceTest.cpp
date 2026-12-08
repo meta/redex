@@ -49,6 +49,36 @@ TEST_F(TypeInferenceTest, const0) {
   }
 }
 
+// With polymorphic_zero_constants, an int read of `const v0 0` leaves v0 the
+// null reference it also is.
+TEST_F(TypeInferenceTest, zeroReadAsIntStaysNull) {
+  g_redex->polymorphic_zero_constants = true;
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.bar:(I)V"
+     (
+      (load-param v1)
+      (const v0 0)
+      (add-int v2 v0 v1)
+      (invoke-static (v0) "LFoo;.sink:(Ljava/lang/Object;)V")
+      (return-void)
+     )
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  type_inference::TypeInference inference(code->cfg());
+  inference.run(method);
+  for (auto& mie : InstructionIterable(code->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+      const auto& env = inference.get_type_environments().at(mie.insn);
+      EXPECT_EQ(IRType::ZERO, env.get_type(mie.insn->src(0)).element());
+      EXPECT_TRUE(env.get_type_domain(mie.insn->src(0)).is_null());
+      return;
+    }
+  }
+  ADD_FAILURE() << "no sink call";
+}
+
 /*
  * const-string and const-class either produce a reference or throw, so their
  * results are never null, and both java.lang.String and java.lang.Class are

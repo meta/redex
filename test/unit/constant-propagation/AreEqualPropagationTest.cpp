@@ -434,6 +434,13 @@ INSTANTIATE_TEST_SUITE_P(
                     R"((invoke-virtual (v0) "Ljava/lang/Object;.hashCode:()I")
                (invoke-virtual (v0 v1) "Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z")
                (move-result v0))",
+                    "2 invokes"},
+        InvokeParam{"ExtraInvokePolymorphic",
+                    R"((check-cast v1 "Ljava/lang/invoke/MethodHandle;")
+               (move-result-pseudo-object v2)
+               (invoke-polymorphic (v2) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "()V")
+               (invoke-virtual (v0 v1) "Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z")
+               (move-result v0))",
                     "2 invokes"}),
     [](const auto& info) { return info.param.name; });
 

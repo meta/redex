@@ -108,15 +108,48 @@ CseLocation get_read_location(const IRInstruction* insn);
 UnorderedSet<DexMethodRef*> get_pure_methods();
 
 /*
- * The calls that run no code of the app, so they can neither read nor write a
- * field of the app: calls all of whose possible targets are external methods
- * whose bodies run no app code, the pure methods (`get_pure_methods`) and
- * impure ones such as `Object.<init>` and `System.currentTimeMillis`. The
- * targets of a virtual or interface call are its callee and the callee's
- * overrides in the classes the receiver may be, which must all be known. So
- * `method_override_graph` must cover the whole app: an override in a class it
- * leaves out, such as an enum constant's `toString`, is taken to run no app
- * code.
+ * The calls that run no code of the app, and so, by the assumptions below, read
+ * and write no static field of the app: calls all of whose possible targets are
+ * methods of classes that are not part of the app. Redex assumes that such a
+ * method runs no app code, although it may call an app object's `toString`,
+ * run another class's initializer, or, like `System.loadLibrary`, run the app's
+ * native code (`JNI_OnLoad`) (liberty "Static Initializers"). When analyzing a
+ * static initializer, Redex also assumes that a method of a class that is not
+ * part of the app does not itself read or write a static field of the app,
+ * whether directly, through reflection, or through JNI. This does not apply to
+ * the app's native methods, to calls that may dispatch to the app's methods, or
+ * to calls that invoke a method handle. A class missing from the input counts
+ * as a class that is not part of the app.
+ *
+ * The checks below are conservative: a call whose targets are all methods of
+ * classes that are not part of the app may still count as running app code.
+ * A call of a native method of the app, or one that invokes a method handle
+ * (liberty "Method handles"), counts as running app code. The targets of a
+ * virtual or interface call are its callee and the callee's overrides in the
+ * classes the receiver may be; the receiver's type is the class or interface
+ * the call names. Unless the callee or its class is final, such a call counts
+ * as possibly running app code when:
+ * - the callee is an interface method, which a class created at run time, such
+ *   as a `Proxy`, may implement;
+ * - the receiver's type has no class definition: it is missing from the
+ *   input, or, conservatively, it is an array type;
+ * - the callee is `Object.equals`, `hashCode` or `toString` and the receiver's
+ *   type is `Object`, `Proxy` or an interface: the receiver may be a `Proxy`,
+ *   which routes these methods to its handler;
+ * - the receiver's type is an interface or a class that is not part of the
+ *   app, and a class of the app with a supertype missing from the input
+ *   declares a non-abstract virtual method with the callee's name and proto:
+ *   the missing supertype can hide that override from the graph (liberty
+ *   "Types missing from the input"); or
+ * - `method_override_graph` links a non-abstract override of the callee in a
+ *   class of the app that the receiver may be.
+ * `method_override_graph` must cover the whole app: built from fewer classes,
+ * it misses overrides such as an enum constant's `toString`, and a call that
+ * may run one can be taken to run no app code. The constructor finds the
+ * classes with a supertype missing from the input among all the classes
+ * `g_redex` knows, not only those the graph covers. Only the methods a call
+ * runs are classified here: the caller accounts for the class initializers the
+ * call may start.
  */
 class CallsRunningNoAppCode {
  public:
@@ -131,7 +164,10 @@ class CallsRunningNoAppCode {
 
  private:
   const method_override_graph::Graph& m_method_override_graph;
-  UnorderedSet<const DexMethodRef*> m_methods;
+  // The names and protos of the non-abstract virtual methods of the classes
+  // of the app that have a supertype missing from the input.
+  UnorderedMap<const DexString*, UnorderedSet<const DexProto*>>
+      m_signatures_of_classes_with_missing_supertypes;
 };
 
 UnorderedSet<DexMethod*> get_immutable_getters(const Scope& scope);

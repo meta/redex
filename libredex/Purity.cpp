@@ -13,6 +13,7 @@
 
 #include <sparta/WeakTopologicalOrdering.h>
 
+#include "CppUtil.h"
 #include "Debug.h"
 #include "DexClass.h"
 #include "EditableCfgAdapter.h"
@@ -329,85 +330,59 @@ UnorderedSet<DexMethodRef*> get_pure_methods() {
   return pure_methods;
 }
 
-/*
- * Impure external methods that run no code of the app. Each of them calls no
- * method that the app can override or implement (they call no method on their
- * receiver or arguments other than ones of final library classes), calls no
- * listener or callback the app may have registered, and loads or initializes
- * no class by name.
- */
-static const std::string_view impure_methods_that_run_no_app_code_names[] = {
-    "Ljava/lang/Class;.desiredAssertionStatus:()Z",
-    "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V",
-    "Ljava/lang/Object;.<init>:()V",
-    "Ljava/lang/StringBuilder;.<init>:()V",
-    "Ljava/lang/StringBuilder;.<init>:(I)V",
-    "Ljava/lang/StringBuilder;.<init>:(Ljava/lang/String;)V",
-    "Ljava/lang/StringBuilder;.append:(C)Ljava/lang/StringBuilder;",
-    "Ljava/lang/StringBuilder;.append:(I)Ljava/lang/StringBuilder;",
-    "Ljava/lang/StringBuilder;.append:(J)Ljava/lang/StringBuilder;",
-    // NOLINTNEXTLINE(bugprone-suspicious-missing-comma)
-    "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)"
-    "Ljava/lang/StringBuilder;",
-    "Ljava/lang/StringBuilder;.append:(Z)Ljava/lang/StringBuilder;",
-    "Ljava/lang/StringBuilder;.toString:()Ljava/lang/String;",
-    "Ljava/lang/System;.currentTimeMillis:()J",
-    "Ljava/lang/System;.nanoTime:()J",
-    "Ljava/lang/ThreadLocal;.<init>:()V",
-    "Ljava/util/ArrayList;.<init>:()V",
-    "Ljava/util/ArrayList;.<init>:(I)V",
-    "Ljava/util/Arrays;.asList:([Ljava/lang/Object;)Ljava/util/List;",
-    "Ljava/util/Collections;.emptyList:()Ljava/util/List;",
-    "Ljava/util/Collections;.emptyMap:()Ljava/util/Map;",
-    "Ljava/util/Collections;.emptySet:()Ljava/util/Set;",
-    "Ljava/util/Collections;.unmodifiableList:(Ljava/util/List;)"
-    "Ljava/util/List;",
-    "Ljava/util/Collections;.unmodifiableMap:(Ljava/util/Map;)Ljava/util/Map;",
-    "Ljava/util/Collections;.unmodifiableSet:(Ljava/util/Set;)Ljava/util/Set;",
-    "Ljava/util/HashMap;.<init>:()V",
-    "Ljava/util/HashMap;.<init>:(I)V",
-    "Ljava/util/HashSet;.<init>:()V",
-    "Ljava/util/HashSet;.<init>:(I)V",
-    "Ljava/util/concurrent/ConcurrentHashMap;.<init>:()V",
-    "Ljava/util/concurrent/atomic/AtomicBoolean;.<init>:()V",
-    "Ljava/util/concurrent/atomic/AtomicBoolean;.<init>:(Z)V",
-    "Ljava/util/concurrent/atomic/AtomicInteger;.<init>:()V",
-    "Ljava/util/concurrent/atomic/AtomicInteger;.<init>:(I)V",
-    "Ljava/util/concurrent/atomic/AtomicLong;.<init>:()V",
-    "Ljava/util/concurrent/atomic/AtomicLong;.<init>:(J)V",
-    "Ljava/util/concurrent/atomic/AtomicReference;.<init>:()V",
-    "Ljava/util/concurrent/atomic/AtomicReference;.<init>:"
-    "(Ljava/lang/Object;)V",
-    "Ljava/util/regex/Pattern;.compile:(Ljava/lang/String;)"
-    "Ljava/util/regex/Pattern;",
-};
-
 CallsRunningNoAppCode::CallsRunningNoAppCode(
     const method_override_graph::Graph& method_override_graph)
     : m_method_override_graph(method_override_graph) {
-  insert_unordered_iterable(m_methods, get_pure_methods());
-  for (auto name : impure_methods_that_run_no_app_code_names) {
-    auto* method_ref = DexMethod::get_method(name);
-    if (method_ref != nullptr) {
-      m_methods.insert(method_ref);
+  // Whether `type`, or one of its supertypes, is missing from the input. The
+  // recursion ends: `check_class_hierarchy` rejects cyclic hierarchies.
+  UnorderedMap<const DexType*, bool> missing;
+  auto is_or_extends_missing = [&](auto self, const DexType* type) -> bool {
+    if (auto it = missing.find(type); it != missing.end()) {
+      return it->second;
     }
-  }
+    const auto* cls = type_class(type);
+    bool result = cls == nullptr || (cls->get_super_class() != nullptr &&
+                                     self(self, cls->get_super_class()));
+    if (!result) {
+      const auto* interfaces = cls->get_interfaces();
+      result = std::any_of(
+          interfaces->begin(), interfaces->end(),
+          [&](const DexType* interface) { return self(self, interface); });
+    }
+    missing.emplace(type, result);
+    return result;
+  };
+  g_redex->walk_type_class([&](const DexType* type, const DexClass* cls) {
+    if (cls->is_external() || !self_recursive_fn(is_or_extends_missing, type)) {
+      return;
+    }
+    for (const auto* method : cls->get_vmethods()) {
+      if (!is_abstract(method)) {
+        m_signatures_of_classes_with_missing_supertypes[method->get_name()]
+            .insert(method->get_proto());
+      }
+    }
+  });
 }
 
 bool CallsRunningNoAppCode::contains(IROpcode op,
                                      const DexMethodRef* method_ref,
                                      const DexMethod* callee) const {
-  if (callee == nullptr) {
-    // An unresolved static or direct call runs the method that the class its
-    // reference names declares or inherits, and each listed reference names
-    // the class that declares the listed method. Any other unresolved call
-    // may select a method missing from the input: a super call of
-    // `Enum.toString` from a class whose superclass is missing may run that
-    // superclass's override.
-    return (opcode::is_invoke_static(op) || opcode::is_invoke_direct(op)) &&
-           m_methods.count(method_ref) != 0u;
+  if (!opcode::is_a_method_invoke(op) ||
+      method::runs_method_handle_target(method_ref) ||
+      (callee != nullptr && method::runs_method_handle_target(callee))) {
+    return false;
   }
-  if (m_methods.count(callee) == 0u) {
+  if (callee == nullptr) {
+    // An unresolved static or direct call does not dispatch, so it runs no
+    // method of the app (`PossibleCallTargets`). An unresolved virtual or
+    // interface call may run an override in the app of the method it names,
+    // and an unresolved super call may run a default method of an interface
+    // of the app.
+    return opcode::is_invoke_static(op) || opcode::is_invoke_direct(op);
+  }
+  if (!callee->is_external()) {
+    // A method of the app runs app code, a native one included.
     return false;
   }
   if (!opcode::is_invoke_virtual(op) && !opcode::is_invoke_interface(op)) {
@@ -417,22 +392,57 @@ bool CallsRunningNoAppCode::contains(IROpcode op,
   if (is_final(callee) || is_final(callee_cls)) {
     return true;
   }
-  // The call may also run the methods that override `callee` in the classes
-  // the receiver may be. Redex assumes that the receiver is an instance of the
-  // class `method_ref` names (JVMS 4.10.1.9), and that no type missing from
-  // the input extends a class of the app (liberty "Types missing from the
-  // input"), so for a receiver of an app class the override graph has every
-  // such method. A class's method wins over any default method, so interface
-  // methods need no visit. An interface's implementations are never all
-  // known: a class created at run time, such as a `Proxy`, may implement it.
-  const auto* receiver_cls = type_class(method_ref->get_class());
-  if (is_interface(callee_cls) || receiver_cls == nullptr ||
-      receiver_cls->is_external() || is_interface(receiver_cls)) {
+  // A class created at run time, such as a `Proxy`, may implement any
+  // interface that is not part of the app.
+  if (method::may_have_runtime_implementations(callee)) {
     return false;
   }
+  // The graph links no override below a receiver type with no class
+  // definition: a type missing from the input, which a class of the app may
+  // extend, or an array type.
+  const auto* receiver_cls = type_class(method_ref->get_class());
+  if (receiver_cls == nullptr) {
+    return false;
+  }
+  if (receiver_cls->is_external() || is_interface(receiver_cls)) {
+    // A receiver typed `Object`, `Proxy` or an interface may be a `Proxy`,
+    // which routes `equals`, `hashCode` and `toString` to its handler, as it
+    // does interface methods.
+    const auto* receiver_type = receiver_cls->get_type();
+    const auto name = callee->get_name()->str();
+    if (callee->get_class() == type::java_lang_Object() &&
+        (name == "equals" || name == "hashCode" || name == "toString") &&
+        (receiver_type == type::java_lang_Object() ||
+         receiver_type == DexType::get_type("Ljava/lang/reflect/Proxy;") ||
+         is_interface(receiver_cls))) {
+      return false;
+    }
+    // The receiver may be a class of the app with a supertype missing from
+    // the input, which can hide the class's override from the graph.
+    auto it = m_signatures_of_classes_with_missing_supertypes.find(
+        callee->get_name());
+    if (it != m_signatures_of_classes_with_missing_supertypes.end() &&
+        it->second.contains(callee->get_proto())) {
+      return false;
+    }
+  }
+  // The call may also run the methods that override `callee` in the classes
+  // the receiver may be. An invoke-virtual receiver is an instance of the
+  // class `method_ref` names (JVMS 4.10.1.9), and the receiver of an
+  // invoke-interface that does not throw implements the interface it names
+  // (JVMS 6.5). Here `callee` is a method of a class, not of an interface, so
+  // method selection finds a class's override or `callee` before any default
+  // method (JVMS 5.4.6). The override graph follows the known superclass links,
+  // and no type missing from the input extends a class of the app (liberty
+  // "Types missing from the input"). For a receiver typed as an interface or a
+  // class that is not part of the app, the check above covers the overrides
+  // that a missing link hides from the graph. Redex assumes that an override
+  // in a class that is not part of the app runs no app code.
   return method_override_graph::all_overriding_methods(
       m_method_override_graph, callee,
-      [](const DexMethod* overriding) { return is_abstract(overriding); },
+      [](const DexMethod* overriding) {
+        return is_abstract(overriding) || overriding->is_external();
+      },
       /* include_interfaces */ false, receiver_cls->get_type());
 }
 

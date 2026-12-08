@@ -290,8 +290,7 @@ static void expand_switch(
     reg_t tmp_reg,
     const IRList::iterator& switch_insn_it,
     const std::vector<std::pair<int32_t, cfg::Block*>>& cases,
-    cfg::Block* default_target,
-    bool disable_violation_fixes) {
+    cfg::Block* default_target) {
   auto selector_reg = switch_insn_it->insn->src(0);
   cfg.remove_insn(block->to_cfg_instruction_iterator(switch_insn_it));
   auto* switch_sb = source_blocks::get_last_source_block(block);
@@ -301,37 +300,33 @@ static void expand_switch(
   for (size_t i = 0; i < cases.size(); i++) {
     auto [case_key, target] = cases[i];
     cfg::Block* next_block;
-    if (disable_violation_fixes) {
-      next_block = i == cases.size() - 1 ? default_target : cfg.create_block();
+    if (i == cases.size() - 1) {
+      next_block = default_target;
     } else {
-      if (i == cases.size() - 1) {
-        next_block = default_target;
-      } else {
-        next_block = cfg.create_block();
-        if (switch_sb != nullptr) {
-          auto next_sb = source_blocks::clone_as_synthetic(
-              switch_sb, nullptr, SourceBlock::Val(0, 0));
-          // Quadratic in the number of cases, and not bounded by a small
-          // count: expand_transformation caps only packed switches (at 6
-          // cases); a sparse switch of any length is expanded when the
-          // chain is estimated to be smaller.
-          // This fall-through block carries all traffic that did not match
-          // case i, i.e. everyone continuing on to a later case or the
-          // default, so its count is the SUM of those targets' counts
-          // (appear100 maxes).
-          for (size_t j = i + 1; j < cases.size(); j++) {
-            auto* later_target_sb =
-                source_blocks::get_first_source_block(cases[j].second);
-            if (later_target_sb != nullptr) {
-              next_sb->add(*later_target_sb);
-            }
+      next_block = cfg.create_block();
+      if (switch_sb != nullptr) {
+        auto next_sb = source_blocks::clone_as_synthetic(
+            switch_sb, nullptr, SourceBlock::Val(0, 0));
+        // Quadratic in the number of cases, and not bounded by a small
+        // count: expand_transformation caps only packed switches (at 6
+        // cases); a sparse switch of any length is expanded when the
+        // chain is estimated to be smaller.
+        // This fall-through block carries all traffic that did not match
+        // case i, i.e. everyone continuing on to a later case or the
+        // default, so its count is the SUM of those targets' counts
+        // (appear100 maxes).
+        for (size_t j = i + 1; j < cases.size(); j++) {
+          auto* later_target_sb =
+              source_blocks::get_first_source_block(cases[j].second);
+          if (later_target_sb != nullptr) {
+            next_sb->add(*later_target_sb);
           }
-          if (default_sb != nullptr) {
-            next_sb->add(*default_sb);
-          }
-          source_blocks::impl::BlockAccessor::push_source_block(
-              next_block, std::move(next_sb));
         }
+        if (default_sb != nullptr) {
+          next_sb->add(*default_sb);
+        }
+        source_blocks::impl::BlockAccessor::push_source_block(
+            next_block, std::move(next_sb));
       }
     }
     IRInstruction* if_insn;
@@ -666,9 +661,7 @@ ReduceSparseSwitchesPass::multiplexing_transformation(
 
 // Expanding remaining sparse switches, and also very small packed switches.
 ReduceSparseSwitchesPass::Stats ReduceSparseSwitchesPass::expand_transformation(
-    cfg::ControlFlowGraph& cfg,
-    bool disable_violation_fixes,
-    bool sort_by_appear100) {
+    cfg::ControlFlowGraph& cfg, bool sort_by_appear100) {
   ReduceSparseSwitchesPass::Stats stats;
   std::optional<reg_t> tmp_reg;
   for (auto* block : cfg.blocks()) {
@@ -782,8 +775,7 @@ ReduceSparseSwitchesPass::Stats ReduceSparseSwitchesPass::expand_transformation(
     if (!tmp_reg) {
       tmp_reg = cfg.allocate_temp();
     }
-    expand_switch(cfg, block, *tmp_reg, last_insn_it, cases, default_target,
-                  disable_violation_fixes);
+    expand_switch(cfg, block, *tmp_reg, last_insn_it, cases, default_target);
     stats.expanded_transformations++;
     stats.expanded_switch_cases += switch_cases;
   }
@@ -1121,8 +1113,8 @@ void ReduceSparseSwitchesPass::run_pass(DexStoresVector& stores,
         m_config.min_multiplexing_switch_cases, cfg);
 
     if (m_config.expand_remaining) {
-      local_stats += expand_transformation(cfg, conf.disable_violation_fixes(),
-                                           m_config.expand_sort_by_appear100);
+      local_stats +=
+          expand_transformation(cfg, m_config.expand_sort_by_appear100);
     }
 
     if (local_stats.removed_trivial_switch_cases == 0 &&

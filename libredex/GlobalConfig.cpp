@@ -744,9 +744,9 @@ void GlobalConfig::bind_config() {
        "needs more room. `bytecode_debugger` doubles the effective "
        "limit.");
   bind("disable_violation_fixes", false, bool_param,
-       "Stops several optimizations from updating block-level execution "
-       "counts when they generate or reroute code. Use this to compare "
-       "profile-guided optimization with and without those updates.");
+       "Has no effect: the optimizations it kept from updating block-level "
+       "execution counts when they generate or reroute code now always "
+       "update them.");
   bind("emit_class_method_info_map", false, bool_param,
        "Writes `redex-class-method-info-map.txt` in the metadata "
        "directory. It lists original and output names, method counts per "

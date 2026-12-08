@@ -1372,12 +1372,8 @@ class EnumTransformer final {
   /**
    * EnumTransformer constructor. Analyze <clinit> of candidate enums.
    */
-  EnumTransformer(const Config& config,
-                  DexStoresVector* stores,
-                  bool disable_violation_fixes)
-      : m_stores(*stores),
-        m_int_objs(0),
-        m_disable_violation_fixes(disable_violation_fixes) {
+  EnumTransformer(const Config& config, DexStoresVector* stores)
+      : m_stores(*stores), m_int_objs(0) {
     m_enum_util = std::make_unique<EnumUtil>(config);
     always_assert(config.override_graph != nullptr);
     optimize_enums::ConstantReadSummaries reads(*config.override_graph);
@@ -1544,7 +1540,7 @@ class EnumTransformer final {
         created_method = create_stringvalueof_method(ref);
       }
 
-      if ((created_method != nullptr) && !m_disable_violation_fixes) {
+      if (created_method != nullptr) {
         if (source_block == nullptr) {
           // If the source block is a nullptr, try to insert a hot source block
           // instead
@@ -2373,7 +2369,6 @@ class EnumTransformer final {
   DexStoresVector& m_stores;
   uint32_t m_int_objs{0}; // Generated Integer objects.
   uint32_t m_enum_objs{0}; // Eliminated Enum objects.
-  bool m_disable_violation_fixes{false};
   EnumAttributeMap m_enum_attributes_map;
   // Stored instance fields of candidates and the arrays holding their values.
   UnorderedMap<const DexFieldRef*, DexField*> m_stored_field_arrays;
@@ -2389,15 +2384,14 @@ namespace optimize_enums {
  */
 Stats transform_enums(PassManager& mgr,
                       const Config& config,
-                      DexStoresVector* stores,
-                      bool disable_violation_fixes) {
+                      DexStoresVector* stores) {
 
   Stats stats;
   if (config.candidate_enums.empty()) {
     return stats;
   }
 
-  EnumTransformer transformer(config, stores, disable_violation_fixes);
+  EnumTransformer transformer(config, stores);
   transformer.run();
   stats.num_eliminated_enum_classes =
       transformer.get_enum_attributes_map_size();

@@ -512,7 +512,11 @@ the pass renames a class that resource XML names, it writes the new name
 where the XML spells the name out.
 
 The one-letter package of the new names is `X` by default. `package_letter`
-selects another letter from `S` to `Z`; such a letter requires an empty
+selects another letter from `S` to `Z`, or one derived from the app's major
+version: consecutive major versions get different letters, hotfixes share
+the letter of their major version, and the letter repeats every 8 major
+versions.
+A letter other than `X`, or the major version's letter, requires an empty
 `package_prefix`. The rename maps do not name the letter: tools have to take
 it from the top-level one-letter package of the renamed names.
 

@@ -220,7 +220,13 @@ remove_unreachable_test_SOURCES = RemoveUnreachableTest.cpp
 EXTRA_remove_unreachable_test_DEPENDENCIES = remove_unreachable_test-class.dex
 
 rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
-EXTRA_rename_classes_v2_test_DEPENDENCIES = rename_classes_v2_test-class.dex
+EXTRA_rename_classes_v2_test_DEPENDENCIES = rename_classes_v2_test-class.dex rename_classes_v2_test.env more_resources/AndroidManifest.xml more_resources/resources.arsc
+$(eval $(call make_env,rename_classes_v2_test,\
+  manifest=more_resources/AndroidManifest.xml \
+  arsc=more_resources/resources.arsc))
+
+more_resources/AndroidManifest.xml more_resources/resources.arsc: ../samples/more_resources/unsigned.apk
+	mkdir -p more_resources && unzip -p $< $(@F) > $@.tmp && mv $@.tmp $@
 
 result_propagation_test_SOURCES = ResultPropagationTest.cpp
 EXTRA_result_propagation_test_DEPENDENCIES = result_propagation_test-class.dex

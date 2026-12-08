@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include "Pass.h"
 
@@ -76,16 +77,16 @@ class ArtTypeLookupTable {
 // methods or annotations) lives in such a package. Class names that appear
 // only in generic signature strings are not checked.
 //
-// A letter other than X requires an empty `package_prefix`, or the build
-// fails: such a letter is meaningful only in the top-level packages that the
-// pass reserves, that liblocator recognizes and that the runtime has to
-// recognize. The rename maps have no line that names the letter; their
-// readers have to infer it from the class entries whose name changed: the
-// first component of each new name, when it is one letter from 'S' to 'Z',
-// whatever subpackages follow it ("W.a.0Ab" gives W). A new name whose first
-// component is anything else gives no letter ("com.a.sdk.Y.0Ab" gives none).
-// A map in which no name gives a letter has the letter X, and names that give
-// two different letters are an error.
+// A letter other than X, and from_major_version, require an empty
+// `package_prefix`, or the build fails: such a letter is meaningful only in the
+// top-level packages that the pass reserves, that liblocator recognizes and
+// that the runtime has to recognize. The rename maps have no line that names
+// the letter; their readers have to infer it from the class entries whose
+// name changed: the first component of each new name, when it is one letter
+// from 'S' to 'Z', whatever subpackages follow it ("W.a.0Ab" gives W). A new
+// name whose first component is anything else gives no letter
+// ("com.a.sdk.Y.0Ab" gives none). A map in which no name gives a letter has
+// the letter X, and names that give two different letters are an error.
 class RenameClassesPassV2 : public Pass {
  public:
   RenameClassesPassV2() : Pass("RenameClassesPassV2") {}
@@ -162,11 +163,20 @@ class RenameClassesPassV2 : public Pass {
     std::string package_letter;
     bind("package_letter", "X", package_letter,
          "Letter of the one-letter package that renamed classes get, one "
-         "of `S` to `Z`; the default `X` is one of them. A letter other "
-         "than `X` requires an empty `package_prefix`; readers of the "
-         "rename maps have to take the letter from the top-level one-letter "
-         "package of the renamed names. Whatever the "
-         "letter, the pass fails on any class or "
+         "of `S` to `Z`; the default `X` is one of them. "
+         "`from_major_version` uses `S` + (major mod 8), where the major "
+         "is the leading decimal integer of the literal "
+         "`android:versionName` in the manifest (`590.0.0.0.0` gives `Y`). "
+         "Consecutive major versions get different letters, so a renamed "
+         "name that one major version stored names no class in the next; "
+         "hotfixes of a major version share its letter, and major versions "
+         "8 apart repeat it. It reads the manifest of the app in "
+         "`apk_dir`; a config without `apk_dir`, or a manifest without "
+         "such a version, fails the build. A choice other than `X` "
+         "requires an empty "
+         "`package_prefix`; readers of the rename maps have to take the letter "
+         "from the top-level one-letter package of the renamed names. "
+         "Whatever the letter, the pass fails on any class or "
          "referenced type of the app in a one-letter package from `S` to "
          "`Z`.");
     bind("avoid_type_lookup_table_collisions", false,
@@ -176,7 +186,11 @@ class RenameClassesPassV2 : public Pass {
          "probing but may make the generated names longer.");
     trait(Traits::Pass::unique, true);
     after_configuration([this, package_letter] {
-      m_package_letter = parse_package_letter(package_letter);
+      m_package_letter_choice = parse_package_letter(package_letter);
+      m_package_letter =
+          std::holds_alternative<char>(m_package_letter_choice)
+              ? std::optional<char>(std::get<char>(m_package_letter_choice))
+              : std::nullopt;
       check_package_prefix();
     });
   }
@@ -232,13 +246,21 @@ class RenameClassesPassV2 : public Pass {
                                              const NameLayout& layout) const;
 
  private:
+  // The `package_letter` choice that derives the letter from the app's major
+  // version.
+  struct FromMajorVersion {};
+
+  // The parsed `package_letter` option: a fixed letter for every build, or the
+  // letter of the major version.
+  using PackageLetterChoice = std::variant<char, FromMajorVersion>;
+
   // Parses a `package_letter` value: "X" or any other single letter from "S" to
-  // "Z" (Locator::isRenamedPackageLetter). Fails the build (always_assert_log)
-  // on any other value.
-  static char parse_package_letter(std::string_view value);
+  // "Z" (Locator::isRenamedPackageLetter), or "from_major_version". Fails the
+  // build (always_assert_log) on any other value.
+  static PackageLetterChoice parse_package_letter(std::string_view value);
 
   // Fails the build (always_assert_log) when `package_prefix` is not empty
-  // and the letter is not X.
+  // and the `package_letter` choice is not X (from_major_version included).
   void check_package_prefix() const;
 
   UnorderedSet<const DexType*> build_force_rename_hierarchies(
@@ -315,8 +337,11 @@ class RenameClassesPassV2 : public Pass {
   std::vector<std::string> m_dont_rename_packages;
   UnorderedSet<std::string> m_dont_rename_specific;
   std::string m_package_prefix;
-  // The letter of every renamed name (`package_letter`).
-  char m_package_letter{'X'};
+  PackageLetterChoice m_package_letter_choice{'X'};
+  // The letter of this build. A fixed choice sets it when the pass is
+  // configured; from_major_version sets it in eval_pass and leaves it
+  // std::nullopt until then.
+  std::optional<char> m_package_letter{'X'};
 
   // Decisions we made in the eval_classes pass
   UnorderedMap<const DexClass*, DontRenameReason> m_dont_rename_reasons;

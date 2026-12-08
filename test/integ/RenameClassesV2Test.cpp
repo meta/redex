@@ -20,7 +20,12 @@
 #include "DexPosition.h"
 #include "IRAssembler.h"
 #include "RedexException.h"
+#include "RedexResources.h"
 #include "RedexTest.h"
+#include "RedexTestUtils.h"
+#ifdef HAS_PROTOBUF
+#include "BundleTestUtils.h"
+#endif
 #include "RenameClassesV2.h"
 
 using ::testing::AllOf;
@@ -52,9 +57,14 @@ class RenameClassesV2Test : public RedexIntegrationTest {
     ASSERT_NE(renamable, nullptr);
   }
 
-  void run_renamer(const Json::Value& pass_config) {
+  // Runs the pass; `apk_dir`, when given, is the config's apk_dir.
+  void run_renamer(const Json::Value& pass_config,
+                   const std::string& apk_dir = "") {
     Json::Value config;
     config["RenameClassesPassV2"] = pass_config;
+    if (!apk_dir.empty()) {
+      config["apk_dir"] = apk_dir;
+    }
     run_passes({new RenameClassesPassV2()}, nullptr, config);
   }
 
@@ -199,6 +209,28 @@ TEST_F(RenameClassesV2Test, PinnedLetterKeepsClassRenameMapFormat) {
                              "-> W."));
 }
 
+TEST_F(RenameClassesV2Test, LetterFromMajorVersion) {
+  // The sample APK's versionName is "1.0": 'S' + (1 mod 8) is 'T'.
+  auto apk_dir = redex::make_tmp_dir("RenameClassesV2Test%%%%%%%%");
+  redex::copy_file(get_env("manifest"), apk_dir.path + "/AndroidManifest.xml");
+  redex::copy_file(get_env("arsc"), apk_dir.path + "/resources.arsc");
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  run_renamer(pass_config, apk_dir.path);
+  EXPECT_THAT(renamable->str(), StartsWith("LT/"));
+}
+
+TEST_F(RenameClassesV2Test, LetterFromMajorVersionWithPackagePrefixFails) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  pass_config["package_prefix"] = "com/example/sdk/";
+  EXPECT_THAT(
+      [&] { run_renamer(pass_config); },
+      ThrowsMessage<RedexException>(HasSubstr(
+          "package_prefix must be empty when package_letter is not X")));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
 TEST_F(RenameClassesV2Test, PinnedLetterWithInputNamedLikeAGeneratedNameFails) {
   // With the letter T, the pass could give LT/0; to another class.
   add_class("LT/0;");
@@ -242,6 +274,93 @@ TEST_F(RenameClassesV2Test, PinnedLetterWithPackagePrefixFails) {
       [&] { run_renamer(pass_config); },
       ThrowsMessage<RedexException>(HasSubstr(
           "package_prefix must be empty when package_letter is not X")));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
+// The version name cases use bundles, which need protobuf.
+#ifdef HAS_PROTOBUF
+
+struct VersionNameCase {
+  const char* version_name;
+  char letter;
+};
+
+class RenameClassesV2VersionNameTest
+    : public RenameClassesV2Test,
+      public ::testing::WithParamInterface<VersionNameCase> {
+ protected:
+  redex::TempDir apk_dir;
+
+  // Makes apk_dir a bundle whose base manifest has the given
+  // android:versionName.
+  void write_bundle_manifest(const std::string& version_name) {
+    apk_dir = redex::make_bundle_with_manifest_attributes(
+        {redex::version_name_attribute(resources::ANDROID_XML_NAMESPACE,
+                                       version_name)});
+  }
+};
+
+TEST_P(RenameClassesV2VersionNameTest, LetterFromMajorVersion) {
+  write_bundle_manifest(GetParam().version_name);
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  run_renamer(pass_config, apk_dir.path);
+  EXPECT_EQ(renamable->str().substr(0, 3),
+            std::string("L") + GetParam().letter + "/");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MajorVersions,
+    RenameClassesV2VersionNameTest,
+    ::testing::Values(VersionNameCase{"590.0.0.0.0", 'Y'},
+                      VersionNameCase{"591.0.0.0.0", 'Z'},
+                      VersionNameCase{"592.0.0.0.0", 'S'},
+                      VersionNameCase{"601.0.0.0.0", 'T'},
+                      VersionNameCase{"458.999.999.999.999", 'U'},
+                      VersionNameCase{"0", 'S'},
+                      VersionNameCase{"7", 'Z'},
+                      VersionNameCase{"0590.1", 'Y'},
+                      VersionNameCase{"11-beta", 'V'},
+                      VersionNameCase{"123456789012345678901234567890", 'U'}));
+
+class RenameClassesV2BadVersionNameTest
+    : public RenameClassesV2VersionNameTest {};
+
+TEST_P(RenameClassesV2BadVersionNameTest, VersionWithoutMajorFails) {
+  write_bundle_manifest(GetParam().version_name);
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  EXPECT_THAT([&] { run_renamer(pass_config, apk_dir.path); },
+              ThrowsMessage<RedexException>(
+                  HasSubstr("starts with a decimal major version")));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
+INSTANTIATE_TEST_SUITE_P(NoMajorVersion,
+                         RenameClassesV2BadVersionNameTest,
+                         ::testing::Values(VersionNameCase{"", 0},
+                                           VersionNameCase{"abc", 0},
+                                           VersionNameCase{".5", 0},
+                                           VersionNameCase{"v590", 0},
+                                           VersionNameCase{" 590", 0}));
+
+#endif // HAS_PROTOBUF
+
+TEST_F(RenameClassesV2Test, LetterFromMajorVersionWithoutManifestFails) {
+  auto apk_dir = redex::make_tmp_dir("RenameClassesV2Test%%%%%%%%");
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  EXPECT_THAT(
+      [&] { run_renamer(pass_config, apk_dir.path); },
+      ThrowsMessage<RedexException>(HasSubstr("no literal versionName")));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
+TEST_F(RenameClassesV2Test, LetterFromMajorVersionWithoutApkDirFails) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "from_major_version";
+  EXPECT_THAT([&] { run_renamer(pass_config); },
+              ThrowsMessage<RedexException>(HasSubstr("no apk_dir")));
   EXPECT_EQ(renamable->str(), kRenamable);
 }
 

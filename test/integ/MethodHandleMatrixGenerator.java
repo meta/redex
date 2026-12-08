@@ -105,11 +105,12 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Generates the dex 038/039 method handle matrix that `MethodHandleMatrixTest` reads, independently
- * of Redex. For each dex version, method handle kind, call encoding (fixed or range) and bootstrap
- * argument layout it writes one dex file, `<case>.dex`, and `<case>.expected`: the dynamic-invoke
- * operands of every method as dexlib2 reads them back from that file, one sorted line each, in the
- * format `MethodHandleMatrixTest` prints Redex's view in.
+ * Generates the dex 038/039 method handle matrix that `MethodHandleMatrixTest.cpp` and
+ * `MethodHandleMatrixPassManagerTest.cpp` read, independently of Redex. For each dex version,
+ * method handle kind, call encoding (fixed or range) and bootstrap argument layout it writes one
+ * dex file, `<case>.dex`, and `<case>.expected`: the dynamic-invoke operands of every method as
+ * dexlib2 reads them back from that file, one sorted line each, in the format
+ * `MethodHandleMatrixTestHelper.h` prints Redex's view in.
  *
  * <p>Each file holds a runnable program, roughly:
  *

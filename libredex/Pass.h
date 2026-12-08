@@ -47,7 +47,10 @@ class Pass : public Configurable {
   // dex_version::kConstMethodHandles claims the input features through dex 039.
   // Raise it to dex 039 only together with adding the pass to
   // test/instr/MethodHandleExecTest.config, whose test runs a dex 039 app on
-  // ART after the listed passes optimize it together.
+  // ART after the listed passes optimize it together. Declaring dex 038 or 039
+  // also enrolls the pass in test/integ/MethodHandleMatrixPassManagerTest.cpp,
+  // with no edit to that test: it runs every registered pass on each generated
+  // program whose dex version is not newer than the one the pass declares.
   virtual int pass_support_dex_version() { return dex_version::kBaseline; }
 
   bool need_dex_version_support(int input_dex_version,

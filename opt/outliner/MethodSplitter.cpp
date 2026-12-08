@@ -1468,9 +1468,11 @@ SplitEnvironment make_split_environment(const DexStoresVector& stores,
                                         const std::string& pass_name) {
   auto reserved = interdex::get_interdex_reserved_refs(mgr);
   int32_t min_sdk = mgr.get_redex_options().min_sdk;
-  const auto& type_checker_config =
+  auto type_checker_config =
       *conf.get_global_config().get_config_by_name<IRTypeCheckerConfig>(
           "ir_type_checker");
+  type_checker_config.input_dex_version =
+      mgr.get_redex_options().input_dex_version;
   const api::AndroidSDK* min_sdk_api{nullptr};
   if (conf.get_android_sdk_api_file(min_sdk)) {
     min_sdk_api = &conf.get_android_sdk_api(min_sdk);

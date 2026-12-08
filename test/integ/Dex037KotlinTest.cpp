@@ -318,3 +318,7 @@ TEST_F(Dex037KotlinTest, TestResolveMethodInvokeInterfaceVirtualDifference) {
 TEST_F(Dex037KotlinTest, TestResolveMethodInvokeInterfaceVirtualDifference2) {
   verify_TestResolveMethodInvokeInterfaceVirtualDifference2();
 }
+
+TEST_F(Dex037KotlinTest, TestTypeCheckerAcceptsEveryMethod) {
+  verify_TestTypeCheckerAcceptsEveryMethod();
+}

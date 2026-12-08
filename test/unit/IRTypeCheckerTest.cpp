@@ -3200,13 +3200,16 @@ class IRTypeCheckerInvokeSuperTest : public RedexTest {
     }
     auto* m = DexMethod::make_method(name + ".m:()V");
     if (external) {
-      always_assert(declares == Declares::kDefaultM);
       creator.set_external();
-      auto* def = dynamic_cast<DexMethod*>(m);
-      def->set_access(ACC_PUBLIC);
-      def->set_virtual(true);
-      def->set_external();
-      creator.add_method(def);
+      if (declares != Declares::kNothing) {
+        auto* def = dynamic_cast<DexMethod*>(m);
+        def->set_access(declares == Declares::kAbstractM
+                            ? ACC_PUBLIC | ACC_ABSTRACT
+                            : ACC_PUBLIC);
+        def->set_virtual(true);
+        def->set_external();
+        creator.add_method(def);
+      }
     } else if (declares == Declares::kAbstractM) {
       creator.add_method(
           m->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
@@ -3267,9 +3270,14 @@ class IRTypeCheckerInvokeSuperTest : public RedexTest {
     return accessor;
   }
 
-  static std::string check(DexMethod* method) {
+  // Most tests give app interfaces default methods, which input has only from
+  // dex 037, so the check runs on dex 037 input unless a test says otherwise.
+  static std::string check(
+      DexMethod* method,
+      int32_t input_dex_version = dex_version::kDefaultMethods) {
     IRTypeChecker checker(method, /* validate_access */ false,
                           /* validate_invoke_super */ true);
+    checker.set_input_dex_version(input_dex_version);
     checker.run();
     return checker.good() ? "" : checker.what();
   }
@@ -3432,6 +3440,108 @@ TEST_F(IRTypeCheckerInvokeSuperTest, appDefaultMethodFromUndefinedCallerClass) {
               MatchesRegex(".*\nillegal invoke-super to interface method "
                            "LI;.m:\\(\\)V in LC;.run:\\(\\)V: LI; is not a "
                            "superinterface of LC;.*"));
+}
+
+// javac and d8 (min SDK 24 and up) compile `I.super.m()` in a class that
+// implements `I` to an invoke-super that names `I`.
+TEST_F(IRTypeCheckerInvokeSuperTest, defaultMethodOfSuperinterface) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LI;"}, "LI;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// `J.super.m()` with `interface J extends I {}` names `J`; it runs `I.m`.
+TEST_F(IRTypeCheckerInvokeSuperTest, defaultMethodInheritedByInterface) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  make_interface("LJ;", {"LI;"}, Declares::kNothing);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LJ;"}, "LJ;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// javac requires a direct superinterface, but ART's verifier accepts any.
+TEST_F(IRTypeCheckerInvokeSuperTest, indirectSuperinterface) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  make_interface("LJ;", {"LI;"}, Declares::kNothing);
+  make_caller("LB;", "Ljava/lang/Object;", {"LJ;"}, "LJ;.m:()V");
+  auto* run = make_caller("LC;", "LB;", {}, "LI;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// `interface J extends I { default void run() { I.super.m(); } }`
+TEST_F(IRTypeCheckerInvokeSuperTest, interfaceCaller) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* run = make_caller("LJ;", "Ljava/lang/Object;", {"LI;"}, "LI;.m:()V",
+                          ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  EXPECT_EQ(check(run), "");
+}
+
+// kotlinc's `$jd` accessor: a static method of interface `I`, through which
+// `I`'s DefaultImpls class calls `I`'s default method `m`. ART's verifier
+// accepts the call from Android 11; Android 7 to 10 flag it as a soft
+// verification failure.
+TEST_F(IRTypeCheckerInvokeSuperTest, ownInterfaceFromStaticAccessor) {
+  make_interface("LI;", {}, Declares::kDefaultM);
+  auto* accessor = make_static_accessor("LI;", "LI;.m:()V");
+  EXPECT_EQ(check(accessor), "");
+}
+
+// `Deque.super.forEach(action)` in a class that implements `java.util.Deque`
+// names `Deque`, which inherits `forEach` from `Iterable` without declaring it.
+TEST_F(IRTypeCheckerInvokeSuperTest,
+       inheritedDefaultMethodOfExternalSuperinterface) {
+  make_interface("LExternalBase;", {}, Declares::kDefaultM,
+                 /* external */ true);
+  make_interface("LExternal;", {"LExternalBase;"}, Declares::kNothing,
+                 /* external */ true);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LExternal;"},
+                          "LExternal;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// The check does not work out which method an invoke-super runs, for library
+// interfaces as for app ones: the jars declare `m` abstract, and what this call
+// does depends on the device's library. If `m` is abstract there too, the call
+// throws AbstractMethodError when it runs.
+TEST_F(IRTypeCheckerInvokeSuperTest, abstractMethodOfExternalSuperinterface) {
+  make_interface("LExternal;", {}, Declares::kAbstractM, /* external */ true);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LExternal;"},
+                          "LExternal;.m:()V");
+  EXPECT_EQ(check(run), "");
+}
+
+// Before dex 037 no app interface has a default method, and `I` has no
+// interface above it, so nothing can supply a default method for this call.
+TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceBeforeDex037) {
+  make_interface("LI;", {}, Declares::kAbstractM);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LI;"}, "LI;.m:()V");
+  EXPECT_THAT(check(run, dex_version::kBaseline),
+              MatchesRegex(".*\nillegal invoke-super to interface method "
+                           "LI;.m:\\(\\)V in LC;.run:\\(\\)V: no library "
+                           "interface is LI; or above it, so before dex 037 "
+                           "no default method exists for the call to run "
+                           "\\(input dex version 35\\).*"));
+  EXPECT_EQ(check(run, dex_version::kDefaultMethods), "");
+}
+
+// `MyConn.super.onBindingDied(name)` with `interface MyConn extends
+// ServiceConnection {}` names the app interface `MyConn`, and runs the library
+// default method `ServiceConnection.onBindingDied` where the device has one.
+TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceExtendingLibraryBeforeDex037) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  make_interface("LJ;", {"LExternal;"}, Declares::kNothing);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LJ;"}, "LJ;.m:()V");
+  EXPECT_EQ(check(run, dex_version::kBaseline), "");
+}
+
+// d8 compiles `super.onBindingDied(name)` in a class that implements the
+// library interface `ServiceConnection` to an invoke-super that names it, in
+// dex 035 input too.
+TEST_F(IRTypeCheckerInvokeSuperTest, libraryInterfaceInEveryDexVersion) {
+  make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
+  auto* run = make_caller("LC;", "Ljava/lang/Object;", {"LExternal;"},
+                          "LExternal;.m:()V");
+  EXPECT_EQ(check(run, dex_version::kBaseline), "");
+  EXPECT_EQ(check(run, dex_version::kDefaultMethods), "");
 }
 
 TEST_F(IRTypeCheckerTest, synchronizedThrowOutsideCatchAllInTry) {
@@ -5275,9 +5385,9 @@ TEST_F(IRTypeCheckerAccessTest, invoke_super_of_interface_resolves_in_it) {
   c_creator.add_method(c_m);
   c_creator.create();
 
-  // Without the check for Dex versions that lack default methods.
   IRTypeChecker checker(c_m, /* validate_access */ true,
-                        /* validate_invoke_super */ false);
+                        /* validate_invoke_super */ true);
+  checker.set_input_dex_version(dex_version::kDefaultMethods);
   checker.run();
   EXPECT_TRUE(checker.good()) << checker.what();
 }

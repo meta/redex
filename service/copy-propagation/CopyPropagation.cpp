@@ -517,6 +517,7 @@ Stats CopyPropagation::run(const Scope& scope) {
     if (m_config.debug) {
       // Run the IR type checker
       IRTypeChecker checker(m);
+      checker.set_input_dex_version(m_config.input_dex_version);
       checker.run();
       if (!checker.good()) {
         const std::string& msg = checker.what();

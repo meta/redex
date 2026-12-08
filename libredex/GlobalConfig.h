@@ -11,6 +11,7 @@
 
 #include "Configurable.h"
 #include "DeterministicContainers.h"
+#include "DexVersion.h"
 #include "InlinerConfig.h"
 
 struct InlinerConfig : public inliner::InlinerConfig, Configurable {
@@ -49,6 +50,10 @@ struct IRTypeCheckerConfig : public Configurable {
   bool external_check{false};
   bool definition_check{false};
   UnorderedSet<std::string> run_after_passes;
+  // The input's dex version, which `validate_invoke_super` depends on. It is
+  // not an option: PassManager and the method splitting passes
+  // (`make_split_environment`) set it from RedexOptions::input_dex_version.
+  int32_t input_dex_version{dex_version::kBaseline};
   UnorderedSet<std::string> external_check_allowlist;
   UnorderedSet<std::string> definition_check_allowlist;
   UnorderedSet<std::string> external_check_allowlist_prefixes;

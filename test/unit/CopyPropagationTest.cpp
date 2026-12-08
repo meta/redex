@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "CopyPropagation.h"
+#include "Creators.h"
 #include "IRAssembler.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -1168,4 +1169,49 @@ TEST_F(CopyPropagationTest, check_cast_throw_targets_regs) {
   // Expect that `v2` is not replaced in `add-int`.
   auto expected_code = assembler::ircode_from_string(code_str);
   EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+// The `debug` type check runs on the input's dex version: in dex 037 input it
+// accepts `I.super.m()` in a class that implements the app interface `I`, and
+// in dex 035 input it rejects the call and stops the build.
+TEST_F(CopyPropagationTest, debugTypeCheckFollowsInputDexVersion) {
+  create_object_class();
+  ClassCreator ic(DexType::make_type("LI;"));
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  ic.set_super(type::java_lang_Object());
+  ic.add_method(DexMethod::make_method("LI;.m:()V")
+                    ->make_concrete(ACC_PUBLIC,
+                                    assembler::ircode_from_string(R"(
+                            ((load-param-object v0) (return-void))
+                          )"),
+                                    /* is_virtual */ true));
+  auto* i_cls = ic.create();
+  auto* run = assembler::method_from_string(R"(
+    (method (public) "LC;.run:()V"
+     (
+      (load-param-object v0)
+      (invoke-super (v0) "LI;.m:()V")
+      (return-void)
+     )
+    )
+  )");
+  ClassCreator cc(DexType::make_type("LC;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_interface(i_cls->get_type());
+  cc.add_method(run);
+  auto* c_cls = cc.create();
+  for (auto* m : {i_cls->get_vmethods().front(), run}) {
+    m->get_code()->build_cfg();
+  }
+
+  copy_propagation_impl::Config config;
+  config.debug = true;
+  config.input_dex_version = dex_version::kBaseline;
+  EXPECT_THROW(CopyPropagation(config).run(Scope{i_cls, c_cls}),
+               RedexException);
+
+  // A failed check throws, so this run returning shows that the input's
+  // version reached the check.
+  config.input_dex_version = dex_version::kDefaultMethods;
+  CopyPropagation(config).run(Scope{i_cls, c_cls});
 }

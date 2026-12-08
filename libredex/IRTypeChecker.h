@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 
+#include "DexVersion.h"
 #include "TypeInference.h"
 
 class DexMethod;
@@ -107,6 +108,20 @@ class IRTypeChecker final {
     return *this;
   }
 
+  /*
+   * The dex version of the input the code comes from
+   * (RedexOptions::input_dex_version); dex 035 unless set. In input older than
+   * dex 037 the invoke-super check rejects a call that names an interface the
+   * app defines with only app interfaces above it, since no default method
+   * then exists for the call to run.
+   */
+  IRTypeChecker& set_input_dex_version(int32_t input_dex_version) {
+    if (!m_complete) {
+      m_input_dex_version = input_dex_version;
+    }
+    return *this;
+  }
+
   void run();
 
   bool good() const {
@@ -186,6 +201,7 @@ class IRTypeChecker final {
   DexMethod* m_dex_method;
   bool m_validate_access;
   bool m_validate_invoke_super;
+  int32_t m_input_dex_version{dex_version::kBaseline};
   bool m_complete;
   bool m_verify_moves;
   bool m_check_no_overwrite_this;
@@ -204,7 +220,8 @@ std::ostream& operator<<(std::ostream& output, const IRTypeChecker& checker);
  * The checker that the build's own type checks (`ir_type_checker`, run by
  * PassManager) run on `method` under `config`. `validate_access` and
  * `check_no_overwrite_this` depend on when the check runs, not on `config`:
- * PassManager checks neither between passes.
+ * PassManager checks neither between passes. `config.input_dex_version` must
+ * be the input's dex version.
  */
 IRTypeChecker make_ir_type_checker(DexMethod* method,
                                    const IRTypeCheckerConfig& config,

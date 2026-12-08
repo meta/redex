@@ -30,6 +30,7 @@ void CopyPropagationPass::run_pass(DexStoresVector& stores,
           "enabled.");
   }
   m_config.regalloc_has_run = mgr.regalloc_has_run();
+  m_config.input_dex_version = mgr.get_redex_options().input_dex_version;
 
   CopyPropagation impl(m_config);
   auto stats = impl.run(scope);

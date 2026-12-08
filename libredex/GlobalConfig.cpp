@@ -229,8 +229,9 @@ void IRTypeCheckerConfig::bind_config() {
   bind("validate_invoke_super", validate_invoke_super, validate_invoke_super,
        "Rejects `invoke-super` calls to known non-virtual methods, calls "
        "naming a known interface that is provably neither the class of the "
-       "caller nor one of its superinterfaces, and other calls to methods on "
-       "known interfaces, except accessible, non-abstract external ones.");
+       "caller nor one of its superinterfaces, and, in input older than dex "
+       "037, calls naming an interface the app defines with only app "
+       "interfaces above it.");
   bind("run_after_passes", {}, run_after_passes,
        "With `run_after_each_pass` off, type-check the program after "
        "these named passes to narrow down where invalid code appeared. "

@@ -300,3 +300,7 @@ TEST_F(Dex037Test, TestResolveMethodInvokeInterfaceVirtualDifference) {
 TEST_F(Dex037Test, TestResolveMethodInvokeInterfaceVirtualDifference2) {
   verify_TestResolveMethodInvokeInterfaceVirtualDifference2();
 }
+
+TEST_F(Dex037Test, TestTypeCheckerAcceptsEveryMethod) {
+  verify_TestTypeCheckerAcceptsEveryMethod();
+}

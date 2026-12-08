@@ -935,8 +935,25 @@ std::optional<bool> is_superinterface(const DexType* type,
   return false;
 }
 
+// Whether a library interface, or an interface Redex cannot see, is
+// `intf_cls` or a superinterface of it at any depth, or may be one where a
+// definition does not fix its supertypes (see visit_supertypes). Only such an
+// interface can have a default method in input older than dex 037.
+bool may_be_or_extend_library_interface(const DexClass* intf_cls) {
+  if (intf_cls->is_external()) {
+    return true;
+  }
+  bool found = false;
+  const bool complete = visit_supertypes(intf_cls, [&](const DexClass* super) {
+    found = super->is_external();
+    return found ? VisitNext::kStop : VisitNext::kSupertypes;
+  });
+  return found || !complete;
+}
+
 void validate_invoke_super(const DexMethod* caller,
-                           const DexMethodRef* callee) {
+                           const DexMethodRef* callee,
+                           int32_t input_dex_version) {
   if (callee == nullptr) {
     // Forgive unresolved refs.
     return;
@@ -964,14 +981,8 @@ void validate_invoke_super(const DexMethod* caller,
   // interface: kotlinc makes such calls in its `$jd` accessors, static
   // interface methods through which its DefaultImpls compatibility classes call
   // that interface's default methods.
-  //
-  // The check ignores the dex version on purpose: d8 already emits invoke-super
-  // calls to library default methods into dex 035 input (see the known gaps in
-  // DexVersion.h).
   const auto* caller_type = caller->get_class();
-  // An unknown answer forgives only this test: what the call runs depends on
-  // the named interface alone, not on the caller's supertypes, and is checked
-  // below.
+  // An unknown answer forgives this test.
   if (caller_type != callee_cls->get_type() &&
       is_superinterface(caller_type, callee_cls->get_type()) ==
           std::optional<bool>(false)) {
@@ -983,26 +994,28 @@ void validate_invoke_super(const DexMethod* caller,
     throw TypeCheckingException(out.str());
   }
 
-  if (callee->is_def()) {
-    const DexMethod* callee_method = callee->as_def();
-    if (callee_method->is_external() && !is_abstract(callee_method)) {
-      // An external interface method might a default one. Invoking the external
-      // default method from a subclass using INVOKE_SUPER is permitted. This is
-      // independent from Dex format 037 support.
-      if (type::can_access(caller, callee_method)) {
-        return;
-      }
-    }
+  // Before dex 037, constraint A24 forbids an invoke-super that names an
+  // interface, and no interface the app defines has a default method. The
+  // check enforces A24 where that leaves nothing for the call to run: the
+  // named interface and every interface above it are the app's own. It
+  // accepts a call whose named interface is or extends a library interface,
+  // since Android 7 and later run the library's default method for it; d8
+  // emits the library-named form into dex 035 input (see the known gaps in
+  // DexVersion.h).
+  if (input_dex_version < dex_version::kDefaultMethods &&
+      !may_be_or_extend_library_interface(callee_cls)) {
+    std::ostringstream out;
+    out << "\nillegal invoke-super to interface method "
+        << show_deobfuscated(callee) << " in " << show_deobfuscated(caller)
+        << ": no library interface is " << show_deobfuscated(callee_cls)
+        << " or above it, so before dex 037 no default method exists for the "
+           "call to run (input dex version "
+        << input_dex_version << ")";
+    throw TypeCheckingException(out.str());
   }
-
-  std::ostringstream out;
-  out << "\nillegal invoke-super to interface method defined in class "
-      << show_deobfuscated(callee_cls)
-      << "(note that this can happen when external framework SDKs are not "
-         "passed to D8 as a classpath dependency; in such cases D8 may "
-         "silently generate illegal invoke-supers to interface methods)";
-
-  throw TypeCheckingException(out.str());
+  // Every other invoke-super to an interface method passes: this check does
+  // not work out which method the call runs. A call that finds no default
+  // method to run throws only when it runs.
 }
 
 void validate_invoke_class_initializer(const DexMethodRef* callee_ref) {
@@ -1796,7 +1809,7 @@ void IRTypeChecker::check_instruction(IRInstruction* insn,
       ::validate_access(m_dex_method, resolved);
     }
     if (m_validate_invoke_super && insn->opcode() == OPCODE_INVOKE_SUPER) {
-      validate_invoke_super(m_dex_method, dex_method);
+      validate_invoke_super(m_dex_method, dex_method, m_input_dex_version);
     } else if (insn->opcode() == OPCODE_INVOKE_VIRTUAL) {
       validate_invoke_virtual(m_dex_method, dex_method);
     } else if (insn->opcode() == OPCODE_INVOKE_DIRECT) {
@@ -2156,6 +2169,7 @@ IRTypeChecker make_ir_type_checker(DexMethod* method,
                                    bool validate_access,
                                    bool check_no_overwrite_this) {
   IRTypeChecker checker(method, validate_access, config.validate_invoke_super);
+  checker.set_input_dex_version(config.input_dex_version);
   if (config.verify_moves) {
     checker.verify_moves();
   }

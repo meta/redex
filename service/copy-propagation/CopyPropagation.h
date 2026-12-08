@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "DexVersion.h"
 #include "IRCode.h"
 #include "Trace.h"
 
@@ -25,6 +26,9 @@ struct Config {
 
   // this is set by PassManager, not by JsonWrapper
   bool regalloc_has_run{false};
+  // The input's dex version, which the `debug` type check needs; set by the
+  // pass from RedexOptions::input_dex_version, not by JsonWrapper.
+  int32_t input_dex_version{dex_version::kBaseline};
 };
 
 struct Stats {

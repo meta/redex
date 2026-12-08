@@ -21,6 +21,7 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "IRList.h"
+#include "IRTypeChecker.h"
 #include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -2920,6 +2921,36 @@ class Dex037Test : public ::testing::Test {
         }
       }
     }
+  }
+
+  // d8 keeps default methods at min SDK 24 and up, and compiles `I.super.m()`
+  // to an invoke-super that names `I`. Every method it emits must pass the
+  // type checker, invoke-super validation included.
+  void verify_TestTypeCheckerAcceptsEveryMethod() {
+    size_t interface_invoke_supers = 0;
+    for (auto* cls : classes) {
+      for (auto* method : cls->get_all_methods()) {
+        IRTypeChecker checker(method, /* validate_access */ true,
+                              /* validate_invoke_super */ true);
+        checker.set_input_dex_version(dex_version::kDefaultMethods);
+        checker.run();
+        EXPECT_TRUE(checker.good()) << show(method) << ": " << checker.what();
+        if (method->get_code() == nullptr) {
+          continue;
+        }
+        for (const auto& mie : InstructionIterable(method->get_code())) {
+          const auto* callee_cls =
+              mie.insn->opcode() == OPCODE_INVOKE_SUPER
+                  ? type_class(mie.insn->get_method()->get_class())
+                  : nullptr;
+          if (callee_cls != nullptr && is_interface(callee_cls)) {
+            interface_invoke_supers++;
+          }
+        }
+      }
+    }
+    // The input makes such calls, so the check above covers them.
+    EXPECT_GT(interface_invoke_supers, 0u);
   }
 
   DexClasses classes;

@@ -107,12 +107,14 @@ class CheckerConfig {
  public:
   CheckerConfig(const ConfigFiles& conf,
                 Architecture arch,
+                int32_t input_dex_version,
                 bool disabled = false)
       : m_arch(arch), m_disabled(disabled) {
     const auto& global_config = conf.get_global_config();
     always_assert(global_config.has_config_by_name("ir_type_checker"));
     m_config = *global_config.get_config_by_name<IRTypeCheckerConfig>(
         "ir_type_checker");
+    m_config.input_dex_version = input_dex_version;
   }
 
   void on_input(const Scope& scope) {
@@ -1305,8 +1307,10 @@ class PassManager::RunPassesContext {
             conf.get_global_config().get_config_by_name<AssessorConfig>(
                 "assessor")),
         // Retrieve the type checker's settings.
-        checker_conf(
-            conf, mgr.get_redex_options().arch, mgr.m_checker_disabled),
+        checker_conf(conf,
+                     mgr.get_redex_options().arch,
+                     mgr.get_redex_options().input_dex_version,
+                     mgr.m_checker_disabled),
         check_unique_deobfuscated(conf),
         violations_tracking(*get_violations_tracking_config(conf)),
         mem_pass_stats(traceEnabled(STATS, 1) ||

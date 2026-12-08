@@ -27,7 +27,7 @@
  *    039 does with call sites and method handles: DexMethodHandle.h and
  *    DexCallSite.h.
  *
- * 2. Redex checks the version in three places, and each check draws the
+ * 2. Redex checks the version in four places, and each check draws the
  *    line where the dex format spec draws it, not where an ART version
  *    happens to, except where the known gaps below say otherwise:
  *    - input acceptance: DexLoader accepts only a known version no newer
@@ -39,7 +39,12 @@
  *    - format legality: for dex 037 and later input, PassManager requires
  *      ClassReorderingPass, which puts each class after its superclass and
  *      interfaces in the same dex file, an order the dex format requires
- *      in every version and ART enforces from dex 037.
+ *      in every version and ART enforces from dex 037;
+ *    - invoke-super targets: while `validate_invoke_super` is on, for input
+ *      older than dex 037 IRTypeChecker rejects an invoke-super that names
+ *      an interface the app defines with only app interfaces above it:
+ *      constraint A24 forbids naming an interface before dex 037, and no
+ *      app interface then has a default method for the call to run.
  *    Redex writes the input's version into every output dex file. So no
  *    pass may add a feature that version forbids: a transformation that
  *    would need one must not happen, and a pass reads the version only to
@@ -53,7 +58,8 @@
  *   `super.onBindingDied(name)` in a ServiceConnection, to an invoke-super
  *   that names the interface even in a dex 035 file, which constraint A24
  *   allows only from dex 037. Android versions whose library has that
- *   method run it. Redex accepts such input.
+ *   method run it. Redex accepts such input, and likewise a call that
+ *   names an app interface extending such a library interface.
  * - Nothing checks that every feature of the output fits the version
  *   Redex writes.
  * - PassManager checks a pass's version only before its run_pass. Every

@@ -401,10 +401,9 @@ TypeDomain TypeInference::refine_type(const TypeDomain& type,
                                       IRType const_type,
                                       IRType scalar_type) const {
   auto refined_type = type.meet(TypeDomain(expected));
-  // If constants are not considered polymorphic (the default behavior of the
-  // Android verifier), we lift the constant to the type expected in the given
-  // context. This only makes sense if the expected type is fully determined
-  // by the context, i.e., is not a scalar type (SCALAR/SCALAR1/SCALAR2).
+  // A constant read where the context fixes its type is lifted to that type.
+  // Only a context that determines the type fully fixes it, i.e., not a scalar
+  // type (SCALAR/SCALAR1/SCALAR2).
   if (type.leq(TypeDomain(const_type)) && expected != scalar_type) {
     return refined_type.is_bottom() ? refined_type : TypeDomain(expected);
   }

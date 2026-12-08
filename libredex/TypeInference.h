@@ -68,12 +68,24 @@
  * 32-bit register, we need two mirror sets of distinct types for a pair of
  * registers holding a wide value.
  *
+ * A typed read of a constant refines it to the type the instruction expects:
+ * after `add-int v1, v0, v2`, a constant in v0 is an INT and can no longer be
+ * read as a float or a reference. Dalvik's verifier does the same, except that
+ * it leaves 0 unrefined on an int or reference read, and 1 on an int read;
+ * ART's never refines a register on a read. The stricter rule keeps Redex from
+ * coming to rely on those liberties.
+ *
  * The inference sets DexTypeDomain IS_NULL only for a zero OPCODE_CONST,
  * IOPCODE_R_CONST or IOPCODE_INJECTION_ID and for the dummy result of
- * IOPCODE_UNREACHABLE, all of type ZERO; refine_reference lifts ZERO to
- * REFERENCE without clearing it. So for a ZERO or REFERENCE register, test
- * nullness with DexTypeDomain::is_null, not with ZERO. if-eqz and if-nez
- * refine neither domain on their branches.
+ * IOPCODE_UNREACHABLE, all of type ZERO. A REFERENCE register can still carry
+ * it: refine_reference lifts ZERO to REFERENCE without clearing it, and a
+ * check-cast that m_skip_check_cast_upcasting treats as an upcast (to an
+ * interface, or to a base class of its source's type) copies its source's
+ * DexTypeDomain to its REFERENCE result. A ZERO register can also lose it: a
+ * scalar read, such as a `move` or the value of an `aput`, resets its
+ * DexTypeDomain. So for a ZERO or REFERENCE register, test nullness with
+ * DexTypeDomain::is_null, not with ZERO. if-eqz and if-nez refine neither
+ * domain on their branches.
  *
  * The SCALAR types are required to handle array access operations properly.
  * Although most aget-* operations are typed, this is not the case for aget (the

@@ -910,6 +910,25 @@ TEST_F(IRTypeCheckerTest, zeroOrReference) {
   EXPECT_EQ(IRType::BOTTOM, checker.get_type(insns[8], 1));
 }
 
+// Dalvik's verifier types a constant read as a float as FLOAT, so the type
+// checker does too: the zero is no longer null afterwards.
+TEST_F(IRTypeCheckerTest, zeroReadAsFloatIsNoLongerNull) {
+  auto insns = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (add-float v1 v0 v13)
+      (return-object v0)
+    )
+  )");
+  add_code_ret_obj(std::move(insns));
+  IRTypeChecker checker(m_method_ret_obj);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(),
+              HasSubstr("for register v0: expected type REF, but found FLOAT "
+                        "instead"));
+}
+
 /**
  * The bytecode stream of the following Java code.
  * A simple branch join scenario on a reference type.

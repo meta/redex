@@ -132,19 +132,12 @@ class Node {
   vreg_t max_vreg() const { return m_max_vreg; }
 
   /*
-   * The register allocator assumes that every live range has exactly one
-   * RegisterType (and that type cannot be CONFLICT). This is more restrictive
-   * than what the dexopt verifier requires, but dx generates code that
-   * conforms to this restriction, and it would complicate our allocator to
-   * handle code that didn't. For example, the following code should verify,
-   * but fails our requirement:
-   *
-   *   const v0, 0 # v0 => RegisterType::ZERO
-   *   if-eqz v1
-   *   if-true-branch:
-   *   add-int v0, v0, v0 # v0 => RegisterType::NORMAL
-   *   if-false-branch:
-   *   invoke-static v0 LFoo;.bar(LBar;) # v0 => RegisterType::OBJECT
+   * Every live range has exactly one RegisterType, never CONFLICT: it picks the
+   * opcode of each move that spills or splits the range. A `const 0` that
+   * valid code reads both as an int and as a reference can give its live
+   * range two; before the graph is built, register allocation splits the
+   * ranges that split_zero_live_ranges() supports (ZeroLiveRanges.h).
+   * GraphBuilder::build asserts that no conflict remains.
    */
   RegisterType type() const { return m_type_domain.element(); }
 

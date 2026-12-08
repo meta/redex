@@ -16,6 +16,7 @@
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "IRTypeChecker.h"
 #include "InstructionLowering.h"
 #include "Interference.h"
 #include "LiveRange.h"
@@ -1360,6 +1361,19 @@ TEST_F(RegAllocTest, NoOverwriteThis) {
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
 }
 
+// Allocates registers for `method`, checks that `IRTypeChecker` accepts the
+// result, and returns the allocator's statistics.
+static graph_coloring::Allocator::Stats allocate_and_type_check(
+    DexMethod* method) {
+  method->get_code()->build_cfg();
+  auto stats = graph_coloring::allocate({}, method);
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.good()) << checker.what();
+  method->get_code()->clear_cfg();
+  return stats;
+}
+
 // Splits the zero live ranges of `code` after width-aware renumbering and
 // returns the number of ranges split.
 static size_t renumber_and_split_zero_live_ranges(IRCode* code) {
@@ -1407,6 +1421,155 @@ TEST_F(RegAllocTest, ZeroStoredAsNullThenCopiedWithMove) {
       (return v6)
     ))");
   EXPECT_CODE_EQ(expected_code.get(), code.get());
+}
+
+// One `const 0` used as the int 0 and as null in one call, which every
+// verifier accepts.
+TEST_F(RegAllocTest, ZeroUsedAsIntAndNullInOneCall) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:()V"
+      (
+        (const v0 0)
+        (invoke-static (v0 v0) "LFoo;.take:(ILjava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  EXPECT_EQ(allocate_and_type_check(method).split_zero_live_ranges_count, 1u);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (const v1 0)
+      (const v0 0)
+      (invoke-static (v1 v0) "LFoo;.take:(ILjava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// One `const 0` used as the int 0 on one branch and as null on the other.
+TEST_F(RegAllocTest, ZeroUsedAsIntAndNullOnBranches) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (if-eqz v1 :a)
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (return-void)
+        (:a)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v1 0)
+      (const v0 0)
+      (if-eqz v2 :a)
+      (invoke-static (v1) "LFoo;.takeInt:(I)V")
+      (return-void)
+      (:a)
+      (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// A `const 0` read as an int and then stored as null.
+TEST_F(RegAllocTest, ZeroReadAsIntThenStoredAsNull) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (add-int v3 v0 v1)
+        (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+        (return-void)
+      )
+    ))");
+  method->get_code()->build_cfg();
+  graph_coloring::allocate({}, method);
+  method->get_code()->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v2)
+      (const v1 0)
+      (const v0 0)
+      (add-int v1 v1 v2)
+      (sput-object v0 "LFoo;.o:Ljava/lang/Object;")
+      (return-void)
+    ))");
+  EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+// A `const 0` read as an int on one path and joined with a reference at a
+// null test on another, as merging two blocks that test them makes.
+TEST_F(RegAllocTest, ZeroJoinedWithReferenceAtNullTest) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(II)V"
+      (
+        (load-param v2)
+        (load-param v5)
+        (if-eqz v5 :obj)
+        (const v0 0)
+        (add-int v1 v0 v2)
+        (goto :test)
+        (:obj)
+        (sget-object "LFoo;.o:Ljava/lang/Object;")
+        (move-result-pseudo-object v0)
+        (:test)
+        (if-eqz v0 :end)
+        (invoke-static () "LFoo;.f:()V")
+        (:end)
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+// A `const 0` read as a reference in a try region and as an int in its
+// handler, with a wide value and an object parameter live across the throw.
+TEST_F(RegAllocTest, ZeroSharedWithHandler) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v3)
+        (const-wide v4 7)
+        (const v0 0)
+        (.try_start c0)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (.try_end c0)
+        (return-void)
+        (.catch (c0))
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (invoke-static (v4) "LFoo;.takeLong:(J)V")
+        (invoke-static (v3) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
+}
+
+// A `const 0` carried around a loop, read as an int in the loop and as null
+// after it.
+TEST_F(RegAllocTest, ZeroCarriedAroundLoop) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.zero:(I)V"
+      (
+        (load-param v1)
+        (const v0 0)
+        (:loop)
+        (invoke-static (v0) "LFoo;.takeInt:(I)V")
+        (add-int/lit v1 v1 -1)
+        (if-nez v1 :loop)
+        (invoke-static (v0) "LFoo;.takeObj:(Ljava/lang/Object;)V")
+        (return-void)
+      )
+    ))");
+  allocate_and_type_check(method);
 }
 
 // A `const 0` that meets the int 5 at one call and a reference at another

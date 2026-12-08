@@ -19,6 +19,7 @@
 #include "LiveRange.h"
 #include "Show.h"
 #include "Trace.h"
+#include "ZeroLiveRanges.h"
 
 namespace regalloc {
 namespace graph_coloring {
@@ -45,11 +46,12 @@ Allocator::Stats allocate(
   TRACE(REG, 5, "regs:%u code:\n%s", code->get_registers_size(), SHOW(code));
   try {
     live_range::renumber_registers(code, /* width_aware */ true);
-    // The transformations below all require a CFG.
+    // The transformations below all require a CFG and renumbered live ranges.
     always_assert_log(code->cfg_built(), "Need cfg here\n");
     auto& cfg = code->cfg();
     auto split_check_cast_result_live_ranges_count =
         regalloc::split_check_cast_result_live_ranges(cfg);
+    auto split_zero_live_ranges_count = regalloc::split_zero_live_ranges(cfg);
     Allocator allocator(allocator_config);
     allocator.allocate(cfg, is_static);
     cfg.recompute_registers_size();
@@ -58,6 +60,7 @@ Allocator::Stats allocate(
     auto stats = allocator.get_stats();
     stats.split_check_cast_result_live_ranges_count =
         split_check_cast_result_live_ranges_count;
+    stats.split_zero_live_ranges_count = split_zero_live_ranges_count;
     return stats;
   } catch (const std::exception& e) {
     std::cerr << "Failed to allocate " << method_describer() << ": " << e.what()

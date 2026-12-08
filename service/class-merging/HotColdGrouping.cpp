@@ -48,7 +48,7 @@ bool is_hot_mergeable(
 
   UnorderedSet<const DexMethod*> relocated;
   for (const auto* scope : vscopes.at(cls->get_type())) {
-    if (!scope->implements_interface() && scope->is_effectively_final()) {
+    if (scope->is_effectively_final()) {
       relocated.insert(scope->top_def());
     }
   }

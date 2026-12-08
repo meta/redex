@@ -15,10 +15,6 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 
-namespace method_override_graph {
-class Graph;
-} // namespace method_override_graph
-
 /*
  * An encapsulated "virtual scope" API backed by `MethodOverrideGraph` (MOG)
  * plus the class hierarchy.
@@ -39,8 +35,8 @@ namespace virtual_scope {
 
 class VirtualScope {
  public:
-  // The type this scope is anchored at.
-  const DexType* root() const { return m_root; }
+  // The type this scope is anchored at: the class of `top_def()`.
+  const DexType* root() const { return m_top_def->get_class(); }
 
   // The methods in the scope, in the order described above. `methods()[0]` is
   // `top_def()` and may be a synthetic miranda placeholder.
@@ -76,7 +72,6 @@ class VirtualScope {
   friend class VirtualScopes;
   VirtualScope() = default;
 
-  const DexType* m_root{nullptr};
   const DexMethod* m_top_def{nullptr};
   std::vector<const DexMethod*> m_methods;
   UnorderedSet<const DexType*> m_interfaces;
@@ -88,7 +83,6 @@ class VirtualScope {
 class VirtualScopes {
  public:
   explicit VirtualScopes(const Scope& scope);
-  ~VirtualScopes();
 
   VirtualScopes(const VirtualScopes&) = delete;
   VirtualScopes& operator=(const VirtualScopes&) = delete;

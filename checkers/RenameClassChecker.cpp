@@ -33,7 +33,7 @@ void RenameClassChecker::run_checker(DexStoresVector& stores,
       std::optional<uint32_t> last_sequence_nr_in_dex;
       for (auto* cls : dex) {
         const char* cls_name = cls->get_name()->c_str();
-        uint32_t global_cls_nr = Locator::decodeGlobalClassIndex(cls_name);
+        uint32_t global_cls_nr = Locator::decodeRenamedClassIndex(cls_name);
         if (global_cls_nr != Locator::invalid_global_class_index) {
           // All sequence numbers within a store must be larger then sequence
           // numbers in previous stores.

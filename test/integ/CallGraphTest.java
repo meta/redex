@@ -159,3 +159,13 @@ class MoreThan5ClassExtends6 extends MoreThan5Class {
     return 6;
   }
 }
+
+class Leaf {
+  int value() {
+    return 7;
+  }
+
+  static int callsValue(Leaf leaf) {
+    return leaf.value();
+  }
+}

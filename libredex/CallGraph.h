@@ -8,6 +8,8 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
+#include <optional>
 #include <queue>
 
 #include "ConcurrentContainers.h"
@@ -311,12 +313,22 @@ class SingleCalleeStrategy : public BuildStrategy {
  public:
   explicit SingleCalleeStrategy(const method_override_graph::Graph&,
                                 const Scope& scope);
+
+  // Calls `method_override_graph` only on the first question about a virtual
+  // method, so a subclass that picks its own roots and reaches no virtual
+  // method never needs the whole program's override graph. Both the getter
+  // and the graph it returns must outlive that question.
+  SingleCalleeStrategy(std::function<const method_override_graph::Graph&()>
+                           method_override_graph,
+                       const Scope& scope);
+
   CallSites get_callsites(const DexMethod* method) const override;
   RootAndDynamic get_roots() const override;
   std::vector<const DexMethodRef*> get_unresolved_calls(
       const DexMethod* method) const override;
 
  protected:
+  // Thread-safe: graph construction may ask from several threads.
   bool is_definitely_virtual(DexMethod* method) const;
 
   // The callee of an invoke, as get_callsites() and get_unresolved_calls() of
@@ -325,7 +337,15 @@ class SingleCalleeStrategy : public BuildStrategy {
   static DexMethod* resolve_callee(const IRInstruction* insn,
                                    const DexMethod* caller);
 
-  InsertOnlyConcurrentSet<DexMethod*> m_non_virtual;
+ private:
+  // The virtual methods that are not abstract, override nothing and are
+  // overridden by nothing, computed on first use.
+  const InsertOnlyConcurrentSet<DexMethod*>& get_non_virtual() const;
+
+  std::function<const method_override_graph::Graph&()>
+      m_get_method_override_graph;
+  mutable std::once_flag m_non_virtual_once;
+  mutable std::optional<InsertOnlyConcurrentSet<DexMethod*>> m_non_virtual;
 };
 
 class MultipleCalleeBaseStrategy : public SingleCalleeStrategy {

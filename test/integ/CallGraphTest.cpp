@@ -460,3 +460,88 @@ TEST_F(CallGraphTest,
   EXPECT_THAT(unordered_to_ordered(intf_m_callers, compare_dexmethods),
               ::testing::ElementsAre(run));
 }
+
+namespace {
+
+// A single-callee graph rooted at one method.
+class RootedSingleCalleeStrategy final
+    : public call_graph::SingleCalleeStrategy {
+ public:
+  RootedSingleCalleeStrategy(
+      std::function<const method_override_graph::Graph&()>
+          method_override_graph,
+      const Scope& scope,
+      DexMethod* root)
+      : SingleCalleeStrategy(std::move(method_override_graph), scope),
+        m_root(root) {}
+
+  call_graph::RootAndDynamic get_roots() const override {
+    call_graph::RootAndDynamic root_and_dynamic;
+    root_and_dynamic.roots.insert(m_root);
+    return root_and_dynamic;
+  }
+
+ private:
+  DexMethod* m_root;
+};
+
+} // namespace
+
+// `Base.foo` makes no call, so the graph never needs to know which methods
+// are true virtuals: the override graph is never asked for, and the graph
+// links `Base.foo` as one built with the override graph up front does.
+TEST_F(CallGraphTest, test_single_callee_graph_without_virtual_call) {
+  size_t queries = 0;
+  call_graph::Graph graph(RootedSingleCalleeStrategy(
+      [&]() -> const method_override_graph::Graph& {
+        ++queries;
+        return *method_override_graph;
+      },
+      scope, base_foo));
+  EXPECT_EQ(queries, 0);
+  auto single_graph =
+      call_graph::single_callee_graph(*method_override_graph, scope);
+  EXPECT_EQ(get_callees(graph, base_foo), get_callees(single_graph, base_foo));
+}
+
+// `callsReturnsInt` calls `Base.returnsInt`, which others override: the graph
+// asks for the override graph once and gives the call the same callees as a
+// graph built with the override graph up front.
+TEST_F(CallGraphTest, test_single_callee_graph_with_virtual_call) {
+  size_t queries = 0;
+  call_graph::Graph graph(RootedSingleCalleeStrategy(
+      [&]() -> const method_override_graph::Graph& {
+        ++queries;
+        return *method_override_graph;
+      },
+      scope, calls_returns_int));
+  EXPECT_EQ(queries, 1);
+  auto single_graph =
+      call_graph::single_callee_graph(*method_override_graph, scope);
+  EXPECT_EQ(get_callees(graph, calls_returns_int),
+            get_callees(single_graph, calls_returns_int));
+}
+
+// `Leaf.callsValue` calls `Leaf.value`, which nothing overrides: the graph
+// asks for the override graph once, and links the call to `Leaf.value`.
+TEST_F(CallGraphTest, test_single_callee_graph_links_call_of_non_true_virtual) {
+  auto* calls_value =
+      DexMethod::get_method(
+          "Lcom/facebook/redextest/Leaf;.callsValue:(Lcom/facebook/redextest/"
+          "Leaf;)I")
+          ->as_def();
+  auto* value = DexMethod::get_method("Lcom/facebook/redextest/Leaf;.value:()I")
+                    ->as_def();
+  ASSERT_NE(calls_value, nullptr);
+  ASSERT_NE(value, nullptr);
+  size_t queries = 0;
+  call_graph::Graph graph(RootedSingleCalleeStrategy(
+      [&]() -> const method_override_graph::Graph& {
+        ++queries;
+        return *method_override_graph;
+      },
+      scope, calls_value));
+  EXPECT_EQ(queries, 1);
+  EXPECT_THAT(get_callees(graph, calls_value),
+              ::testing::UnorderedElementsAre(value));
+}

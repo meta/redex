@@ -380,8 +380,8 @@ void AnalysisImpl::collect_method_defs() {
 
 /**
  * Find all opcodes that reference a single implemented interface in a typeref,
- * fieldref or methodref, and the class literals outside code that name such an
- * interface.
+ * fieldref or methodref, and the class literals that name such an interface in
+ * static values and in the annotation values that reflection reads.
  */
 void AnalysisImpl::analyze_opcodes() {
   auto register_reference = [](SingleImplData& si, DexMethod* referrer,
@@ -456,12 +456,12 @@ void AnalysisImpl::analyze_opcodes() {
                               const_class_types.insert(insn->get_type());
                             }
                           });
-  // Class literals outside code: those in the annotation values that reflection
-  // reads (runtime-visible annotations and the defaults of annotation elements)
-  // and in static field values. The optimization does not rewrite them, so an
-  // interface they name stays, and the coarse safety check below counts them
-  // like const-class operands.
-  auto add_class_literals_outside_code = [&](const DexEncodedValue& value) {
+  // Class literals in encoded values: those in the annotation values that
+  // reflection reads (runtime-visible annotations and the defaults of
+  // annotation elements) and in static values. The optimization does not
+  // rewrite them, so an interface they name stays, and the coarse safety check
+  // below counts them like const-class operands.
+  auto add_class_literals_in_encoded_value = [&](const DexEncodedValue& value) {
     std::vector<const DexType*> types;
     value.gather_types(types);
     for (const auto* type : types) {
@@ -469,7 +469,7 @@ void AnalysisImpl::analyze_opcodes() {
       // Safe from parallel walks: escape_interface locks the interface's
       // entry, and the set of interfaces does not change during analysis.
       escape_interface(type::get_element_type_if_array(type),
-                       CLASS_LITERAL_OUTSIDE_CODE);
+                       CLASS_LITERAL_IN_ENCODED_VALUE);
     }
   };
   auto* annotation_default =
@@ -477,13 +477,13 @@ void AnalysisImpl::analyze_opcodes() {
   walk::parallel::annotations(scope, [&](const DexAnnotation* anno) {
     if (anno->runtime_visible() || anno->type() == annotation_default) {
       for (const auto& elem : anno->anno_elems()) {
-        add_class_literals_outside_code(*elem.encoded_value);
+        add_class_literals_in_encoded_value(*elem.encoded_value);
       }
     }
   });
   walk::parallel::fields(scope, [&](const DexField* field) {
     if (field->get_static_value() != nullptr) {
-      add_class_literals_outside_code(*field->get_static_value());
+      add_class_literals_in_encoded_value(*field->get_static_value());
     }
   });
   // A coarse safety check: if intf is a single impl, and both it and its

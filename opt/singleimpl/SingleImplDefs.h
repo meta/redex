@@ -81,7 +81,7 @@ enum EscapeReason : uint32_t {
   METHOD_HANDLE_OR_TYPE = 0x1000,
   // interface is named by a class literal in an annotation value or a static
   // field value, which the optimization does not rewrite
-  CLASS_LITERAL_OUTSIDE_CODE = 0x2000,
+  CLASS_LITERAL_IN_ENCODED_VALUE = 0x2000,
   // optimization escape reason
   // interface substitution causes a collision with an existing method
   SIG_COLLISION = 0x10000,

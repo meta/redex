@@ -243,8 +243,7 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
       return;
     }
     const bool is_method_dynamic =
-        method->is_virtual() && is_interface(type_class(method->get_class())) &&
-        !can_rename(method);
+        method::may_have_runtime_implementations(method);
     if (!root(method) && !method_handle_pins.is_callee(method) &&
         !method::is_argless_init(method) && !is_method_dynamic) {
       // For root methods and dynamically added classes, created via

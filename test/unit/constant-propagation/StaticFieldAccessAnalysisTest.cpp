@@ -310,13 +310,18 @@ TEST_F(StaticFieldAccessAnalysisTest,
                          pg_config, /* keep_all_annotation_classes */ true);
   ASSERT_TRUE(root(run));
   ASSERT_TRUE(can_rename(run));
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
   auto method_override_graph = method_override_graph::build_graph(scope);
-  auto graph =
-      call_graph::multiple_callee_graph(*method_override_graph, scope,
-                                        /* big_override_threshold */ 5);
-  // Not dynamic in the graph, so only the check of runtime implementations
-  // makes the call unknown.
-  ASSERT_EQ(graph.get_dynamic_methods().count(run), 0);
+  EXPECT_EQ(call_graph::multiple_callee_graph(*method_override_graph, scope,
+                                              /* big_override_threshold */ 5)
+                .get_dynamic_methods()
+                .count(run),
+            1);
+  // The complete call graph marks no method as dynamic and links the call to
+  // `RunObfImpl.run`, so only the analysis's own check of runtime
+  // implementations makes the call unknown.
+  auto graph = call_graph::complete_call_graph(*method_override_graph, scope);
+  expect_graph_links(graph, foo, {"LRunObfImpl;.run:()V"});
   cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
 
   EXPECT_TRUE(writes_at_invoke(analysis, foo).is_top());

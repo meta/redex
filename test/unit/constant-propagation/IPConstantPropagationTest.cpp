@@ -27,6 +27,7 @@
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Walkers.h"
@@ -8101,4 +8102,99 @@ TEST_F(InterproceduralConstantPropagationTest,
                                                      conf);
   get->get_code()->clear_cfg();
   EXPECT_EQ(assembler::to_s_expr(get->get_code()), expected);
+}
+
+namespace {
+
+// interface I { int m(); }
+// class Impl implements I { public int m() { return 42; } }
+// static int call(I i) { return i.m() == 0 ? 0 : 1; }
+// Runs IPCP with the multiple callee call graph, with access flags
+// `intf_access` for I and `prepare` applied to I.m(), and returns whether the
+// result of i.m() stays unknown, which leaves call() unchanged.
+bool interface_call_result_stays_unknown(
+    ConfigFiles& conf,
+    DexAccessFlags intf_access,
+    const std::function<void(DexMethod*)>& prepare) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(intf_access);
+  auto* i_m = DexMethod::make_method("LI;.m:()I")
+                  ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                  /* is_virtual */ true);
+  i_creator.add_method(i_m);
+  prepare(i_m);
+  auto* i = i_creator.create();
+
+  ClassCreator impl_creator(DexType::make_type("LImpl;"));
+  impl_creator.set_super(type::java_lang_Object());
+  impl_creator.add_interface(i->get_type());
+  impl_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LImpl;.m:()I"
+     (
+      (load-param-object v0)
+      (const v1 42)
+      (return v1)
+     )
+    )
+  )"));
+  auto* impl = impl_creator.create();
+
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  const std::string call_body = R"(
+     (
+      (load-param-object v0)
+      (invoke-interface (v0) "LI;.m:()I")
+      (move-result v1)
+      (if-eqz v1 :zero)
+      (const v2 1)
+      (return v2)
+      (:zero)
+      (const v2 0)
+      (return v2)
+     )
+  )";
+  auto* call = assembler::method_from_string(
+      R"((method (public static) "LUser;.call:(LI;)I")" + call_body + ")");
+  call->rstate.set_root();
+  user_creator.add_method(call);
+  auto* user = user_creator.create();
+
+  Scope scope{i, impl, user};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 3;
+  config.use_multiple_callee_callgraph = true;
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+
+  auto unchanged = assembler::ircode_from_string(call_body);
+  call->get_code()->clear_cfg();
+  return assembler::to_s_expr(call->get_code()) ==
+         assembler::to_s_expr(unchanged.get());
+}
+
+} // namespace
+
+// Impl.m() is the only implementation of I.m() in the app, and the result of
+// i.m() is 42.
+TEST_F(InterproceduralConstantPropagationTest,
+       callOfInterfaceMethodHasKnownResult) {
+  EXPECT_FALSE(interface_call_result_stays_unknown(
+      conf, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, [](DexMethod*) {}));
+}
+
+// I.m() is kept, as by `-keep,allowobfuscation`, so a class created at run
+// time, such as a `Proxy`, may implement it, and the result of i.m() is
+// unknown.
+TEST_F(InterproceduralConstantPropagationTest,
+       callOfKeptRenamableInterfaceMethodHasUnknownResult) {
+  EXPECT_TRUE(interface_call_result_stays_unknown(
+      conf, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, [](DexMethod* i_m) {
+        keep_rules::impl::KeepState::set_has_keep(i_m, keep_reason::UNKNOWN);
+        keep_rules::impl::KeepState::set_allowobfuscation(i_m);
+        ASSERT_TRUE(can_rename(i_m));
+      }));
 }

@@ -758,6 +758,10 @@ inline void normalize(SourceBlock* dominating,
   }
 }
 
+// How far apart two float counts of the same executions can be when they were
+// rounded separately: a few float ulps (one is 2^-23, about 1.2e-7, relative)
+constexpr double kRoundingRelEps = 1e-6;
+
 inline void normalize(ControlFlowGraph& cfg,
                       SourceBlock* dominating,
                       SourceBlock* dominated,
@@ -782,10 +786,15 @@ inline void normalize(ControlFlowGraph& cfg,
     //
     // NaN is passed through rather than collapsed by std::min's ordering, so
     // an unprofiled dominating block still yields "no data" instead of 1.
+    //
+    // A factor at most `kRoundingRelEps` above 1 is neither: the callsite and
+    // the callee entry count the same executions, rounded apart. Scale by it,
+    // so the inlined entry gets exactly the callsite's count.
     const double f = get_factor(dominating, dominated, i);
-    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes
+    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes ||
+                              f <= 1.0 + kRoundingRelEps
                           ? f
-                          : std::min(f, 1.0));
+                          : 1.0);
   }
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](auto* sb) {

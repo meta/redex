@@ -74,6 +74,10 @@ class SymbolMaps(object):
         current_class = None
         with open(mapping_filename) as f:
             for line in f:
+                # A comment line's first non-blank character is #, even
+                # when the line contains " -> ".
+                if line.lstrip().startswith("#"):
+                    continue
                 if " -> " in line:
                     original, _sep, new = line.partition(" -> ")
                     if line[0] != " ":

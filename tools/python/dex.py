@@ -1161,7 +1161,9 @@ class Progard:
         with open(path, "r") as f:
             for line in f:
                 line = line.rstrip("\n")
-                if line:
+                # A comment line's first non-blank character is #, even
+                # when the line contains " -> ".
+                if line and not line.lstrip().startswith("#"):
                     if line[0].isspace():
                         match = regex.match(line)
                         if match:

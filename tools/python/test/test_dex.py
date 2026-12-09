@@ -5,6 +5,7 @@
 
 import io
 import os
+import tempfile
 import unittest
 import zipfile
 
@@ -51,3 +52,21 @@ class TestDex(unittest.TestCase):
             after = s_data_item.data + "X"
             idx = dex_file.find_string_idx(after)
             self.assertEqual(idx, -1, f'Found "{after}"')
+
+
+class TestProguardMap(unittest.TestCase):
+    def test_comment_lines_are_skipped(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write(
+                "# compiler: example\n"
+                '# {"id":"example.mapping","version":"1.0"}\n'
+                "com.example.Handler -> a.b:\n"
+                '    # {"id":"sourceFile","fileName":"Handler.java"}\n'
+                "    void run() -> a\n"
+                "    # ignored -> b\n"
+            )
+            f.flush()
+            proguard = dex.Progard(f.name)
+        self.assertEqual(proguard.lookup_class("a.b"), "com.example.Handler")
+        self.assertEqual(proguard.lookup_method("a.b", "a"), "void run()")
+        self.assertIsNone(proguard.lookup_method("a.b", "b"))

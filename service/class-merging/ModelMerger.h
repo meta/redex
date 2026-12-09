@@ -10,11 +10,9 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "Model.h"
-#include "Trace.h"
 
 class DexStore;
 class PassManager;
-class TypeTags;
 
 using DexStoresVector = std::vector<DexStore>;
 
@@ -29,7 +27,6 @@ class ModelMerger {
  public:
   explicit ModelMerger(const bool is_intra_dex_merging)
       : m_is_intra_dex_merging(is_intra_dex_merging) {}
-  virtual ~ModelMerger() {}
 
   std::vector<DexClass*> merge_model(Scope& scope,
                                      DexStoresVector& stores,
@@ -43,14 +40,6 @@ class ModelMerger {
   }
 
   const ModelStats& get_model_stats() const { return m_stats; }
-
- protected:
-  virtual void post_process(Model& /*model*/,
-                            TypeTags& /*type_tags*/,
-                            UnorderedMap<const DexType*, const DexMethod*>&
-                            /*mergeable_to_merger_ctor*/) {
-    TRACE(CLMG, 5, "[ClassMerging] default post process");
-  }
 
  private:
   ModelStats m_stats;

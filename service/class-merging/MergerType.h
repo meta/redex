@@ -46,10 +46,11 @@ struct MergerType {
   };
 
   /**
-   * Merged types may have implementation of interfaces that need to be
-   * merged. An InterfaceMethod for a given method retaines the set
-   * of interfaces that define that method and all the implementation
-   * across the methods.
+   * Merged types may have implementations of interface methods that need to
+   * be merged. An InterfaceMethod holds the implementations of one interface
+   * method across the mergeables, and in `overridden_meth` the method the
+   * merged dispatch falls back to for the mergeables that do not implement
+   * it, or nullptr.
    * Example:
    * interface I1 { void m(); }
    * interface I2 { void m(); void f(); }
@@ -57,11 +58,10 @@ struct MergerType {
    * class A implements I1, I2 { void m() {} void f() {} }
    * class B implements I1, I2 { void m() {} void f() {} }
    * The merger will have 2 InterfaceMethod
-   * InterfaceMethod { {I1, I2}, [A.m(), B.m()]}
-   * InterfaceMethod { {I2}, [A.f(), B.f()]}
+   * InterfaceMethod { [A.m(), B.m()] }
+   * InterfaceMethod { [A.f(), B.f()] }
    */
   struct InterfaceMethod {
-    TypeSet interfaces;
     DexMethod* overridden_meth;
     std::vector<DexMethod*> methods;
   };

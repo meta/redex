@@ -17,8 +17,6 @@ class RefChecker;
 
 namespace class_merging {
 
-struct ModelSpec;
-
 constexpr const char* INTERNAL_TYPE_TAG_FIELD_NAME = "$t";
 constexpr const char* EXTERNAL_TYPE_TAG_FIELD_NAME = "mTypeTag";
 

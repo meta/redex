@@ -14,13 +14,6 @@ namespace class_merging {
 void load_roots_subtypes_as_merging_targets(const TypeSystem& type_system,
                                             ModelSpec* spec);
 
-ModelStats merge_model(Scope& scope,
-                       ConfigFiles& conf,
-                       PassManager& mgr,
-                       DexStoresVector& stores,
-                       ModelSpec& spec,
-                       const bool is_intra_dex);
-
 ModelStats merge_model(const TypeSystem&,
                        const virtual_scope::VirtualScopes& vscopes,
                        Scope& scope,

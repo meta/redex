@@ -875,7 +875,7 @@ std::vector<DexClass*> ModelMerger::merge_model(
       update_method_profiles_stats
           ? std::optional<method_profiles::MethodProfiles*>(&method_profile)
           : std::nullopt);
-  auto mergeable_to_merger_ctor = mm.merge_methods();
+  mm.merge_methods();
   update_stats(model.get_name(), to_materialize, mm);
 
   // Rewrite strings in annotation dalvik.annotation.Signature
@@ -889,9 +889,6 @@ std::vector<DexClass*> ModelMerger::merge_model(
   // Write out mapping files
   auto method_dedup_map = mm.get_method_dedup_map();
   write_out_type_mapping(conf, type_tags, to_materialize, method_dedup_map);
-  if (!to_materialize.empty()) {
-    post_process(model, type_tags, mergeable_to_merger_ctor);
-  }
 
   // Properly update merged classes or even remove them.
   auto* no_interface = DexTypeList::make_type_list({});

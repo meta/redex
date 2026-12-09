@@ -13,8 +13,6 @@
 
 namespace class_merging {
 
-class ModelMerger;
-
 class ClassMergingPass : public Pass {
  public:
   ClassMergingPass() : Pass("ClassMergingPass") {}
@@ -45,7 +43,6 @@ class ClassMergingPass : public Pass {
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override;
 
  private:
-  std::string m_merged_type_mapping_file;
   std::vector<ModelSpec> m_model_specs;
   std::optional<size_t> m_max_num_dispatch_target = std::nullopt;
 };

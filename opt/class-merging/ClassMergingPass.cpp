@@ -368,7 +368,6 @@ void ClassMergingPass::bind_config() {
 
       size_t max_count;
       model_spec.get("max_count", 0, max_count);
-      Json::Value approximate_shaping;
       model_spec.get("approximate_shape_merging", Json::Value(),
                      model.approximate_shape_merging);
       model_spec.get("merge_types_with_static_fields", false,

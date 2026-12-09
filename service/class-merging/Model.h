@@ -295,14 +295,6 @@ class Model {
                            int32_t input_dex_version);
 
   const std::string& get_name() const { return m_spec.name; }
-  std::vector<const DexType*> get_roots() const {
-    std::vector<const DexType*> res;
-    res.reserve(m_roots.size());
-    for (auto* const root_merger : m_roots) {
-      res.push_back(root_merger->type);
-    }
-    return res;
-  }
 
   template <class HierarchyWalkerFn = void(const MergerType&)>
   void walk_hierarchy(HierarchyWalkerFn walker) {
@@ -327,16 +319,9 @@ class Model {
     return intfs != m_class_to_intfs.end() ? intfs->second : empty_set;
   }
 
-  const std::string& get_class_name_prefix() const {
-    return m_spec.class_name_prefix;
-  }
-
   const ModelSpec& get_model_spec() const { return m_spec; }
 
   const ModelStats& get_model_stats() const { return m_stats; }
-
-  bool process_method_meta() const { return m_spec.process_method_meta; }
-  bool keep_debug_info() const { return m_spec.keep_debug_info; }
 
   /**
    * Print everything about the model.
@@ -414,8 +399,6 @@ class Model {
   UnorderedMap<const DexType*, const DexType*> m_parents;
   // class to interfaces map as known to the analysis
   TypeToTypeSet m_class_to_intfs;
-  // interface to class relationship as known to the analysis
-  TypeToTypeSet m_intf_to_classes;
   // type to merger map
   UnorderedMap<const DexType*, MergerType> m_mergers;
   // Types excluded by the ModelSpec.exclude_types
@@ -520,9 +503,7 @@ class Model {
 
   // make shapes out of the model classes
   void shape_model();
-  void shape_merger(const MergerType& root,
-                    const InterDexGrouping& interdex_grouping,
-                    MergerType::ShapeCollector& shapes);
+  void shape_merger(const MergerType& root, MergerType::ShapeCollector& shapes);
   void approximate_shapes(MergerType::ShapeCollector& shapes);
   void break_by_interface(const MergerType& merger,
                           const MergerType::Shape& shape,
@@ -552,26 +533,6 @@ class Model {
     m_hierarchy[parent].insert(child);
     m_parents[child] = parent;
   }
-
-  void remove_child(const DexType* child) {
-    const auto& prev_parent_hier = m_hierarchy.find(m_parents[child]);
-    always_assert(prev_parent_hier != m_hierarchy.end());
-    auto erased = prev_parent_hier->second.erase(child);
-    always_assert(erased > 0);
-    if (prev_parent_hier->second.empty()) {
-      m_hierarchy.erase(prev_parent_hier);
-    }
-  }
-
-  void move_child_to_mergeables(MergerType& merger, const DexType* child) {
-    TRACE(CLMG, 3, "Adding child %s to merger %s", show_type(child).c_str(),
-          print(merger).c_str());
-    remove_child(child);
-    merger.mergeables.insert(child);
-  }
-
-  static std::string show_type(const DexType* type); // To avoid "Show.h" in the
-                                                     // header.
 
   // printers
   std::string print(const MergerType& merger) const;

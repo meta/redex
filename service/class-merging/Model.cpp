@@ -78,38 +78,6 @@ void load_generated_types(const ModelSpec& spec,
 }
 
 /**
- * Return true if 'left' is a subset of 'right'.
- * That is every element in left is in right as well.
- */
-template <class Set>
-bool is_subset(const Set& left, const Set& right) {
-  for (const auto& el : left) {
-    if (right.count(el) == 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void print_interface_maps(const TypeToTypeSet& intf_to_classes,
-                          const ConstTypeHashSet& types) {
-  auto intfs = unordered_to_ordered_keys(
-      intf_to_classes, [&](const DexType* first, const DexType* second) {
-        return intf_to_classes.at(first).size() <
-               intf_to_classes.at(second).size();
-      });
-  for (const auto& intf : intfs) {
-    const auto& classes = intf_to_classes.at(intf);
-    TRACE(CLMG, 8, "- interface %s -> %zu", SHOW(intf), classes.size());
-    if (classes.size() <= 5) {
-      for (const auto& cls : classes) {
-        TRACE(CLMG, 8, "\t-(%zu) %s", types.count(cls), SHOW(cls));
-      }
-    }
-  }
-}
-
-/**
  * trim shapes that have the mergeable type count less than ModelSpec.min_count
  */
 size_t trim_shapes(MergerType::ShapeCollector& shapes, size_t min_count) {
@@ -249,7 +217,6 @@ void Model::init(const Scope& scope,
   for (const auto* const root : spec.roots) {
     build_interface_map(root, {});
   }
-  print_interface_maps(m_intf_to_classes, m_spec.merging_targets);
 
   for (const auto* const root : spec.roots) {
     MergerType* root_merger = build_mergers(root);
@@ -296,7 +263,6 @@ void Model::build_interface_map(const DexType* type, TypeSet implemented) {
   if (!class_intfs.empty()) {
     for (const auto* const intf : class_intfs) {
       m_class_to_intfs[type].insert(intf);
-      m_intf_to_classes[intf].insert(type);
     }
     implemented.insert(class_intfs.begin(), class_intfs.end());
   }
@@ -363,11 +329,9 @@ MergerType& Model::create_merger_shape(
     // add the class to the mergeables of this shape
     merger.mergeables.insert(cls);
 
-    // update interface<->class maps
+    // update the class to interfaces map
     for (const auto& intf : intfs) {
-      auto erased = m_intf_to_classes[intf].erase(cls);
-      always_assert(erased > 0);
-      erased = m_class_to_intfs[cls].erase(intf);
+      auto erased = m_class_to_intfs[cls].erase(intf);
       always_assert(erased > 0);
     }
     always_assert(m_class_to_intfs[cls].empty());
@@ -388,7 +352,6 @@ MergerType& Model::create_merger_shape(
   // set up type system info for the shape
   set_parent_child(parent, shape_type);
   for (const auto& intf : intfs) {
-    m_intf_to_classes[intf].insert(shape_type);
     m_class_to_intfs[shape_type].insert(intf);
   }
 
@@ -630,7 +593,7 @@ void Model::shape_model() {
   for (auto* merger : mergers) {
     TRACE(CLMG, 6, "Build shapes from %s", SHOW(merger->type));
     MergerType::ShapeCollector shapes;
-    shape_merger(*merger, interdex_grouping, shapes);
+    shape_merger(*merger, shapes);
     approximate_shapes(shapes);
 
     m_stats.m_dropped += trim_shapes(shapes, m_spec.min_count);
@@ -647,7 +610,6 @@ void Model::shape_model() {
 }
 
 void Model::shape_merger(const MergerType& root,
-                         const InterDexGrouping& /*interdex_grouping*/,
                          MergerType::ShapeCollector& shapes) {
   // if the root has got no children there is nothing to "shape"
   const auto& children = m_hierarchy.find(root.type);
@@ -1083,10 +1045,6 @@ void Model::add_interface_scope(MergerType& merger,
   const auto& insert_to =
       [&merger, &intf_scope](MergerType::InterfaceMethod& intf_meth) {
         bool inserted = false;
-        for (const auto* intf :
-             UnorderedIterable(intf_scope.implemented_interfaces())) {
-          intf_meth.interfaces.insert(intf);
-        }
         for (const auto* vmeth : intf_scope.methods()) {
           // Skip synthetic miranda placeholders (!is_def()) -- they are not
           // real methods to merge and would crash downstream consumers (e.g.
@@ -1289,11 +1247,7 @@ void Model::distribute_virtual_methods(
             merger.intfs_methods.emplace_back();
             auto& intf_meth = merger.intfs_methods.back();
             intf_meth.overridden_meth = overridden_meth;
-            for (const auto* intf :
-                 UnorderedIterable(virt_scope->implemented_interfaces())) {
-              merger.intfs_methods.back().interfaces.insert(intf);
-            }
-            insert_list = &merger.intfs_methods.back().methods;
+            insert_list = &intf_meth.methods;
           }
           insert_list->emplace_back(virt_meth);
         } else {
@@ -1322,8 +1276,6 @@ void Model::distribute_virtual_methods(
     }
   }
 }
-
-std::string Model::show_type(const DexType* type) { return show(type); }
 
 std::string Model::print() const {
   size_t count{0};

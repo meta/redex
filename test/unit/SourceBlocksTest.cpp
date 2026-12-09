@@ -985,6 +985,39 @@ TEST_F(SourceBlocksTest,
   EXPECT_FLOAT_EQ(*sb2.get_val(0), 1e-6f);
 }
 
+// A float factor misses: 13 * float(7 / 13) is 7.0000005, a float ulp above 7,
+// and 23 * float(7 / 23) is 6.9999995, one below. Scaling gives the dominated
+// source block, and an inlined callee's entry, exactly the dominating count.
+TEST_F(SourceBlocksTest, normalize_gives_exactly_the_dominating_count) {
+  const auto* s = DexString::make_string("x");
+  SourceBlock dominating(
+      s, 0,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(7.0f, 50),
+                                    SourceBlock::Val(7.0f, 50)});
+  SourceBlock dominated(
+      s, 1,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(13.0f, 50),
+                                    SourceBlock::Val(23.0f, 50)});
+  source_blocks::normalize::normalize(&dominating, &dominated,
+                                      /*interactions=*/2);
+  EXPECT_EQ(*dominated.get_val(0), 7.0f);
+  EXPECT_EQ(*dominated.get_val(1), 7.0f);
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCallee;.f:()V" 0 (13.0 1.0) (23.0 1.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  source_blocks::normalize::normalize(code->cfg(), &dominating,
+                                      /*interactions=*/2);
+  auto* entry_sb =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  EXPECT_EQ(*entry_sb->get_val(0), 7.0f);
+  EXPECT_EQ(*entry_sb->get_val(1), 7.0f);
+}
+
 TEST_F(SourceBlocksTest, serialize_exc_injected) {
   auto* foo_method = create_method("LFoo");
 

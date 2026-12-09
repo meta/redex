@@ -81,7 +81,9 @@ class StaticFieldAccessAnalysis {
    * it may run code whose writes the analysis cannot see. Each query says
    * which instructions get entries; an instruction without one, such as one
    * added after the analysis, may run any code. The keys are valid while the
-   * initializer's code is unchanged.
+   * initializer's code is unchanged. An entry leaves out the class
+   * initializers of the classes that have started initializing on every path
+   * to the instruction.
    */
   using ClinitWrites = UnorderedMap<const IRInstruction*, Result>;
 

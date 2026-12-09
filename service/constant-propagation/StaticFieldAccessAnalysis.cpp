@@ -10,6 +10,9 @@
 #include <optional>
 #include <vector>
 
+#include <sparta/AbstractDomain.h>
+#include <sparta/MonotonicFixpointIterator.h>
+
 #include "ControlFlow.h"
 #include "DexUtil.h"
 #include "EditableCfgAdapter.h"
@@ -44,6 +47,78 @@ void for_each_static_field_access(const IRInstruction* insn,
     }
   });
 }
+
+using ClassSet = sparta::PatriciaTreeSet<const DexClass*>;
+
+// Classes whose initialization has started on every path: the set domain
+// turned upside down, so join is intersection, top (which no state of this
+// analysis reaches) holds no class, and bottom means that the code cannot run.
+class StartedClassesDomain final
+    : public sparta::AbstractDomainReverseAdaptor<
+          sparta::PatriciaTreeSetAbstractDomain<const DexClass*>,
+          StartedClassesDomain> {
+ public:
+  using AbstractDomainReverseAdaptor::AbstractDomainReverseAdaptor;
+
+  // Some compilers do not inherit the default constructor.
+  StartedClassesDomain() = default;
+
+  // Requires a domain that is not bottom; top holds no class.
+  UnorderedSet<const DexClass*> elements() const {
+    UnorderedSet<const DexClass*> classes;
+    if (!is_top()) {
+      for (const auto* cls : unwrap().elements()) {
+        classes.insert(cls);
+      }
+    }
+    return classes;
+  }
+};
+
+// Which classes have started initializing whenever a block of `clinit` is
+// entered: those that had on entry to `clinit`, and those that the
+// instructions on every path to the block have started. An instruction counts
+// only on its normal exit: when it throws, it may have thrown before
+// attempting the initialization, for example on a linking error, so a throw
+// edge adds nothing. An instruction that may start an initializer may throw,
+// so in a try region it ends its block: a throw edge drops only the
+// instruction that threw.
+//
+// Not InitClassForwardFixpointIterator: that tracks only classes with side
+// effects (InitClassesWithSideEffects), and it counts an instruction whose
+// throw edge is taken.
+class StartedClassesFixpointIterator final
+    : public sparta::MonotonicFixpointIterator<cfg::GraphInterface,
+                                               StartedClassesDomain> {
+ public:
+  explicit StartedClassesFixpointIterator(const cfg::ControlFlowGraph& cfg)
+      : MonotonicFixpointIterator(cfg) {}
+
+  // Adds the classes whose initialization has started once `insn` completed
+  // (`get_classes_started_by`), for the code that runs after it.
+  void analyze_instruction(const IRInstruction* insn,
+                           StartedClassesDomain* started) const {
+    for (const auto* started_cls : get_classes_started_by(insn)) {
+      started->unwrap().add(started_cls);
+    }
+  }
+
+  // A block's instructions count on its outgoing edges.
+  void analyze_node(const NodeId& /* block */,
+                    StartedClassesDomain* /* started */) const override {}
+
+  StartedClassesDomain analyze_edge(
+      const EdgeId& edge,
+      const StartedClassesDomain& started_at_exit) const override {
+    auto started = started_at_exit;
+    if (edge->type() != cfg::EDGE_THROW) {
+      for (const auto& mie : InstructionIterable(edge->src())) {
+        analyze_instruction(mie.insn, &started);
+      }
+    }
+    return started;
+  }
+};
 
 } // namespace
 
@@ -626,6 +701,7 @@ StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
   for (const auto* field : cls->get_sfields()) {
     own_fields.add(field);
   }
+  const auto& cfg = clinit->get_code()->cfg();
   auto has_entry = [&](const IRInstruction* insn) {
     if (opcode::is_an_invoke(insn->opcode())) {
       return kind == ClinitAccessKind::WritesOfCalls;
@@ -633,21 +709,46 @@ StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
     return kind == ClinitAccessKind::WritesOfStartedClinits &&
            !get_clinits_run_by(clinit, insn).empty();
   };
-  const auto started = get_classes_started_initializing(clinit);
-  for (const auto& mie :
-       cfg::ConstInstructionIterable(clinit->get_code()->cfg())) {
-    const auto* insn = mie.insn;
-    if (!has_entry(insn)) {
-      continue;
+  // Skips the per-block analysis when no instruction gets an entry.
+  if (std::none_of(cfg::ConstInstructionIterable(cfg).begin(),
+                   cfg::ConstInstructionIterable(cfg).end(),
+                   [&](const auto& mie) { return has_entry(mie.insn); })) {
+    return accesses;
+  }
+  StartedClassesFixpointIterator started_at_block(cfg);
+  const auto started_on_entry_classes =
+      get_classes_started_initializing(clinit);
+  ClassSet started_on_entry_set;
+  for (const auto* started_cls : UnorderedIterable(started_on_entry_classes)) {
+    started_on_entry_set.insert(started_cls);
+  }
+  const StartedClassesDomain started_on_entry(std::move(started_on_entry_set));
+  started_at_block.run(started_on_entry);
+  for (auto* block : cfg.blocks()) {
+    auto started = started_at_block.get_entry_state_at(block);
+    if (started.is_bottom()) {
+      // The block cannot run; its instructions still get entries, as at the
+      // start of the initializer, so that every instruction that may run other
+      // code has one.
+      started = started_on_entry;
     }
-    auto at_insn = writes_in_context(
-        analyze_code_run_by(clinit, insn, Access::Write), started);
-    // Top stays distinct from the set of all the class's fields: for unknown
-    // code, a caller still keeps the fields that only this initializer writes.
-    if (!at_insn.is_top()) {
-      at_insn.meet_with(own_fields);
+    for (const auto& mie : InstructionIterable(block)) {
+      const auto* insn = mie.insn;
+      if (has_entry(insn)) {
+        auto at_insn =
+            writes_in_context(analyze_code_run_by(clinit, insn, Access::Write),
+                              started.elements());
+        // Top stays distinct from the set of all the class's fields: for
+        // unknown code, a caller still keeps the fields that only this
+        // initializer writes.
+        if (!at_insn.is_top()) {
+          at_insn.meet_with(own_fields);
+        }
+        accesses.emplace(insn, std::move(at_insn));
+      }
+      // The instructions after it in the block run only if it completed.
+      started_at_block.analyze_instruction(insn, &started);
     }
-    accesses.emplace(insn, std::move(at_insn));
   }
   return accesses;
 }

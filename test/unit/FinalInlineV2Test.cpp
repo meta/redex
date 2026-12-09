@@ -5595,3 +5595,428 @@ TEST_F(FinalInlineTest,
 
   EXPECT_EQ(field_y->get_static_value()->value(), 1);
 }
+
+// Reading `B.value` runs B's initializer, whose `set` writes 7 to `A.x`,
+// before A writes 1 to it. Reading `B.other` then cannot run that initializer
+// again, so `Y = x` folds to 1.
+TEST_F(FinalInlineTest, fieldReadAfterInitializerStartedOnEveryPathFolded) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.x:I", &a_creator);
+  auto* field_y = create_field_with_zero_value(
+      "LA;.Y:I", &a_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+      (
+        (sget "LB;.value:I")
+        (move-result-pseudo v1)
+        (const v0 1)
+        (sput v0 "LA;.x:I")
+        (sget "LB;.other:I")
+        (move-result-pseudo v1)
+        (sget "LA;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LA;.Y:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LB;.value:I", &b_creator);
+  create_field_with_zero_value("LB;.other:I", &b_creator);
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LB;.<clinit>:()V"
+      (
+        (invoke-static () "LB;.set:()V")
+        (return-void)
+      )
+    )
+  )"));
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LB;.set:()V"
+      (
+        (const v0 7)
+        (sput v0 "LA;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* b_cls = b_creator.create();
+
+  run({a_cls, b_cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 1);
+}
+
+// As above, but A reads `B.value` only if `C.flag` is set:
+//   static { if (C.flag != 0) { t = B.value; } x = 1; t = B.other; Y = x; }
+// If `C.flag` is 0, reading `B.other` runs B's initializer, which writes 7 to
+// `x` after A wrote 1, so `Y` is not known to be 1.
+TEST_F(FinalInlineTest, fieldReadAfterInitializerStartedOnOneBranchNotFolded) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.x:I", &a_creator);
+  auto* field_y = create_field_with_zero_value(
+      "LA;.Y:I", &a_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+      (
+        (sget "LC;.flag:I")
+        (move-result-pseudo v2)
+        (if-eqz v2 :join)
+        (sget "LB;.value:I")
+        (move-result-pseudo v1)
+        (:join)
+        (const v0 1)
+        (sput v0 "LA;.x:I")
+        (sget "LB;.other:I")
+        (move-result-pseudo v1)
+        (sget "LA;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LA;.Y:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LB;.value:I", &b_creator);
+  create_field_with_zero_value("LB;.other:I", &b_creator);
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LB;.<clinit>:()V"
+      (
+        (invoke-static () "LB;.set:()V")
+        (return-void)
+      )
+    )
+  )"));
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LB;.set:()V"
+      (
+        (const v0 7)
+        (sput v0 "LA;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* b_cls = b_creator.create();
+
+  // C's only code sets `flag`, so its value is unknown in A's initializer.
+  ClassCreator c_creator(DexType::make_type("LC;"));
+  c_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LC;.flag:I", &c_creator);
+  c_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LC;.set:(I)V"
+      (
+        (load-param v0)
+        (sput v0 "LC;.flag:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* c_cls = c_creator.create();
+
+  run({a_cls, b_cls, c_cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+  EXPECT_NE(assembler::to_string(a_cls->get_clinit()->get_code())
+                .find("(sget \"LA;.x:I\")"),
+            std::string::npos);
+}
+
+// Java, where `Sub` is initialized first, so that `A`'s initializer runs
+// inside `Base`'s:
+//   class Base { static { Helper.touchA(); } }
+//   class Helper { static void touchA() { int t = A.x; } }
+//   interface K { int k = W.set(); default void m() {} }
+//   class W { static int set() { A.x = 7; return 0; } }
+//   class Sub extends Base implements K { static int b; }
+//   class A {
+//     static int x;
+//     static final int Y;
+//     static { int t = Sub.b; x = 1; t = K.k; Y = x; }
+//   }
+// Initializing `Sub` runs `Base`'s initializer before `K`'s. When `A`'s
+// initializer reads `Sub.b`, `Sub` is already being initialized, so the read
+// starts nothing, and `K` has not started yet. Reading `K.k` then runs `K`'s
+// initializer, which writes 7 to `x`, so `Y` is 7, not 1.
+TEST_F(FinalInlineTest,
+       superinterfaceOfClassBeingInitializedNotAssumedStarted) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.x:I", &a_creator);
+  auto* field_y = create_field_with_zero_value(
+      "LA;.Y:I", &a_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+      (
+        (sget "LSub;.b:I")
+        (move-result-pseudo v1)
+        (const v0 1)
+        (sput v0 "LA;.x:I")
+        (sget "LK;.k:I")
+        (move-result-pseudo v1)
+        (sget "LA;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LA;.Y:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+
+  ClassCreator helper_creator(DexType::make_type("LHelper;"));
+  helper_creator.set_super(type::java_lang_Object());
+  helper_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LHelper;.touchA:()V"
+      (
+        (sget "LA;.x:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* helper = helper_creator.create();
+
+  ClassCreator w_creator(DexType::make_type("LW;"));
+  w_creator.set_super(type::java_lang_Object());
+  w_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LW;.set:()I"
+      (
+        (const v0 7)
+        (sput v0 "LA;.x:I")
+        (const v0 0)
+        (return v0)
+      )
+    )
+  )"));
+  auto* w_cls = w_creator.create();
+
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LHelper;.touchA:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator k_creator(DexType::make_type("LK;"));
+  k_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  k_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LK;.k:I", &k_creator,
+                               ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  k_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LK;.<clinit>:()V"
+      (
+        (invoke-static () "LW;.set:()I")
+        (move-result v0)
+        (sput v0 "LK;.k:I")
+        (return-void)
+      )
+    )
+  )"));
+  k_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LK;.m:()V"
+      (
+        (load-param-object v0)
+        (return-void)
+      )
+    )
+  )"));
+  auto* k_cls = k_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  sub_creator.add_interface(DexType::make_type("LK;"));
+  create_field_with_zero_value("LSub;.b:I", &sub_creator);
+  auto* sub = sub_creator.create();
+
+  run({a_cls, helper, w_cls, base, k_cls, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}
+
+// Java-like:
+//   abstract class Abs {
+//     static int f;
+//     static { set(); }
+//     static void set() { Foo.x = 7; }
+//   }
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static {
+//       try { new Abs(); } catch (Throwable t) {}  // throws InstantiationError
+//       x = 1;
+//       int unused = Abs.f;  // runs Abs's initializer: x = 7
+//       Y = x;
+//     }
+//   }
+// `new-instance` of an abstract class throws before it starts the class's
+// initializer, so the read of `Abs.f` still runs it and `Y` is 7, not 1. The
+// analysis needs no rule for abstract classes: on the handler's path the
+// `new-instance` did not complete, so it does not count as having started
+// the initializer.
+TEST_F(FinalInlineTest, abstractNewInstanceDoesNotStartInitializer) {
+  ClassCreator abs_creator(DexType::make_type("LAbs;"));
+  abs_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  abs_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LAbs;.f:I", &abs_creator);
+  abs_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LAbs;.<clinit>:()V"
+      (
+        (invoke-static () "LAbs;.set:()V")
+        (return-void)
+      )
+    )
+  )"));
+  abs_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LAbs;.set:()V"
+      (
+        (const v0 7)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* abs = abs_creator.create();
+
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (.try_start t)
+        (new-instance "LAbs;")
+        (move-result-pseudo-object v1)
+        (.try_end t)
+        (:after)
+        (const v0 1)
+        (sput v0 "LFoo;.x:I")
+        (sget "LAbs;.f:I")
+        (move-result-pseudo v2)
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LFoo;.Y:I")
+        (return-void)
+        (.catch (t))
+        (move-exception v3)
+        (goto :after)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({abs, foo}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}
+
+// Java-like:
+//   class Base {
+//     static int f;
+//     static { set(); }
+//     static void set() { Foo.x = 7; }
+//   }
+//   class Child extends Base {}
+//   class Foo {
+//     static int x;
+//     static final int Y;
+//     static {
+//       try { new Child(); } catch (Throwable t) {}
+//       x = 1;
+//       int unused = Base.f;
+//       Y = x;
+//     }
+//   }
+// `new Child()` may throw before it starts any initializer, for example when
+// `Child` fails to link at run time, so on the handler's path the read of
+// `Base.f` may still run `Base`'s initializer and `Y` may be 7, not 1. The
+// test needs only the exception edge, not a class that fails to link.
+TEST_F(FinalInlineTest, newInstanceThatThrowsMayNotStartSuperclassInitializer) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBase;.f:I", &base_creator);
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LBase;.set:()V")
+        (return-void)
+      )
+    )
+  )"));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBase;.set:()V"
+      (
+        (const v0 7)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+      (
+        (load-param-object v0)
+        (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator child_creator(DexType::make_type("LChild;"));
+  child_creator.set_super(DexType::make_type("LBase;"));
+  child_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LChild;.<init>:()V"
+      (
+        (load-param-object v0)
+        (invoke-direct (v0) "LBase;.<init>:()V")
+        (return-void)
+      )
+    )
+  )"));
+  auto* child = child_creator.create();
+
+  create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  auto* field_y = create_field_with_zero_value(
+      "LFoo;.Y:I", m_cc.get(), ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (.try_start t)
+        (new-instance "LChild;")
+        (move-result-pseudo-object v1)
+        (invoke-direct (v1) "LChild;.<init>:()V")
+        (.try_end t)
+        (:after)
+        (const v0 1)
+        (sput v0 "LFoo;.x:I")
+        (sget "LBase;.f:I")
+        (move-result-pseudo v2)
+        (sget "LFoo;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LFoo;.Y:I")
+        (return-void)
+        (.catch (t))
+        (move-exception v3)
+        (goto :after)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  run({base, child, foo}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}

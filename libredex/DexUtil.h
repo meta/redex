@@ -81,6 +81,17 @@ std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
                                            const IRInstruction* insn);
 
 /**
+ * The classes that are part of the app (`!is_external()`) whose initialization
+ * has started once `insn` has completed normally: the class it demands and that
+ * class's superclasses, but not the superinterfaces initialized with it. When
+ * the demanded class is already being initialized, as when `insn` runs inside
+ * the initializer of one of its superclasses, the demand initializes nothing,
+ * and the superinterfaces may not have started yet: they start after the
+ * superclass initializer returns (JLS 12.4.2, step 7).
+ */
+std::vector<const DexClass*> get_classes_started_by(const IRInstruction* insn);
+
+/**
  * The class initializers that initializing `cls` runs before its own: those
  * of its superclasses and of its superinterfaces that declare default methods.
  * As above, the result is an unordered set of initializers of classes inside

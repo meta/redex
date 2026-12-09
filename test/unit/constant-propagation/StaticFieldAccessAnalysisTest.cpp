@@ -1239,3 +1239,98 @@ TEST_F(StaticFieldAccessAnalysisTest,
       lazy_writes.contains(DexField::get_field("LRootVirtual;.x:I")->as_def()));
   EXPECT_EQ(lazy_writes, writes_at_invoke(eager, root));
 }
+
+// class B { static int first, second, third; static { A.x = 7; } }
+// class A {
+//   static int x;
+//   static boolean flag;
+//   static {
+//     if (flag) { int t = B.first; }
+//     int u = B.second;  // B's initializer has not run if `flag` is false
+//     int v = B.third;   // B's initializer has started on every path
+//     helper();
+//   }
+//   static void helper() {}
+// }
+// Each read of a B field gets an entry with what B's initializer may write;
+// the entry is empty once B has started initializing on every path to the
+// read. The call gets none.
+TEST_F(StaticFieldAccessAnalysisTest,
+       StartedClinitWritesCountInitializersNotStartedOnEveryPath) {
+  auto* b = assembler::class_from_string(R"(
+    (class (public) "LB;"
+      (field (public static) "LB;.first:I")
+      (field (public static) "LB;.second:I")
+      (field (public static) "LB;.third:I")
+      (method (public static constructor) "LB;.<clinit>:()V"
+        (
+          (const v0 7)
+          (sput v0 "LA;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* a = assembler::class_from_string(R"(
+    (class (public) "LA;"
+      (field (public static) "LA;.x:I")
+      (field (public static) "LA;.flag:Z")
+      (method (public static constructor) "LA;.<clinit>:()V"
+        (
+          (sget-boolean "LA;.flag:Z")
+          (move-result-pseudo v0)
+          (if-eqz v0 :join)
+          (sget "LB;.first:I")
+          (move-result-pseudo v1)
+          (:join)
+          (sget "LB;.second:I")
+          (move-result-pseudo v1)
+          (sget "LB;.third:I")
+          (move-result-pseudo v1)
+          (invoke-static () "LA;.helper:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LA;.helper:()V"
+        (
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{b, a};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto graph = cp::build_class_init_graph(scope);
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
+
+  auto writes = analysis.analyze_started_clinit_writes(a);
+  auto* x = DexField::get_field("LA;.x:I")->as_def();
+  auto entry =
+      [&](const char* field) -> const cp::StaticFieldAccessAnalysis::Result* {
+    for (const auto& mie :
+         cfg::InstructionIterable(a->get_clinit()->get_code()->cfg())) {
+      if (opcode::is_an_sget(mie.insn->opcode()) &&
+          show(mie.insn->get_field()) == field) {
+        auto it = writes.find(mie.insn);
+        return it == writes.end() ? nullptr : &it->second;
+      }
+    }
+    ADD_FAILURE() << "no read of " << field;
+    return nullptr;
+  };
+  for (const auto* field : {"LB;.first:I", "LB;.second:I"}) {
+    SCOPED_TRACE(field);
+    const auto* at = entry(field);
+    ASSERT_NE(at, nullptr);
+    ASSERT_FALSE(at->is_top());
+    EXPECT_EQ(at->size(), 1);
+    EXPECT_TRUE(at->contains(x));
+  }
+  const auto* third = entry("LB;.third:I");
+  ASSERT_NE(third, nullptr);
+  ASSERT_FALSE(third->is_top());
+  EXPECT_EQ(third->size(), 0);
+  EXPECT_EQ(entry("LA;.flag:Z"), nullptr);
+  EXPECT_EQ(writes.size(), 3);
+}

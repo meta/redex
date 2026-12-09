@@ -161,6 +161,18 @@ std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
   return clinits;
 }
 
+std::vector<const DexClass*> get_classes_started_by(const IRInstruction* insn) {
+  std::vector<const DexClass*> classes;
+  const auto* type =
+      get_init_class_type_demand(insn, /* skip_assumenosideeffects */ false);
+  for (const auto* cls = type == nullptr ? nullptr : type_class(type);
+       cls != nullptr && !cls->is_external();
+       cls = type_class(cls->get_super_class())) {
+    classes.push_back(cls);
+  }
+  return classes;
+}
+
 std::vector<DexMethod*> get_clinits_run_before(const DexClass* cls) {
   std::vector<DexMethod*> clinits;
   for (const auto* initialized : get_classes_initialized_with(cls, {})) {

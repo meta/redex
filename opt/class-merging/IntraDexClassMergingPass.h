@@ -16,7 +16,7 @@
 
 #include "InterDex.h"
 #include "InterDexReshuffleImpl.h"
-#include "Model.h"
+#include "ModelSpec.h"
 #include "Pass.h"
 
 namespace class_merging {

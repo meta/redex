@@ -9,7 +9,7 @@
 
 #include "Pass.h"
 
-#include "Model.h"
+#include "ModelSpec.h"
 
 namespace class_merging {
 

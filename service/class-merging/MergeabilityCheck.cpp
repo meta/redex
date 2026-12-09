@@ -17,7 +17,7 @@
 #include "IRCode.h"
 #include "LiveRange.h"
 #include "MethodUtil.h"
-#include "Model.h"
+#include "ModelSpec.h"
 #include "ReachableClasses.h"
 #include "RefChecker.h"
 #include "Resolver.h"

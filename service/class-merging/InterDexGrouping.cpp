@@ -8,7 +8,7 @@
 #include "InterDexGrouping.h"
 
 #include "Debug.h"
-#include "Model.h"
+#include "ModelSpec.h"
 #include "ScopedCFG.h"
 #include "Show.h"
 #include "SourceBlocks.h"

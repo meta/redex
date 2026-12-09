@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "Model.h"
+#include "ModelSpec.h"
 #include "Pass.h"
 
 namespace class_merging {

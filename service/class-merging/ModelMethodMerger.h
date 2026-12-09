@@ -14,7 +14,8 @@
 #include "IRInstruction.h"
 #include "MergerType.h"
 #include "MethodProfiles.h"
-#include "Model.h"
+#include "ModelSpec.h"
+#include "ModelStats.h"
 #include "TypeTags.h"
 
 struct InterfaceMethod;

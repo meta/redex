@@ -9,18 +9,22 @@
 
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "Creators.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "ProguardConfiguration.h"
 #include "ProguardMap.h"
 #include "ProguardMatcher.h"
 #include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
+#include "Resolver.h"
 #include "ScopedCFG.h"
 #include "Walkers.h"
 
@@ -53,6 +57,59 @@ cp::StaticFieldAccessAnalysis::Result writes_at_invoke(
   }
   ADD_FAILURE() << "no write summary for an invoke of " << show(cls);
   return cp::StaticFieldAccessAnalysis::Result();
+}
+
+// interface IRun { void run(); }
+Scope make_irun_scope() {
+  ClassCreator irun_creator(DexType::make_type("LIRun;"));
+  irun_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  irun_creator.set_super(type::java_lang_Object());
+  irun_creator.add_method(
+      DexMethod::make_method("LIRun;.run:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+  return {irun_creator.create()};
+}
+
+// For the only invoke in `method`: the methods other than class initializers
+// that `graph` links it to, and the method that the analysis resolves it to.
+struct GraphCall {
+  UnorderedSet<const DexMethod*> callees;
+  const DexMethod* resolved{nullptr};
+};
+GraphCall graph_call_in(const call_graph::Graph& graph,
+                        const DexMethod* method) {
+  GraphCall call;
+  for (const auto& mie :
+       cfg::ConstInstructionIterable(method->get_code()->cfg())) {
+    if (!opcode::is_an_invoke(mie.insn->opcode())) {
+      continue;
+    }
+    call.resolved = resolve_invoke_method(mie.insn, method);
+    for (const auto* callee :
+         UnorderedIterable(resolve_callees_in_graph(graph, mie.insn))) {
+      if (!method::is_clinit(callee)) {
+        call.callees.insert(callee);
+      }
+    }
+  }
+  return call;
+}
+
+// Asserts that `graph` links the only invoke in the class initializer of `cls`
+// to exactly `callees` and does not mark the method it resolves to, if any, as
+// dynamic.
+void expect_graph_links(const call_graph::Graph& graph,
+                        const DexClass* cls,
+                        const std::vector<std::string>& callees) {
+  auto call = graph_call_in(graph, cls->get_clinit());
+  EXPECT_EQ(call.callees.size(), callees.size());
+  for (const auto& name : callees) {
+    auto* callee = DexMethod::get_method(name);
+    EXPECT_TRUE(callee != nullptr && call.callees.count(callee->as_def()) != 0)
+        << name;
+  }
+  EXPECT_TRUE(call.resolved == nullptr ||
+              graph.get_dynamic_methods().count(call.resolved) == 0);
 }
 
 } // namespace
@@ -522,4 +579,382 @@ TEST_F(StaticFieldAccessAnalysisTest,
   ASSERT_FALSE(writes.is_top());
   EXPECT_EQ(writes.size(), 1);
   EXPECT_TRUE(writes.contains(DexField::get_field("LACycle;.f:I")->as_def()));
+}
+
+// abstract class AbstractRun extends MissingBase implements IRun {}
+// class SubRun extends AbstractRun { public void run() {} }
+// class FooSub { static int x; static { FooSub.run.run(); } }
+// class PlainRun extends AbstractRun {}
+// where the call is an invoke-virtual of AbstractRun.run. It does not resolve
+// in the app: on a PlainRun, which declares no run(), it runs the one from
+// MissingBase.
+TEST_F(StaticFieldAccessAnalysisTest, UnresolvedVirtualCallReadsAny) {
+  auto scope = make_irun_scope();
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public abstract) "LAbstractRun;" extends "LMissingBase;"
+        implements "LIRun;")
+  )"));
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public) "LSubRun;" extends "LAbstractRun;"
+      (method (public) "LSubRun;.run:()V"
+        ((load-param-object v0) (return-void)))
+    )
+  )"));
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public) "LPlainRun;" extends "LAbstractRun;")
+  )"));
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFooSub;"
+      (field (public static) "LFooSub;.x:I")
+      (field (public static) "LFooSub;.run:LAbstractRun;")
+      (method (public static constructor) "LFooSub;.<clinit>:()V"
+        (
+          (sget-object "LFooSub;.run:LAbstractRun;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LAbstractRun;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  scope.push_back(foo);
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto graph = call_graph::multiple_callee_graph(
+      *method_override_graph, scope, /* big_override_threshold */ 5);
+  // The call resolves to no method, and the graph links it to none.
+  {
+    auto call = graph_call_in(graph, foo->get_clinit());
+    EXPECT_EQ(call.resolved, nullptr);
+  }
+  expect_graph_links(graph, foo, {});
+  cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
+
+  EXPECT_TRUE(analysis.analyze_reads(foo->get_clinit()).is_top());
+}
+
+// class Runner { void run() { FooRunner.seen = FooRunner.y; } }
+// class FooRunner {
+//   static int y;
+//   static int seen;
+//   static Runner runner;
+//   static { FooRunner.runner.run(); }
+// }
+// Nothing overrides Runner.run, so the call runs only it, and the analysis
+// reads what it reads.
+TEST_F(StaticFieldAccessAnalysisTest,
+       DispatchCallWithAllTargetsKnownReadsWhatTheyRead) {
+  Scope scope{assembler::class_from_string(R"(
+    (class (public) "LRunner;"
+      (method (public) "LRunner;.run:()V"
+        (
+          (load-param-object v1)
+          (sget "LFooRunner;.y:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFooRunner;.seen:I")
+          (return-void)
+        )
+      )
+    )
+  )"),
+              assembler::class_from_string(R"(
+    (class (public) "LFooRunner;"
+      (field (public static) "LFooRunner;.y:I")
+      (field (public static) "LFooRunner;.seen:I")
+      (field (public static) "LFooRunner;.runner:LRunner;")
+      (method (public static constructor) "LFooRunner;.<clinit>:()V"
+        (
+          (sget-object "LFooRunner;.runner:LRunner;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LRunner;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )")};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto clinit_graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  auto multiple_graph = call_graph::multiple_callee_graph(
+      *method_override_graph, scope, /* big_override_threshold */ 5);
+  for (const auto* graph : {&clinit_graph, &multiple_graph}) {
+    cp::StaticFieldAccessAnalysis analysis(*graph, *method_override_graph, {});
+    auto reads = analysis.analyze_reads(
+        type_class(DexType::get_type("LFooRunner;"))->get_clinit());
+    ASSERT_FALSE(reads.is_top());
+    EXPECT_TRUE(
+        reads.contains(DexField::get_field("LFooRunner;.y:I")->as_def()));
+    EXPECT_FALSE(
+        reads.contains(DexField::get_field("LFooRunner;.seen:I")->as_def()));
+  }
+}
+
+// interface Task { default void run() { FooTask.seen = FooTask.y; } }
+// class Adapter extends MissingBase implements Task {}
+// class FooTask {
+//   static int y;
+//   static int seen;
+//   static Task task;
+//   static { FooTask.task.run(); }
+// }
+// where MissingBase is missing from the input, so it is not part of the app.
+// On an Adapter, the call runs the run() that MissingBase may declare. Redex
+// assumes that such a method reads no static field of the app itself (liberty
+// "Static Initializers"), and code of the app it calls back may see the
+// values the initializer stores after the call, so the analysis reads what
+// Task.run reads, the one method the class initializer graph links the call
+// to.
+TEST_F(
+    StaticFieldAccessAnalysisTest,
+    DefaultMethodCallOnAClassWithAMissingSuperclassReadsWhatTheDefaultReads) {
+  ClassCreator task_creator(DexType::make_type("LTask;"));
+  task_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  task_creator.set_super(type::java_lang_Object());
+  task_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LTask;.run:()V"
+      (
+        (load-param-object v1)
+        (sget "LFooTask;.y:I")
+        (move-result-pseudo v0)
+        (sput v0 "LFooTask;.seen:I")
+        (return-void)
+      )
+    )
+  )"));
+  Scope scope{task_creator.create(), assembler::class_from_string(R"(
+    (class (public) "LAdapter;" extends "LMissingBase;" implements "LTask;")
+  )"),
+              assembler::class_from_string(R"(
+    (class (public) "LFooTask;"
+      (field (public static) "LFooTask;.y:I")
+      (field (public static) "LFooTask;.seen:I")
+      (field (public static) "LFooTask;.task:LTask;")
+      (method (public static constructor) "LFooTask;.<clinit>:()V"
+        (
+          (sget-object "LFooTask;.task:LTask;")
+          (move-result-pseudo-object v0)
+          (invoke-interface (v0) "LTask;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )")};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  // The graph links the call only to Task.run, which nothing overrides.
+  expect_graph_links(graph, type_class(DexType::get_type("LFooTask;")),
+                     {"LTask;.run:()V"});
+  cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
+
+  auto reads = analysis.analyze_reads(
+      type_class(DexType::get_type("LFooTask;"))->get_clinit());
+  ASSERT_FALSE(reads.is_top());
+  EXPECT_EQ(reads.size(), 2);
+  EXPECT_TRUE(
+      reads.contains(DexField::get_field("LFooTask;.task:LTask;")->as_def()));
+  EXPECT_TRUE(reads.contains(DexField::get_field("LFooTask;.y:I")->as_def()));
+}
+
+// interface TaskV { default void run() { FooTaskV.seen = FooTaskV.y; } }
+// class PlainTask implements TaskV {}
+// class FooTaskV {
+//   static int y;
+//   static int seen;
+//   static PlainTask task;
+//   static { FooTaskV.task.run(); }
+// }
+// javac compiles the call to an invoke-virtual of PlainTask.run, which
+// PlainTask inherits from TaskV. The analysis resolves the call to TaskV.run,
+// as the graphs do, and reads what TaskV.run reads.
+TEST_F(StaticFieldAccessAnalysisTest,
+       VirtualCallOfDefaultMethodThroughAClassReadsWhatTheDefaultReads) {
+  create_object_class();
+  ClassCreator task_creator(DexType::make_type("LTaskV;"));
+  task_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  task_creator.set_super(type::java_lang_Object());
+  task_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LTaskV;.run:()V"
+      (
+        (load-param-object v1)
+        (sget "LFooTaskV;.y:I")
+        (move-result-pseudo v0)
+        (sput v0 "LFooTaskV;.seen:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFooTaskV;"
+      (field (public static) "LFooTaskV;.y:I")
+      (field (public static) "LFooTaskV;.seen:I")
+      (field (public static) "LFooTaskV;.task:LPlainTask;")
+      (method (public static constructor) "LFooTaskV;.<clinit>:()V"
+        (
+          (sget-object "LFooTaskV;.task:LPlainTask;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LPlainTask;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{task_creator.create(), assembler::class_from_string(R"(
+    (class (public) "LPlainTask;" implements "LTaskV;")
+  )"),
+              foo};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto clinit_graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  auto multiple_graph = call_graph::multiple_callee_graph(
+      *method_override_graph, scope, /* big_override_threshold */ 5);
+  for (const auto* graph : {&clinit_graph, &multiple_graph}) {
+    expect_graph_links(*graph, foo, {"LTaskV;.run:()V"});
+    EXPECT_EQ(graph_call_in(*graph, foo->get_clinit()).resolved,
+              DexMethod::get_method("LTaskV;.run:()V"));
+    cp::StaticFieldAccessAnalysis analysis(*graph, *method_override_graph, {});
+
+    auto reads = analysis.analyze_reads(foo->get_clinit());
+    ASSERT_FALSE(reads.is_top());
+    EXPECT_EQ(reads.size(), 2);
+    EXPECT_TRUE(reads.contains(
+        DexField::get_field("LFooTaskV;.task:LPlainTask;")->as_def()));
+    EXPECT_TRUE(
+        reads.contains(DexField::get_field("LFooTaskV;.y:I")->as_def()));
+  }
+}
+
+// interface TaskS { default void run() { FooTaskS.seen = FooTaskS.y; } }
+// class BaseTask implements TaskS {}
+// class SubTask extends BaseTask { void call() { super.run(); } }
+// class FooTaskS {
+//   static int y;
+//   static int seen;
+//   static SubTask task;
+//   static { FooTaskS.task.call(); }
+// }
+// The invoke-super of BaseTask.run that javac compiles `super.run()` to
+// resolves to TaskS.run, the default BaseTask inherits, for the analysis as
+// for the graphs, so the analysis reads what TaskS.run reads.
+TEST_F(StaticFieldAccessAnalysisTest,
+       SuperCallOfDefaultMethodThroughAClassReadsWhatTheDefaultReads) {
+  create_object_class();
+  ClassCreator task_creator(DexType::make_type("LTaskS;"));
+  task_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  task_creator.set_super(type::java_lang_Object());
+  task_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LTaskS;.run:()V"
+      (
+        (load-param-object v1)
+        (sget "LFooTaskS;.y:I")
+        (move-result-pseudo v0)
+        (sput v0 "LFooTaskS;.seen:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFooTaskS;"
+      (field (public static) "LFooTaskS;.y:I")
+      (field (public static) "LFooTaskS;.seen:I")
+      (field (public static) "LFooTaskS;.task:LSubTask;")
+      (method (public static constructor) "LFooTaskS;.<clinit>:()V"
+        (
+          (sget-object "LFooTaskS;.task:LSubTask;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LSubTask;.call:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{task_creator.create(), assembler::class_from_string(R"(
+    (class (public) "LBaseTask;" implements "LTaskS;")
+  )"),
+              assembler::class_from_string(R"(
+    (class (public) "LSubTask;" extends "LBaseTask;"
+      (method (public) "LSubTask;.call:()V"
+        (
+          (load-param-object v0)
+          (invoke-super (v0) "LBaseTask;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )"),
+              foo};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto clinit_graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  auto multiple_graph = call_graph::multiple_callee_graph(
+      *method_override_graph, scope, /* big_override_threshold */ 5);
+  auto* call = DexMethod::get_method("LSubTask;.call:()V")->as_def();
+  for (const auto* graph : {&clinit_graph, &multiple_graph}) {
+    auto super_call = graph_call_in(*graph, call);
+    EXPECT_EQ(super_call.resolved, DexMethod::get_method("LTaskS;.run:()V"));
+    EXPECT_EQ(super_call.callees.size(), 1);
+    EXPECT_EQ(super_call.callees.count(
+                  DexMethod::get_method("LTaskS;.run:()V")->as_def()),
+              1);
+    cp::StaticFieldAccessAnalysis analysis(*graph, *method_override_graph, {});
+
+    auto reads = analysis.analyze_reads(foo->get_clinit());
+    ASSERT_FALSE(reads.is_top());
+    EXPECT_EQ(reads.size(), 2);
+    EXPECT_TRUE(reads.contains(
+        DexField::get_field("LFooTaskS;.task:LSubTask;")->as_def()));
+    EXPECT_TRUE(
+        reads.contains(DexField::get_field("LFooTaskS;.y:I")->as_def()));
+  }
+}
+
+// As UnresolvedVirtualCallReadsAny, for writes: an invoke-virtual of
+// AbstractRun.run does not resolve in the app, so it may write any field.
+TEST_F(StaticFieldAccessAnalysisTest, UnresolvedVirtualCallWritesAny) {
+  auto scope = make_irun_scope();
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public abstract) "LAbstractRun;" extends "LMissingBase;"
+        implements "LIRun;")
+  )"));
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public) "LSubRun;" extends "LAbstractRun;"
+      (method (public) "LSubRun;.run:()V"
+        ((load-param-object v0) (return-void)))
+    )
+  )"));
+  scope.push_back(assembler::class_from_string(R"(
+    (class (public) "LPlainRun;" extends "LAbstractRun;")
+  )"));
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFooSubW;"
+      (field (public static) "LFooSubW;.x:I")
+      (field (public static) "LFooSubW;.run:LAbstractRun;")
+      (method (public static constructor) "LFooSubW;.<clinit>:()V"
+        (
+          (sget-object "LFooSubW;.run:LAbstractRun;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LAbstractRun;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  scope.push_back(foo);
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto graph = call_graph::multiple_callee_graph(
+      *method_override_graph, scope, /* big_override_threshold */ 5);
+  // The call resolves to no method, and the graph links it to none.
+  {
+    auto call = graph_call_in(graph, foo->get_clinit());
+    EXPECT_EQ(call.resolved, nullptr);
+  }
+  expect_graph_links(graph, foo, {});
+  cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
+
+  EXPECT_TRUE(writes_at_invoke(analysis, foo).is_top());
 }

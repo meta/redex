@@ -432,10 +432,10 @@ bool StaticFieldAccessAnalysis::for_each_method_set_run_by(
       }
       return;
     }
+    // An invoke resolves as the call graphs resolve it.
     auto* callee_method_def =
-        method_handle == nullptr
-            ? resolve_method(method_ref, opcode_to_search(op), method)
-            : resolve_method_handle(method_handle, method);
+        method_handle == nullptr ? resolve_invoke_method(insn, method)
+                                 : resolve_method_handle(method_handle, method);
     if (skip_unseen(callee_method_def)) {
       return;
     }
@@ -452,15 +452,25 @@ bool StaticFieldAccessAnalysis::for_each_method_set_run_by(
         }
       }
     }
+    if (callees.empty()) {
+      give_up();
+      return;
+    }
+    // The call graph strategies link a virtual, interface or super call only
+    // when it resolves with `resolve_invoke_method`, as above.
+    if (dispatches || opcode::is_invoke_super(op)) {
+      always_assert_log(callee_method_def != nullptr,
+                        "The call graph links %s in %s, which does not resolve",
+                        SHOW(method_ref), SHOW(method));
+    }
     // A call that may dispatch to implementations created at run time runs
     // unknown code, and so does a call of a method that the call graph marks
     // as dynamic because it cannot list all its implementations, such as an
     // app interface method that a class implements with a method it inherits
     // from a class that is not part of the app.
-    if (callees.empty() ||
-        (dispatches && callee_method_def != nullptr &&
-         (m_graph.get_dynamic_methods().count(callee_method_def) != 0u ||
-          method::may_have_runtime_implementations(callee_method_def)))) {
+    if (dispatches &&
+        (m_graph.get_dynamic_methods().count(callee_method_def) != 0u ||
+         method::may_have_runtime_implementations(callee_method_def))) {
       give_up();
       return;
     }

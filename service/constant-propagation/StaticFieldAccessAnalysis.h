@@ -83,7 +83,13 @@ class StaticFieldAccessAnalysis {
 
   // `method_override_graph` must cover the whole app, as
   // `CallsRunningNoAppCode` requires, also when `call_graph` covers only some
-  // of its classes.
+  // of its classes. A virtual, interface or super call that `call_graph` links
+  // to a method other than a class initializer must resolve with
+  // `resolve_invoke_method` from the method that holds it, as the call graph
+  // strategies resolve the calls they link; the analysis asserts this, and
+  // code rewritten after the graph was built must keep it. Calls into
+  // classes that are not part of the app are decided before the graph is
+  // consulted.
   StaticFieldAccessAnalysis(
       const call_graph::Graph& call_graph,
       const method_override_graph::Graph& method_override_graph,

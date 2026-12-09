@@ -211,6 +211,14 @@ class RenameClassesPassV2 : public Pass {
                          const ClassHierarchy& class_hierarchy,
                          PassManager& mgr);
 
+  // The package letter of this build's renamed classes, such as 'X'. A fixed
+  // `package_letter` sets it when the pass is configured; `from_major_version`
+  // sets it in eval_pass. PassManager runs every pass's eval_pass before the
+  // first run_pass, so any pass's run_pass can read it. With
+  // `from_major_version`, fails the build (always_assert_log) when called
+  // before eval_pass.
+  char get_package_letter() const;
+
   // How generated names use their digits; see `make_class_name`. A layout
   // needs at least one minimum digit, fewer than 62 wide markers, and names of
   // at most six digits.

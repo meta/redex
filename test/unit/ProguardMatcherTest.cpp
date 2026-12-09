@@ -238,3 +238,41 @@ TEST_F(ProguardMatcherTest, includedescriptorclasses_keeps_array_elements) {
   EXPECT_FALSE(can_rename(peer));
   EXPECT_FALSE(can_rename(other));
 }
+
+// Compose library rules use `...` against every method of every class. A
+// method with many reference parameters must not make matching blow up.
+TEST_F(ProguardMatcherTest, any_args_many_reference_params) {
+  constexpr auto rule =
+      "-assumenosideeffects class * {\n"
+      "  static androidx.compose.animation."
+      "LookaheadAnimationVisualDebugConfig *(...);\n"
+      "}\n";
+  ProguardConfiguration pg_config;
+  std::istringstream rule_text(rule);
+  auto stats = proguard_parser::parse(rule_text, &pg_config);
+  ASSERT_EQ(stats.parse_errors, 0u);
+
+  const std::vector<const char*> params(32, "Ljava/lang/Object;");
+  auto make_static = [&](const char* name, const char* rtype) {
+    return DexMethod::make_method("LFoo;", name, rtype, params)
+        ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                        /* is_virtual */ false);
+  };
+  ClassCreator cc{DexType::make_type("LFoo;")};
+  cc.set_super(type::java_lang_Object());
+  auto* config = make_static(
+      "config",
+      "Landroidx/compose/animation/LookaheadAnimationVisualDebugConfig;");
+  auto* other = make_static("other", "V");
+  cc.add_method(config);
+  cc.add_method(other);
+  Scope scope{cc.create()};
+
+  ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  process_proguard_rules(pg_map, scope, /* external_classes */ {}, pg_config,
+                         /* keep_all_annotation_classes */ true);
+
+  EXPECT_TRUE(config->rstate.assumenosideeffects());
+  EXPECT_FALSE(other->rstate.assumenosideeffects());
+}

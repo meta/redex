@@ -771,6 +771,9 @@ inline void normalize(ControlFlowGraph& cfg,
   }
   std::vector<double> factors;
   factors.reserve(interactions);
+  // Per interaction, the callsite's count when the factor raises the callee
+  // (see below), else negative
+  std::vector<float> raise_caps(interactions, -1.0f);
   for (size_t i = 0; i != interactions; ++i) {
     // Whole-CFG scaling (the inlining path): `dominating` is the callsite and
     // `dominated` the callee entry, so the factor is this callsite's SHARE of
@@ -778,28 +781,43 @@ inline void normalize(ControlFlowGraph& cfg,
     // incomplete tracking, which get_factor already anticipates, and a
     // denominator sitting on a positive-magnitude floor, which turns an
     // ordinary numerator into a large multiplier on EVERY block of the inlined
-    // body. Clamp it; this also absorbs an overflow-to-inf quotient.
+    // body. Without counts, clamp it unless the difference is small enough to
+    // come from rounding the same count separately (`kRoundingRelEps`).
+    //
+    // With counts (`preserve_count_integrity`), a factor above 1 says that the
+    // callee's own count is below this one callsite's, but the inlined copy
+    // runs exactly as often as the callsite. Raise the copy by the factor, and
+    // bound every raised value by the callsite's count (a value already above
+    // it is kept), which bounds what a floored denominator can do.
     //
     // Deliberately NOT inside get_factor: the two-SourceBlock overload uses
     // that same helper for `dominated := dominating` assignment semantics,
     // where a factor above 1 is meaningful and must not be clamped.
     //
-    // NaN is passed through rather than collapsed by std::min's ordering, so
-    // an unprofiled dominating block still yields "no data" instead of 1.
-    //
-    // A factor at most `kRoundingRelEps` above 1 is neither: the callsite and
-    // the callee entry count the same executions, rounded apart. Scale by it,
-    // so the inlined entry gets exactly the callsite's count.
+    // Pass NaN through so an unprofiled dominating block still yields no data.
     const double f = get_factor(dominating, dominated, i);
-    factors.push_back(std::isnan(f) || g_redex->disable_violation_fixes ||
-                              f <= 1.0 + kRoundingRelEps
-                          ? f
-                          : 1.0);
+    if (std::isnan(f) || g_redex->disable_violation_fixes) {
+      factors.push_back(f);
+    } else if (f > 1.0 && g_redex->preserve_count_integrity) {
+      factors.push_back(f);
+      raise_caps[i] = *dominating->get_val(i);
+    } else {
+      factors.push_back(f <= 1.0 + kRoundingRelEps ? f : 1.0);
+    }
   }
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](auto* sb) {
       for (size_t i = 0; i != interactions; ++i) {
-        normalize(sb, i, factors[i]);
+        if (raise_caps[i] < 0.0f) {
+          normalize(sb, i, factors[i]);
+          continue;
+        }
+        sb->apply_at(i, [&](auto& val) {
+          if (val && val->val > 0.0f) {
+            const double cap = std::max(val->val, raise_caps[i]);
+            val->val = static_cast<float>(std::min(val->val * factors[i], cap));
+          }
+        });
       }
     });
   }

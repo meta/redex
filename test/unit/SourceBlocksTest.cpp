@@ -922,6 +922,52 @@ TEST_F(SourceBlocksTest, normalize_cfg_clamps_factor_at_one) {
   EXPECT_EQ(get_blocks_as_txt(bar_cfg.blocks()), before);
 }
 
+// With counts, a callee whose entry count is below the callsite's is raised by
+// the factor, but no block above the callsite's count. Here the entry reads
+// 0.001 against a callsite of 5, a factor of 5000: the block at 1.0 stops at 5
+TEST_F(SourceBlocksTest, normalize_cfg_raises_to_the_callsite_with_counts) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* bar_method = create_method("LBar");
+  bar_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LBar;.bar:()V" 0 (0.001 1.0))
+      (const v0 0)
+      (if-eqz v0 :true)
+      (.src_block "LBar;.bar:()V" 1 (0.0005 1.0))
+      (const v1 2)
+      (goto :end)
+
+      (:true)
+      (.src_block "LBar;.bar:()V" 2 (1.0 1.0))
+      (const v1 1)
+
+      (:end)
+      (.src_block "LBar;.bar:()V" 3 (0.001 1.0))
+      (return-void)
+    )
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(s, 0,
+                         std::vector<SourceBlock::Val>{SourceBlock::Val(5, 1)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
+
+  std::map<uint32_t, float> vals;
+  for (auto* b : bar_cfg.blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(b)) {
+      vals[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  EXPECT_FLOAT_EQ(vals.at(0), 5.0f);
+  EXPECT_FLOAT_EQ(vals.at(1), 2.5f);
+  EXPECT_FLOAT_EQ(vals.at(2), 5.0f);
+  EXPECT_FLOAT_EQ(vals.at(3), 5.0f);
+}
+
 // With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as
 // before the clamp was added: the entry's 1.0 becomes the dominating 1000.
 TEST_F(SourceBlocksTest, normalize_cfg_does_not_clamp_with_fixes_disabled) {

@@ -365,9 +365,7 @@ RootAndDynamic CompleteCallGraphStrategy::get_roots() const {
       roots.insert(method);
     }
     if (!root(method) && !is_method_handle_callee &&
-        (!method->is_virtual() ||
-         !is_interface(type_class(method->get_class())) ||
-         can_rename(method))) {
+        !method::may_have_runtime_implementations(method)) {
       // For root methods and dynamically added classes, created via
       // Proxy.newProxyInstance, we need to add them and their overrides and
       // overridden to roots.

@@ -1004,17 +1004,12 @@ void MethodReferencesGatherer::gather_invoke_targets(
     auto* base_cls = type_class(base_type);
     always_assert(base_cls);
     if (base_cls == nullptr || base_cls->is_external() ||
-        (!is_abstract(resolved_callee) && resolved_callee->is_external())) {
-      refs->unknown_invoke_virtual_targets = true;
-    } else if (opcode::is_invoke_interface(op) && is_interface(base_cls)) {
-      // Why can_rename? To mirror what VirtualRenamer looks at.
-      if (root(resolved_callee) || !can_rename(resolved_callee) ||
-          is_annotation(base_cls)) {
+        (!is_abstract(resolved_callee) && resolved_callee->is_external()) ||
         // We cannot rule out that there are dynamically added classes,
         // possibly even created at runtime via Proxy.newProxyInstance, that
         // override this method. So we assume the worst.
-        refs->unknown_invoke_virtual_targets = true;
-      }
+        method::may_run_runtime_implementation(op, base_cls, resolved_callee)) {
+      refs->unknown_invoke_virtual_targets = true;
     }
   }
 }

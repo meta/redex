@@ -638,6 +638,63 @@ TEST_F(MethodUtilTest, gather_possible_targets_of_unknown_calls) {
   EXPECT_EQ(targets.count(DexMethod::get_method("LSub;.m:()V")->as_def()), 1);
 }
 
+// interface I { void kept(); void plain(); static void keptStatic() {} }
+// @interface A { int value(); }
+// class C { void kept() {} }
+// where keep rules keep I.kept(), I.keptStatic() and C.kept().
+TEST_F(MethodUtilTest, may_run_runtime_implementation) {
+  auto make = [](const char* signature, DexAccessFlags access,
+                 bool is_virtual) {
+    return DexMethod::make_method(signature)->make_concrete(access, is_virtual);
+  };
+  auto make_class = [](const char* name, DexAccessFlags access,
+                       const std::vector<DexMethod*>& methods) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(access);
+    for (auto* method : methods) {
+      creator.add_method(method);
+    }
+    return creator.create();
+  };
+  const auto interface = ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT;
+  auto* kept = make("LI;.kept:()V", ACC_PUBLIC | ACC_ABSTRACT, true);
+  kept->rstate.set_root();
+  auto* plain = make("LI;.plain:()V", ACC_PUBLIC | ACC_ABSTRACT, true);
+  auto* kept_static =
+      make("LI;.keptStatic:()V", ACC_PUBLIC | ACC_STATIC, false);
+  kept_static->rstate.set_root();
+  auto* i = make_class("LI;", interface, {kept, plain, kept_static});
+  auto* value = make("LA;.value:()I", ACC_PUBLIC | ACC_ABSTRACT, true);
+  auto* a = make_class("LA;", interface | ACC_ANNOTATION, {value});
+  auto* c_kept = make("LC;.kept:()V", ACC_PUBLIC, true);
+  c_kept->rstate.set_root();
+  auto* c = make_class("LC;", ACC_PUBLIC, {c_kept});
+
+  // A class created at run time, such as a Proxy, may implement I.kept().
+  EXPECT_TRUE(method::may_have_runtime_implementations(kept));
+  EXPECT_TRUE(
+      method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, i, kept));
+  EXPECT_FALSE(method::may_have_runtime_implementations(plain));
+  EXPECT_FALSE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE,
+                                                      i, plain));
+  // An instance of such a class is the receiver only of an invoke-interface
+  // whose receiver is known to be an instance of an interface.
+  EXPECT_FALSE(
+      method::may_run_runtime_implementation(OPCODE_INVOKE_SUPER, i, kept));
+  EXPECT_FALSE(
+      method::may_run_runtime_implementation(OPCODE_INVOKE_VIRTUAL, c, kept));
+  EXPECT_FALSE(method::may_have_runtime_implementations(c_kept));
+  // The runtime creates the instances of an annotation interface.
+  EXPECT_TRUE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, a,
+                                                     value));
+  // A static method has no implementations, but an invoke-interface of one is
+  // judged by the method's keep state alone.
+  EXPECT_FALSE(method::may_have_runtime_implementations(kept_static));
+  EXPECT_TRUE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, i,
+                                                     kept_static));
+}
+
 TEST_F(MethodUtilTest, runs_method_handle_target) {
   EXPECT_TRUE(method::runs_method_handle_target(DexMethod::make_method(
       "Ljava/lang/invoke/MethodHandle;.invokeWithArguments:([Ljava/lang/"

@@ -9,6 +9,7 @@
 #include "Debug.h"
 #include "DexAsm.h"
 #include "IRCode.h"
+#include "MethodUtil.h"
 #include "ReachableClasses.h"
 #include "Show.h"
 #include "TypeUtil.h"
@@ -90,7 +91,7 @@ bool may_be_instantiated_at_runtime(const DexClass* intf) {
   }
   return std::any_of(intf->get_vmethods().begin(), intf->get_vmethods().end(),
                      [](const DexMethod* method) {
-                       return root(method) || !can_rename(method);
+                       return method::may_have_runtime_implementations(method);
                      });
 }
 

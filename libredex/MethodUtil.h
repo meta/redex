@@ -88,10 +88,28 @@ bool can_change_signature(const DexMethod* method);
 
 /**
  * Whether a call of `method` may run an implementation created at run time,
- * such as a class from `Proxy.newProxyInstance`: `method` is an interface
- * method that is kept or whose name is kept.
+ * such as a class from `Proxy.newProxyInstance`: `method` is a virtual
+ * interface method that is kept or whose name is kept.
+ * `may_run_runtime_implementation` answers for one invoke, from its opcode and
+ * the class its receiver is known to be an instance of.
  */
 bool may_have_runtime_implementations(const DexMethod* method);
+
+/**
+ * Whether an invoke `op` that resolves to `callee` may run an implementation
+ * created at run time. `receiver_cls` is the class that the receiver is known
+ * to be an instance of: the class that the method reference names, or a more
+ * precise one that an analysis inferred. Of calls of the program's methods,
+ * only an invoke-interface whose `receiver_cls` is an interface can have such
+ * an implementation as its receiver, and it may run one when the runtime
+ * creates the instances of that interface itself (an annotation interface) or
+ * when `callee` is kept or its name is kept, as for
+ * `may_have_runtime_implementations`. `callee` is judged by its keep state
+ * alone, even when it does not fit the invoke, such as a static method.
+ */
+bool may_run_runtime_implementation(IROpcode op,
+                                    const DexClass* receiver_cls,
+                                    const DexMethod* callee);
 
 /**
  * Whether calling `method` runs the target of a method handle that the call

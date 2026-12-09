@@ -68,7 +68,7 @@ bool maybe_anonymous_class(const DexClass* cls);
  * in the input implementing it: a java.lang.reflect.Proxy class for it, or the
  * implementation of an annotation. Keep rules mark the interfaces a proxy may
  * be created for: they keep the interface or one of its methods, or do not
- * allow renaming them.
+ * allow renaming them (`method::may_have_runtime_implementations`).
  */
 bool may_be_instantiated_at_runtime(const DexClass* intf);
 

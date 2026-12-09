@@ -11,7 +11,6 @@
 #include "DexClass.h"
 #include "Inliner.h"
 #include "InlinerConfig.h"
-#include "VirtualScopes.h"
 
 namespace builder_pattern {
 
@@ -45,7 +44,6 @@ class BuilderTransform {
   shrinker::Shrinker& get_shrinker() { return m_inliner->get_shrinker(); }
 
  private:
-  virtual_scope::VirtualScopes m_vscopes;
   const DexType* m_root;
   std::unique_ptr<MultiMethodInliner> m_inliner;
   inliner::InlinerConfig m_inliner_config;

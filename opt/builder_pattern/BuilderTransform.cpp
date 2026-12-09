@@ -27,9 +27,7 @@ BuilderTransform::BuilderTransform(
         init_classes_with_side_effects,
     inliner::InlinerConfig inliner_config,
     DexStoresVector& stores)
-    : m_vscopes(scope),
-      m_root(root),
-      m_inliner_config(std::move(inliner_config)) {
+    : m_root(root), m_inliner_config(std::move(inliner_config)) {
   UnorderedSet<DexMethod*> no_default_inlinables;
   // customize shrinking options
   m_inliner_config.shrinker = shrinker::ShrinkerConfig();
@@ -135,11 +133,18 @@ void BuilderTransform::update_virtual_calls(
       }
 
       if (method->get_class() == m_root) {
-        // replace it with the actual implementation if any provided.
-        const auto* virtual_scope = m_vscopes.find(method);
-        for (const auto* scope_meth : virtual_scope->methods()) {
-          auto* m = const_cast<DexMethod*>(scope_meth);
-          if (m->get_class() == current_instance && m->is_def()) {
+        // Replace it with the instance class's own override, if it has one.
+        // `current_instance` is a subclass of `m_root` here (the call resolved
+        // to `m_root`'s method), and a vmethod of the same signature in its
+        // class is an override of `method` as MethodOverrideGraph links
+        // overrides: by name and proto, without package-private visibility.
+        const auto* instance_cls = type_class(current_instance);
+        if (instance_cls == nullptr) {
+          continue;
+        }
+        for (auto* m : instance_cls->get_vmethods()) {
+          if (m->get_name() == method->get_name() &&
+              m->get_proto() == method->get_proto()) {
             TRACE(BLD_PATTERN, 3,
                   "Replace virtual method %s with the current implementation "
                   "%s",

@@ -262,7 +262,8 @@ struct LocalDceEnhanceTest : public RedexTest {
     const auto& pure_methods =
         get_no_side_effect_methods(scope, init_classes_with_side_effects);
     LocalDce(&init_classes_with_side_effects, pure_methods)
-        .dce(code, /* normalize_new_instances */ true, declaring_type);
+        .dce(code, /* normalize_new_instances */ true, /* is_static */ false,
+             declaring_type);
   }
 
   void add_clinit(DexType* type) {

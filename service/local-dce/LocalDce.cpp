@@ -154,8 +154,14 @@ LocalDce::get_dead_instructions(const cfg::ControlFlowGraph& cfg,
   return dead_instructions;
 }
 
+void LocalDce::dce(cfg::ControlFlowGraph& cfg, bool normalize_new_instances) {
+  dce(cfg, normalize_new_instances, /* is_static */ false,
+      /* declaring_type */ nullptr);
+}
+
 void LocalDce::dce(cfg::ControlFlowGraph& cfg,
                    bool normalize_new_instances,
+                   bool is_static,
                    DexType* declaring_type) {
   if (normalize_new_instances) {
     this->normalize_new_instances(cfg);
@@ -213,7 +219,7 @@ void LocalDce::dce(cfg::ControlFlowGraph& cfg,
 
   if (any_init_class_insns && (m_init_classes_with_side_effects != nullptr) &&
       (declaring_type != nullptr)) {
-    prune_init_classes(cfg, declaring_type);
+    prune_init_classes(cfg, is_static, declaring_type);
   }
 
   auto unreachable_insn_count = cfg.remove_unreachable_blocks().first;
@@ -228,11 +234,17 @@ void LocalDce::dce(cfg::ControlFlowGraph& cfg,
   TRACE(DCE, 5, "%s", SHOW(cfg));
 }
 
+void LocalDce::dce(IRCode* code, bool normalize_new_instances) {
+  cfg::ScopedCFG cfg(code);
+  dce(*cfg, normalize_new_instances);
+}
+
 void LocalDce::dce(IRCode* code,
                    bool normalize_new_instances,
+                   bool is_static,
                    DexType* declaring_type) {
   cfg::ScopedCFG cfg(code);
-  dce(*cfg, normalize_new_instances, declaring_type);
+  dce(*cfg, normalize_new_instances, is_static, declaring_type);
 }
 
 /*
@@ -458,9 +470,10 @@ void LocalDce::normalize_new_instances(cfg::ControlFlowGraph& cfg) {
 }
 
 void LocalDce::prune_init_classes(cfg::ControlFlowGraph& cfg,
+                                  bool is_static,
                                   DexType* declaring_type) {
   init_classes::InitClassPruner init_class_pruner(
-      *m_init_classes_with_side_effects, declaring_type, cfg);
+      *m_init_classes_with_side_effects, is_static, declaring_type, cfg);
   init_class_pruner.apply();
   m_stats.init_classes = init_class_pruner.get_stats();
 }

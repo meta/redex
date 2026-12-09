@@ -53,8 +53,9 @@ class Shrinker {
       const ConstantEnvironment&,
       const constant_propagation::Transform::Config& config);
   LocalDce::Stats local_dce(IRCode* code,
-                            bool normalize_new_instances = true,
-                            DexType* declaring_type = nullptr);
+                            bool normalize_new_instances,
+                            bool is_static,
+                            DexType* declaring_type);
   copy_propagation_impl::Stats copy_propagation(DexMethod* method);
   copy_propagation_impl::Stats copy_propagation(
       IRCode*,

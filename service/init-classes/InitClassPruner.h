@@ -20,10 +20,18 @@ struct Stats {
   Stats& operator+=(const Stats&);
 };
 
+// Removes the init-class instructions of `cfg` that need not run: those whose
+// class has already started initializing, those that would run no static
+// initializer with side effects, and those followed on every path by an
+// initialization of the same class, with no call and no other class
+// initialization in between. It refines the class of each one it keeps
+// (`InitClassesWithSideEffects::refine`). `cfg` is the code of a method
+// declared by `declaring_type` (a static method if `is_static`).
 class InitClassPruner {
  public:
   InitClassPruner(
       const InitClassesWithSideEffects& init_classes_with_side_effects,
+      bool is_static,
       const DexType* declaring_type,
       cfg::ControlFlowGraph& cfg);
 
@@ -35,6 +43,7 @@ class InitClassPruner {
   void apply_forward();
   void apply_backward();
   const InitClassesWithSideEffects& m_init_classes_with_side_effects;
+  bool m_is_static;
   const DexType* m_declaring_type;
   cfg::ControlFlowGraph& m_cfg;
   Stats m_stats;

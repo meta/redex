@@ -127,11 +127,11 @@ std::vector<const DexClass*> get_classes_initialized_with(
 } // namespace
 
 UnorderedSet<const DexClass*> get_classes_started_initializing(
-    const DexMethod* method) {
+    bool is_static, const DexType* declaring_type) {
   UnorderedSet<const DexClass*> started;
-  const auto* cls = type_class(method->get_class());
+  const auto* cls = type_class(declaring_type);
   if (cls != nullptr && is_interface(cls)) {
-    if (is_static(method)) {
+    if (is_static) {
       started.insert(cls);
     }
     return started;
@@ -140,6 +140,12 @@ UnorderedSet<const DexClass*> get_classes_started_initializing(
     started.insert(cls);
   }
   return started;
+}
+
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    const DexMethod* method) {
+  return get_classes_started_initializing(is_static(method),
+                                          method->get_class());
 }
 
 std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,

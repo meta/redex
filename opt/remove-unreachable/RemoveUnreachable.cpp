@@ -484,7 +484,7 @@ void RemoveUnreachablePassBase::run_pass(DexStoresVector& stores,
         [&](DexMethod* method) {
           LocalDce dce(init_classes_with_side_effects.get(), pure_methods);
           dce.dce(method->get_code()->cfg(), /* normalize_new_instances */ true,
-                  method->get_class());
+                  is_static(method), method->get_class());
           auto local_stats = dce.get_stats();
           std::lock_guard<std::mutex> lock(dce_stats_mutex);
           dce_stats += local_stats;

@@ -1719,7 +1719,8 @@ std::shared_ptr<ReducedCode> MultiMethodInliner::apply_call_site_summary(
   m_shrinker.constant_propagation(is_static, declaring_type, proto,
                                   &reduced_code->code(), initial_env, config);
   m_shrinker.local_dce(&reduced_code->code(),
-                       /* normalize_new_instances */ false, declaring_type);
+                       /* normalize_new_instances */ false, is_static,
+                       declaring_type);
 
   // Re-build cfg once more to get linearized representation, good for
   // predicting fallthrough branches

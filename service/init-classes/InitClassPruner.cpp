@@ -23,9 +23,11 @@ Stats& Stats::operator+=(const Stats& that) {
 
 InitClassPruner::InitClassPruner(
     const InitClassesWithSideEffects& init_classes_with_side_effects,
+    bool is_static,
     const DexType* declaring_type,
     cfg::ControlFlowGraph& cfg)
     : m_init_classes_with_side_effects(init_classes_with_side_effects),
+      m_is_static(is_static),
       m_declaring_type(declaring_type),
       m_cfg(cfg) {}
 
@@ -40,7 +42,7 @@ void InitClassPruner::apply() {
 void InitClassPruner::apply_forward() {
   InitClassForwardFixpointIterator fp_iter(m_init_classes_with_side_effects,
                                            m_cfg);
-  auto initial_env = fp_iter.initial_env(m_declaring_type);
+  auto initial_env = fp_iter.initial_env(m_is_static, m_declaring_type);
   fp_iter.run(initial_env);
   cfg::CFGMutation mutation(m_cfg);
   for (cfg::Block* block : m_cfg.blocks()) {

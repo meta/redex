@@ -502,7 +502,8 @@ void run_cleanup(DexMethod* method,
                  std::mutex& mutex,
                  LocalDce::Stats& stats) {
   auto local_dce = LocalDce(init_classes_with_side_effects, pure_methods);
-  local_dce.dce(cfg, /* normalize_new_instances */ true, method->get_class());
+  local_dce.dce(cfg, /* normalize_new_instances */ true, is_static(method),
+                method->get_class());
   const auto& local_stats = local_dce.get_stats();
   if ((local_stats.dead_instruction_count |
        local_stats.unreachable_instruction_count) != 0u) {

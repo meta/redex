@@ -369,7 +369,7 @@ void InitClassLoweringPass::run_pass(DexStoresVector& stores,
           return Stats();
         }
         InitClassPruner pruner(init_classes_with_side_effects,
-                               method->get_class(), cfg);
+                               is_static(method), method->get_class(), cfg);
         pruner.apply();
         auto local_stats = pruner.get_stats();
         if (local_stats.init_class_instructions == 0) {

@@ -33,9 +33,16 @@ class InitClassForwardFixpointIterator final
       : MonotonicFixpointIterator(cfg),
         m_init_classes_with_side_effects(init_classes_with_side_effects) {}
 
-  InitClassDomain initial_env(const DexType* declaring_type) {
+  // The state at the entry of a method declared by `declaring_type` (a static
+  // method if `is_static`): of the classes whose initialization has started,
+  // those whose static initializers have side effects.
+  InitClassDomain initial_env(bool is_static,
+                              const DexType* declaring_type) const {
     InitClassDomain env;
-    env.insert(m_init_classes_with_side_effects, declaring_type);
+    auto started = get_classes_started_initializing(is_static, declaring_type);
+    for (const auto* cls : UnorderedIterable(started)) {
+      env.insert(m_init_classes_with_side_effects, cls->get_type());
+    }
     return env;
   }
 

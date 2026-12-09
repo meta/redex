@@ -70,7 +70,13 @@ struct InitClassPrunerTest : public RedexTest {
     type_class(type)->add_field(field);
   }
 
-  void run_init_class_pruner(IRCode* ircode, const Scope& more_classes = {}) {
+  // Runs `InitClassPruner` on `ircode` as the code of a method declared by
+  // `declaring_type` (a static method if `is_static`).
+  void run_init_class_pruner(
+      IRCode* ircode,
+      const Scope& more_classes = {},
+      bool is_static = false,
+      const DexType* declaring_type = type::java_lang_Object()) {
     Scope scope{type_class(type::java_lang_Object()), type_class(a_type),
                 type_class(b_type), type_class(c_type), type_class(d_type)};
     scope.insert(scope.end(), more_classes.begin(), more_classes.end());
@@ -78,7 +84,7 @@ struct InitClassPrunerTest : public RedexTest {
         scope, /* create_init_class_insns */ true);
     ircode->build_cfg();
     init_classes::InitClassPruner init_class_pruner(
-        init_classes_with_side_effects, type::java_lang_Object(),
+        init_classes_with_side_effects, is_static, declaring_type,
         ircode->cfg());
     init_class_pruner.apply();
     ircode->clear_cfg();
@@ -308,4 +314,84 @@ TEST_F(InitClassPrunerTest, keep_after_invoke_virtual_resolved_to_interface) {
 
   run_init_class_pruner(code.get(), {i_cls, e_cls});
   EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+namespace {
+
+// Creates interface `I` declaring the method that `method` (assembler text)
+// describes, and returns that method; callers add `I`'s <clinit>.
+DexMethod* make_interface_method(const std::string& method) {
+  ClassCreator i_creator(DexType::make_type("LI;"));
+  i_creator.set_super(type::java_lang_Object());
+  i_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* m = assembler::method_from_string(method);
+  i_creator.add_method(m);
+  i_creator.create();
+  return m;
+}
+
+} // namespace
+
+// An interface's instance methods can run before the interface has started
+// initializing: in `class C extends B implements I`, `B.<clinit>` may call
+// `I.m()` on a `C` before `I` is initialized, so the `init-class` in `I.m()`
+// must stay.
+TEST_F(InitClassPrunerTest, keep_init_class_of_interface_in_default_method) {
+  auto* m = make_interface_method(R"(
+    (method (public) "LI;.m:()V"
+     (
+      (load-param-object v0)
+      (init-class "LI;")
+      (return-void)
+     )
+    )
+  )");
+  add_clinit(m->get_class());
+  auto expected_code = std::make_unique<IRCode>(*m->get_code());
+
+  run_init_class_pruner(m->get_code(), {type_class(m->get_class())},
+                        is_static(m), m->get_class());
+  EXPECT_CODE_EQ(m->get_code(), expected_code.get());
+}
+
+// The same holds for a private instance method of the interface.
+TEST_F(InitClassPrunerTest, keep_init_class_of_interface_in_private_method) {
+  auto* m = make_interface_method(R"(
+    (method (private) "LI;.m:()V"
+     (
+      (load-param-object v0)
+      (init-class "LI;")
+      (return-void)
+     )
+    )
+  )");
+  add_clinit(m->get_class());
+  auto expected_code = std::make_unique<IRCode>(*m->get_code());
+
+  run_init_class_pruner(m->get_code(), {type_class(m->get_class())},
+                        is_static(m), m->get_class());
+  EXPECT_CODE_EQ(m->get_code(), expected_code.get());
+}
+
+// A static method of an interface runs only after the interface has started
+// initializing.
+TEST_F(InitClassPrunerTest, remove_init_class_of_interface_in_static_method) {
+  auto* m = make_interface_method(R"(
+    (method (public static) "LI;.m:()V"
+     (
+      (init-class "LI;")
+      (return-void)
+     )
+    )
+  )");
+  add_clinit(m->get_class());
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (return-void)
+    )
+  )");
+
+  run_init_class_pruner(m->get_code(), {type_class(m->get_class())},
+                        is_static(m), m->get_class());
+  EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }

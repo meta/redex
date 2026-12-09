@@ -51,14 +51,20 @@ const DexType* get_init_class_type_trigger(const IRInstruction* insn);
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 
 /**
- * The classes whose initialization has started whenever `method` runs.
- * Whenever code of a class runs, the initialization of the class and of its
- * superclasses has completed or is in progress on the current thread. Its
- * superinterfaces are initialized after its superclass, so a superclass
- * initializer can run its code before them. An interface has started
- * initializing when one of its static methods runs, not when a default method
- * does.
+ * The classes known to have started initializing by the time a method of
+ * `declaring_type` runs (a static method if `is_static`):
+ * - in a method of a class, the class and its superclasses, not its
+ *   superinterfaces: its superclass initializer can call its methods before
+ *   the superinterfaces' turn;
+ * - in a static method of an interface, the interface;
+ * - in an instance method of an interface, none: a superclass initializer
+ *   of an implementing class can call a default method before the
+ *   interface's turn (JVMS 5.5).
  */
+UnorderedSet<const DexClass*> get_classes_started_initializing(
+    bool is_static, const DexType* declaring_type);
+
+// Same rule for a method definition.
 UnorderedSet<const DexClass*> get_classes_started_initializing(
     const DexMethod* method);
 
@@ -67,10 +73,10 @@ UnorderedSet<const DexClass*> get_classes_started_initializing(
  * class: those of the class it demands and of the classes initialized with it
  * (its superclasses and its superinterfaces that declare default methods). A
  * demand of a class whose initialization has started initializes nothing, not
- * even that class's superinterfaces; whenever `method` runs, that is true of
- * its own class and that class's superclasses. A call of a method assumed to
- * have no side effects demands its class like any other static call, since the
- * call may stay.
+ * even that class's superinterfaces; whenever `method` runs, the classes that
+ * `get_classes_started_initializing` returns for it have started
+ * initializing. A call of a method assumed to have no side effects demands its
+ * class like any other static call, since the call may stay.
  *
  * The result is a set in no particular order, not the order in which they
  * run. It holds only the initializers that `insn` itself may start, and only

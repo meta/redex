@@ -2046,7 +2046,8 @@ void dce_rewritten_methods(const Scope& scope,
   LocalDce local_dce(&init_classes_with_side_effects, pure_methods,
                      method_override_graph.get());
   for (auto&& [method, ignored] : UnorderedIterable(rewrites)) {
-    local_dce.dce(method->get_code(), true, method->get_class());
+    local_dce.dce(method->get_code(), true, is_static(method),
+                  method->get_class());
   }
 }
 

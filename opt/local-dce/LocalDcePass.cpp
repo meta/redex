@@ -118,7 +118,8 @@ void LocalDcePass::run_pass(DexStoresVector& stores,
                       override_graph.get(), may_allocate_registers,
                       /* ignore_pure_method_init_classes */ false,
                       may_remove_nops);
-        ldce.dce(code, /* normalize_new_instances */ true, m->get_class());
+        ldce.dce(code, /* normalize_new_instances */ true, is_static(m),
+                 m->get_class());
         return ldce.get_stats();
       });
   mgr.incr_metric(METRIC_NPE_INSTRUCTIONS, stats.npe_instruction_count);

@@ -151,7 +151,8 @@ void ObjectSensitiveDce::dce() {
       if (local_init_class_instructions_added > 0) {
         init_class_instructions_added += local_init_class_instructions_added;
         init_classes::InitClassPruner init_class_pruner(
-            *m_init_classes_with_side_effects, method->get_class(), cfg);
+            *m_init_classes_with_side_effects, is_static(method),
+            method->get_class(), cfg);
         init_class_pruner.apply();
         std::lock_guard lock_guard(init_class_stats_mutex);
         init_class_stats += init_class_pruner.get_stats();

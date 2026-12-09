@@ -279,7 +279,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
                 intra_cp, wps, cfg, xstores, cls->get_type());
         // Delete the instructions rendered dead by the removal of those sputs.
         LocalDce(&init_classes_with_side_effects, pure_methods)
-            .dce(cfg, /* normalize_new_instances */ true, clinit->get_class());
+            .dce(cfg, /* normalize_new_instances */ true, is_static(clinit),
+                 clinit->get_class());
       }
       // If the clinit is empty now, delete it.
       if (method::is_trivial_clinit(*code)) {
@@ -397,7 +398,8 @@ cp::WholeProgramState analyze_and_simplify_inits(
               intra_cp, wps, cfg, xstores, cls->get_type());
       // Delete the instructions rendered dead by the removal of those iputs.
       LocalDce(&init_classes_with_side_effects, pure_methods)
-          .dce(cfg, /* normalize_new_instances */ true, ctor->get_class());
+          .dce(cfg, /* normalize_new_instances */ true, is_static(ctor),
+               ctor->get_class());
     }
     return env.get_field_environment();
   };

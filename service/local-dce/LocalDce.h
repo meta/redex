@@ -90,12 +90,21 @@ class LocalDce {
 
   const Stats& get_stats() const { return m_stats; }
 
+  void dce(IRCode*, bool normalize_new_instances = true);
+  void dce(cfg::ControlFlowGraph&, bool normalize_new_instances = true);
+  // As above; when init-class instructions remain and this `LocalDce` has an
+  // `InitClassesWithSideEffects`, it then prunes them with
+  // `init_classes::InitClassPruner`. The code is that of a method declared by
+  // `declaring_type` (a static method if `is_static`). No pruning when
+  // `declaring_type` is null.
   void dce(IRCode*,
-           bool normalize_new_instances = true,
-           DexType* declaring_type = nullptr);
+           bool normalize_new_instances,
+           bool is_static,
+           DexType* declaring_type);
   void dce(cfg::ControlFlowGraph&,
-           bool normalize_new_instances = true,
-           DexType* declaring_type = nullptr);
+           bool normalize_new_instances,
+           bool is_static,
+           DexType* declaring_type);
   std::vector<std::pair<cfg::Block*, IRList::iterator>> get_dead_instructions(
       const cfg::ControlFlowGraph& cfg,
       const std::vector<cfg::Block*>& blocks,
@@ -127,5 +136,7 @@ class LocalDce {
                    const boost::dynamic_bitset<>& bliveness);
   bool assumenosideeffects(DexMethodRef* ref, DexMethod* meth);
   void normalize_new_instances(cfg::ControlFlowGraph& cfg);
-  void prune_init_classes(cfg::ControlFlowGraph& cfg, DexType* declaring_type);
+  void prune_init_classes(cfg::ControlFlowGraph& cfg,
+                          bool is_static,
+                          DexType* declaring_type);
 };

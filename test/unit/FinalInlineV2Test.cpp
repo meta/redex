@@ -3504,6 +3504,124 @@ TEST_F(FinalInlineTest, summaryOfSimplifiedInitializerKeepsFieldUnencoded) {
   EXPECT_EQ(field_x->get_static_value()->value(), 0);
 }
 
+// Java:
+//   class Base {
+//     static { install(); }
+//     static void install() { Sub.a = 7; }
+//   }
+//   class Sub extends Base {
+//     static int a;
+//     static int copy = a + 1;
+//   }
+// Initializing `Sub` first runs `Base`'s initializer, which writes 7 to `a`,
+// and ART stores no encoded value for `a`, so `copy` is 8, not 1.
+TEST_F(FinalInlineTest, fieldWrittenBySuperclassInitializerNotAssumedDefault) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LBase;.install:()V")
+        (return-void)
+      )
+    )
+  )"));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBase;.install:()V"
+      (
+        (const v0 7)
+        (sput v0 "LSub;.a:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  create_field_with_zero_value("LSub;.a:I", &sub_creator);
+  auto* field_copy = create_field_with_zero_value("LSub;.copy:I", &sub_creator);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LSub;.<clinit>:()V"
+      (
+        (sget "LSub;.a:I")
+        (move-result-pseudo v0)
+        (add-int/lit v0 v0 1)
+        (sput v0 "LSub;.copy:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+
+  run({base, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_copy->get_static_value()->value(), 0);
+  ASSERT_NE(sub->get_clinit(), nullptr);
+}
+
+// Java:
+//   class Base {
+//     static { install(); }
+//     static void install() { Sub.a = 7; }
+//   }
+//   class Sub extends Base {
+//     static int a;
+//     static final int c = 5;
+//     static int copy = a + 1;
+//   }
+// Initializing `Sub` first runs `Base`'s initializer, which writes 7 to `a`.
+// ART then stores 0 into `a` only while `a` sorts before `c`, the last field
+// with a nonzero encoded value; renaming `c` to sort first leaves 7 in `a`.
+// So `copy` is 1 or 8 depending on the final field order.
+TEST_F(FinalInlineTest, fieldWrittenBySuperclassInitializerNotAssumedStored) {
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBase;.<clinit>:()V"
+      (
+        (invoke-static () "LBase;.install:()V")
+        (return-void)
+      )
+    )
+  )"));
+  base_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBase;.install:()V"
+      (
+        (const v0 7)
+        (sput v0 "LSub;.a:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* base = base_creator.create();
+
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  create_field_with_zero_value("LSub;.a:I", &sub_creator);
+  auto* field_c = create_field_with_zero_value(
+      "LSub;.c:I", &sub_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  field_c->get_static_value()->value(5);
+  auto* field_copy = create_field_with_zero_value("LSub;.copy:I", &sub_creator);
+  sub_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LSub;.<clinit>:()V"
+      (
+        (sget "LSub;.a:I")
+        (move-result-pseudo v0)
+        (add-int/lit v0 v0 1)
+        (sput v0 "LSub;.copy:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* sub = sub_creator.create();
+
+  run({base, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_copy->get_static_value()->value(), 0);
+  ASSERT_NE(sub->get_clinit(), nullptr);
+}
+
 TEST_F(FinalInlineTest, initClassIsADep) {
   // Java:
   //   class A { static { Sink.record(B.y); } static int five() { return 5; } }

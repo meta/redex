@@ -558,6 +558,33 @@ StaticFieldAccessAnalysis::analyze_reads_before_clinit(const DexClass* cls) {
   return reads;
 }
 
+StaticFieldAccessAnalysis::Result
+StaticFieldAccessAnalysis::analyze_writes_before_clinit(const DexClass* cls) {
+  Result own_fields;
+  for (const auto* field : cls->get_sfields()) {
+    own_fields.add(field);
+  }
+  if (own_fields.empty()) {
+    return own_fields;
+  }
+  // These initializers write a field of `cls` before its initializer runs
+  // only when `cls` started initializing first (a write to a field of `cls`
+  // would otherwise start it), so `cls` and its superclasses have started and
+  // their initializers do not run again.
+  UnorderedSet<const DexClass*> started;
+  for (const auto* c = cls; c != nullptr;
+       c = type_class(c->get_super_class())) {
+    started.insert(c);
+  }
+  Result writes;
+  for (const auto* before : get_clinits_run_before(cls)) {
+    writes.join_with(
+        writes_in_context(analyze(before, Access::Write), started));
+  }
+  writes.meet_with(own_fields);
+  return writes;
+}
+
 StaticFieldAccessAnalysis::ClinitWrites
 StaticFieldAccessAnalysis::analyze_clinit_writes(const DexClass* cls) {
   const auto* clinit = cls->get_clinit();

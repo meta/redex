@@ -96,6 +96,30 @@ ClinitReadsMap analyze_clinit_reads_in(
   return clinit_reads;
 }
 
+using WrittenBeforeClinitMap =
+    UnorderedMap<const DexType*, StaticFieldAccessAnalysis::Result>;
+
+// For each class initializer, the static fields of its class that the class
+// initializers that run before it may write.
+WrittenBeforeClinitMap analyze_writes_before_clinits_in(
+    const Scope& scope,
+    const call_graph::Graph& call_graph,
+    const method_override_graph::Graph& method_override_graph) {
+  Timer t("Analyze writes before class initializers");
+  // Sequential: the analysis memoizes summaries and is not thread-safe.
+  StaticFieldAccessAnalysis analysis(call_graph, method_override_graph,
+                                     /* allowed_opaque_callee_names */ {});
+  WrittenBeforeClinitMap written_before;
+  for (const auto* cls : scope) {
+    const auto* clinit = cls->get_clinit();
+    if (clinit != nullptr && clinit->get_code() != nullptr) {
+      written_before.emplace(cls->get_type(),
+                             analysis.analyze_writes_before_clinit(cls));
+    }
+  }
+  return written_before;
+}
+
 class AnalyzerGenerator {
   UnorderedSet<const DexField*> m_clinit_only_fields;
   // m_calls_running_no_app_code refers to this graph, which is kept alive
@@ -103,6 +127,7 @@ class AnalyzerGenerator {
   // PassImpl::analyze(), which builds the graph.
   std::shared_ptr<const method_override_graph::Graph> m_method_override_graph;
   CallsRunningNoAppCode m_calls_running_no_app_code;
+  WrittenBeforeClinitMap m_written_before;
   ImmutableAttributeAnalyzerState* m_immut_analyzer_state;
   ApiLevelAnalyzerState* m_api_level_analyzer_state;
   BoxedBooleanAnalyzerState m_boxed_boolean_analyzer_state{};
@@ -114,6 +139,7 @@ class AnalyzerGenerator {
  public:
   explicit AnalyzerGenerator(
       const Scope& scope,
+      const call_graph::Graph& call_graph,
       std::shared_ptr<const method_override_graph::Graph> method_override_graph,
       ImmutableAttributeAnalyzerState* immut_analyzer_state,
       ApiLevelAnalyzerState* api_level_analyzer_state,
@@ -125,6 +151,8 @@ class AnalyzerGenerator {
             get_clinit_only_written_fields(scope, method_handle_pins)),
         m_method_override_graph(std::move(method_override_graph)),
         m_calls_running_no_app_code(*m_method_override_graph),
+        m_written_before(analyze_writes_before_clinits_in(
+            scope, call_graph, *m_method_override_graph)),
         m_immut_analyzer_state(immut_analyzer_state),
         m_api_level_analyzer_state(api_level_analyzer_state),
         m_string_analyzer_state(string_analyzer_state),
@@ -150,7 +178,9 @@ class AnalyzerGenerator {
     DexType* class_under_init{nullptr};
     if (method::is_clinit(method)) {
       class_under_init = method->get_class();
-      set_encoded_values(type_class(class_under_init), &env);
+      // Every class initializer with code has an entry.
+      set_clinit_entry_values(type_class(class_under_init),
+                              m_written_before.at(class_under_init), &env);
     }
     TRACE(ICONSTP, 5, "%s", SHOW(code.cfg()));
 
@@ -227,7 +257,7 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
       analyze_clinit_reads_in(scope, *cg, *method_override_graph);
   auto fp_iter = std::make_unique<FixpointIterator>(
       cg,
-      AnalyzerGenerator(scope, method_override_graph, immut_analyzer_state,
+      AnalyzerGenerator(scope, *cg, method_override_graph, immut_analyzer_state,
                         api_level_analyzer_state, string_analyzer_state,
                         package_name_state, null_check_methods,
                         method_handle_pins),

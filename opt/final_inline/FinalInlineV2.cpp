@@ -193,8 +193,9 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     if (clinit != nullptr && !method::is_optimizable(clinit)) {
       continue;
     }
+    const auto written_before = analysis.analyze_writes_before_clinit(cls);
     ConstantEnvironment env;
-    cp::set_encoded_values(cls, &env);
+    cp::set_clinit_entry_values(cls, written_before, &env);
     // The values that code other than the initializer may read from the
     // fields, besides their values at its end in `env`.
     cp::ConstantFieldPartition seen;
@@ -230,7 +231,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         encode_values(cls, env.get_field_environment(),
                       reads.read_during_clinit.elements(), xstores);
         auto fresh_env = ConstantEnvironment();
-        cp::set_encoded_values(cls, &fresh_env);
+        cp::set_clinit_entry_values(cls, written_before, &fresh_env);
         // Encoding changes nothing else the analysis reads, so from the same
         // entry state it would reach the same fixpoint on the unchanged code.
         if (!fresh_env.equals(entry_env)) {

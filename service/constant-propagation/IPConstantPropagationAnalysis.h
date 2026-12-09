@@ -8,6 +8,7 @@
 #pragma once
 
 #include <sparta/HashedAbstractPartition.h>
+#include <sparta/PatriciaTreeSetAbstractDomain.h>
 
 #include <utility>
 
@@ -306,6 +307,25 @@ class FixpointIterator : public sparta::ParallelMonotonicFixpointIterator<
  * For each static field in :cls, bind its encoded value in :env.
  */
 void set_encoded_values(const DexClass* cls, ConstantEnvironment* env);
+
+/*
+ * For each static field in :cls, bind the value it may hold when the class
+ * initializer of :cls starts. :written_before must be an explicit set (not
+ * top) of every field of :cls that an initializer that runs before that of
+ * :cls may write: that of a superclass, or of a superinterface that declares
+ * default methods. A field outside :written_before gets the binding of
+ * `set_encoded_values`. So does a field in :written_before whose encoded value
+ * is not zero (`DexEncodedValue::is_zero`); one whose encoded value is zero or
+ * missing is unknown. This does not depend on the order of the fields: it
+ * stays true when a later pass renames, removes or adds fields, for the
+ * remaining fields whose encoded values and possible earlier writes stay the
+ * same.
+ */
+void set_clinit_entry_values(
+    const DexClass* cls,
+    const sparta::PatriciaTreeSetAbstractDomain<const DexField*>&
+        written_before,
+    ConstantEnvironment* env);
 
 /**
  * Bind all eligible fields to SignedConstantDomain(0) in :env, since all

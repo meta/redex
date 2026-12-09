@@ -106,6 +106,12 @@ class StaticFieldAccessAnalysis {
   // default methods, may read.
   Result analyze_reads_before_clinit(const DexClass* cls);
 
+  // The static fields of `cls` that the class initializers that run before its
+  // own may write, while `cls` and its superclasses have started initializing.
+  // Code whose writes the analysis cannot see counts as writing every field of
+  // `cls`, so the result is never top.
+  Result analyze_writes_before_clinit(const DexClass* cls);
+
   // Requires `cls` to have a class initializer with code.
   ClinitReads analyze_clinit_reads(const DexClass* cls);
 

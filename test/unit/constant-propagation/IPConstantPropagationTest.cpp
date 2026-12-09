@@ -2897,6 +2897,138 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
 }
 
+// Java:
+//   class Base {
+//     static { install(); }
+//     static void install() { Sub.a = 7; }
+//   }
+//   class Sub extends Base {
+//     static int a;
+//     static int copy = a + 1;
+//   }
+// Initializing `Sub` first runs `Base`'s initializer, which writes 7 to `a`,
+// and ART stores no encoded value for `a`, so `copy` is 8, not 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenBySuperclassInitializerNotAssumedDefaultInClinit) {
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "LBase;"
+      (method (public static constructor) "LBase;.<clinit>:()V"
+        (
+          (invoke-static () "LBase;.install:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LBase;.install:()V"
+        (
+          (const v0 7)
+          (sput v0 "LSub;.a:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* sub = assembler::class_from_string(R"(
+    (class (public) "LSub;" extends "LBase;"
+      (field (public static) "LSub;.a:I")
+      (field (public static) "LSub;.copy:I")
+      (method (public static constructor) "LSub;.<clinit>:()V"
+        (
+          (sget "LSub;.a:I")
+          (move-result-pseudo v0)
+          (add-int/lit v0 v0 1)
+          (sput v0 "LSub;.copy:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  base->get_clinit()->rstate.set_root();
+  sub->get_clinit()->rstate.set_root();
+
+  Scope scope{base, sub};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* copy = DexField::get_field("LSub;.copy:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(copy), ConstantValue::top());
+}
+
+// Java:
+//   class Base {
+//     static { install(); }
+//     static void install() { Sub.a = 7; }
+//   }
+//   class Sub extends Base {
+//     static int a;
+//     static final int c = 5;
+//     static int copy = a + 1;
+//   }
+// Initializing `Sub` first runs `Base`'s initializer, which writes 7 to `a`.
+// ART then stores 0 into `a` only while `a` sorts before `c`, the last field
+// with a nonzero encoded value; renaming `c` to sort first leaves 7 in `a`.
+// So `copy` is 1 or 8 depending on the final field order.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenBySuperclassInitializerNotAssumedStoredInClinit) {
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "LBase;"
+      (method (public static constructor) "LBase;.<clinit>:()V"
+        (
+          (invoke-static () "LBase;.install:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LBase;.install:()V"
+        (
+          (const v0 7)
+          (sput v0 "LSub;.a:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* sub = assembler::class_from_string(R"(
+    (class (public) "LSub;" extends "LBase;"
+      (field (public static) "LSub;.a:I")
+      (field (public static final) "LSub;.c:I" #5)
+      (field (public static) "LSub;.copy:I")
+      (method (public static constructor) "LSub;.<clinit>:()V"
+        (
+          (sget "LSub;.a:I")
+          (move-result-pseudo v0)
+          (add-int/lit v0 v0 1)
+          (sput v0 "LSub;.copy:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  base->get_clinit()->rstate.set_root();
+  sub->get_clinit()->rstate.set_root();
+
+  Scope scope{base, sub};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* copy = DexField::get_field("LSub;.copy:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(copy), ConstantValue::top());
+}
+
 // Java, where `Bar.read` runs before or after `x = 1`:
 //   class Foo {
 //     static int x;

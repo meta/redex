@@ -595,6 +595,41 @@ void set_encoded_values(const DexClass* cls, ConstantEnvironment* env) {
   }
 }
 
+void set_clinit_entry_values(
+    const DexClass* cls,
+    const sparta::PatriciaTreeSetAbstractDomain<const DexField*>&
+        written_before,
+    ConstantEnvironment* env) {
+  set_encoded_values(cls, env);
+  // ART stores the encoded static values of a class right before it runs the
+  // class's own initializer, once the initialization of its superclasses and of
+  // its superinterfaces that declare default methods has finished or is already
+  // in progress on the same thread. The dex file lists them in the order of the
+  // class's static fields, which are sorted by name, with a 0 for a field
+  // without a value, and ends the list at the last nonzero value. So ART stores
+  // every nonzero value, whatever the order of the fields. Whether it stores a
+  // zero value (no value, or 0, false, null or 0.0, but not -0.0), and so
+  // overwrites what an earlier initializer wrote, depends on where the field
+  // ends up in that order, which later passes still change by renaming,
+  // removing or adding fields. So a field in `written_before` whose encoded
+  // value is zero is unknown here, wherever it sorts now. Assuming its value
+  // could let the program show a state that
+  // `website/docs/fb/faq/specbreaker.md` rules out in its Limit "Static
+  // initializers still run in some order", because no initialization order of
+  // the original program produces it.
+  // Example: a superclass initializer writes 7 to `A0`, which has no encoded
+  // value, and `C` has the encoded value 5. The list is then 0 for `A0` and 5
+  // for `C`, so when the class initializes first, ART overwrites the 7 with 0.
+  // If renaming gives `C` a name that sorts before `A0`, the list holds only
+  // the 5, and `A0` keeps 7.
+  for (const auto* field : written_before.elements()) {
+    const auto* value = field->get_static_value();
+    if (value == nullptr || value->is_zero()) {
+      env->set(field, ConstantValue::top());
+    }
+  }
+}
+
 /**
  * This function is much simpler than set_ifield_values since there are no
  * DexEncodedValues to handle.

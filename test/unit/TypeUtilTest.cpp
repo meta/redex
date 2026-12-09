@@ -503,7 +503,7 @@ TEST_F(TypeUtilTest, can_access_a_class) {
 }
 
 // Code a pass adds may name any app class when a later pass makes every app
-// class public; a class outside the app keeps its access. An array is named by
+// class public; an external class keeps its access. An array is named by
 // its element class.
 TEST_F(TypeUtilTest, can_name_a_type) {
   auto make_class = [](const char* name, bool external) {
@@ -549,7 +549,7 @@ TEST_F(TypeUtilTest, can_name_only_a_type_redex_can_see) {
       type::can_name_type(in_q, DexType::make_type("[Lp/Uncreated;"), true));
 }
 
-// A class outside the app may be defined by another class loader, and so be in
+// An external class may be defined by another class loader, and so be in
 // another runtime package than an app class of a package of the same name.
 TEST_F(TypeUtilTest, can_name_external_class_only_if_public) {
   for (const auto& [name, access] :

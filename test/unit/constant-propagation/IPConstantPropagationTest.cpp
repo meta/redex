@@ -6921,9 +6921,10 @@ TEST_F(InterproceduralConstantPropagationTest,
 
 // Defensive (ART rejects a method handle as a static field initial value):
 // the static value of Bar.h holds a static-get method handle of Foo.qux. Code
-// outside the app may get or put a field that a method handle names, so
-// Foo.qux is treated like a kept field: its read is not folded to the 5 that
-// Foo.<clinit> writes. Foo.plain, which no handle names, keeps its 5.
+// in a class that is not part of the app may get or put a field that a method
+// handle names, so Foo.qux is treated like a kept field: its read is not folded
+// to the 5 that Foo.<clinit> writes. Foo.plain, which no handle names, keeps
+// its 5.
 TEST_F(InterproceduralConstantPropagationTest,
        fieldNamedByGetHandleIsTreatedLikeKept) {
   ClassCreator bar_creator(DexType::make_type("LBar;"));

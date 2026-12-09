@@ -130,7 +130,7 @@ def group_members_by_class(graph):
         if node.type in [ReachableObjectType.FIELD, ReachableObjectType.METHOD]:
             cls, sep, _ = node.name.partition(";")
             cls += ";"
-            # An owner outside the app has no class node.
+            # An owner that is not part of the app has no class node.
             cls_nodes = graph.nodes.get((ReachableObjectType.CLASS, cls))
             if cls_nodes is None:
                 continue

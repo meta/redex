@@ -2695,7 +2695,7 @@ struct ArtHierarchy {
 
 // A class defined in the app is a conclusive requirement: a value that is not
 // one of its subclasses is rejected, whether or not every ancestor of the value
-// is known, since no class outside the app extends an app class.
+// is known, since only a class of the app can extend an app class.
 TEST_F(OutlinerTypeAnalysisTest, provably_unassignable_to_an_app_class) {
   ArtHierarchy h;
   EXPECT_FALSE(art::provably_unassignable(h.base, h.base));

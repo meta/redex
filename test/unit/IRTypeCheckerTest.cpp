@@ -3292,8 +3292,8 @@ TEST_F(IRTypeCheckerInvokeSuperTest, notASuperinterface) {
                            "superinterface of LC;.*"));
 }
 
-// A default method from outside the app, such as one of the Android framework,
-// called from a class that does not implement its interface.
+// A default method of an external interface, such as one of the Android
+// framework, called from a class that does not implement its interface.
 TEST_F(IRTypeCheckerInvokeSuperTest, externalDefaultMethodOfNonSuperinterface) {
   make_interface("LExternal;", {}, Declares::kDefaultM, /* external */ true);
   auto* run = make_caller("LC;", "Ljava/lang/Object;", {}, "LExternal;.m:()V");

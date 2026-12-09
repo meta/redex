@@ -1202,8 +1202,7 @@ std::vector<DexMethod*> possible_call_targets(const Scope& scope,
   return methods;
 }
 
-// Like `make_interface`, but a library interface, declared outside the
-// program.
+// Like `make_interface`, but the interface is external.
 DexClass* create_external_interface(const char* type,
                                     const std::vector<const char*>& intfs,
                                     std::optional<DexAccessFlags> m_access) {
@@ -1306,8 +1305,8 @@ TEST_F(ResolverTest, PossibleCallTargetsOfResolvedCall) {
       std::vector<DexMethod*>{m_of(i)});
 }
 
-// `m.m()` on a `Missing m = new Sub()` names a class outside the program, but
-// runs `Sub.m()`.
+// `m.m()` on a `Missing m = new Sub()` names a class missing from the input,
+// but runs `Sub.m()`.
 TEST_F(ResolverTest, PossibleCallTargetsOfCallThroughUndefinedClass) {
   create_object_class();
   auto* sub = make_class_with_intfs("LSub;", DexType::make_type("LMissing;"),

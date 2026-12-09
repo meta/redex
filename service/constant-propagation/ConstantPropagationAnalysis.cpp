@@ -1117,8 +1117,8 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   for (const auto* cls : scope) {
     for (const auto* field : cls->get_sfields()) {
       // Like a root field, a field that a method handle names, even a get
-      // handle, is not confined to the <clinit>: code outside the app may use
-      // the handle, as through reflection.
+      // handle, is not confined to the <clinit>: code in a class that is not
+      // part of the app may use the handle, as through reflection.
       if (!is_volatile(field) && method_handle_pins.can_delete(field) &&
           written_outside_clinit.count(field) == 0) {
         fields.emplace(field);

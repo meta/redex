@@ -361,12 +361,13 @@ ReadInitializers get_initializers_of_r_classes_read_by(
 // may run unknown code, which may run any of them. Calls follow every method a
 // virtual call may run (the overrides of its callee, and its resolution on
 // each app class it may be called on) and every <clinit> an instruction
-// starts. Code outside the app, native code, a call a class created at run
-// time may serve, and dispatch that depends on types missing from the input
-// count as unknown, since they may call back into the app, and so does a
-// method excluded from optimization, whose code at run time may differ from
-// its code here. The call sites of a method are found when it is reached, and
-// summaries are shared per strongly connected group of methods.
+// starts. The following count as unknown, since they may call back into the
+// app: code in a class that is not part of the app, native code, a call that a
+// class created at run time may serve, and dispatch that depends on types
+// missing from the input. So does a method excluded from optimization, whose
+// code at run time may differ from its code here. The call sites of a method
+// are found when it is reached, and summaries are shared per strongly connected
+// group of methods.
 //
 // Deliberately more conservative than StaticFieldAccessAnalysis's reach
 // model: every call into a class that is not part of the app counts as
@@ -434,7 +435,7 @@ InitializerReach::Edges InitializerReach::compute_edges(
     const DexMethod* method) {
   Edges edges;
   if (method->is_external()) {
-    edges.unknown = show(method) + " is outside the app";
+    edges.unknown = show(method) + " is external";
     return edges;
   }
   if (method->rstate.no_optimizations()) {
@@ -800,8 +801,8 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   // through a method handle, is not seen by the analysis of that <clinit>.
   // `get_static_fields_written_outside_clinit` counts only static put
   // instructions, so a field that any method handle names, even a static-get
-  // handle, counts too: code outside the app may use the handle, as through
-  // reflection.
+  // handle, counts too: code in a class that is not part of the app may use
+  // the handle, as through reflection.
   const auto written_outside_clinit =
       cp::get_static_fields_written_outside_clinit(scope);
   const auto method_handle_pins = method::gather_method_handle_pins(scope);

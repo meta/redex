@@ -236,8 +236,8 @@ void WholeProgramState::add_known_fields_and_methods(
   walk::fields(scope, [&](DexField* field) {
     // We exclude roots, the fields Redex may not delete: they may be
     // written to by non-Dex bytecode. Likewise any field that a method handle
-    // names, even a get handle, wherever the handle is held: code outside the
-    // app may use the handle, as through reflection.
+    // names, even a get handle, wherever the handle is held: code in a class
+    // that is not part of the app may use the handle, as through reflection.
     // A keep rule makes a field a root only if it lacks `allowshrinking`, so a
     // field matched only by rules with `allowshrinking` is analyzed like any
     // other ("Keep rules with `allowshrinking`" in

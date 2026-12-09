@@ -802,7 +802,8 @@ MethodReferencesGatherer::get_returning_dependency(
     }
   } else if (opcode::is_invoke_super(op)) {
     if (refs->unknown_invoke_super_target) {
-      // The call may run a method outside the program, which may return.
+      // The call may run a method that the program does not define, and that
+      // method may return.
       return std::nullopt;
     }
     if (!refs->invoke_super_targets.empty()) {
@@ -816,7 +817,8 @@ MethodReferencesGatherer::get_returning_dependency(
     }
   } else if (opcode::is_invoke_virtual(op) || opcode::is_invoke_interface(op)) {
     if (refs->unknown_invoke_virtual_targets) {
-      // The call may run a method outside the program, which may return.
+      // The call may run a method that the program does not define, and that
+      // method may return.
       return std::nullopt;
     }
     // We cannot have both exact and base targets.

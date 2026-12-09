@@ -75,7 +75,7 @@ class TestAnalysis(unittest.TestCase):
         graph = core.ReachabilityGraph()
         foo = ReachableObject(ReachableObjectType.CLASS, "LFoo;")
         foo_bar = ReachableObject(ReachableObjectType.FIELD, "LFoo;.bar:I")
-        # Two instances of @Retention, whose class is outside the app.
+        # Two instances of @Retention, whose class is not part of the app.
         retention = "Ljava/lang/annotation/Retention;"
         value = ReachableObject(
             ReachableObjectType.METHOD,

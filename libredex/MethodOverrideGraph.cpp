@@ -844,15 +844,15 @@ CallTargets resolve_call_targets(
   };
   add(callee);
   // Adds the overrides the override graph links to `overridden`; false
-  // once one is outside the app.
+  // once one is external.
   auto add_overrides = [&](const DexMethod* overridden) {
     const auto overriding_methods = get_overriding_methods(
         graph, overridden, /* include_interfaces */ true);
     for (const auto* override_method :
          unordered_to_ordered(overriding_methods, compare_dexmethods)) {
       if (override_method->is_external()) {
-        targets.unknown = show(overridden) + ", which " +
-                          show(override_method) + " outside the app overrides";
+        targets.unknown = show(overridden) + ", which the external " +
+                          show(override_method) + " overrides";
         return false;
       }
       add(override_method);

@@ -18,10 +18,10 @@ namespace constant_propagation {
 // Static, external, volatile and kept fields are not included. A field's stores
 // then all come from code that runs while some object of its class is under
 // construction, which is what an aggregation of every store in the program
-// needs. Code outside the app may get or put a field that a method handle
-// pins, as through reflection, so the fields that the handles of
-// `method_handle_pins` (those of the whole program) pin are not included
-// either.
+// needs. Code in a class that is not part of the app may get or put a field
+// that a method handle pins, as through reflection, so the fields that the
+// handles of `method_handle_pins` (those of the whole program) pin are not
+// included either.
 UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
     const Scope& scope, const method::MethodHandlePins& method_handle_pins);
 

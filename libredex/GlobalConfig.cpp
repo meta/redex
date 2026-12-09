@@ -786,9 +786,10 @@ void GlobalConfig::bind_config() {
   bind("ignore_no_keep_rules", {}, bool_param,
        "By default Redex refuses to run, with an error, when the "
        "ProGuard configuration contains no keep rules at all, because "
-       "without them it cannot tell which code is reached by reflection "
-       "or from outside the app. Set this to run anyway, e.g. for test "
-       "inputs or apps whose entry points are all kept by other means.");
+       "without them it cannot tell which code is reached by reflection, "
+       "from native code or from classes that are not part of the app. Set "
+       "this to run anyway, e.g. for test inputs or apps whose entry points "
+       "are all kept by other means.");
   bind("instruction_size_bitwidth_limit", 0u, uint32_param,
        "When nonzero (valid values 0 to 31), Redex aborts while writing "
        "the output if any method's encoded code item -- header, "

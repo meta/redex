@@ -66,8 +66,8 @@ bool may_need_boundary_cast(const DexType* type);
  * the device has it at the app's minimum SDK. A cast resolves its type even
  * for null, so a cast to a type the device lacks throws where the code it
  * replaces did not. A RefChecker without that SDK's API shows that for no
- * class whose hierarchy reaches a class outside the app; with the framework
- * loaded, `java.lang.Object` is one, so it allows no cast.
+ * class whose hierarchy reaches an external class; with the framework loaded,
+ * `java.lang.Object` is external, so it allows no cast.
  */
 bool can_add_cast(const DexType* accessor_class,
                   const DexType* type,
@@ -113,9 +113,9 @@ void add_call_site_casts(const DexMethod* caller,
  * Without them, this function decides them itself and adds those that
  * can_add_cast allows without making classes public, checked by a RefChecker
  * without a minimum SDK; where one is not allowed, it returns false before
- * changing anything. That checker shows no class outside the app, nor one
- * whose superclasses lead outside it: with java.lang.Object loaded as a
- * framework class, as in an app, it allows no cast at all.
+ * changing anything. That checker shows no external class, nor one whose
+ * supertypes lead to one: with java.lang.Object loaded as a framework class,
+ * as in an app, it allows no cast at all.
  */
 bool inline_with_cfg(DexMethod* caller_method,
                      DexMethod* callee_method,

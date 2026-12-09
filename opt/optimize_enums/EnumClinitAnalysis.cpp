@@ -662,8 +662,8 @@ bool ConstantReadSummaries::initializer_may_read(
       continue;
     }
     const auto* cls = type_class(type);
-    // The static initializers of classes outside the app run no app code
-    // (website/docs/fb/faq/specbreaker.md, Limits).
+    // The static initializers of classes that are not part of the app run no
+    // app code (website/docs/fb/faq/specbreaker.md, Limits).
     if (cls == nullptr || cls->is_external()) {
       continue;
     }

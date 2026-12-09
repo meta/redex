@@ -151,8 +151,8 @@ TEST_F(CallTargetsTest, callOfKeptInterfaceMethodIsUnknown) {
 
 // interface I { void m(); }
 // class Impl extends LibBase implements I {}
-// where the library class LibBase declares m(): a call of I.m() on an Impl
-// runs code outside the app.
+// where the external class LibBase declares m(): a call of I.m() on an Impl
+// runs an external method.
 TEST_F(CallTargetsTest, implementationOutsideTheAppIsUnknown) {
   ClassCreator lib_creator(DexType::make_type("LLibBase;"));
   lib_creator.set_super(type::java_lang_Object());

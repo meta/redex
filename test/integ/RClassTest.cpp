@@ -1369,9 +1369,9 @@ std::vector<BridgeCase> bridge_cases() {
          scope.push_back(creator.create());
        },
        false},
-      // A method outside the app may call back into it, as `String.valueOf`
-      // calls the object's `toString()`. Any call outside the app counts as
-      // unknown, whatever the app class does.
+      // An external method may call back into the app, as `String.valueOf`
+      // calls the object's `toString()`. Any external call counts as unknown,
+      // whatever the app class does.
       //   class Callback { public String toString() { return "" + R.id.x; } }
       //   class Bridge { static int f = Lib.call(Holder.callback); }
       {"external_static_call",
@@ -1407,7 +1407,7 @@ std::vector<BridgeCase> bridge_cases() {
              "Lcom/redextest/bridge/Callback;");
        },
        false},
-      // A call of a method of an interface outside the app, which an app class
+      // A call of a method of an external interface, which an app class
       // implements:
       //   class XReader implements LibReader {
       //     public int read() { return R.id.x; }

@@ -106,7 +106,9 @@ struct SubtypeMaps;
  * - the method ART checks access to: `resolve_call`; the method an invoke-super
  *   names: `resolve_super_reference`;
  * - which class of the chain defines a vmethod: `find_class_chain_vmethod`;
- * - whether a call leaves the program: `is_external_call`.
+ * - whether a call is an external call (it resolves to an external method, or
+ *   does not resolve and names a class that is not part of the program):
+ *   `is_external_call`.
  */
 
 /**
@@ -626,16 +628,16 @@ bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
  * make any of them the target, or let the call dispatch to one in a subclass. A
  * type missing from the input is not a subtype of a program type, so the call
  * runs on an instance of a known subtype of the class the reference names, or,
- * when that class is outside the program, possibly of a class with a supertype
- * without a definition, which may itself be a subtype of that class. Only
- * methods that such a class declares or inherits are visited. For a Super
+ * when that class is not part of the program, possibly of a class with a
+ * supertype without a definition, which may itself be a subtype of that class.
+ * Only methods that such a class declares or inherits are visited. For a Super
  * search they are a superset: they include overrides below the named class,
  * which an invoke-super never runs. MethodOverrideGraph does not list these
  * methods: it knows overrides only through defined supertypes. A Direct
  * or Static call does not dispatch, so one with an unknown target runs no
- * method of the program: the method is missing, or declared in a class outside
- * the program. Nor does a call through an array type, which runs a method of
- * java.lang.Object. Thread-safe.
+ * method of the program: the method is missing, or declared in a class that is
+ * not part of the program. Nor does a call through an array type, which runs a
+ * method of java.lang.Object. Thread-safe.
  */
 class PossibleCallTargets {
  public:

@@ -80,8 +80,8 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
   // which do not name the method, so the graph cannot see these calls; the
   // methods that calling a method handle may run as its resolved method
   // (`MethodHandlePins::is_callee`), whether code, a static field value or an
-  // annotation holds the handle, are roots, like methods called from outside
-  // the app.
+  // annotation holds the handle, are roots, like methods called from classes
+  // that are not part of the app.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
   walk::code(m_scope, [&](DexMethod* method, IRCode& /* code */) {
     if (is_definitely_virtual(method) || root(method) ||

@@ -575,9 +575,9 @@ UnorderedSet<const DexField*> gather_ifields_written_only_by_constructors(
   UnorderedSet<DexField*> ifields_candidates;
   walk::fields(scope, [&](DexField* field) {
     // Collect instance field candidates that are non external, and can be
-    // deleted. Code outside the app may get or put a field that a method
-    // handle names, as through reflection, whether code, a static field value
-    // or an annotation holds the handle.
+    // deleted. Code in a class that is not part of the app may get or put a
+    // field that a method handle names, as through reflection, whether code, a
+    // static field value or an annotation holds the handle.
     if (is_static(field) || !method_handle_pins.can_delete(field) ||
         is_volatile(field)) {
       return;

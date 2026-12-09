@@ -269,9 +269,9 @@ struct CallTargets {
  * - a virtual or interface call's `callee` is a kept interface method, which a
  *   class created at run time, such as a `Proxy`, may implement
  *   (`method::may_have_runtime_implementations`);
- * - an override is outside the app;
+ * - an override is external;
  * - `method_ref`'s class, for a virtual or interface call, is not in the input;
- * - a receiver class resolves to no method or to one outside the app, as when
+ * - a receiver class resolves to no method or to an external one, as when
  *   the method it runs depends on types missing from the input; or
  * - the method a super call names is not in the app.
  *

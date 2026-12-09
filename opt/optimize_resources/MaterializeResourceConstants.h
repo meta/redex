@@ -36,8 +36,9 @@ class MaterializeResourceConstantsPass : public Pass {
   struct Stats {
     size_t deleted_clinits{0};
     size_t instructions_created{0};
-    // R classes left out of the initialization order because they are in, or
-    // depend on, an initialization cycle.
+    // Customized R classes left out of the initialization order because they
+    // are in, or depend on, an initialization cycle; a generated R class there
+    // stops Redex (`RClassReader::assert_generated_r_classes_ordered`).
     size_t left_out_classes{0};
   };
 

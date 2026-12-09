@@ -574,6 +574,16 @@ std::optional<resources::RClassArrayValues> analyze_r_class_arrays(
   resources::RClassReader r_class_reader(config);
   return r_class_reader.analyze_r_class_arrays(test_scope);
 }
+
+// `config` with `names` also configured as customized R classes, whose code
+// the app owns, unlike the R classes that aapt2 and Buck generate.
+ResourceConfig with_customized(ResourceConfig config,
+                               const std::vector<std::string>& names) {
+  for (const auto& name : names) {
+    config.customized_r_classes.emplace(name);
+  }
+  return config;
+}
 } // namespace
 
 // In instrumented builds, a call into app code after the store may replace the
@@ -620,8 +630,11 @@ TEST_F(RClassTest, arrayUnknownAfterCallToMissingClassIsReported) {
   )"));
 }
 
-TEST_F(RClassTest, eitherOfTwoArraysIsReported) {
-  EXPECT_FALSE(analyze_r_class_arrays(global_resources_config, R"(
+// An R class that stores one of two arrays, depending on a branch: aapt2 and
+// Buck never generate one, so a generated R class aborts, and a customized one
+// has unknown arrays.
+TEST_F(RClassTest, eitherOfTwoArraysIsRejectedOrReported) {
+  Scope scope{assembler::class_from_string(R"(
     (class (public final) "Lcom/redextest/R$styleable_either;"
       (field (public static) "Lcom/redextest/R$styleable_either;.ids:[I")
       (field (public static) "Lcom/redextest/R$styleable_either;.flag:Z")
@@ -645,7 +658,16 @@ TEST_F(RClassTest, eitherOfTwoArraysIsReported) {
         )
       )
     )
-  )"));
+  )")};
+  prepare_methods_for_test(scope);
+
+  EXPECT_THROW((void)resources::RClassReader(global_resources_config)
+                   .analyze_r_class_arrays(scope),
+               RedexException);
+  EXPECT_FALSE(resources::RClassReader(
+                   with_customized(global_resources_config,
+                                   {"Lcom/redextest/R$styleable_either;"}))
+                   .analyze_r_class_arrays(scope));
 }
 
 TEST_F(RClassTest, nonConstantElementIsReported) {
@@ -736,7 +758,8 @@ Scope make_r_classes_with_cycle(const std::string& r_id_reads) {
 
 } // namespace
 
-// Synthetic example (aapt never generates R classes that read each other):
+// Synthetic example of customized R classes, which the app writes, that read
+// each other:
 //   class R {
 //     static class id { static int x = R.color.y; }
 //     static class color { static int y = R.id.x; }
@@ -744,12 +767,14 @@ Scope make_r_classes_with_cycle(const std::string& r_id_reads) {
 // No class without dependencies reaches the cycle. The <clinit> of R.id is not
 // analyzed and may store into x a value other than its encoded one, so reads
 // of x stay reads, while reads of R.attr.z become R_CONSTs.
-TEST_F(RClassTest, materializeKeepsReadsOfRClassInCycleWithoutRoot) {
+TEST_F(RClassTest, materializeKeepsReadsOfCustomizedRClassInCycleWithoutRoot) {
   auto scope = make_r_classes_with_cycle(R"(
           (sget "Lcom/redextest/cyc/R$color;.y:I")
           (move-result-pseudo v0)
   )");
-  resources::RClassReader r_class_reader(global_resources_config);
+  resources::RClassReader r_class_reader(with_customized(
+      global_resources_config,
+      {"Lcom/redextest/cyc/R$id;", "Lcom/redextest/cyc/R$color;"}));
 
   MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true);
 
@@ -759,9 +784,11 @@ TEST_F(RClassTest, materializeKeepsReadsOfRClassInCycleWithoutRoot) {
       reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$attr;.z:I"));
 }
 
-// As above, with R.id also reading R.attr.z, so the cycle is reachable from
-// R.attr, which has no dependencies.
-TEST_F(RClassTest, materializeDoesNotAbortOnRClassInitCycle) {
+// As above, but R.id also reads R.attr.z, so the cycle is reachable from
+// R.attr, which has no dependencies. R.id and R.color are generated R classes,
+// which aapt2 and Buck never write in a cycle, so the pass aborts before it
+// changes anything: reads of R.attr.z stay reads too.
+TEST_F(RClassTest, materializeRejectsGeneratedRClassInCycle) {
   auto scope = make_r_classes_with_cycle(R"(
           (sget "Lcom/redextest/cyc/R$attr;.z:I")
           (move-result-pseudo v0)
@@ -771,11 +798,13 @@ TEST_F(RClassTest, materializeDoesNotAbortOnRClassInitCycle) {
   )");
   resources::RClassReader r_class_reader(global_resources_config);
 
-  MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true);
+  EXPECT_THROW(
+      MaterializeResourceConstantsPass::run_impl(r_class_reader, scope, true),
+      RedexException);
 
   auto* read = DexMethod::get_method("Lcom/redextest/cyc/User;.read:()I");
   EXPECT_TRUE(reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$id;.x:I"));
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       reads_with_sget(read->as_def(), "Lcom/redextest/cyc/R$attr;.z:I"));
 }
 
@@ -953,8 +982,9 @@ TEST_F(RClassTest, arrayNamedByMethodHandleIsReported) {
 //   class R { static class id { static int z; static int[] ids = {0x7f010000};
 //                               static { R.color.y = 1; } }
 //             static class color { static int y; static { R.id.z = 2; } } }
-// The order of the R classes leaves both out.
-TEST_F(RClassTest, rClassesStoringIntoEachOtherAreUnknown) {
+// The order of the R classes leaves both out. Generated R classes abort;
+// customized ones have unknown arrays.
+TEST_F(RClassTest, rClassesStoringIntoEachOtherAreRejectedOrUnknown) {
   auto* r_id = assembler::class_from_string(R"(
     (class (public final) "Lcom/redextest/stores/R$id;"
       (field (public static) "Lcom/redextest/stores/R$id;.z:I")
@@ -982,7 +1012,13 @@ TEST_F(RClassTest, rClassesStoringIntoEachOtherAreUnknown) {
     )
   )");
 
-  EXPECT_FALSE(r_class_arrays_known(global_resources_config, {r_id, r_color}));
+  EXPECT_THROW(r_class_arrays_known(global_resources_config, {r_id, r_color}),
+               RedexException);
+  EXPECT_FALSE(
+      r_class_arrays_known(with_customized(global_resources_config,
+                                           {"Lcom/redextest/stores/R$id;",
+                                            "Lcom/redextest/stores/R$color;"}),
+                           {r_id, r_color}));
 }
 
 // Synthetic example of an R class in an initialization cycle with an app class
@@ -1053,8 +1089,10 @@ TEST_F(RClassTest, rClassInCycleWithAppClassOnlyIsKnown) {
 //             {0x7f010000}; } }
 //   class Base { static int f = R.id.x; }
 // Initializing R.color first starts Base's initializer, which starts R.id's,
-// which copies R.color.ids while it is still null.
-TEST_F(RClassTest, rClassCycleThroughSuperclassOfOtherRClassIsUnknown) {
+// which copies R.color.ids while it is still null. Generated R classes abort;
+// customized ones have unknown arrays.
+TEST_F(RClassTest,
+       rClassCycleThroughSuperclassOfOtherRClassIsRejectedOrUnknown) {
   auto* r_id = assembler::class_from_string(R"(
     (class (public final) "Lcom/redextest/sup/R$id;"
       (field (public static) "Lcom/redextest/sup/R$id;.x:I")
@@ -1098,10 +1136,14 @@ TEST_F(RClassTest, rClassCycleThroughSuperclassOfOtherRClassIsUnknown) {
     )
   )");
   Scope scope{r_id, base, r_color};
-  prepare_methods_for_test(scope);
-  resources::RClassReader r_class_reader(global_resources_config);
 
-  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(scope));
+  EXPECT_THROW(r_class_arrays_known(global_resources_config, scope),
+               RedexException);
+  EXPECT_FALSE(
+      r_class_arrays_known(with_customized(global_resources_config,
+                                           {"Lcom/redextest/sup/R$id;",
+                                            "Lcom/redextest/sup/R$color;"}),
+                           scope));
 }
 
 // Synthetic example of an R class that copies an array of an R class that
@@ -1111,8 +1153,9 @@ TEST_F(RClassTest, rClassCycleThroughSuperclassOfOtherRClassIsUnknown) {
 //               static int[] ids = {0x7f010000}; } }
 //   class Middle extends R.id {}
 // Initializing R.color first runs the initializers of its superclasses first,
-// so R.id copies R.color.ids while it is still null.
-TEST_F(RClassTest, rClassCopyingArrayOfRClassExtendingItIsUnknown) {
+// so R.id copies R.color.ids while it is still null. Generated R classes
+// abort; customized ones have unknown arrays.
+TEST_F(RClassTest, rClassCopyingArrayOfRClassExtendingItIsRejectedOrUnknown) {
   auto* r_id = assembler::class_from_string(R"(
     (class (public) "Lcom/redextest/chain/R$id;"
       (field (public static) "Lcom/redextest/chain/R$id;.ids:[I")
@@ -1141,8 +1184,20 @@ TEST_F(RClassTest, rClassCopyingArrayOfRClassExtendingItIsUnknown) {
     )
   )");
 
+  EXPECT_THROW(
+      r_class_arrays_known(global_resources_config, {r_id, middle, r_color}),
+      RedexException);
   EXPECT_FALSE(
-      r_class_arrays_known(global_resources_config, {r_id, middle, r_color}));
+      r_class_arrays_known(with_customized(global_resources_config,
+                                           {"Lcom/redextest/chain/R$id;",
+                                            "Lcom/redextest/chain/R$color;"}),
+                           {r_id, middle, r_color}));
+  // A generated R.color still aborts: it extends a class other than Object.
+  EXPECT_THROW(
+      r_class_arrays_known(with_customized(global_resources_config,
+                                           {"Lcom/redextest/chain/R$id;"}),
+                           {r_id, middle, r_color}),
+      RedexException);
 }
 
 namespace {
@@ -1686,14 +1741,26 @@ class RClassBridgeTest : public RClassTest,
                          public testing::WithParamInterface<BridgeCase> {};
 
 // Whether the R class arrays are known when the R classes of R_ID_COPYING_COLOR
-// and R_COLOR_READING_BRIDGE meet each case's Bridge.
+// and R_COLOR_READING_BRIDGE meet each case's Bridge, as customized R classes.
+// As generated R classes, the cases whose arrays are unknown abort instead,
+// since aapt2 and Buck never write an R class that reads another.
 TEST_P(RClassBridgeTest, rClassArraysWithBridge) {
   Scope scope{assembler::class_from_string(R_ID_COPYING_COLOR),
               assembler::class_from_string(R_COLOR_READING_BRIDGE)};
   GetParam().add_bridge(scope);
 
-  EXPECT_EQ(r_class_arrays_known(global_resources_config, scope),
-            GetParam().known);
+  EXPECT_EQ(
+      r_class_arrays_known(with_customized(global_resources_config,
+                                           {"Lcom/redextest/bridge/R$id;",
+                                            "Lcom/redextest/bridge/R$color;"}),
+                           scope),
+      GetParam().known);
+  if (GetParam().known) {
+    EXPECT_TRUE(r_class_arrays_known(global_resources_config, scope));
+  } else {
+    EXPECT_THROW(r_class_arrays_known(global_resources_config, scope),
+                 RedexException);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Bridges,

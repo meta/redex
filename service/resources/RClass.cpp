@@ -259,6 +259,23 @@ bool RClassReader::is_r_class(const DexClass* cls) const {
   return false;
 }
 
+bool RClassReader::is_generated_r_class(const DexClass* cls) const {
+  return !is_customized_resource_class(cls, m_global_resources_config) &&
+         is_non_customized_r_class(cls);
+}
+
+void RClassReader::assert_generated_r_classes_ordered(
+    const Scope& left_out) const {
+  for (const auto* cls : left_out) {
+    // aapt2 and Buck write R classes whose <clinit> uses no other R class.
+    always_assert_log(!is_generated_r_class(cls),
+                      "%s is a generated R class, but its <clinit> is in, or "
+                      "depends on, an initialization cycle among R classes, "
+                      "which aapt2 and Buck never generate",
+                      SHOW(cls));
+  }
+}
+
 bool RClassReader::has_r_class_name(const DexClass* cls) const {
   return is_customized_resource_class(cls, m_global_resources_config) ||
          is_non_customized_r_class(cls);
@@ -274,9 +291,17 @@ bool RClassReader::is_r_class(const DexFieldRef* field_ref) const {
 
 namespace {
 // Every reason an R class array is unknown makes the resource passes change
-// nothing, so it is worth a warning that names it.
+// nothing, so it is worth a warning that names it. Callers pass
+// `outside_generator_contract` when `cls` is a generated R class and only a
+// class that breaks the contract of aapt2 and Buck can have `reason`; this then
+// aborts instead. Every caller reads the arrays before it changes anything.
 std::nullopt_t report_unknown_array(const DexClass* cls,
-                                    const std::string& reason) {
+                                    const std::string& reason,
+                                    bool outside_generator_contract = false) {
+  always_assert_log(!outside_generator_contract,
+                    "%s is a generated R class that aapt2 and Buck never "
+                    "write: %s",
+                    SHOW(cls), reason.c_str());
   TRACE(OPTRES, 0, "WARNING: the arrays of R class %s are unknown: %s",
         SHOW(cls), reason.c_str());
   return std::nullopt;
@@ -652,9 +677,17 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
   auto& cfg = clinit->get_code()->cfg();
   cfg.calculate_exit_block();
 
-  auto unknown = [&](const IRInstruction* store, const char* reason) {
+  // aapt2 and Buck write a <clinit> that builds an array from constants for
+  // each of the class's own int[] fields and stores it there once. For a
+  // generated R class, a shape that only a broken generator writes aborts; a
+  // shape that an instrumentation call or a limit of this analysis can also
+  // cause leaves the array unknown.
+  const bool generated = is_generated_r_class(cls);
+  auto unknown = [&](const IRInstruction* store, const char* reason,
+                     bool only_outside_contract) {
     return report_unknown_array(
-        cls, std::string(reason) + ", stored by " + show(store));
+        cls, std::string(reason) + ", stored by " + show(store),
+        generated && only_outside_contract);
   };
 
   // Code that an instruction starts may observe or change an array that the
@@ -763,10 +796,10 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
         auto* field_def = insn->get_field()->as_def();
         if (!type::is_array(field_type) ||
             !type::is_int(type::make_array_component_type(field_type))) {
-          return unknown(insn, "the field is not an int[]");
+          return unknown(insn, "the field is not an int[]", true);
         }
         if (field_def == nullptr) {
-          return unknown(insn, "the field is not defined");
+          return unknown(insn, "the field is not defined", true);
         }
 
         // Arrays joined at a merge point are no longer one heap pointer.
@@ -778,7 +811,8 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
           // specially.
           const auto& defs = udchain->at((live_range::Use){insn, 0});
           if (defs.size() != 1) {
-            return unknown(insn, "the array has more than one definition");
+            return unknown(insn, "the array has more than one definition",
+                           true);
           }
           IRInstruction* def = *defs.begin();
           if (opcode::is_move_result_pseudo_object(def->opcode())) {
@@ -787,13 +821,15 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
             def = it->insn;
           }
           if (def->opcode() != OPCODE_SGET_OBJECT) {
-            return unknown(insn, "the array is neither built nor read here");
+            return unknown(insn, "the array is neither built nor read here",
+                           false);
           }
           auto* source_field = def->get_field();
           if (!is_external_ref(source_field)) {
             auto known = known_field_values.find(source_field);
             if (known == known_field_values.end()) {
-              return unknown(insn, "the array is read from an unknown field");
+              return unknown(insn, "the array is read from an unknown field",
+                             true);
             }
             // Give callers a consistent view of the used IDs for fields that
             // reference other fields.
@@ -812,11 +848,12 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
     auto field_value = env.get(f);
     auto heap_ptr = field_value.maybe_get<AbstractHeapPointer>();
     if (!heap_ptr || !heap_ptr->is_value()) {
-      return unknown(store, "the field's array is unknown at the exit");
+      return unknown(store, "the field's array is unknown at the exit", false);
     }
     auto array_domain = env.get_pointee<ConstantValueArrayDomain>(*heap_ptr);
     if (!array_domain.is_value()) {
-      return unknown(store, "the array's content is unknown at the exit");
+      return unknown(store, "the array's content is unknown at the exit",
+                     false);
     }
     std::vector<uint32_t> array_content;
     auto len = array_domain.length();
@@ -825,7 +862,7 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
                        .maybe_get<SignedConstantDomain>();
       auto cst = value ? value->get_constant() : std::nullopt;
       if (!cst) {
-        return unknown(store, "an array element is not a constant");
+        return unknown(store, "an array element is not a constant", false);
       }
       array_content.emplace_back(static_cast<uint32_t>(*cst));
     }
@@ -846,6 +883,8 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   // R classes that read, store into, call or allocate each other in a cycle,
   // and those that depend on one, are left out of the order.
   auto clinit_order = init_deps::reverse_tsort_by_clinit_deps(r_classes);
+  assert_generated_r_classes_ordered(clinit_order.left_out);
+  // Any class left out is a customized R class, whose code the app owns.
   if (!clinit_order.left_out.empty()) {
     return report_unknown_array(
         clinit_order.left_out.front(),
@@ -869,9 +908,15 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
     auto [seeds, initialized_after] =
         get_initializers_of_r_classes_read_by(cls, r_class_set);
     if (initialized_after != nullptr) {
+      // aapt2 and Buck write R classes that extend Object and read no class.
+      const bool reader_generated = is_generated_r_class(cls);
+      const bool provider_generated = is_generated_r_class(initialized_after);
       return report_unknown_array(
-          cls, "its <clinit> reads a field of " + show(initialized_after) +
-                   ", whose initialization runs it first");
+          !reader_generated && provider_generated ? initialized_after : cls,
+          "the <clinit> of " + show(cls) + " reads a field of " +
+              show(initialized_after) +
+              ", whose initialization runs that <clinit> first",
+          reader_generated || provider_generated);
     }
     if (seeds.empty()) {
       continue;
@@ -879,6 +924,9 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
     if (!reach) {
       reach.emplace(scope, r_class_set, get_override_graph);
     }
+    // aapt2 and Buck write R classes whose <clinit> reads no class, so a
+    // generated R class has seeds only when it breaks their contract.
+    const bool generated = is_generated_r_class(cls);
     for (auto* seed : seeds) {
       const auto& summary = reach->summarize(seed);
       if (summary.unknown) {
@@ -886,14 +934,16 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
             cls,
             "its <clinit> reads a field of another R class, whose "
             "initialization may run unknown code: " +
-                *summary.unknown);
+                *summary.unknown,
+            generated);
       }
       if (summary.clinits.count(cls->get_clinit()) != 0) {
         return report_unknown_array(
             cls,
             "its <clinit> reads a field of another R class, whose "
             "initialization may start it again, through " +
-                show(seed));
+                show(seed),
+            generated);
       }
     }
   }

@@ -89,6 +89,8 @@ MaterializeResourceConstantsPass::run_impl(
   }
   const auto clinit_order =
       init_deps::reverse_tsort_by_clinit_deps(apply_scope);
+  // aapt2 and Buck write R classes whose <clinit> uses no other R class.
+  r_class_reader.assert_generated_r_classes_ordered(clinit_order.left_out);
   auto null_check_methods = constant_propagation::NullCheckMethods();
   const auto method_handle_pins = method::gather_method_handle_pins(scope);
   final_inline::analyze_and_simplify_clinits(
@@ -98,10 +100,10 @@ MaterializeResourceConstantsPass::run_impl(
       null_check_methods, *method_override_graph::build_graph(scope),
       method_handle_pins, clinit_order, &stats.deleted_clinits);
   stats.left_out_classes = clinit_order.left_out.size();
-  // The <clinit> of a class left out may store a value other than a field's
-  // encoded value, so reads of its fields keep reading them. This is safe only
-  // because the R class reader leaves out the same classes, so the resource
-  // passes then change nothing.
+  // The <clinit> of a customized R class left out may store a value other than
+  // a field's encoded value, so reads of its fields keep reading them. This is
+  // safe only because the R class reader leaves out the same classes, so the
+  // resource passes then change nothing.
   for (auto* cls : clinit_order.left_out) {
     TRACE(OPTRES, 1, "R class %s is in or depends on a clinit cycle",
           SHOW(cls));

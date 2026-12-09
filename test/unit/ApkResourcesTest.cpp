@@ -1185,9 +1185,11 @@ struct OptimizeResourcesOutcome {
 };
 
 // Runs `pass` on a copy of the sample resources, with the given classes as the
-// app's code.
-OptimizeResourcesOutcome run_pass_on_sample_resources(Pass* pass,
-                                                      const Scope& classes) {
+// app's code and `customized_r_classes` configured as customized R classes.
+OptimizeResourcesOutcome run_pass_on_sample_resources(
+    Pass* pass,
+    const Scope& classes,
+    const std::vector<std::string>& customized_r_classes = {}) {
   OptimizeResourcesOutcome outcome;
   setup_resources_and_run([&](const std::string& temp_dir_path,
                               ApkResources* /* unused */) {
@@ -1201,6 +1203,9 @@ OptimizeResourcesOutcome run_pass_on_sample_resources(Pass* pass,
     Json::Value json;
     json["apk_dir"] = temp_dir_path;
     json["redex"]["passes"].append(pass->name());
+    for (const auto& name : customized_r_classes) {
+      json["resources"]["customized_r_classes"].append(name);
+    }
     ConfigFiles config(json);
     config.parse_global_config();
     auto out_dir = redex::make_tmp_dir("ResourcePassOut%%%%%%%%");
@@ -1224,9 +1229,11 @@ OptimizeResourcesOutcome run_pass_on_sample_resources(Pass* pass,
   return outcome;
 }
 
-OptimizeResourcesOutcome run_optimize_resources(const Scope& classes) {
+OptimizeResourcesOutcome run_optimize_resources(
+    const Scope& classes,
+    const std::vector<std::string>& customized_r_classes = {}) {
   OptimizeResourcesPass pass;
-  return run_pass_on_sample_resources(&pass, classes);
+  return run_pass_on_sample_resources(&pass, classes, customized_r_classes);
 }
 
 // A class parsed from `def` after replacing each "@ID@" with `id` in hex.
@@ -1353,7 +1360,7 @@ TEST_F(OptimizeResourcesRClassArraysTest, ResourceInRClassArrayIsKept) {
   EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 0);
 }
 
-// Synthetic example:
+// Synthetic example of customized R classes, which the app writes:
 //   class R {
 //     static class id { static int x = R.color.y; static int[] ids = {ID}; }
 //     static class color { static int y = R.id.x; }
@@ -1362,12 +1369,13 @@ TEST_F(OptimizeResourcesRClassArraysTest, ResourceInRClassArrayIsKept) {
 // neither can be read in initialization order. The pass must not delete the
 // resource that only the array references.
 TEST_F(OptimizeResourcesRClassArraysTest,
-       RClassCycleWithoutRootLeavesResourcesAlone) {
+       CustomizedRClassCycleWithoutRootLeavesResourcesAlone) {
   auto [id, name] = find_unreferenced_resource();
   auto classes = make_r_class_cycle_without_root(id);
   classes.push_back(make_user_class());
 
-  auto outcome = run_optimize_resources(classes);
+  auto outcome = run_optimize_resources(
+      classes, {"Lcom/fb/bundles/R$id;", "Lcom/fb/bundles/R$color;"});
 
   EXPECT_EQ(outcome.names.count(name), 1) << name;
   EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
@@ -1383,9 +1391,10 @@ TEST_F(OptimizeResourcesRClassArraysTest,
 //     }
 //     static class color { static int y = R.id.x; }
 //   }
-// The cycle is reachable from R.attr.
-TEST_F(OptimizeResourcesRClassArraysTest, RClassInitCycleLeavesResourcesAlone) {
-  auto [id, name] = find_unreferenced_resource();
+// The cycle is reachable from R.attr. aapt2 and Buck never generate R classes
+// that read each other, so the pass aborts.
+TEST_F(OptimizeResourcesRClassArraysTest, GeneratedRClassInitCycleAborts) {
+  auto id = find_unreferenced_resource().first;
   auto* r_id = class_with_id(R"(
     (class (public final) "Lcom/fb/bundles/R$id;"
       (field (public static) "Lcom/fb/bundles/R$id;.x:I")
@@ -1412,12 +1421,9 @@ TEST_F(OptimizeResourcesRClassArraysTest, RClassInitCycleLeavesResourcesAlone) {
   auto* r_color = assembler::class_from_string(R_COLOR_COPYING_ID_X);
   auto* r_attr = assembler::class_from_string(R_ATTR);
 
-  auto outcome =
-      run_optimize_resources({r_attr, r_id, r_color, make_user_class()});
-
-  EXPECT_EQ(outcome.names.count(name), 1) << name;
-  EXPECT_EQ(outcome.skipped_for_unknown_r_class_array, 1);
-  EXPECT_TRUE(outcome.arsc_unchanged);
+  EXPECT_THROW(
+      run_optimize_resources({r_attr, r_id, r_color, make_user_class()}),
+      RedexException);
 }
 
 // Synthetic example:

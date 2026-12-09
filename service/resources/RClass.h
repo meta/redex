@@ -59,6 +59,22 @@ class RClassReader {
   bool is_r_class(const DexClass* cls) const;
   bool is_r_class(const DexFieldRef* field_ref) const;
 
+  // Whether `cls` is an R inner class the Android build tools generate: named
+  // like one and not a configured customized R class. aapt2 and Buck's
+  // MergeAndroidResources write such a class extending Object, with only int
+  // and int[] fields that its <clinit> sets from literal resource ids, so its
+  // <clinit> uses no other class, except for the instrumentation calls that
+  // `is_r_class` tolerates. A pass may abort on one that breaks this contract.
+  bool is_generated_r_class(const DexClass* cls) const;
+
+  // `left_out` holds the R classes that
+  // `init_deps::reverse_tsort_by_clinit_deps` cannot order. Aborts, naming the
+  // class, if one of them is a generated R class: such a class is in, or
+  // depends on, an initialization cycle among R classes, so its <clinit> uses
+  // another R class. A customized R class in `left_out` is valid input, which
+  // the caller skips.
+  void assert_generated_r_classes_ordered(const Scope& left_out) const;
+
   // Whether `cls` is named like an R class: a configured customized R class or
   // an Android build tooling R inner class. Unlike `is_r_class`, this does not
   // validate the class's structure.
@@ -81,7 +97,13 @@ class RClassReader {
   // or reads with sget-object from another field. When that other field is
   // external, the stored field is left out of the result; otherwise the
   // other field must already be in `known_field_values`. Any other shape
-  // makes the result std::nullopt.
+  // makes the result std::nullopt. For a generated R class (see
+  // `is_generated_r_class`), a shape that breaks its generators' contract
+  // aborts instead: a stored field that is not a defined int[] field, an array
+  // with more than one definition, or an array read from an unknown field.
+  // Initializers that an instruction starts and that may access an array the
+  // <clinit> stored before still make the result std::nullopt for a generated
+  // R class: a tolerated instrumentation call can start them.
   // Requires the <clinit> CFG built, and recomputes its exit block. Empty
   // for a class without a <clinit>; the <clinit> must have code (the classes
   // must be loaded with their code).
@@ -93,11 +115,17 @@ class RClassReader {
 
   // Analyzes the clinit of every R class in `scope`, each after the R classes
   // it depends on. Returns std::nullopt when the array values of any of them
-  // are unknown, including when an R class is in, or depends on, an
-  // initialization cycle, or code outside its <clinit> stores one of its
-  // arrays. `scope` must be the whole app, since the code that may start or
-  // store into the R classes is searched only in it, and its classes must be
-  // loaded with their code.
+  // are unknown, for example when code outside its <clinit> stores one of its
+  // arrays or `analyze_clinit` cannot read one. So it does when a customized R
+  // class is in, or depends on, an initialization cycle, or when the <clinit>
+  // of a customized R class reads another R class whose initialization runs
+  // the reader first, may run unknown code or may start the reader again. A
+  // generated R class (see `is_generated_r_class`) gets into those shapes only
+  // if aapt2 or Buck broke their contract: its <clinit> uses no other R class,
+  // and it extends Object. For one, the call aborts instead, naming the class,
+  // as `analyze_clinit` does. `scope` must be the whole app,
+  // since the code that may start or store into the R classes is searched
+  // only in it, and its classes must be loaded with their code.
   [[nodiscard]] std::optional<RClassArrayValues> analyze_r_class_arrays(
       const Scope& scope) const;
 

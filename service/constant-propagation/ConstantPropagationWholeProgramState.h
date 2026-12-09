@@ -39,6 +39,11 @@ class FixpointIterator;
 using ConstantFieldPartition =
     sparta::HashedAbstractPartition<const DexField*, ConstantValue>;
 
+// For each class with a class initializer, where code that the initializer
+// runs may read the class's static fields.
+using ClinitReadsMap =
+    UnorderedMap<const DexType*, StaticFieldAccessAnalysis::ClinitReads>;
+
 using ConstantMethodPartition =
     sparta::HashedAbstractPartition<const DexMethod*, ConstantValue>;
 
@@ -81,13 +86,18 @@ class WholeProgramState {
       : m_call_graph(std::move(call_graph)) {}
 
   // `method_handle_pins` are those of the whole program; the state tracks
-  // none of the fields that a method handle names.
+  // none of the fields that a method handle names. `clinit_reads` says where
+  // code that a class initializer runs may read the class's static fields:
+  // such a read sees the field's value at that point, not only its value when
+  // the initializer ends. A class missing from `clinit_reads` has no such
+  // reads.
   WholeProgramState(const Scope&,
                     const interprocedural::FixpointIterator&,
                     const InsertOnlyConcurrentSet<DexMethod*>&,
                     const UnorderedSet<const DexType*>&,
                     const method::MethodHandlePins& method_handle_pins,
                     const UnorderedSet<const DexField*>&,
+                    const ClinitReadsMap& clinit_reads,
                     std::shared_ptr<const call_graph::Graph> call_graph);
 
   /*
@@ -113,7 +123,8 @@ class WholeProgramState {
    * class initializers. It assumes that no method writes an instance field, so
    * each tracked instance field holds what a read sees before any write: 0, or
    * Bottom when the field is always assigned before it is read. A static field
-   * holds what its class initializer leaves in it, or Top when another method
+   * holds what its class initializer leaves in it, joined with what code the
+   * initializer runs may read from it earlier, or Top when another method
    * writes it. Method results are Top. The class initializers are analyzed
    * under the whole-program state of `fp_iter`, which must assume nothing.
    */
@@ -124,6 +135,7 @@ class WholeProgramState {
       const UnorderedSet<const DexType*>& field_blocklist,
       const method::MethodHandlePins& method_handle_pins,
       const UnorderedSet<const DexField*>& definitely_assigned_ifields,
+      const ClinitReadsMap& clinit_reads,
       std::shared_ptr<const call_graph::Graph> call_graph);
 
   struct FieldGrowth {
@@ -184,8 +196,8 @@ class WholeProgramState {
    * Bottom means that the field holds no value once initialized. For an
    * instance field, no reachable code writes it, and every constructor writes
    * it before any read, so no read of it completes normally. A static field's
-   * value, Bottom included, describes it only after its class initializer
-   * completes; code that the initializer runs can read it earlier (see
+   * value, Bottom included, describes it after its class initializer completes,
+   * joined with what code the initializer runs may read from it earlier (see
    * analyze_clinits).
    *
    * For a non-volatile long or double field, the value also covers what a read

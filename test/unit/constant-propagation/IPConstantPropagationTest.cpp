@@ -2897,6 +2897,97 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
 }
 
+// Java, where `Bar.read` runs before or after `x = 1`:
+//   class Foo {
+//     static int x;
+//     static { Bar.read(); x = 1; }  // or: static { x = 1; Bar.read(); }
+//   }
+//   class Bar {
+//     static int seen;
+//     static void read() { seen = Foo.x; }
+//   }
+// Run before the write, `Bar.read` reads 0, so `x` is 0 or 1; run after it,
+// it reads 1, and `x` is 1. The parameters are the order, how the pass finds
+// field values (by refinement rounds alone, by the field value search alone, or
+// by the search followed by refinement rounds, as shipped builds do), and
+// whether it uses the multiple-callee call graph, as shipped builds do.
+enum class FieldValues { Refine, Search, SearchThenRefine };
+
+class ClinitReadOrderTest : public InterproceduralConstantPropagationTest,
+                            public ::testing::WithParamInterface<
+                                std::tuple<bool, FieldValues, bool>> {};
+
+TEST_P(ClinitReadOrderTest, fieldReadDuringItsClinitSeesItsValueThere) {
+  const auto [read_before_write, field_values, use_call_graph] = GetParam();
+  auto* bar = assembler::class_from_string(R"(
+    (class (public) "LBar;"
+      (field (public static) "LBar;.seen:I")
+      (method (public static) "LBar;.read:()V"
+        (
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LBar;.seen:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  const std::string read = R"((invoke-static () "LBar;.read:()V"))";
+  const std::string write = R"((const v0 1) (sput v0 "LFoo;.x:I"))";
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        ()" + (read_before_write ? read + write : write + read) +
+                                           R"(
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+
+  Scope scope{bar, foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations =
+      field_values == FieldValues::Search ? 0 : 2;
+  if (field_values != FieldValues::Refine) {
+    config.field_search_max_rounds = 4;
+  }
+  config.use_multiple_callee_callgraph = use_call_graph;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  EXPECT_EQ(wps.get_field_value(foo->get_sfields().front()),
+            read_before_write ? SignedConstantDomain::from_constants({0, 1})
+                              : SignedConstantDomain(1));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ClinitReadOrder,
+    ClinitReadOrderTest,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(FieldValues::Refine,
+                                         FieldValues::Search,
+                                         FieldValues::SearchThenRefine),
+                       ::testing::Bool()),
+    [](const auto& info) {
+      const auto field_values = std::get<1>(info.param);
+      return std::string(std::get<0>(info.param) ? "read_before_write"
+                                                 : "write_before_read") +
+             (field_values == FieldValues::Refine ? "_with_refinement"
+              : field_values == FieldValues::Search
+                  ? "_with_search"
+                  : "_with_search_and_refinement") +
+             (std::get<2>(info.param) ? "_with_call_graph" : "_no_call_graph");
+    });
+
 TEST_F(InterproceduralConstantPropagationTest,
        nonConstantFieldDueToInvokeInClinit) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4241,7 +4332,7 @@ TEST_F(InterproceduralConstantPropagationTest,
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
       UnorderedSet<const DexType*>(), method::gather_method_handle_pins(scope),
-      UnorderedSet<const DexField*>(),
+      UnorderedSet<const DexField*>(), ClinitReadsMap(),
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
 
@@ -4757,6 +4848,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
         method_override_graph::get_non_true_virtuals(*graph, scope),
         UnorderedSet<const DexType*>(),
         method::gather_method_handle_pins(scope), definitely_assigned,
+        ClinitReadsMap(),
         /* call_graph */ nullptr);
   }
 
@@ -4767,6 +4859,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
         method_override_graph::get_non_true_virtuals(*graph, scope),
         UnorderedSet<const DexType*>(),
         method::gather_method_handle_pins(scope), definitely_assigned,
+        ClinitReadsMap(),
         /* call_graph */ nullptr);
   }
 
@@ -4992,7 +5085,7 @@ FieldSearch search_field_values(InterproceduralConstantPropagationTest* test,
       scope, *fp_iter,
       method_override_graph::get_non_true_virtuals(*graph, scope),
       UnorderedSet<const DexType*>(), method::gather_method_handle_pins(scope),
-      definitely_assigned,
+      definitely_assigned, ClinitReadsMap(),
       /* call_graph */ nullptr));
   fp_iter->run(Domain{{CURRENT_PARTITION_LABEL, ArgumentDomain()}});
   auto writes = fp_iter->collect_field_writes();

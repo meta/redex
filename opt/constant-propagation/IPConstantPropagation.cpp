@@ -27,7 +27,9 @@
 #include "Purity.h"
 #include "ScopedMetrics.h"
 #include "Show.h"
+#include "StaticFieldAccessAnalysis.h"
 #include "StringBuilderAppendChain.h"
+#include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
 #include "WrappedPrimitives.h"
@@ -69,6 +71,30 @@ using CombinedAnalyzer =
                                 PrimitiveAnalyzer>;
 
 namespace {
+
+// Where code that each class initializer runs may read the class's static
+// fields. `call_graph` is the pass's own graph, which may be the
+// multiple-callee graph. Interface default methods are dex 037 features, which
+// passes do not accept yet. Once they do, that graph must link a call of an
+// interface method to the default methods that its subinterfaces declare for
+// it; otherwise this analysis misses those callees.
+ClinitReadsMap analyze_clinit_reads_in(
+    const Scope& scope,
+    const call_graph::Graph& call_graph,
+    const method_override_graph::Graph& method_override_graph) {
+  Timer t("Analyze class initializer reads");
+  // Sequential: the analysis memoizes summaries and is not thread-safe.
+  StaticFieldAccessAnalysis analysis(call_graph, method_override_graph,
+                                     /* allowed_opaque_callee_names */ {});
+  ClinitReadsMap clinit_reads;
+  for (const auto* cls : scope) {
+    const auto* clinit = cls->get_clinit();
+    if (clinit != nullptr && clinit->get_code() != nullptr) {
+      clinit_reads.emplace(cls->get_type(), analysis.analyze_clinit_reads(cls));
+    }
+  }
+  return clinit_reads;
+}
 
 class AnalyzerGenerator {
   UnorderedSet<const DexField*> m_clinit_only_fields;
@@ -195,6 +221,10 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
   m_stats.callgraph_nodes = cg_stats.num_nodes;
   m_stats.callgraph_edges = cg_stats.num_edges;
   m_stats.callgraph_callsites = cg_stats.num_callsites;
+  // Once for all rounds: the rounds change no code, so the instructions that
+  // key `clinit_reads` stay valid.
+  const auto clinit_reads =
+      analyze_clinit_reads_in(scope, *cg, *method_override_graph);
   auto fp_iter = std::make_unique<FixpointIterator>(
       cg,
       AnalyzerGenerator(scope, method_override_graph, immut_analyzer_state,
@@ -215,7 +245,8 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
                            WholeProgramState::make_field_search_start(
                                scope, *fp_iter, non_true_virtuals,
                                m_config.field_blocklist, method_handle_pins,
-                               definitely_assigned_ifields, cg_for_wps),
+                               definitely_assigned_ifields, clinit_reads,
+                               cg_for_wps),
                            fp_iter.get())) {
     // Run the bootstrap. All field value and method return values are
     // represented by Top.
@@ -228,7 +259,8 @@ std::unique_ptr<FixpointIterator> PassImpl::analyze(
     // Build an approximation of all the field values and method return values.
     auto wps = std::make_unique<WholeProgramState>(
         scope, *fp_iter, non_true_virtuals, m_config.field_blocklist,
-        method_handle_pins, definitely_assigned_ifields, cg_for_wps);
+        method_handle_pins, definitely_assigned_ifields, clinit_reads,
+        cg_for_wps);
     // If this approximation is not better than the previous one, we are done.
     if (fp_iter->get_whole_program_state().leq(*wps)) {
       break;

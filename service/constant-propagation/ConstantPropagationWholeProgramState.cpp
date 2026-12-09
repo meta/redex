@@ -48,12 +48,15 @@ void set_fields_in_partition(const DexClass* cls,
 
 /*
  * Record in :field_partition the values of the static fields after the class
- * initializers have finished executing.
- *
- * XXX this assumes that there are no cycles in the class initialization graph!
+ * initializers have finished executing, joined with the value each field holds
+ * wherever code its initializer runs may read it earlier (`clinit_reads`): the
+ * methods it calls and the class initializers it starts, including reads in
+ * a cycle of initializers that reach the class while its initializer is
+ * already running.
  */
 void analyze_clinits(const Scope& scope,
                      const interprocedural::FixpointIterator& fp_iter,
+                     const ClinitReadsMap& clinit_reads,
                      ConstantFieldPartition* field_partition) {
   std::mutex mutex;
   walk::parallel::classes(scope, [&](auto* cls) {
@@ -76,6 +79,13 @@ void analyze_clinits(const Scope& scope,
       const auto& env = ipa->fp_iter.get_exit_state_at(cfg.exit_block());
       set_fields_in_partition(cls, env.get_field_environment(),
                               FieldType::STATIC, &cls_field_partition);
+      // Reads in superclass and superinterface initializers, which run before
+      // this class's initializer, are not covered here.
+      auto reads = clinit_reads.find(cls->get_type());
+      if (reads != clinit_reads.end()) {
+        join_values_seen_during_clinit(reads->second, ipa->fp_iter, cfg,
+                                       &cls_field_partition);
+      }
     }
     std::lock_guard<std::mutex> lock_guard(mutex);
     field_partition->join_with(cls_field_partition);
@@ -220,11 +230,12 @@ WholeProgramState::WholeProgramState(
     const UnorderedSet<const DexType*>& field_blocklist,
     const method::MethodHandlePins& method_handle_pins,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
+    const ClinitReadsMap& clinit_reads,
     std::shared_ptr<const call_graph::Graph> call_graph)
     : m_call_graph(std::move(call_graph)), m_field_blocklist(field_blocklist) {
   add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
                                method_handle_pins);
-  analyze_clinits(scope, fp_iter, &m_field_partition);
+  analyze_clinits(scope, fp_iter, clinit_reads, &m_field_partition);
   collect(scope, fp_iter, definitely_assigned_ifields);
 }
 
@@ -235,12 +246,13 @@ std::unique_ptr<WholeProgramState> WholeProgramState::make_field_search_start(
     const UnorderedSet<const DexType*>& field_blocklist,
     const method::MethodHandlePins& method_handle_pins,
     const UnorderedSet<const DexField*>& definitely_assigned_ifields,
+    const ClinitReadsMap& clinit_reads,
     std::shared_ptr<const call_graph::Graph> call_graph) {
   auto wps = std::make_unique<WholeProgramState>(std::move(call_graph));
   wps->m_field_blocklist = field_blocklist;
   wps->add_known_fields_and_methods(scope, non_true_virtuals, field_blocklist,
                                     method_handle_pins);
-  analyze_clinits(scope, fp_iter, &wps->m_field_partition);
+  analyze_clinits(scope, fp_iter, clinit_reads, &wps->m_field_partition);
   // `collect` would join in the values that other methods write to a static
   // field; without analyzing those methods, the field is unknown.
   const auto written_outside_clinit =
@@ -393,9 +405,9 @@ void WholeProgramState::collect(
  * written to it at any point in the program.
  *
  * If we are encountering a static field write of some value to Foo.someField
- * in the body of Foo.<clinit>, don't do anything -- that value will only be
- * visible to other methods if it remains unchanged up until the end of the
- * <clinit>. In that case, analyze_clinits() will record it.
+ * in the body of Foo.<clinit>, don't do anything -- other methods see that
+ * value only at the end of the <clinit>, or where code the <clinit> runs may
+ * read the field; analyze_clinits() records it in both places.
  *
  * A field that a method handle names is not a known field (see
  * add_known_fields_and_methods), so get_field_value returns Top for it even

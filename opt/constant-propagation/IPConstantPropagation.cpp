@@ -96,10 +96,9 @@ ClinitReadsMap analyze_clinit_reads_in(
   return clinit_reads;
 }
 
-// Per class: for each instruction of its initializer that is not a call but
-// may start other class initializers, the static fields of the class that those
-// may write; and the static fields of the class that the initializers that run
-// before it may write.
+// Per class: the static fields that the code each call of its initializer, and
+// each of its instructions that may start other class initializers, runs may
+// write; and those that the initializers that run before it may write.
 struct ClinitWrites {
   StaticFieldAccessAnalysis::ClinitWrites at_insn;
   StaticFieldAccessAnalysis::Result written_before;
@@ -120,7 +119,7 @@ ClinitWritesMap analyze_clinit_writes_in(
     if (clinit != nullptr && clinit->get_code() != nullptr) {
       clinit_writes.emplace(
           cls->get_type(),
-          ClinitWrites{analysis.analyze_started_clinit_writes(cls),
+          ClinitWrites{analysis.analyze_clinit_writes(cls),
                        analysis.analyze_writes_before_clinit(cls)});
     }
   }

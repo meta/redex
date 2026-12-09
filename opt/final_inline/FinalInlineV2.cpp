@@ -210,7 +210,6 @@ cp::WholeProgramState analyze_and_simplify_clinits(
   cp::WholeProgramState wps(blocklist_types);
   const auto clinit_only_fields =
       cp::get_clinit_only_written_fields(scope, method_handle_pins);
-  const CallsRunningNoAppCode calls_running_no_app_code(method_override_graph);
 
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(method_override_graph, scope));
@@ -233,13 +232,15 @@ cp::WholeProgramState analyze_and_simplify_clinits(
       {
         auto& cfg = code->cfg();
         cfg.calculate_exit_block();
-        const auto clinit_writes = analysis.analyze_started_clinit_writes(cls);
+        const auto clinit_writes = analysis.analyze_clinit_writes(cls);
         constant_propagation::WholeProgramStateAccessor wps_accessor(wps);
+        // Every call of the unchanged <clinit> has an entry in
+        // `clinit_writes`, so the analysis needs no `CallsRunningNoAppCode`.
         cp::intraprocedural::FixpointIterator intra_cp(
             cfg,
             CombinedAnalyzer(cp::ClinitFieldAnalyzerState(
                                  cls->get_type(), &clinit_only_fields,
-                                 &calls_running_no_app_code, &clinit_writes),
+                                 /* calls */ nullptr, &clinit_writes),
                              &wps_accessor, nullptr, nullptr, nullptr, nullptr),
             cp::intraprocedural::make_default_no_throw_analyzer(
                 &null_check_methods));

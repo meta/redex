@@ -2663,6 +2663,137 @@ TEST_F(InterproceduralConstantPropagationTest, constantFieldAfterClinit) {
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// `Shim.call` is excluded from optimization because the code it runs may
+// differ from the code Redex sees (here: none). At run time it may call
+// `Foo.setX()`, so `x` is unknown after the call and so is `corge`.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenThroughMethodNotOptimizedIsUnknownInClinit) {
+  auto* shim = assembler::class_from_string(R"(
+    (class (public) "LShim;"
+      (method (public static) "LShim;.call:()V"
+        ((return-void)))
+    )
+  )");
+  shim->find_method_from_simple_deobfuscated_name("call")
+      ->rstate.set_no_optimizations();
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (field (public static) "LFoo;.corge:I")
+      (method (public static) "LFoo;.setX:()V"
+        (
+          (const v0 7)
+          (sput v0 "LFoo;.x:I")
+          (return-void)
+        )
+      )
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LFoo;.x:I")
+          (invoke-static () "LShim;.call:()V")
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFoo;.corge:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+  foo->find_method_from_simple_deobfuscated_name("setX")->rstate.set_root();
+
+  Scope scope{shim, foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* corge = DexField::get_field("LFoo;.corge:I")->as_def();
+  EXPECT_NE(wps.get_field_value(corge), SignedConstantDomain(1));
+  // The whole-program value also joins the default value that code the
+  // initializer runs may read; at the end of the initializer, `corge` is
+  // unknown too.
+  auto* clinit = foo->get_clinit();
+  auto analysis = fp_iter->get_intraprocedural_analysis(clinit);
+  const auto& exit_env = analysis->fp_iter.get_exit_state_at(
+      clinit->get_code()->cfg().exit_block());
+  EXPECT_NE(exit_env.get<SignedConstantDomain>(corge), SignedConstantDomain(1));
+}
+
+// Java:
+//   class Foo {
+//     static int x;
+//     static int corge;
+//     static { x = 1; Helper.touch(); corge = x; }
+//     static void reset() { x = 0; }
+//   }
+//   class Helper { static int z; static void touch() { z = 3; } }
+// `x` is written outside its initializer, but not by `Helper.touch`, so
+// `corge` is 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldNotWrittenByCalleeKeepsItsValueInClinit) {
+  auto* helper = assembler::class_from_string(R"(
+    (class (public) "LHelper;"
+      (field (public static) "LHelper;.z:I")
+      (method (public static) "LHelper;.touch:()V"
+        (
+          (const v0 3)
+          (sput v0 "LHelper;.z:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* foo = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static) "LFoo;.x:I")
+      (field (public static) "LFoo;.corge:I")
+      (method (public static) "LFoo;.reset:()V"
+        (
+          (const v0 0)
+          (sput v0 "LFoo;.x:I")
+          (return-void)
+        )
+      )
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LFoo;.x:I")
+          (invoke-static () "LHelper;.touch:()V")
+          (sget "LFoo;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LFoo;.corge:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  foo->get_clinit()->rstate.set_root();
+  foo->find_method_from_simple_deobfuscated_name("reset")->rstate.set_root();
+
+  Scope scope{helper, foo};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* corge = DexField::get_field("LFoo;.corge:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
+}
+
 // Redex assumes that a method of a class that is not part of the app runs no
 // app code (liberty "Static Initializers"), but a call of one may dispatch to
 // an override in the app:
@@ -3180,8 +3311,108 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_NE(wps.get_field_value(field_y), SignedConstantDomain(0));
 }
 
-// As above, without calls: reading `B.x` runs B's initializer, which writes 2
-// to `A.f` after A wrote 1.
+// Java-like:
+//   class A {
+//     static int f;
+//     static int seen;
+//     static { C.holder = new A(); f = 1; new B(); seen = f; }
+//     static void bump() {}
+//   }
+//   class B { static { A.bump(); A.f = 2; } }
+//   class C { static A holder; static int count = 1; }
+// When A is initialized first, `new B()` runs B's initializer, which writes 2
+// to `A.f` after A wrote 1, so `seen` is 2, not 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenByInitializerThatNewInstanceStartsIsUnknownInClinit) {
+  auto* c_cls = assembler::class_from_string(R"(
+    (class (public) "LC;"
+      (field (public static) "LC;.holder:LA;")
+      (field (public static) "LC;.count:I")
+      (method (public static constructor) "LC;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LC;.count:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* b_cls = assembler::class_from_string(R"(
+    (class (public) "LB;"
+      (method (public static constructor) "LB;.<clinit>:()V"
+        (
+          (invoke-static () "LA;.bump:()V")
+          (const v0 2)
+          (sput v0 "LA;.f:I")
+          (return-void)
+        )
+      )
+      (method (public constructor) "LB;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* a_cls = assembler::class_from_string(R"(
+    (class (public) "LA;"
+      (field (public static) "LA;.f:I")
+      (field (public static) "LA;.seen:I")
+      (method (public static constructor) "LA;.<clinit>:()V"
+        (
+          (new-instance "LA;")
+          (move-result-pseudo-object v0)
+          (invoke-direct (v0) "LA;.<init>:()V")
+          (sput-object v0 "LC;.holder:LA;")
+          (const v1 1)
+          (sput v1 "LA;.f:I")
+          (new-instance "LB;")
+          (move-result-pseudo-object v2)
+          (invoke-direct (v2) "LB;.<init>:()V")
+          (sget "LA;.f:I")
+          (move-result-pseudo v1)
+          (sput v1 "LA;.seen:I")
+          (return-void)
+        )
+      )
+      (method (public constructor) "LA;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LA;.bump:()V"
+        (
+          (return-void)
+        )
+      )
+    )
+  )");
+  a_cls->get_clinit()->rstate.set_root();
+  b_cls->get_clinit()->rstate.set_root();
+  c_cls->get_clinit()->rstate.set_root();
+
+  Scope scope{c_cls, b_cls, a_cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* seen = DexField::get_field("LA;.seen:I")->as_def();
+  EXPECT_NE(wps.get_field_value(seen), SignedConstantDomain(1));
+}
+
+// Without calls: reading `B.x` runs B's initializer, which writes 2 to `A.f`
+// after A wrote 1.
 TEST_F(InterproceduralConstantPropagationTest,
        fieldWrittenByInitializerThatSgetStartsIsUnknownInClinit) {
   auto* b_cls = assembler::class_from_string(R"(

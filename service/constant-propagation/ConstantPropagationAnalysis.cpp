@@ -1154,6 +1154,9 @@ void forget_fields_unseen_code_may_write(const ClinitFieldAnalyzerState& state,
 void forget_fields_written_by_code_run_by(const ClinitFieldAnalyzerState& state,
                                           const IRInstruction* insn,
                                           ConstantEnvironment* env) {
+  if (state.class_under_init == nullptr) {
+    return;
+  }
   const StaticFieldAccessAnalysis::Result* writes = nullptr;
   if (state.clinit_writes != nullptr) {
     auto it = state.clinit_writes->find(insn);
@@ -1236,36 +1239,38 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   if (state.class_under_init == nullptr) {
     return false;
   }
-  if (method::runs_method_handle_target(insn->get_method())) {
-    // Like a dynamic invoke, this runs code that cannot be resolved here.
-    env->clear_field_environment();
-    return false;
+  // A call's entry in `clinit_writes` decides which fields it may change: it
+  // counts the class initializers the call may start, and nothing for the
+  // methods of a call that runs no app code (liberty "Static Initializers",
+  // `CallsRunningNoAppCode`). A call without an entry was created after the
+  // entries were computed, as by IPCP's wrapped-primitives rewrite before its
+  // StringBuilder steps re-analyze the class initializer; like
+  // `StaticFieldAccessAnalysis`, such a call writes nothing only if it starts
+  // no class initializer and runs no app code. An invoke that a transform
+  // rewrites in place keeps its entry, which stays sound because such a
+  // rewrite runs no app code, and starts no class initializer, that the
+  // original call could not.
+  const bool summarized =
+      state.clinit_writes != nullptr &&
+      state.clinit_writes->find(insn) != state.clinit_writes->end();
+  if (!summarized && state.calls_running_no_app_code != nullptr) {
+    auto* callee_ref = insn->get_method();
+    const auto* clinit = get_clinit_under_init(state);
+    if (get_clinits_run_by(clinit, insn).empty() &&
+        state.calls_running_no_app_code->contains(
+            insn->opcode(), callee_ref, resolve_invoke_method(insn, clinit))) {
+      return false;
+    }
   }
-  // A call that runs no app code writes no tracked field. Any other call may
-  // run app code, which may write the fields that code other than the
-  // <clinit> writes: Redex assumes that methods of classes that are not part
-  // of the app run no app code and write no static field of the app
-  // themselves (liberty "Static Initializers"), but a call of one may dispatch
-  // to a method of the app that overrides it.
-  auto* callee_ref = insn->get_method();
-  if (state.calls_running_no_app_code != nullptr &&
-      state.calls_running_no_app_code->contains(
-          insn->opcode(), callee_ref,
-          resolve_method(callee_ref, opcode_to_search(insn)))) {
-    return false;
-  }
-  forget_fields_unseen_code_may_write(state, env);
+  forget_fields_written_by_code_run_by(state, insn, env);
   return false;
 }
 
 bool ClinitFieldAnalyzer::analyze_dynamic_invoke(
     const ClinitFieldAnalyzerState& state,
-    const IRInstruction* /*insn*/,
+    const IRInstruction* insn,
     ConstantEnvironment* env) {
-  if (state.class_under_init != nullptr) {
-    // The target of a dynamic invoke cannot be resolved here.
-    env->clear_field_environment();
-  }
+  forget_fields_written_by_code_run_by(state, insn, env);
   return false;
 }
 

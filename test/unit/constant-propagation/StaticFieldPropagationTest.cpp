@@ -224,7 +224,149 @@ TEST_F(StaticFieldTest, FieldsThatMethodHandlesNameAreNotClinitOnly) {
   EXPECT_NE(fields.count(plain), 0);
 }
 
-// A call that runs no app code, such as `Object.<init>`,
+// The target of a dynamic invoke, and of a call that runs a method handle, is
+// decided at run time, and no code other than the <clinit> writes `fixed` and
+// `unwritten`, so they keep their values; the other fields become unknown.
+TEST_F(StaticFieldTest,
+       ClinitDynamicInvokesKeepFieldsOnlyTheInitializerWrites) {
+  auto* cls = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static final) "LFoo;.fixed:I")
+      (field (public static) "LFoo;.changed:I")
+      (field (public static volatile) "LFoo;.volatileValue:I")
+      (field (public static) "LFoo;.kept:I")
+      (field (public static) "LFoo;.unwritten:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        ((const v0 7)
+         (sput v0 "LFoo;.fixed:I")
+         (sput v0 "LFoo;.changed:I")
+         (sput v0 "LFoo;.volatileValue:I")
+         (sput v0 "LFoo;.kept:I")
+         (return-void)))
+      (method (public constructor) "LFoo;.<init>:()V"
+        ((load-param-object v0)
+         (const v1 8)
+         (sput v1 "LFoo;.changed:I")
+         (return-void)))
+    )
+  )");
+  auto* fixed = DexField::get_field("LFoo;.fixed:I")->as_def();
+  auto* changed = DexField::get_field("LFoo;.changed:I")->as_def();
+  auto* volatile_value = DexField::get_field("LFoo;.volatileValue:I")->as_def();
+  auto* kept = DexField::get_field("LFoo;.kept:I")->as_def();
+  auto* unwritten = DexField::get_field("LFoo;.unwritten:I")->as_def();
+  kept->rstate.set_root();
+  const auto fields = cp::get_clinit_only_written_fields(
+      {cls}, method::gather_method_handle_pins({cls}));
+  cp::ClinitFieldAnalyzerState state(cls->get_type(), &fields);
+  IRInstruction invoke_custom(OPCODE_INVOKE_CUSTOM);
+  IRInstruction invoke_polymorphic(OPCODE_INVOKE_POLYMORPHIC);
+  IRInstruction invoke_handle(OPCODE_INVOKE_VIRTUAL);
+  invoke_handle.set_method(DexMethod::make_method(
+      "Ljava/lang/invoke/MethodHandle;.invokeWithArguments:([Ljava/lang/"
+      "Object;)Ljava/lang/Object;"));
+  const std::array<std::pair<std::string_view, const IRInstruction*>, 3> insns{
+      {{"invoke-custom", &invoke_custom},
+       {"invoke-polymorphic", &invoke_polymorphic},
+       {"MethodHandle.invokeWithArguments", &invoke_handle}}};
+  for (const auto& [name, insn] : insns) {
+    SCOPED_TRACE(name);
+    ConstantEnvironment env;
+    for (auto* field : cls->get_sfields()) {
+      env.set(field, SignedConstantDomain(7));
+    }
+
+    if (insn == &invoke_handle) {
+      EXPECT_FALSE(cp::ClinitFieldAnalyzer::analyze_invoke(state, insn, &env));
+    } else {
+      EXPECT_FALSE(
+          cp::ClinitFieldAnalyzer::analyze_dynamic_invoke(state, insn, &env));
+    }
+
+    EXPECT_EQ(env.get<SignedConstantDomain>(fixed).get_constant(), 7);
+    EXPECT_EQ(env.get<SignedConstantDomain>(unwritten).get_constant(), 7);
+    EXPECT_TRUE(env.get(changed).is_top());
+    EXPECT_TRUE(env.get(volatile_value).is_top());
+    EXPECT_TRUE(env.get(kept).is_top());
+  }
+}
+
+// With the fields that the code each invoke runs may write, a call makes only
+// those unknown. A call whose writes are top, or that has no entry, makes
+// unknown every field that code other than the <clinit> writes.
+TEST_F(StaticFieldTest, ClinitCallsInvalidateOnlyWrittenFields) {
+  auto* cls = assembler::class_from_string(R"(
+    (class (public) "LFoo;"
+      (field (public static final) "LFoo;.fixed:I")
+      (field (public static) "LFoo;.changed:I")
+      (field (public static volatile) "LFoo;.volatileValue:I")
+      (field (public static) "LFoo;.kept:I")
+      (field (public static) "LFoo;.unwritten:I")
+      (method (public static constructor) "LFoo;.<clinit>:()V"
+        ((const v0 7)
+         (sput v0 "LFoo;.fixed:I")
+         (sput v0 "LFoo;.changed:I")
+         (sput v0 "LFoo;.volatileValue:I")
+         (sput v0 "LFoo;.kept:I")
+         (return-void)))
+      (method (public constructor) "LFoo;.<init>:()V"
+        ((load-param-object v0)
+         (const v1 8)
+         (sput v1 "LFoo;.changed:I")
+         (return-void)))
+    )
+  )");
+  auto* fixed = DexField::get_field("LFoo;.fixed:I")->as_def();
+  auto* changed = DexField::get_field("LFoo;.changed:I")->as_def();
+  auto* volatile_value = DexField::get_field("LFoo;.volatileValue:I")->as_def();
+  auto* kept = DexField::get_field("LFoo;.kept:I")->as_def();
+  auto* unwritten = DexField::get_field("LFoo;.unwritten:I")->as_def();
+  kept->rstate.set_root();
+  const auto fields = cp::get_clinit_only_written_fields(
+      {cls}, method::gather_method_handle_pins({cls}));
+  IRInstruction invoke(OPCODE_INVOKE_DIRECT);
+  invoke.set_method(DexMethod::get_method("LFoo;.<init>:()V"));
+  auto run = [&](const cp::StaticFieldAccessAnalysis::ClinitWrites& writes) {
+    ConstantEnvironment env;
+    for (auto* field : cls->get_sfields()) {
+      env.set(field, SignedConstantDomain(7));
+    }
+    cp::ClinitFieldAnalyzerState state(cls->get_type(), &fields,
+                                       /* calls */ nullptr, &writes);
+    EXPECT_FALSE(cp::ClinitFieldAnalyzer::analyze_invoke(state, &invoke, &env));
+    return env;
+  };
+
+  {
+    SCOPED_TRACE("writes only `changed`");
+    cp::StaticFieldAccessAnalysis::ClinitWrites writes;
+    cp::StaticFieldAccessAnalysis::Result written;
+    written.add(changed);
+    writes.emplace(&invoke, written);
+    auto env = run(writes);
+    EXPECT_TRUE(env.get(changed).is_top());
+    for (auto* field : {fixed, volatile_value, kept, unwritten}) {
+      EXPECT_EQ(env.get<SignedConstantDomain>(field).get_constant(), 7)
+          << show(field);
+    }
+  }
+  for (bool recorded : {true, false}) {
+    SCOPED_TRACE(recorded ? "writes top" : "no writes recorded");
+    cp::StaticFieldAccessAnalysis::ClinitWrites writes;
+    if (recorded) {
+      writes.emplace(&invoke, cp::StaticFieldAccessAnalysis::Result::top());
+    }
+    auto env = run(writes);
+    EXPECT_EQ(env.get<SignedConstantDomain>(fixed).get_constant(), 7);
+    EXPECT_EQ(env.get<SignedConstantDomain>(unwritten).get_constant(), 7);
+    for (auto* field : {changed, volatile_value, kept}) {
+      EXPECT_TRUE(env.get(field).is_top()) << show(field);
+    }
+  }
+}
+
+// For a call without an entry in `clinit_writes`, such as one created after
+// the analysis ran: a call that runs no app code, such as `Object.<init>`,
 // `System.currentTimeMillis`, or `Enum.toString` on an app enum that does not
 // override it, cannot write the fields, so they keep their values. A call that
 // may dispatch to a method of the app makes the fields that code other than

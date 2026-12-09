@@ -682,7 +682,7 @@ StaticFieldAccessAnalysis::analyze_writes_before_clinit(const DexClass* cls) {
 
 StaticFieldAccessAnalysis::ClinitWrites
 StaticFieldAccessAnalysis::analyze_clinit_writes(const DexClass* cls) {
-  return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfCalls);
+  return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfAllCode);
 }
 
 StaticFieldAccessAnalysis::ClinitWrites
@@ -704,10 +704,9 @@ StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
   const auto& cfg = clinit->get_code()->cfg();
   auto has_entry = [&](const IRInstruction* insn) {
     if (opcode::is_an_invoke(insn->opcode())) {
-      return kind == ClinitAccessKind::WritesOfCalls;
+      return kind == ClinitAccessKind::WritesOfAllCode;
     }
-    return kind == ClinitAccessKind::WritesOfStartedClinits &&
-           !get_clinits_run_by(clinit, insn).empty();
+    return !get_clinits_run_by(clinit, insn).empty();
   };
   // Skips the per-block analysis when no instruction gets an entry.
   if (std::none_of(cfg::ConstInstructionIterable(cfg).begin(),

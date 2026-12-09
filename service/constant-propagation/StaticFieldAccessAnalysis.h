@@ -131,23 +131,25 @@ class StaticFieldAccessAnalysis {
   // Requires `cls` to have a class initializer with code.
   ClinitReads analyze_clinit_reads(const DexClass* cls);
 
-  // The writes of the calls in the class initializer of `cls`. Requires `cls`
-  // to have a class initializer with code.
+  // Requires `cls` to have a class initializer with code. Every call and every
+  // instruction that may start another class initializer gets an entry.
   ClinitWrites analyze_clinit_writes(const DexClass* cls);
 
-  // Per instruction of the class initializer of `cls` that may start other
-  // class initializers, other than a call, the fields of `cls` that those may
-  // write. Calls get no entry. Requires `cls` to have a class initializer with
-  // code.
+  // For a caller that tracks the contents of the arrays the fields hold: per
+  // instruction of the class initializer of `cls` that may start other class
+  // initializers, other than a call, the fields of `cls` that those may write.
+  // Calls get no entry, so such a caller counts a call as writing every field.
+  // Requires `cls` to have a class initializer with code.
   ClinitWrites analyze_started_clinit_writes(const DexClass* cls);
 
  private:
   enum class Access : size_t { Read = 0, Write = 1 };
 
   // What `analyze_clinit_accesses` answers: the writes of the code that every
-  // call runs, or the writes of the class initializers that instructions other
-  // than calls start.
-  enum class ClinitAccessKind { WritesOfCalls, WritesOfStartedClinits };
+  // call and every instruction that may start a class initializer runs, or
+  // the writes of the class initializers that instructions other than calls
+  // start.
+  enum class ClinitAccessKind { WritesOfAllCode, WritesOfStartedClinits };
 
   using ClinitSet = sparta::PatriciaTreeSet<const DexMethod*>;
   using TypeSet = sparta::PatriciaTreeSet<const DexType*>;

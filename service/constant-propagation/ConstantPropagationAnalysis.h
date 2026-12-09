@@ -253,20 +253,23 @@ class LocalArrayAnalyzer final
 // State for tracking a class's static fields during its <clinit>.
 struct ClinitFieldAnalyzerState {
   // The class whose <clinit> is analyzed, or nullptr outside a <clinit>. For
-  // an sget, sput, new-instance or init-class, the class must have a <clinit>:
-  // the class initializers they may start depend on it.
+  // an sget, sput, new-instance or init-class, and for a call without an entry
+  // in `clinit_writes` when `calls_running_no_app_code` is set, the class must
+  // have a <clinit>: the class initializers they may start depend on it.
   const DexType* class_under_init;
   // The tracked fields that no code other than the <clinit> writes, so even
   // code the write analysis cannot see cannot write them. If this is
   // nullptr, such code may write every tracked field.
   const UnorderedSet<const DexField*>* clinit_only_fields;
-  // The calls that run no app code, which write none of the tracked fields.
-  // If this is nullptr, every call may write them.
+  // The calls that run no app code. Used only for a call without an entry in
+  // `clinit_writes`: such a call writes none of the tracked fields if it is
+  // one of these and starts no class initializer. nullptr disables this
+  // exemption.
   const CallsRunningNoAppCode* calls_running_no_app_code;
-  // Per instruction of the <clinit> that may start other class initializers,
-  // the tracked fields that the code it runs may write. For an instruction it
-  // lacks, a top entry, or if this is nullptr, that code may be code the
-  // analysis cannot see.
+  // Per instruction of the <clinit> that may run other code, a call or an
+  // instruction that may start other class initializers, the tracked fields
+  // that the code it runs may write. For an instruction it lacks, a top entry,
+  // or if this is nullptr, that code may be code the analysis cannot see.
   const StaticFieldAccessAnalysis::ClinitWrites* clinit_writes;
 
   explicit ClinitFieldAnalyzerState(

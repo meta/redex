@@ -75,7 +75,9 @@ class ArtTypeLookupTable {
 // used. So the pass fails, before it renames anything, when a class of the
 // input, renamable or not, or a type the input references (in code, fields,
 // methods or annotations) lives in such a package. Class names that appear
-// only in generic signature strings are not checked.
+// only in generic signature strings are not checked. The pass also fails when
+// `package_prefix` starts with such a package ("W/", "X/" or "W/sub/", but not
+// "W" or "com/W/").
 //
 // A letter other than X, and from_major_version, require an empty
 // `package_prefix`, or the build fails: such a letter is meaningful only in the
@@ -85,8 +87,11 @@ class ArtTypeLookupTable {
 // name changed: the first component of each new name, when it is one letter
 // from 'S' to 'Z', whatever subpackages follow it ("W.a.0Ab" gives W). A new
 // name whose first component is anything else gives no letter
-// ("com.a.sdk.Y.0Ab" gives none). A map in which no name gives a letter has
-// the letter X, and names that give two different letters are an error.
+// ("com.a.sdk.X.0Ab" gives none). A map in which no name gives a letter has
+// the letter X, and names that give two different letters are an error. With
+// the two `package_prefix` checks above, a first component from 'S' to 'Z' is
+// always the build's letter, never part of a prefix: without the second, the
+// prefix "W/" with the letter X would give "W.X.0Ab", read as W.
 class RenameClassesPassV2 : public Pass {
  public:
   RenameClassesPassV2() : Pass("RenameClassesPassV2") {}
@@ -159,7 +164,9 @@ class RenameClassesPassV2 : public Pass {
          "path ending in `/` (for example `com/example/sdk/`), since it is "
          "inserted as is. Useful to keep the renamed classes of a library "
          "apart from those of an app that embeds it. Only with the "
-         "`package_letter` `X`.");
+         "`package_letter` `X`, and never starting with a one-letter package "
+         "from `S` to `Z` (such as `W/` or `X/`), which the pass reserves for "
+         "its own names.");
     std::string package_letter;
     bind("package_letter", "X", package_letter,
          "Letter of the one-letter package that renamed classes get, one "
@@ -268,7 +275,8 @@ class RenameClassesPassV2 : public Pass {
   static PackageLetterChoice parse_package_letter(std::string_view value);
 
   // Fails the build (always_assert_log) when `package_prefix` is not empty
-  // and the `package_letter` choice is not X (from_major_version included).
+  // and the `package_letter` choice is not X (from_major_version included),
+  // or when `package_prefix` starts with a package that the pass reserves.
   void check_package_prefix() const;
 
   UnorderedSet<const DexType*> build_force_rename_hierarchies(

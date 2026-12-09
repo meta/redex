@@ -41,11 +41,11 @@ constexpr const char* kRenamable =
 constexpr const char* kReservedPackages =
     "one-letter packages from S to Z hold only the names this pass gives";
 
-// Matches the pass's failure for types in reserved packages that names
-// `descriptor`.
-auto reserved_package_failure(const char* descriptor) {
+// Matches the pass's failure for reserved packages that names `name`: a type
+// of the input or a `package_prefix`.
+auto reserved_package_failure(const char* name) {
   return ThrowsMessage<RedexException>(
-      AllOf(HasSubstr(kReservedPackages), HasSubstr(descriptor)));
+      AllOf(HasSubstr(kReservedPackages), HasSubstr(name)));
 }
 
 class RenameClassesV2Test : public RedexIntegrationTest {
@@ -276,6 +276,51 @@ TEST_F(RenameClassesV2Test, PinnedLetterWithPackagePrefixFails) {
           "package_prefix must be empty when package_letter is not X")));
   EXPECT_EQ(renamable->str(), kRenamable);
 }
+
+// A prefix in a reserved package would make readers of the rename maps take
+// its first component for the letter: "W/" with the letter X gives "W.X.0Ab",
+// read as W. "X/" gives the right letter but still puts the names in the
+// reserved package X.
+class RenameClassesV2ReservedPackagePrefixTest
+    : public RenameClassesV2Test,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(RenameClassesV2ReservedPackagePrefixTest, Fails) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "X";
+  pass_config["package_prefix"] = GetParam();
+  EXPECT_THAT([&] { run_renamer(pass_config); },
+              reserved_package_failure(GetParam()));
+  EXPECT_EQ(renamable->str(), kRenamable);
+}
+
+INSTANTIATE_TEST_SUITE_P(OneLetterPackages,
+                         RenameClassesV2ReservedPackagePrefixTest,
+                         ::testing::Values("W/", "X/", "W/sub/"));
+
+// Only a top-level one-letter package from S to Z is reserved: "W" without a
+// slash gives the package "WX". "com/facebook/ads/redexgen/" is the prefix
+// that a config uses.
+class RenameClassesV2OtherPackagePrefixTest
+    : public RenameClassesV2Test,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(RenameClassesV2OtherPackagePrefixTest, NamesClassesBelowIt) {
+  Json::Value pass_config;
+  pass_config["package_letter"] = "X";
+  pass_config["package_prefix"] = GetParam();
+  run_renamer(pass_config);
+  EXPECT_THAT(renamable->str(),
+              StartsWith(std::string("L") + GetParam() + "X/"));
+}
+
+INSTANTIATE_TEST_SUITE_P(OtherPackages,
+                         RenameClassesV2OtherPackagePrefixTest,
+                         ::testing::Values("com/W/",
+                                           "Wx/",
+                                           "W",
+                                           "A/",
+                                           "com/facebook/ads/redexgen/"));
 
 // The version name cases use bundles, which need protobuf.
 #ifdef HAS_PROTOBUF

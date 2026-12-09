@@ -176,6 +176,14 @@ char get_package_letter_from_version_name(
   return static_cast<char>(Locator::renamed_package_letter_first + major_mod);
 }
 
+// Whether `name`, a slash-separated package or class name without the leading
+// 'L' ("T/", "T/sub/Foo;"), is in a package whose top-level name is one letter
+// from 'S' to 'Z', a package that the pass reserves for its own names.
+bool starts_with_renamed_package(std::string_view name) {
+  return name.size() >= 2 && Locator::isRenamedPackageLetter(name[0]) &&
+         name[1] == '/';
+}
+
 } // namespace
 
 char RenameClassesPassV2::get_package_letter() const {
@@ -292,7 +300,9 @@ RenameClassesPassV2::parse_package_letter(std::string_view value) {
 }
 
 // Consumers of the rename maps have to read the letter from the top-level
-// one-letter package of the renamed names, which a prefix would hide.
+// one-letter package of the renamed names, which a prefix would hide, and
+// which a prefix in a reserved package would replace with its own first
+// component.
 void RenameClassesPassV2::check_package_prefix() const {
   // from_major_version selects letters other than X, too.
   const auto* letter = std::get_if<char>(&m_package_letter_choice);
@@ -300,6 +310,11 @@ void RenameClassesPassV2::check_package_prefix() const {
                         m_package_prefix.empty(),
                     "RenameClassesPassV2.package_prefix must be empty when "
                     "package_letter is not X, got \"%s\"",
+                    m_package_prefix.c_str());
+  always_assert_log(!starts_with_renamed_package(m_package_prefix),
+                    "RenameClassesPassV2: one-letter packages from S to Z "
+                    "hold only the names this pass gives, but package_prefix "
+                    "\"%s\" starts with one",
                     m_package_prefix.c_str());
 }
 
@@ -1184,7 +1199,7 @@ std::vector<std::pair<DexType*, const DexString*>> get_array_type_renames(
 bool is_in_renamed_package(const DexType* type) {
   auto name = type->str().substr(type::get_array_level(type));
   return name.size() > 3 && name[0] == 'L' &&
-         Locator::isRenamedPackageLetter(name[1]) && name[2] == '/';
+         starts_with_renamed_package(name.substr(1));
 }
 
 // Fails the build if the input has a type for which is_in_renamed_package

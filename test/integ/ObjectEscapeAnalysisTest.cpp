@@ -1256,3 +1256,121 @@ TEST_F(ObjectEscapeAnalysisUnknownCallTest,
                            "exceeded"),
             1);
 }
+
+// class Box { int x = 42; }
+// class Helper {
+//   static int count;
+//   private void note() { count = 1; }
+//   final Box make() { note(); return new Box(); }
+// }
+// static int root(Helper h) { return h.make().x; }
+// Reducing root() inlines make() into it, so the inlined call to the private
+// note() needs note() to become public, and then static.
+class ObjectEscapeAnalysisVisibilityTest : public RedexTest {
+ public:
+  ObjectEscapeAnalysisVisibilityTest() {
+    create_object_class();
+    auto* object_ctor = method::java_lang_Object_ctor();
+    object_ctor->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+    object_ctor->set_external();
+    type_class(type::java_lang_Object())->add_method(object_ctor);
+    type_class(type::java_lang_Object())->set_external();
+
+    auto* box_cls = assembler::class_from_string(R"(
+      (class (public final) "LBox;"
+        (field (public) "LBox;.x:I")
+        (method (public constructor) "LBox;.<init>:()V"
+          ((load-param-object v0)
+           (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+           (const v1 42)
+           (iput v1 v0 "LBox;.x:I")
+           (return-void)))))");
+    auto* helper_cls = assembler::class_from_string(R"(
+      (class (public) "LHelper;"
+        (field (public static) "LHelper;.count:I")
+        (method (private) "LHelper;.note:()V"
+          ((load-param-object v0)
+           (const v1 1)
+           (sput v1 "LHelper;.count:I")
+           (return-void)))
+        (method (public final) "LHelper;.make:()LBox;"
+          ((load-param-object v0)
+           (invoke-direct (v0) "LHelper;.note:()V")
+           (new-instance "LBox;")
+           (move-result-pseudo-object v1)
+           (invoke-direct (v1) "LBox;.<init>:()V")
+           (return-object v1)))))");
+    auto* root_cls = assembler::class_from_string(R"(
+      (class (public) "LRoot;"
+        (method (public static) "LRoot;.root:(LHelper;)I"
+          ((load-param-object v0)
+           (invoke-virtual (v0) "LHelper;.make:()LBox;")
+           (move-result-object v1)
+           (iget v1 "LBox;.x:I")
+           (move-result-pseudo v2)
+           (return v2)))))");
+    DexStore store("classes");
+    store.add_classes({box_cls, helper_cls, root_cls});
+    m_stores.push_back(std::move(store));
+    m_note = DexMethod::get_method("LHelper;.note:()V")->as_def();
+    m_root = DexMethod::get_method("LRoot;.root:(LHelper;)I")->as_def();
+  }
+
+  // Runs the pass and returns its metrics.
+  auto run(const Json::Value& pass_config) {
+    Json::Value config;
+    config["ObjectEscapeAnalysisPass"] = pass_config;
+    ConfigFiles conf(config);
+    conf.parse_global_config();
+    ObjectEscapeAnalysisPass pass(/* register_plugins */ false);
+    PassManager manager({&pass}, conf);
+    manager.run_passes(m_stores, conf);
+    return manager.get_pass_info().at(0).metrics;
+  }
+
+  bool root_calls_make() const {
+    for (const auto& mie : InstructionIterable(*m_root->get_code())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode()) &&
+          mie.insn->get_method()->get_name()->str() == "make") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool root_calls_note_statically() const {
+    for (const auto& mie : InstructionIterable(*m_root->get_code())) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+          mie.insn->get_method() == m_note) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  DexStoresVector m_stores;
+  DexMethod* m_note;
+  DexMethod* m_root;
+};
+
+TEST_F(ObjectEscapeAnalysisVisibilityTest, keptVariantAppliesVisibility) {
+  auto metrics = run(Json::Value(Json::objectValue));
+
+  EXPECT_EQ(metrics.at("selected_reduced_methods"), 1);
+  EXPECT_FALSE(root_calls_make());
+  EXPECT_TRUE(is_public(m_note));
+  EXPECT_TRUE(is_static(m_note));
+  EXPECT_TRUE(root_calls_note_statically());
+}
+
+TEST_F(ObjectEscapeAnalysisVisibilityTest, discardedVariantLeavesVisibility) {
+  Json::Value pass_config;
+  pass_config["savings_threshold"] = 1000000;
+  auto metrics = run(pass_config);
+
+  EXPECT_EQ(metrics.at("reduced_methods"), 1);
+  EXPECT_EQ(metrics.at("selected_reduced_methods"), 0);
+  EXPECT_TRUE(root_calls_make());
+  EXPECT_TRUE(is_private(m_note));
+  EXPECT_FALSE(is_static(m_note));
+}

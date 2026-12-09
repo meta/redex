@@ -55,6 +55,13 @@
  *   fully inlined, and the fields of allocated objects got turned into
  *   registers (and the transformation does not produce estimated negative net
  *   savings)
+ *
+ * Each variant of a root method is reduced in a scratch copy, which is deleted
+ * unless the variant is selected. So that a discarded variant leaves the app
+ * unchanged, the visibility changes its inlined code needs (members made
+ * public, and the direct instance methods among them other than constructors
+ * then made static by the inliner's flush()) are kept with the variant and
+ * applied only for the selected ones.
  */
 
 #include "ObjectEscapeAnalysis.h"
@@ -791,6 +798,7 @@ struct ReducedMethod {
   InlinableTypes types;
   size_t calls_inlined;
   size_t new_instances_eliminated;
+  VisibilityChanges visibility_changes;
 
   void gather_references(const ObjectEscapeConfig& config,
                          const CodeSizeCache& code_size_cache,
@@ -869,6 +877,7 @@ class RootMethodReducer {
   std::vector<const DexType*> m_types_vec;
   size_t m_calls_inlined{0};
   size_t m_new_instances_eliminated{0};
+  VisibilityChanges m_visibility_changes;
   CalleesCache* m_callees_cache;
   MethodSummaryCache* m_method_summary_cache;
 
@@ -960,8 +969,12 @@ class RootMethodReducer {
         SHOW(m_method->get_code()->cfg()));
 
     shrink();
-    return (ReducedMethod){m_method, std::move(m_inlined_methods), m_types,
-                           m_calls_inlined, m_new_instances_eliminated};
+    return (ReducedMethod){m_method,
+                           std::move(m_inlined_methods),
+                           m_types,
+                           m_calls_inlined,
+                           m_new_instances_eliminated,
+                           std::move(m_visibility_changes)};
   }
 
  private:
@@ -976,7 +989,8 @@ class RootMethodReducer {
   }
 
   bool inline_insns(const UnorderedMap<IRInstruction*, DexMethod*>& insns) {
-    auto inlined = m_inliner.inline_callees(m_method, insns);
+    auto inlined =
+        m_inliner.inline_callees(m_method, insns, &m_visibility_changes);
     m_calls_inlined += inlined;
     return inlined == insns.size();
   }
@@ -2174,6 +2188,16 @@ void reduce(const Scope& scope,
         }
       },
       reduced_methods);
+
+  // Applied before expandable_method_params.flush(), which gives an expanded
+  // constructor the access its original constructor has at that point.
+  VisibilityChanges visibility_changes;
+  for (auto&& [method, variant_index] :
+       UnorderedIterable(selected_reduced_methods)) {
+    visibility_changes.insert(
+        reduced_methods.at(method).at(variant_index).visibility_changes);
+  }
+  inliner.visibility_changes_apply_and_record_make_static(visibility_changes);
 
   size_t expanded_methods =
       expandable_method_params.flush(scope, method_profiles);

@@ -634,7 +634,9 @@ size_t MultiMethodInliner::inline_callees(
 }
 
 size_t MultiMethodInliner::inline_callees(
-    DexMethod* caller, const UnorderedMap<IRInstruction*, DexMethod*>& insns) {
+    DexMethod* caller,
+    const UnorderedMap<IRInstruction*, DexMethod*>& insns,
+    VisibilityChanges* deferred_visibility_changes) {
   TraceContext context{caller};
   std::vector<Inlinable> inlinables;
   always_assert(caller->get_code()->cfg_built());
@@ -653,7 +655,7 @@ size_t MultiMethodInliner::inline_callees(
                                      needs_receiver_cast});
   }
 
-  return inline_inlinables(caller, inlinables);
+  return inline_inlinables(caller, inlinables, deferred_visibility_changes);
 }
 
 namespace {
@@ -772,7 +774,9 @@ bool MultiMethodInliner::get_needs_constructor_fence(
 }
 
 size_t MultiMethodInliner::inline_inlinables(
-    DexMethod* caller_method, const std::vector<Inlinable>& inlinables) {
+    DexMethod* caller_method,
+    const std::vector<Inlinable>& inlinables,
+    VisibilityChanges* deferred_visibility_changes) {
   auto timer = m_inline_inlinables_timer.scope();
   auto* caller = caller_method->get_code();
   always_assert(caller->cfg_built());
@@ -1095,7 +1099,9 @@ size_t MultiMethodInliner::inline_inlinables(
       visibility_changes.insert(
           get_visibility_changes(callee_method, caller_method->get_class()));
     }
-    if (!visibility_changes.empty()) {
+    if (deferred_visibility_changes != nullptr) {
+      deferred_visibility_changes->insert(visibility_changes);
+    } else if (!visibility_changes.empty()) {
       std::lock_guard<std::mutex> guard(m_visibility_changes_mutex);
       if (m_delayed_visibility_changes) {
         m_delayed_visibility_changes->insert(visibility_changes);

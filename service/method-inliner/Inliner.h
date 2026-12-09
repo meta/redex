@@ -484,9 +484,21 @@ class MultiMethodInliner {
   /**
    * Inline callees in the given instructions in the caller, if is_inlinable
    * below returns true.
+   *
+   * The inlined code may need members it references to become public (and
+   * then static, see flush()). By default those visibility changes are
+   * applied to the scope at once. With `deferred_visibility_changes`, they
+   * are added to it instead and no member's visibility or staticness changes,
+   * so that a client can inline into a scratch copy of a method that it may
+   * discard: for each copy it keeps, it applies the copy's changes with
+   * visibility_changes_apply_and_record_make_static() before flush(). Callers
+   * inlining in parallel use one accumulator each and apply them after their
+   * workers join.
    */
-  size_t inline_callees(DexMethod* caller,
-                        const UnorderedMap<IRInstruction*, DexMethod*>& insns);
+  size_t inline_callees(
+      DexMethod* caller,
+      const UnorderedMap<IRInstruction*, DexMethod*>& insns,
+      VisibilityChanges* deferred_visibility_changes = nullptr);
 
   struct InlinableDecision {
     enum class Decision : uint8_t {
@@ -581,8 +593,10 @@ class MultiMethodInliner {
   bool can_invoke_callee_directly(IRInstruction* insn,
                                   const DexMethod* callee) const;
 
-  size_t inline_inlinables(DexMethod* caller,
-                           const std::vector<Inlinable>& inlinables);
+  size_t inline_inlinables(
+      DexMethod* caller,
+      const std::vector<Inlinable>& inlinables,
+      VisibilityChanges* deferred_visibility_changes = nullptr);
 
   /**
    * Whether `callee` must not be inlined because its class or a loaded

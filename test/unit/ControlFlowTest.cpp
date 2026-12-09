@@ -2088,6 +2088,170 @@ TEST_F(ControlFlowTest, insertion_split_copies_inserted_source_block) {
   EXPECT_EQ(copied->get_val(0), std::optional<float>(0.5f));
 }
 
+namespace {
+
+IRInstruction* make_array_length(reg_t src) {
+  auto* insn = new IRInstruction(OPCODE_ARRAY_LENGTH);
+  insn->set_src(0, src);
+  return insn;
+}
+
+IRInstruction* make_move_result_pseudo(reg_t dest) {
+  auto* insn = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+  insn->set_dest(dest);
+  return insn;
+}
+
+cfg::InstructionIterator find_first(cfg::ControlFlowGraph& cfg, IROpcode op) {
+  auto ii = cfg::InstructionIterable(cfg);
+  return std::find_if(ii.begin(), ii.end(), [op](const auto& mie) {
+    return mie.insn->opcode() == op;
+  });
+}
+
+} // namespace
+
+// Without throw edges, an inserted instruction that may throw splits no block,
+// but the code after it is a throw-delineated segment of its own. That segment
+// starts with a copy of the source block of the instruction's segment.
+TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_before(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v2)
+      (.src_block "LFoo;.bar:([I)V" 4294967295 (0.5 1.0))
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+// A source block before an earlier throwing instruction belongs to another
+// segment, so there is none to copy.
+TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_no_other_segment) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v1)
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_before(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v1)
+      (array-length v0)
+      (move-result-pseudo v2)
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+// A throwing instruction that replaces a throwing one ends the same segment,
+// and the code after it keeps its own source block: a copy in front of it
+// would claim a count the code after the instruction does not have.
+TEST_F(ControlFlowTest,
+       replacing_throwing_instruction_keeps_next_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v1)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.replace_insns(
+      find_first(cfg, OPCODE_ARRAY_LENGTH),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v2)
+      (.src_block "LFoo;.bar:([I)V" 2 (0.25 1.0))
+      (const v1 1)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+// An invoke inserted last may still get its move-result in a later insert, and
+// nothing may come between the two.
+TEST_F(ControlFlowTest,
+       insertion_without_throw_edges_keeps_invoke_move_result) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (const v0 1)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* invoke = new IRInstruction(OPCODE_INVOKE_STATIC);
+  invoke->set_method(DexMethod::make_method("LFoo;.baz:()I"))->set_srcs_size(0);
+  cfg.insert_before(find_first(cfg, OPCODE_CONST), invoke);
+  auto* move_result = new IRInstruction(OPCODE_MOVE_RESULT);
+  move_result->set_dest(cfg.allocate_temp());
+  cfg.insert_after(cfg.find_insn(invoke), move_result);
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (invoke-static () "LFoo;.baz:()I")
+      (move-result v1)
+      (const v0 1)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
 TEST_F(ControlFlowTest, add_sget) {
 
   auto code = assembler::ircode_from_string(R"(

@@ -3203,6 +3203,61 @@ bool ControlFlowGraph::insert_after(const InstructionIterator& position,
   return insert_after(position, insns.begin(), insns.end());
 }
 
+void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
+    Block* b,
+    const IRList::iterator& first,
+    const IRList::iterator& last,
+    const IRInstruction* replaced) {
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
+  auto is_segment_end = [replaced](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE && mie.insn != replaced &&
+           opcode::may_throw(mie.insn->opcode());
+  };
+  auto is_source_block_or_segment_end = [&](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_SOURCE_BLOCK || is_segment_end(mie);
+  };
+  for (auto it = first; it != last; ++it) {
+    if (it->type != MFLOW_OPCODE || !opcode::may_throw(it->insn->opcode())) {
+      continue;
+    }
+    auto* insn = it->insn;
+    // The segment after the instruction starts after its move-result.
+    auto next_insn =
+        std::find_if(std::next(it), b->end(), [](const MethodItemEntry& mie) {
+          return mie.type == MFLOW_OPCODE;
+        });
+    auto segment = std::next(it);
+    if (next_insn != b->end() &&
+        opcode::is_move_result_any(next_insn->insn->opcode())) {
+      segment = std::next(next_insn);
+    } else if (insn->has_move_result_pseudo() ||
+               (insn->has_move_result() &&
+                !(insn->has_method() &&
+                  insn->get_method()->get_proto()->is_void()) &&
+                std::none_of(std::next(it), last, [](const auto& mie) {
+                  return mie.type == MFLOW_OPCODE;
+                }))) {
+      // A move-result may still follow, which nothing may separate from the
+      // instruction.
+      continue;
+    }
+    auto next = std::find_if(segment, b->end(), is_source_block_or_segment_end);
+    if (next != b->end() && next->type == MFLOW_SOURCE_BLOCK) {
+      continue;
+    }
+    // The latest source block of the instruction's own segment.
+    auto prev = std::find_if(IRList::reverse_iterator(it), b->rend(),
+                             is_source_block_or_segment_end);
+    if (prev != b->rend() && prev->type == MFLOW_SOURCE_BLOCK) {
+      b->m_entries.insert_before(segment,
+                                 source_blocks::clone_as_synthetic(
+                                     prev->src_block->get_last_in_chain()));
+    }
+  }
+}
+
 void ControlFlowGraph::insert_after_param_loads(
     const std::vector<IRInstruction*>& insns) {
   auto* block = entry_block();

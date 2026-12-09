@@ -858,6 +858,14 @@ class ControlFlowGraph {
   //    split off. A block without throw edges gives the instruction none,
   //    even inside a try region of the input: the CFG keeps a try region only
   //    as the throw edges of the blocks that may throw.
+  //  * In a block without throw edges, a may-throw instruction ends no block,
+  //    but the code after it is a throw-delineated segment of its own. When
+  //    that segment has no source block, it starts with a synthetic copy of
+  //    the source block of the instruction's own segment, as
+  //    `InsertSourceBlocksPass` gives the code after a throwing instruction
+  //    one, unless the instruction's segment has none, the instruction is the
+  //    last one inserted and may still get a move-result, or
+  //    `disable_violation_fixes` is set.
   //
   // insert insns before position
   // return a boolean:
@@ -1191,14 +1199,25 @@ class ControlFlowGraph {
       const ControlFlowGraph& other,
       const InstructionEquality& instruction_equals) const;
 
+  // `replaced` is an instruction at `position` that the caller removes next,
+  // as `replace_insns` does.
   template <class ForwardIt>
   bool insert(const InstructionIterator& position,
               const ForwardIt& begin_index,
               const ForwardIt& end_index,
-              bool before);
+              bool before,
+              const IRInstruction* replaced = nullptr);
 
  private:
   friend class Block;
+
+  // Gives the segments that start after the may-throw instructions `insert`
+  // put between `first` and `last` into `b`, a block without throw edges, the
+  // source blocks the comment on the insertion methods describes.
+  void copy_source_blocks_after_inserted_throws(Block* b,
+                                                const IRList::iterator& first,
+                                                const IRList::iterator& last,
+                                                const IRInstruction* replaced);
 
   using BranchToTargets =
       UnorderedMap<MethodItemEntry*,
@@ -1699,7 +1718,7 @@ bool ControlFlowGraph::replace_insns(const InstructionIterator& it,
   // invalidation.
   auto* insn_to_del = it->insn;
 
-  bool invalidated = insert(it, begin, end, true /* before */);
+  bool invalidated = insert(it, begin, end, true /* before */, insn_to_del);
   if (invalidated) {
     const auto& found = find_insn(insn_to_del);
     if (!found.is_end()) {
@@ -1718,7 +1737,8 @@ template <class ForwardIt>
 bool ControlFlowGraph::insert(const InstructionIterator& position,
                               const ForwardIt& begin_index,
                               const ForwardIt& end_index,
-                              bool before) {
+                              bool before,
+                              const IRInstruction* replaced) {
   // Convert to the before case by moving the position forward one.
   Block* b = position.block();
   if (position.unwrap() == b->end()) {
@@ -1726,6 +1746,14 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
   }
   IRList::iterator pos =
       before ? position.unwrap() : std::next(position.unwrap());
+  // Without throw edges the block never splits, so the inserted code ends up
+  // right after the entry before `pos`.
+  const bool no_throw_edges = get_succ_edge_of_type(b, EDGE_THROW) == nullptr;
+  std::optional<IRList::iterator> before_inserted;
+  if (pos != b->begin()) {
+    before_inserted = std::prev(pos);
+  }
+  bool ended_block = false;
 
   // We might need to propagate source blocks if we create a block.
   // Only a split needs the latest source block before `pos` in the current
@@ -1833,6 +1861,7 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
         // Stop adding instructions when we understand that op
         // is the end of the block.
         insns_it = std::prev(end_index);
+        ended_block = true;
         std::vector<std::unique_ptr<DexPosition>> dangling;
         for (auto it = pos; it != b->m_entries.end();) {
           switch (it->type) {
@@ -1924,6 +1953,11 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
   if (insert_source_block && *last_src_block != nullptr && !insn_has_move) {
     b->m_entries.insert_before(
         pos, source_blocks::clone_as_synthetic(*last_src_block));
+  }
+  if (no_throw_edges) {
+    copy_source_blocks_after_inserted_throws(
+        b, before_inserted ? std::next(*before_inserted) : b->begin(),
+        ended_block ? b->end() : pos, replaced);
   }
   return invalidated_its;
 }

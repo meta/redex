@@ -8,13 +8,17 @@
 #include "ConstantPropagationAnalysis.h"
 #include "SignedConstantDomain.h"
 
+#include <map>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "ConstantPropagationTestUtil.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexStore.h"
 #include "IRAssembler.h"
+#include "RedexContext.h"
 #include "RedexTestUtils.h"
 #include "SourceBlocks.h"
 
@@ -64,6 +68,106 @@ TEST_F(ConstantPropagationTest, SourceBlockTargetMutating) {
       }
     }
   }
+}
+
+// Runs constant propagation on `code_str` and returns each remaining source
+// block's first value by id
+std::map<uint32_t, float> dead_branch_counts(const std::string& code_str,
+                                             bool counts) {
+  g_redex->preserve_count_integrity = counts;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(code_str);
+  ConstantPropagationTest::do_const_prop(code.get());
+  code->build_cfg();
+  std::map<uint32_t, float> res;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      res[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  return res;
+}
+
+// The profile has 2 of the branch's 10 executions take the edge constant
+// propagation proves dead. All 10 now take the other edge, so its block gets
+// all of them; the join already counted the 2.
+TEST_F(ConstantPropagationTest, DeadBranchCountMovesToKeptSuccessor) {
+  const std::string code = R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.f:(I)V" 0 (10.0 1.0))
+     (const v1 1)
+     (if-eqz v1 :dead)
+     (.src_block "LDead;.f:(I)V" 1 (8.0 1.0))
+     (invoke-static (v0) "LDead;.kept:(I)V")
+     (:join)
+     (.src_block "LDead;.f:(I)V" 2 (10.0 1.0))
+     (return-void)
+     (:dead)
+     (.src_block "LDead;.f:(I)V" 3 (2.0 1.0))
+     (invoke-static (v0) "LDead;.dead:(I)V")
+     (goto :join)
+    )
+  )";
+  auto counts = dead_branch_counts(code, /* counts */ true);
+  EXPECT_EQ(counts.at(1), 10.0f);
+  EXPECT_EQ(counts.at(2), 10.0f);
+  EXPECT_EQ(counts.count(3), 0u);
+  // Coverage values are left alone
+  EXPECT_EQ(dead_branch_counts(code, /* counts */ false).at(1), 8.0f);
+}
+
+// The deleted edge leads out of the method, so the paths never rejoin, and
+// the block after the kept one already reads the branch's 10 although only
+// the kept block's 4 reach it. It already counts the executions that move, so
+// it stays at 10 rather than growing to 25.
+TEST_F(ConstantPropagationTest, DeadBranchCountRaisesNoBlockAboveTheBranch) {
+  auto counts = dead_branch_counts(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.h:(I)V" 0 (10.0 1.0))
+     (const v1 1)
+     (if-eqz v1 :dead)
+     (.src_block "LDead;.h:(I)V" 1 (4.0 1.0))
+     (invoke-static (v0) "LDead;.kept:(I)V")
+     (.src_block "LDead;.h:(I)V" 2 (10.0 1.0))
+     (return-void)
+     (:dead)
+     (.src_block "LDead;.h:(I)V" 3 (6.0 1.0))
+     (const v2 0)
+     (throw v2)
+    )
+  )",
+                                   /* counts */ true);
+  EXPECT_EQ(counts.at(1), 10.0f);
+  EXPECT_EQ(counts.at(2), 10.0f);
+}
+
+// The kept block also runs from elsewhere, so which share of its count came
+// from the branch is unknown, and it is left alone.
+TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
+  auto counts = dead_branch_counts(R"(
+    (
+     (load-param v0)
+     (const v1 1)
+     (.src_block "LDead;.g:(I)V" 0 (10.0 1.0))
+     (if-eqz v0 :other)
+     (.src_block "LDead;.g:(I)V" 1 (6.0 1.0))
+     (if-eqz v1 :dead)
+     (:kept)
+     (.src_block "LDead;.g:(I)V" 2 (8.0 1.0))
+     (return-void)
+     (:other)
+     (.src_block "LDead;.g:(I)V" 3 (4.0 1.0))
+     (invoke-static (v0) "LDead;.other:(I)V")
+     (goto :kept)
+     (:dead)
+     (.src_block "LDead;.g:(I)V" 4 (2.0 1.0))
+     (return-void)
+    )
+  )",
+                                   /* counts */ true);
+  EXPECT_EQ(counts.at(2), 8.0f);
 }
 
 // A method handle call has no callee to resolve. The analyzers that model

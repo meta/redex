@@ -1237,6 +1237,134 @@ void Transform::eliminate_dead_branch(
   }
 }
 
+namespace {
+
+// Blocks reachable from `starts` over normal and exception edges
+UnorderedSet<cfg::Block*> reachable_from(
+    const std::vector<cfg::Block*>& starts) {
+  UnorderedSet<cfg::Block*> seen;
+  std::vector<cfg::Block*> work;
+  for (auto* b : starts) {
+    if (seen.insert(b).second) {
+      work.push_back(b);
+    }
+  }
+  while (!work.empty()) {
+    auto* b = work.back();
+    work.pop_back();
+    for (auto* e : b->succs()) {
+      if (e->type() != cfg::EDGE_GHOST && seen.insert(e->target()).second) {
+        work.push_back(e->target());
+      }
+    }
+  }
+  return seen;
+}
+
+/*
+ * With counts, a branch's deleted edges carried part of its count: the
+ * profile has some executions take them, while the analysis proved that none
+ * can. After the deletion every execution of the branch goes to its one
+ * remaining successor, so that successor, and every block whose inflow comes
+ * only from it until the paths of the deleted edges rejoin, is scaled up to
+ * receive the branch's whole count. Blocks the deleted edges reach keep their
+ * counts, which already include that flow. Scaling raises no block above the
+ * branch's count: every execution of the region enters it through the branch,
+ * so a block that already reads that much already counts the executions that
+ * move, although its count disagrees with the lower one of the successor.
+ */
+void move_counts_of_deleted_edges(
+    const std::vector<cfg::Edge*>& deletes,
+    const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
+        adds) {
+  UnorderedSet<cfg::Edge*> deleted(deletes.begin(), deletes.end());
+  UnorderedSet<cfg::Block*> visited;
+  for (auto* deleted_edge : deletes) {
+    auto* branch = deleted_edge->src();
+    if (!visited.insert(branch).second) {
+      continue;
+    }
+    cfg::Block* kept = nullptr;
+    bool one_kept = true;
+    std::vector<cfg::Block*> dead_targets;
+    auto keep = [&](cfg::Block* target) {
+      one_kept &= kept == nullptr || kept == target;
+      kept = target;
+    };
+    for (auto* e : branch->succs()) {
+      if (e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) {
+        if (deleted.contains(e)) {
+          dead_targets.push_back(e->target());
+        } else {
+          keep(e->target());
+        }
+      }
+    }
+    for (const auto& [src, target, type] : adds) {
+      if (src == branch) {
+        keep(target);
+      }
+    }
+    if (!one_kept || kept == nullptr ||
+        std::find(dead_targets.begin(), dead_targets.end(), kept) !=
+            dead_targets.end()) {
+      continue;
+    }
+    auto* branch_sb = source_blocks::get_last_source_block(branch);
+    auto* kept_sb = source_blocks::get_first_source_block(kept);
+    if (branch_sb == nullptr || kept_sb == nullptr ||
+        std::any_of(kept->preds().begin(), kept->preds().end(),
+                    [&](auto* e) { return e->src() != branch; })) {
+      continue;
+    }
+    std::vector<double> factors(kept_sb->vals_size, 1.0);
+    std::vector<double> branch_vals(kept_sb->vals_size, 0.0);
+    bool any_factor = false;
+    for (size_t i = 0; i < factors.size(); ++i) {
+      auto branch_val = branch_sb->get_val(i);
+      auto kept_val = kept_sb->get_val(i);
+      if (branch_val && kept_val && *kept_val > 0 && *branch_val > *kept_val) {
+        factors[i] = static_cast<double>(*branch_val) / *kept_val;
+        branch_vals[i] = *branch_val;
+        any_factor = true;
+      }
+    }
+    if (!any_factor) {
+      continue;
+    }
+    // The blocks reachable from `kept` but from no deleted edge, minus those
+    // with inflow from elsewhere, until nothing changes
+    auto rejoined = reachable_from(dead_targets);
+    auto region = reachable_from({kept});
+    unordered_erase_if(region, [&](auto* b) { return rejoined.contains(b); });
+    for (bool changed = true; changed;) {
+      changed =
+          unordered_erase_if(region, [&](auto* b) {
+            return b != kept && std::any_of(b->preds().begin(),
+                                            b->preds().end(), [&](auto* e) {
+                                              return !region.contains(e->src());
+                                            });
+          }) != 0;
+    }
+    for (auto* b : UnorderedIterable(region)) {
+      source_blocks::foreach_source_block(b, [&](auto* sb) {
+        for (size_t i = 0; i < factors.size(); ++i) {
+          const auto val = sb->get_val(i);
+          if (factors[i] == 1.0 || !val || *val <= 0.0f) {
+            continue;
+          }
+          const double scaled =
+              std::min(*val * factors[i],
+                       std::max(static_cast<double>(*val), branch_vals[i]));
+          source_blocks::apportion::scale_val(sb, i, scaled / *val);
+        }
+      });
+    }
+  }
+}
+
+} // namespace
+
 bool Transform::replace_with_throw(
     const ConstantEnvironment& env,
     const cfg::InstructionIterator& cfg_it,
@@ -1271,6 +1399,9 @@ bool Transform::replace_with_throw(
 }
 
 void Transform::apply_changes(cfg::ControlFlowGraph& cfg) {
+  if (g_redex->preserve_count_integrity && !m_edge_deletes.empty()) {
+    move_counts_of_deleted_edges(m_edge_deletes, m_edge_adds);
+  }
   if (!m_edge_adds.empty()) {
     for (auto& t : m_edge_adds) {
       cfg.add_edge(std::get<0>(t), std::get<1>(t), std::get<2>(t));

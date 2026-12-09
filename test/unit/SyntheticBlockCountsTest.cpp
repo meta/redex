@@ -347,15 +347,11 @@ TEST_F(SyntheticBlockCountsTest, LoopHeaderExitCorrectMultiplier) {
   EXPECT_FLOAT_EQ(fv(head), 200.0f); // 100 * 1/(1-0.5); NOT the ~1000 (x10) bug
 }
 
-// A covered loop header whose back-edge was never measured: the body/latch is
-// cold (val 0) for this interaction, so the header->body edge is
-// coverage-pinned to 0 and freq_local(latch) collapses to 0, giving p_back ==
-// 0. Because the header itself is still covered_hot, loop_geometric_mult falls
-// back to `default_backedge_prob` (0.9) -> 1/(1-0.9) == 10 (the iteration cap),
-// NOT the x2 a measured 0.5 back-edge would give. This fallback is the only
-// structural source of a non-x2 trip count.
-TEST_F(SyntheticBlockCountsTest,
-       DefaultBackedgeProbFallbackWhenBackEdgeUnmeasured) {
+// A covered loop header whose body is cold (val 0) for this interaction: the
+// loop never iterated, so coverage pins p_back to 0 and the header gets no loop
+// multiplier. Every run enters the header once and leaves through the exit, so
+// neither may count more than the entry.
+TEST_F(SyntheticBlockCountsTest, LoopWithColdBodyIsNotAmplified) {
   auto* m = make(R"((
       (.src_block "LD;.f:()V" 0 (1.0 1.0))
       (const v0 0)
@@ -374,7 +370,46 @@ TEST_F(SyntheticBlockCountsTest,
   auto& cfg = m->get_code()->cfg();
   auto* head = single_succ(cfg.entry_block());
   ASSERT_NE(head, nullptr);
-  // 100 * 1/(1-0.9) ~= 1000 (fallback), NOT 200 (a measured 0.5 back-edge).
+  EXPECT_FLOAT_EQ(fv(head), 100.0f);
+  for (auto* e : head->succs()) {
+    if (e->type() != cfg::EDGE_GHOST && e->target() != head) {
+      auto* sb = source_blocks::get_first_source_block(e->target());
+      if (sb != nullptr && sb->get_val(0).value_or(0) > 0) {
+        EXPECT_FLOAT_EQ(fv(e->target()), 100.0f); // the exit
+      }
+    }
+  }
+}
+
+// The latch is covered although the only way to it from the header is cold, so
+// coverage does not settle whether the back-edge ran. With p_back 0 and the
+// header covered, loop_geometric_mult falls back to `default_backedge_prob`
+// (0.9) -> 1/(1-0.9) == 10 (the iteration cap).
+TEST_F(SyntheticBlockCountsTest,
+       DefaultBackedgeProbFallbackWhenCoverageDoesNotPinBackEdge) {
+  auto* m = make(R"((
+      (.src_block "LD;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (const v1 0)
+      (:head)
+      (.src_block "LD;.f:()V" 1 (1.0 1.0))
+      (if-eqz v0 :exit)
+      (.src_block "LD;.f:()V" 2 (0.0 1.0))
+      (if-eqz v1 :latch)
+      (const v2 2)
+      (:latch)
+      (.src_block "LD;.f:()V" 3 (1.0 1.0))
+      (goto :head)
+      (:exit)
+      (.src_block "LD;.f:()V" 4 (1.0 1.0))
+      (return-void)
+    ))");
+  auto profiles = profile_with(m, 100.0);
+  run(m, profiles);
+  auto& cfg = m->get_code()->cfg();
+  auto* head = single_succ(cfg.entry_block());
+  ASSERT_NE(head, nullptr);
+  // 100 * 1/(1-0.9) ~= 1000 (fallback)
   EXPECT_NEAR(fv(head), 1000.0f, 1.0f);
 }
 

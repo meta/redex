@@ -248,8 +248,9 @@ namespace {
 
 // Closed-form geometric loop amplification for a reducible natural-loop
 // header: `1/(1-p_back)`, clamped to `[1, loop_iteration_cap]`. `p_back` is the
-// summed back-edge probability into the header; a covered header with no
-// measured back-edge falls back to `default_backedge_prob`. The `p_back` clamp
+// summed back-edge probability into the header; when `covered_hot` (a covered
+// header whose back-edges coverage does not show cold) has no measured
+// back-edge, it falls back to `default_backedge_prob`. The `p_back` clamp
 // to `cap_pb = 1 - 1/cap` keeps `1-p_back >= 1/cap > 0`, so the reciprocal is
 // never a divide-by-~0 (no inf/negative multiplier). Shared by the forward
 // solve and the re-flow allocation.
@@ -444,6 +445,11 @@ UnorderedMap<const cfg::Block*, double> forward_propagate(
     }
     // p_back over back-edges into the header (source inside the loop).
     double p_back = 0.0;
+    // Whether coverage leaves open that a back-edge was taken: a back-edge
+    // source whose last SourceBlock is covered or has no value. When every
+    // back-edge source is cold, coverage pins p_back to 0 and the loop never
+    // iterated in this interaction
+    bool back_edge_may_run = false;
     for (auto* pe : header->preds()) {
       auto* u = pe->src();
       if (!loop->contains(u)) {
@@ -458,12 +464,17 @@ UnorderedMap<const cfg::Block*, double> forward_propagate(
       const double ep = epit != edge_prob.end() ? epit->second : 0.0;
       const double uf = (fl.count(u) != 0u) ? fl[u] : 0.0;
       p_back += uf * ep;
+      auto* usb = source_blocks::get_last_source_block(u);
+      const auto uval = (usb != nullptr) ? usb->get_val(i) : std::nullopt;
+      back_edge_may_run = back_edge_may_run || !uval || *uval > 0.0f;
     }
     auto* hsb = source_blocks::get_first_source_block(header);
     const auto hval = (hsb != nullptr) ? hsb->get_val(i) : std::nullopt;
     const bool covered_hot = hval && *hval > 0.0f;
     loop_mult[header] = loop_geometric_mult(
-        p_back, covered_hot, loop_iteration_cap, default_backedge_prob);
+        p_back,
+        covered_hot && (back_edge_may_run || g_redex->disable_violation_fixes),
+        loop_iteration_cap, default_backedge_prob);
   }
 
   // (3) Forward block-frequency solve over reverse-postorder, applying the

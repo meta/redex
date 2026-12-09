@@ -215,6 +215,10 @@ struct MergerType {
   // The DexType behind this MergerType. The type may or may not be
   // backed by a DexClass already
   const DexType* type;
+  // The superclass and the interfaces of the class to create. Set on the
+  // mergers of a built Model.
+  const DexType* super_type{nullptr};
+  TypeSet interfaces;
   // Suggested dex to store the merger class.
   std::optional<size_t> dex_id;
   // The set of mergeable types. Those are effectively the types that

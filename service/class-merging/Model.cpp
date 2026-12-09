@@ -13,6 +13,7 @@
 
 #include "AnnoUtils.h"
 #include "ApproximateShapeMerging.h"
+#include "ClassHierarchy.h"
 #include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Debug.h"
@@ -191,8 +192,6 @@ std::vector<const DexMethod*> get_overridden_default_methods(
 
 } // namespace
 
-const TypeSet Model::empty_set = TypeSet();
-
 namespace class_merging {
 
 /**
@@ -220,12 +219,23 @@ class ModelBuilder {
   Model& m_model;
   const ModelSpec& m_spec;
   ModelStats& m_stats;
-  std::vector<MergerType*>& m_roots;
-  ClassHierarchy& m_hierarchy;
-  UnorderedMap<const DexType*, const DexType*>& m_parents;
-  TypeToTypeSet& m_class_to_intfs;
-  UnorderedMap<const DexType*, MergerType>& m_mergers;
   RelaxedInitsByType& m_relaxed_inits;
+
+  // the roots (base types) for the model
+  std::vector<MergerType*> m_roots;
+  // the new generated class hierarchy during analysis.
+  // Types are not changed during analysis and m_hierarchy represents
+  // the class hierarchy as known to the analysis and what the final
+  // hierarchy will be
+  ClassHierarchy m_hierarchy;
+  // child to parent relationship of types in the model.
+  // Because nothing is changed during analysis DexClass::get_super_class()
+  // may not have the correct relationship
+  UnorderedMap<const DexType*, const DexType*> m_parents;
+  // class to interfaces map as known to the analysis
+  TypeToTypeSet m_class_to_intfs;
+  // type to merger map
+  UnorderedMap<const DexType*, MergerType> m_mergers;
 
   // Types excluded by the ModelSpec.exclude_types
   TypeSet m_excluded;
@@ -338,6 +348,10 @@ class ModelBuilder {
       const virtual_scope::VirtualScopes& vscopes,
       ScopeClassMethodMap& scope_class_method_map);
 
+  // Moves the mergers to create into the Model, in walk_hierarchy order, with
+  // their parent and interfaces.
+  void move_mergers_to_model();
+
   const RelaxedInits* get_relaxed_inits(const DexType* mergeable) const {
     return m_model.get_relaxed_inits(mergeable);
   }
@@ -346,6 +360,79 @@ class ModelBuilder {
   void set_parent_child(const DexType* parent, const DexType* child) {
     m_hierarchy[parent].insert(child);
     m_parents[child] = parent;
+  }
+
+  /**
+   * Print everything about the model.
+   * The printing has a format to allow grep to isolate specific parts.
+   * The format is the following:
+   * + TypeName type_info
+   * - ErasedTypeName type_info
+   * -* MergedType fields
+   * -# MergedType methods
+   * type_info gives info on children, interfaces and method count.
+   * '+' can be used to look at hierarchies of types
+   * (i.e. grep -e "^+* L.*;")
+   * + Base children(k), interfaces(n), Intf1, Intf2
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Derived2
+   * +++ Derived21
+   * adding '-' would give the hierarchy and the merged/erasable types
+   * (i.e. grep -e "^+* L.*;\|^-* L.*;")
+   * + Base
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Shape
+   * -- Erasable1
+   * -- Erasable2
+   * -- Erasable3
+   * you can view the hierarchy with the merged types and the fields
+   * and methods in the merger
+   * (i.e. grep -e "^+* L.*;\|^-.* L.*;")
+   * + Base
+   * ++ Derived1
+   * +++ Derived11
+   * ++ Shape
+   * -- Erasable1
+   * --* field
+   * --# method
+   */
+  std::string print() const;
+
+  // printers
+  std::string print(const MergerType& merger) const;
+  std::string print(const DexType* type) const;
+  std::string print(const DexType* type, int nest) const;
+
+  template <class HierarchyWalkerFn = void(const MergerType&)>
+  void walk_hierarchy(HierarchyWalkerFn walker) const {
+    for (auto* const root_merger : m_roots) {
+      if (!root_merger->dummy) {
+        walker(*root_merger);
+      }
+      walk_hierarchy_helper(walker, root_merger->type);
+    }
+  }
+
+  // walker helper
+  template <class HierarchyWalkerFn = void(const MergerType&)>
+  void walk_hierarchy_helper(HierarchyWalkerFn walker,
+                             const DexType* type) const {
+    const auto& children = m_hierarchy.find(type);
+    if (children == m_hierarchy.end()) {
+      return;
+    }
+    for (const auto* child : children->second) {
+      const auto& merger_it = m_mergers.find(child);
+      if (merger_it != m_mergers.end()) {
+        const auto& merger = merger_it->second;
+        if (!merger.dummy) {
+          walker(merger);
+        }
+      }
+      walk_hierarchy_helper(walker, child);
+    }
   }
 };
 
@@ -362,11 +449,6 @@ ModelBuilder::ModelBuilder(Model& model,
     : m_model(model),
       m_spec(model.m_spec),
       m_stats(model.m_stats),
-      m_roots(model.m_roots),
-      m_hierarchy(model.m_hierarchy),
-      m_parents(model.m_parents),
-      m_class_to_intfs(model.m_class_to_intfs),
-      m_mergers(model.m_mergers),
       m_relaxed_inits(model.m_relaxed_inits),
       m_type_system(type_system),
       m_vscopes(vscopes),
@@ -378,15 +460,35 @@ ModelBuilder::ModelBuilder(Model& model,
 
 void ModelBuilder::build() {
   init();
-  TRACE(CLMG, 3, "Model:\n%s\nBuild Model done", m_model.print().c_str());
+  TRACE(CLMG, 3, "Model:\n%s\nBuild Model done", print().c_str());
 
   TRACE(CLMG, 3, "Shape Model");
   shape_model();
-  TRACE(CLMG, 3, "Model:\n%s\nShape Model done", m_model.print().c_str());
+  TRACE(CLMG, 3, "Model:\n%s\nShape Model done", print().c_str());
 
   TRACE(CLMG, 3, "Final Model");
   collect_methods();
-  TRACE(CLMG, 3, "Model:\n%s\nFinal Model done", m_model.print().c_str());
+  TRACE(CLMG, 3, "Model:\n%s\nFinal Model done", print().c_str());
+
+  move_mergers_to_model();
+}
+
+void ModelBuilder::move_mergers_to_model() {
+  std::vector<const MergerType*> mergers;
+  walk_hierarchy([&](const MergerType& merger) { mergers.push_back(&merger); });
+  m_model.m_mergers.reserve(mergers.size());
+  for (const auto* merger : mergers) {
+    auto& moved =
+        m_model.m_mergers.emplace_back(std::move(m_mergers.at(merger->type)));
+    const auto parent = m_parents.find(moved.type);
+    if (parent != m_parents.end()) {
+      moved.super_type = parent->second;
+    }
+    const auto intfs = m_class_to_intfs.find(moved.type);
+    if (intfs != m_class_to_intfs.end()) {
+      moved.interfaces = intfs->second;
+    }
+  }
 }
 
 void ModelBuilder::init() {
@@ -894,7 +996,7 @@ void ModelBuilder::break_by_interface(const MergerType& merger,
   for (const auto& type : hier.types) {
     const auto& cls_intfs = m_class_to_intfs.find(type);
     if (cls_intfs == m_class_to_intfs.end()) {
-      hier.groups[Model::empty_set].insert(type);
+      hier.groups[TypeSet()].insert(type);
       continue;
     }
     auto& intfs = cls_intfs->second;
@@ -1455,7 +1557,7 @@ void ModelBuilder::distribute_virtual_methods(
   }
 }
 
-std::string Model::print() const {
+std::string ModelBuilder::print() const {
   size_t count{0};
   for (const auto& merger : UnorderedIterable(m_mergers)) {
     count += merger.second.mergeables.size();
@@ -1470,7 +1572,7 @@ std::string Model::print() const {
   return ss.str();
 }
 
-std::string Model::print(const MergerType& merger) const {
+std::string ModelBuilder::print(const MergerType& merger) const {
   std::ostringstream ss;
   ss << SHOW(merger.type) << " mergeables(" << merger.mergeables.size() << ")"
      << " shape(str: " << merger.shape.string_fields
@@ -1507,7 +1609,7 @@ std::string Model::print(const MergerType& merger) const {
   return ss.str();
 }
 
-std::string Model::print(const DexType* type) const {
+std::string ModelBuilder::print(const DexType* type) const {
   std::ostringstream ss;
   ss << SHOW(type);
   const auto& children = m_hierarchy.find(type);
@@ -1528,7 +1630,7 @@ std::string Model::print(const DexType* type) const {
   return ss.str();
 }
 
-std::string Model::print(const DexType* type, int nest) const {
+std::string ModelBuilder::print(const DexType* type, int nest) const {
   std::ostringstream ss;
 
   const auto indent = [&](char ch) {

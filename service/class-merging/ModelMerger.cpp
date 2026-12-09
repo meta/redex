@@ -756,25 +756,21 @@ std::vector<DexClass*> ModelMerger::merge_model(
   bool input_has_type_tag = model_spec.input_has_type_tag();
 
   model.walk_hierarchy([&](const MergerType& merger) {
-    // a model hierarchy is walked top down BFS style.
-    // The walker is passed only merger that need computation.
     // A set of properties in the MergerType define the operation to
     // perform on the given type.
 
     auto* cls = type_class(merger.type);
-    const auto& intfs = model.get_interfaces(merger.type);
     TRACE(CLMG, 3, "%s", merger_info(merger).c_str());
     always_assert_log(cls == nullptr,
                       "Shape type %s already names a class",
                       SHOW(merger.type));
 
-    const auto* parent = model.get_parent(merger.type);
-    update_merger_fields(merger, parent, ref_checker,
+    update_merger_fields(merger, merger.super_type, ref_checker,
                          model_spec.preserve_unanimous_field_types);
     cls = create_merger_class(merger.type,
-                              parent,
+                              merger.super_type,
                               m_merger_fields.at(merger.type),
-                              intfs,
+                              merger.interfaces,
                               model_spec.generate_type_tag(),
                               !merger.has_mergeables());
     // When inferring the interdex grouping using coldstart_pct markers, we do

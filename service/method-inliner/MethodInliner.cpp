@@ -332,9 +332,8 @@ bool can_have_unknown_implementations(const mog::Graph& method_override_graph,
   if (method->is_external()) {
     return true;
   }
-  // Why can_rename? To mirror what VirtualRenamer looks at.
-  if (is_interface(type_class(method->get_class())) &&
-      (root(method) || !can_rename(method))) {
+  if (method::may_be_implemented_at_run_time(type_class(method->get_class()),
+                                             method)) {
     // We cannot rule out that there are dynamically added classes, possibly
     // even created at runtime via Proxy.newProxyInstance, that override
     // this method. So we assume the worst.

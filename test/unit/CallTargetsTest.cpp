@@ -149,6 +149,30 @@ TEST_F(CallTargetsTest, callOfKeptInterfaceMethodIsUnknown) {
             "LI;.m:()V, which a class created at run time may implement");
 }
 
+// @interface A { int value(); }
+// class Impl implements A { public int value() { return 1; } }
+// The runtime creates the instances of A that reflection returns.
+TEST_F(CallTargetsTest, callOfAnnotationMethodIsUnknown) {
+  auto* a =
+      make_class("LA;", type::java_lang_Object(), {abstract("LA;.value:()I")},
+                 ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION);
+  auto* impl = make_class("LImpl;", type::java_lang_Object(),
+                          {assembler::method_from_string(R"(
+                            (method (public) "LImpl;.value:()I"
+                             ((load-param-object v0)
+                              (const v1 1)
+                              (return v1)))
+                          )")},
+                          ACC_PUBLIC, {"LA;"});
+
+  auto result = targets({a, impl}, OPCODE_INVOKE_INTERFACE, "LA;.value:()I",
+                        "LA;.value:()I");
+
+  ASSERT_TRUE(result.unknown);
+  EXPECT_EQ(*result.unknown,
+            "LA;.value:()I, which a class created at run time may implement");
+}
+
 // interface I { void m(); }
 // class Impl extends LibBase implements I {}
 // where the external class LibBase declares m(): a call of I.m() on an Impl

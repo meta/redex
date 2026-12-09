@@ -87,9 +87,22 @@ bool may_be_invoke_target(const DexMethod* method);
 bool can_change_signature(const DexMethod* method);
 
 /**
+ * Whether a call through `intf` may run an implementation of `method` in a
+ * class created at run time, such as a class from `Proxy.newProxyInstance`:
+ * `intf` is an interface, and the runtime creates instances of it itself (an
+ * annotation interface) or `method` is kept or its name is kept. It does not
+ * look at whether `method` is virtual or fits the call;
+ * `may_have_runtime_implementations` and `may_run_runtime_implementation` add
+ * those tests.
+ */
+bool may_be_implemented_at_run_time(const DexClass* intf,
+                                    const DexMethod* method);
+
+/**
  * Whether a call of `method` may run an implementation created at run time,
- * such as a class from `Proxy.newProxyInstance`: `method` is a virtual
- * interface method that is kept or whose name is kept.
+ * such as a class from `Proxy.newProxyInstance`: `method` is a virtual method
+ * of an annotation interface, whose instances the runtime creates, or a
+ * virtual interface method that is kept or whose name is kept.
  * `may_run_runtime_implementation` answers for one invoke, from its opcode and
  * the class its receiver is known to be an instance of.
  */

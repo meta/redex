@@ -8198,3 +8198,12 @@ TEST_F(InterproceduralConstantPropagationTest,
         ASSERT_TRUE(can_rename(i_m));
       }));
 }
+
+// I is an annotation interface, whose instances the runtime creates, so the
+// result of i.m() is unknown.
+TEST_F(InterproceduralConstantPropagationTest,
+       callOfAnnotationMethodHasUnknownResult) {
+  EXPECT_TRUE(interface_call_result_stays_unknown(
+      conf, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION,
+      [](DexMethod*) {}));
+}

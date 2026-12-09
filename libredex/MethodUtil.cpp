@@ -566,29 +566,23 @@ bool can_change_signature(const DexMethod* method) {
          !method->rstate.no_optimizations();
 }
 
-namespace {
-
-// Whether `method` is kept or its name is kept, which marks it as one that an
-// implementation created at run time may implement. Why can_rename? To mirror
-// what VirtualRenamer looks at.
-bool is_kept_for_runtime_implementations(const DexMethod* method) {
-  return root(method) || !can_rename(method);
+bool may_be_implemented_at_run_time(const DexClass* intf,
+                                    const DexMethod* method) {
+  // Why can_rename? To mirror what VirtualRenamer looks at.
+  return is_interface(intf) &&
+         (is_annotation(intf) || root(method) || !can_rename(method));
 }
 
-} // namespace
-
 bool may_have_runtime_implementations(const DexMethod* method) {
-  return method->is_virtual() &&
-         is_interface(type_class(method->get_class())) &&
-         is_kept_for_runtime_implementations(method);
+  return method->is_virtual() && may_be_implemented_at_run_time(
+                                     type_class(method->get_class()), method);
 }
 
 bool may_run_runtime_implementation(IROpcode op,
                                     const DexClass* receiver_cls,
                                     const DexMethod* callee) {
-  return opcode::is_invoke_interface(op) && is_interface(receiver_cls) &&
-         (is_annotation(receiver_cls) ||
-          is_kept_for_runtime_implementations(callee));
+  return opcode::is_invoke_interface(op) &&
+         may_be_implemented_at_run_time(receiver_cls, callee);
 }
 
 bool runs_method_handle_target(const DexMethodRef* method) {

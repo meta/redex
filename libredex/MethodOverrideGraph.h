@@ -266,8 +266,8 @@ struct CallTargets {
  * method it resolves to from its own class), and that method's overrides.
  *
  * The call's targets are unknown when:
- * - a virtual or interface call's `callee` is a kept interface method, which a
- *   class created at run time, such as a `Proxy`, may implement
+ * - a virtual or interface call's `callee` may have an implementation created
+ *   at run time, such as a `Proxy`
  *   (`method::may_have_runtime_implementations`);
  * - an override is external;
  * - `method_ref`'s class, for a virtual or interface call, is not in the input;

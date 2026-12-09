@@ -686,6 +686,8 @@ TEST_F(MethodUtilTest, may_run_runtime_implementation) {
       method::may_run_runtime_implementation(OPCODE_INVOKE_VIRTUAL, c, kept));
   EXPECT_FALSE(method::may_have_runtime_implementations(c_kept));
   // The runtime creates the instances of an annotation interface.
+  EXPECT_TRUE(method::may_have_runtime_implementations(value));
+  EXPECT_TRUE(method::may_be_implemented_at_run_time(a, value));
   EXPECT_TRUE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, a,
                                                      value));
   // A static method has no implementations, but an invoke-interface of one is
@@ -693,6 +695,7 @@ TEST_F(MethodUtilTest, may_run_runtime_implementation) {
   EXPECT_FALSE(method::may_have_runtime_implementations(kept_static));
   EXPECT_TRUE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, i,
                                                      kept_static));
+  EXPECT_TRUE(method::may_be_implemented_at_run_time(i, kept_static));
 }
 
 TEST_F(MethodUtilTest, runs_method_handle_target) {

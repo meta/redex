@@ -6805,3 +6805,52 @@ TEST_F(MethodInlineTest, true_virtual_target_of_unknown_call_keeps_callers) {
 
   EXPECT_TRUE(keeps_choose_result(e_cls->get_vmethods().at(0), 10));
 }
+
+// @interface Tag { int value(); }
+// class FixedTag implements Tag { public int value() { return 42; } }
+// int get(Tag tag) { return tag.value(); }
+// The runtime creates the instances of Tag that reflection returns, so
+// FixedTag.value() is not the only implementation, and the call stays.
+TEST_F(MethodInlineTest, true_virtual_call_of_annotation_method_stays) {
+  create_object_class();
+  ClassCreator tag_creator(DexType::make_type("LTag;"));
+  tag_creator.set_super(type::java_lang_Object());
+  tag_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT |
+                         ACC_ANNOTATION);
+  auto* tag_value = DexMethod::make_method("LTag;.value:()I")
+                        ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                        /* is_virtual */ true);
+  tag_creator.add_method(tag_value);
+  auto* tag_cls = tag_creator.create();
+  ClassCreator fixed_creator(DexType::make_type("LFixedTag;"));
+  fixed_creator.set_super(type::java_lang_Object());
+  fixed_creator.add_interface(tag_cls->get_type());
+  fixed_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LFixedTag;.value:()I"
+      ((load-param-object v0)
+       (const v1 42)
+       (return v1)))
+  )"));
+  auto* fixed_cls = fixed_creator.create();
+  auto* caller_cls = assembler::class_from_string(R"(
+    (class (public) "LCaller;"
+      (method (public static) "LCaller;.get:(LTag;)I"
+        ((load-param-object v0)
+         (invoke-interface (v0) "LTag;.value:()I")
+         (move-result v1)
+         (return v1))))
+  )");
+
+  run_method_inline_pass_on({tag_cls, fixed_cls, caller_cls});
+
+  auto* code = caller_cls->get_dmethods().at(0)->get_code();
+  code->build_cfg();
+  size_t calls = 0;
+  for (auto& mie : InstructionIterable(code->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_INTERFACE &&
+        mie.insn->get_method() == tag_value) {
+      ++calls;
+    }
+  }
+  EXPECT_EQ(calls, 1u);
+}

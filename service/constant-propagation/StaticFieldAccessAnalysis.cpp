@@ -167,7 +167,10 @@ StaticFieldAccessAnalysis::StaticFieldAccessAnalysis(
 
 StaticFieldAccessAnalysis::Result StaticFieldAccessAnalysis::analyze_reads(
     const DexMethod* method) {
-  return analyze(method, Access::Read).fields;
+  // Reads assume nothing has started: counting an initializer that cannot run
+  // again only adds reads, which costs precision, not correctness.
+  return accesses_in_context(analyze(method, Access::Read), Access::Read,
+                             /* started */ {});
 }
 
 StaticFieldAccessAnalysis::Summary StaticFieldAccessAnalysis::analyze(
@@ -335,7 +338,7 @@ StaticFieldAccessAnalysis::Summary StaticFieldAccessAnalysis::analyze(
       frame.finished = true;
     }
     if (frame.ret.fields.is_top()) {
-      // Top already covers whatever the started initializers write.
+      // Top already covers whatever the started initializers access.
       frame.ret.starts.clear();
     }
     if (!frame.callee_pending) {
@@ -356,9 +359,10 @@ StaticFieldAccessAnalysis::Summary StaticFieldAccessAnalysis::analyze(
 }
 
 const StaticFieldAccessAnalysis::Reach& StaticFieldAccessAnalysis::get_reach(
-    const DexMethod* clinit) {
-  auto it = m_reaches.find(clinit);
-  if (it != m_reaches.end()) {
+    const DexMethod* clinit, Access access) {
+  auto& reaches = m_reaches[static_cast<size_t>(access)];
+  auto it = reaches.find(clinit);
+  if (it != reaches.end()) {
     return it->second;
   }
   Reach reach;
@@ -368,15 +372,15 @@ const StaticFieldAccessAnalysis::Reach& StaticFieldAccessAnalysis::get_reach(
     const auto* m = work.back();
     work.pop_back();
     if (m != clinit) {
-      auto known = m_reaches.find(m);
-      if (known != m_reaches.end()) {
+      auto known = reaches.find(m);
+      if (known != reaches.end()) {
         reach.fields.join_with(known->second.fields);
         reach.classes.union_with(known->second.classes);
         continue;
       }
     }
     reach.classes.insert(m->get_class());
-    auto summary = analyze(m, Access::Write);
+    auto summary = analyze(m, access);
     reach.fields.join_with(summary.fields);
     for (const auto* start : summary.starts) {
       if (visited.insert(start).second) {
@@ -384,11 +388,14 @@ const StaticFieldAccessAnalysis::Reach& StaticFieldAccessAnalysis::get_reach(
       }
     }
   }
-  return m_reaches.emplace(clinit, std::move(reach)).first->second;
+  return reaches.emplace(clinit, std::move(reach)).first->second;
 }
 
-StaticFieldAccessAnalysis::Result StaticFieldAccessAnalysis::writes_in_context(
-    const Summary& summary, const UnorderedSet<const DexClass*>& started) {
+StaticFieldAccessAnalysis::Result
+StaticFieldAccessAnalysis::accesses_in_context(
+    const Summary& summary,
+    Access access,
+    const UnorderedSet<const DexClass*>& started) {
   Result ret = summary.fields;
   auto has_started = [&](const DexType* type) {
     return started.count(type_class(type)) != 0u;
@@ -409,7 +416,7 @@ StaticFieldAccessAnalysis::Result StaticFieldAccessAnalysis::writes_in_context(
     // The memoized reach holds the answer unless it reaches a class that has
     // started initializing, such as the class being initialized or one of its
     // superclasses.
-    const auto& reach = get_reach(clinit);
+    const auto& reach = get_reach(clinit, access);
     bool reaches_started =
         unordered_any_of(started, [&](const DexClass* started_cls) {
           return reach.classes.contains(started_cls->get_type());
@@ -418,7 +425,7 @@ StaticFieldAccessAnalysis::Result StaticFieldAccessAnalysis::writes_in_context(
       ret.join_with(reach.fields);
       continue;
     }
-    auto clinit_summary = analyze(clinit, Access::Write);
+    auto clinit_summary = analyze(clinit, access);
     ret.join_with(clinit_summary.fields);
     add(clinit_summary.starts);
   }
@@ -449,7 +456,7 @@ bool StaticFieldAccessAnalysis::for_each_method_set_run_by(
   for (auto* clinit : get_clinits_run_by(method, insn)) {
     clinits.insert(clinit);
   }
-  if (!clinits.empty() && !f(clinits, /* deferred */ access == Access::Write)) {
+  if (!clinits.empty() && !f(clinits, /* deferred */ true)) {
     return true;
   }
   bool known = true;
@@ -617,8 +624,11 @@ StaticFieldAccessAnalysis::analyze_clinit_reads(const DexClass* cls) {
   for (const auto& mie :
        cfg::ConstInstructionIterable(clinit->get_code()->cfg())) {
     const auto* insn = mie.insn;
-    // Code that is unknown (top) may read every field of the class.
-    auto at_insn = analyze_code_run_by(clinit, insn, Access::Read).fields;
+    // Code that is unknown (top) may read every field of the class. As in
+    // analyze_reads, nothing counts as started.
+    auto at_insn =
+        accesses_in_context(analyze_code_run_by(clinit, insn, Access::Read),
+                            Access::Read, /* started */ {});
     at_insn.meet_with(own_fields);
     // The initializer's own reads are modeled by its own constant propagation
     // and only keep the field unencoded.
@@ -673,8 +683,8 @@ StaticFieldAccessAnalysis::analyze_writes_before_clinit(const DexClass* cls) {
   }
   Result writes;
   for (const auto* before : get_clinits_run_before(cls)) {
-    writes.join_with(
-        writes_in_context(analyze(before, Access::Write), started));
+    writes.join_with(accesses_in_context(analyze(before, Access::Write),
+                                         Access::Write, started));
   }
   writes.meet_with(own_fields);
   return writes;
@@ -685,18 +695,20 @@ StaticFieldAccessAnalysis::analyze_clinit_writes(const DexClass* cls) {
   return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfAllCode);
 }
 
-StaticFieldAccessAnalysis::ClinitWrites
-StaticFieldAccessAnalysis::analyze_started_clinit_writes(const DexClass* cls) {
-  return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfStartedClinits);
+StaticFieldAccessAnalysis::ClinitAccesses
+StaticFieldAccessAnalysis::analyze_started_clinit_accesses(
+    const DexClass* cls) {
+  return analyze_clinit_accesses(cls,
+                                 ClinitAccessKind::AccessesOfStartedClinits);
 }
 
-StaticFieldAccessAnalysis::ClinitWrites
+StaticFieldAccessAnalysis::ClinitAccesses
 StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
                                                    ClinitAccessKind kind) {
   const auto* clinit = cls->get_clinit();
   always_assert_log(clinit != nullptr && clinit->get_code() != nullptr,
                     "%s has no class initializer with code", SHOW(cls));
-  ClinitWrites accesses;
+  ClinitAccesses accesses;
   Result own_fields;
   for (const auto* field : cls->get_sfields()) {
     own_fields.add(field);
@@ -734,9 +746,16 @@ StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
     for (const auto& mie : InstructionIterable(block)) {
       const auto* insn = mie.insn;
       if (has_entry(insn)) {
-        auto at_insn =
-            writes_in_context(analyze_code_run_by(clinit, insn, Access::Write),
-                              started.elements());
+        const auto started_classes = started.elements();
+        auto at_insn = accesses_in_context(
+            analyze_code_run_by(clinit, insn, Access::Write), Access::Write,
+            started_classes);
+        if (kind == ClinitAccessKind::AccessesOfStartedClinits &&
+            !at_insn.is_top()) {
+          at_insn.join_with(accesses_in_context(
+              analyze_code_run_by(clinit, insn, Access::Read), Access::Read,
+              started_classes));
+        }
         // Top stays distinct from the set of all the class's fields: for
         // unknown code, a caller still keeps the fields that only this
         // initializer writes.

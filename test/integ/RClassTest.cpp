@@ -1838,6 +1838,346 @@ TEST_F(RClassTest, arrayStoredBeforeReadOfOtherClassIsRead) {
   EXPECT_EQ(values.count(0x7f080001), 1);
 }
 
+// The initializer of `Config`, which an R class's initializer starts by
+// reading `Config.flag`, calls a method that reads a field of the R class.
+// That read does not start the R class's initializer again, which has started,
+// so what that initializer reads later (`two`) does not count, and the arrays
+// that the R class stored before stay readable.
+TEST_F(RClassTest, arrayStoredBeforeReadOfClassThatReadsBackIsRead) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/CycleConfig;"
+      (field (public static) "Lcom/redextest/CycleConfig;.flag:I")
+      (method (static constructor) "Lcom/redextest/CycleConfig;.<clinit>:()V"
+        (
+          (invoke-static () "Lcom/redextest/CycleConfig;.compute:()I")
+          (move-result v0)
+          (sput v0 "Lcom/redextest/CycleConfig;.flag:I")
+          (return-void)
+        )
+      )
+      (method (public static) "Lcom/redextest/CycleConfig;.compute:()I"
+        (
+          (sget "Lcom/redextest/R$styleable_cycle;.flag:I")
+          (move-result-pseudo v0)
+          (return v0)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_cycle;"
+      (field (public static final) "Lcom/redextest/R$styleable_cycle;.two:[I")
+      (field (public static final) "Lcom/redextest/R$styleable_cycle;.flag:I")
+      (method (static constructor) "Lcom/redextest/R$styleable_cycle;.<clinit>:()V"
+        (
+          (const v0 2)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000 7f080001))
+          (sput-object v1 "Lcom/redextest/R$styleable_cycle;.two:[I")
+          (sget "Lcom/redextest/CycleConfig;.flag:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/R$styleable_cycle;.flag:I")
+          (sget-object "Lcom/redextest/R$styleable_cycle;.two:[I")
+          (move-result-pseudo-object v2)
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/R$styleable_cycle;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  UnorderedSet<DexField*> array_fields{
+      DexField::get_field("Lcom/redextest/R$styleable_cycle;.two:[I")
+          ->as_def()};
+  UnorderedSet<uint32_t> values;
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      *r_class_reader.analyze_r_class_arrays(test_scope), array_fields,
+      &values);
+  EXPECT_EQ(values.count(0x7f080000), 1);
+  EXPECT_EQ(values.count(0x7f080001), 1);
+}
+
+// The R class reads `Config.first`, which runs `Config`'s initializer, then
+// stores `ids` and reads `Config.second`. That second read cannot run the
+// initializer again, which would have stored into the array `ids` holds by
+// then, so `ids` stays readable.
+TEST_F(RClassTest, arrayStoredAfterFirstReadOfOtherClassIsRead) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;"
+      (field (public static) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;.first:I")
+      (field (public static) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;.second:I")
+      (method (static constructor) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;.<clinit>:()V"
+        (
+          (sget-object "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.ids:[I")
+          (move-result-pseudo-object v0)
+          (if-eqz v0 :done)
+          (const v1 0)
+          (aput v1 v0 v1)
+          (:done)
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;"
+      (field (public static final) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;.first:I")
+          (move-result-pseudo v0)
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.ids:[I")
+          (sget "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassIsReadConfig;.second:I")
+          (move-result-pseudo v0)
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  UnorderedSet<DexField*> array_fields{
+      DexField::get_field(
+          "Lcom/redextest/"
+          "R$styleable_arrayStoredAfterFirstReadOfOtherClassIsRead;.ids:[I")
+          ->as_def()};
+  UnorderedSet<uint32_t> values;
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      *r_class_reader.analyze_r_class_arrays(test_scope), array_fields,
+      &values);
+  EXPECT_EQ(values.count(0x7f080000), 1);
+}
+
+// As above, but the first read is inside a try block whose handler continues.
+// That read may throw before it starts `Config`'s initializer, on a linking
+// error for example, so on the handler's path the second read may run it and
+// change the array: the reader reports its arrays as unknown.
+TEST_F(RClassTest, arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;"
+      (field (public static) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;.first:I")
+      (field (public static) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;.second:I")
+      (method (static constructor) "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;.<clinit>:()V"
+        (
+          (sget-object "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;.ids:[I")
+          (move-result-pseudo-object v0)
+          (if-eqz v0 :done)
+          (const v1 0)
+          (aput v1 v0 v1)
+          (:done)
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;"
+      (field (public static final) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;.<clinit>:()V"
+        (
+          (.try_start t)
+          (sget "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;.first:I")
+          (move-result-pseudo v0)
+          (.try_end t)
+          (goto :after)
+          (.catch (t))
+          (move-exception v2)
+          (:after)
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;.ids:[I")
+          (sget "Lcom/redextest/arrayStoredAfterFirstReadOfOtherClassInTryIsUnknownConfig;.second:I")
+          (move-result-pseudo v0)
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/R$styleable_arrayStoredAfterFirstReadOfOtherClassInTryIsUnknown;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
+// The R class stores `ids` twice, and the initializer of `Config`, which
+// reading `Config.seen` starts, reads the first array. Rewriting the arrays
+// with the values they hold at the end would change what `Config` sees, so
+// the reader reports them as unknown.
+TEST_F(RClassTest,
+       arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknownConfig;"
+      (field (public static) "Lcom/redextest/arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknownConfig;.seen:I")
+      (method (static constructor) "Lcom/redextest/arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknownConfig;.<clinit>:()V"
+        (
+          (sget-object "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;.ids:[I")
+          (move-result-pseudo-object v0)
+          (const v1 0)
+          (aget v0 v1)
+          (move-result-pseudo v2)
+          (sput v2 "Lcom/redextest/arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknownConfig;.seen:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;"
+      (field (public static) "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;.ids:[I")
+          (sget "Lcom/redextest/arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknownConfig;.seen:I")
+          (move-result-pseudo v2)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v3)
+          (fill-array-data v3 #4 (7f080001))
+          (sput-object v3 "Lcom/redextest/R$styleable_arrayStoredTwiceAroundStartedInitializerThatReadsItIsUnknown;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
+// `Config`'s initializer, which reading `Config.flag` starts, calls the app's
+// native method `load`, which may access any field of the R class through
+// JNI. But the R class stores its array only after that, so the array stays
+// readable.
+TEST_F(RClassTest, arrayStoredAfterStartOfUnknownInitializerIsRead) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayStoredAfterStartOfUnknownInitializerIsReadConfig;"
+      (field (public static) "Lcom/redextest/arrayStoredAfterStartOfUnknownInitializerIsReadConfig;.flag:I")
+      (method (static constructor) "Lcom/redextest/arrayStoredAfterStartOfUnknownInitializerIsReadConfig;.<clinit>:()V"
+        (
+          (invoke-static () "Lcom/redextest/arrayStoredAfterStartOfUnknownInitializerIsReadConfig;.load:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayStoredAfterStartOfUnknownInitializerIsRead;"
+      (field (public static final) "Lcom/redextest/R$styleable_arrayStoredAfterStartOfUnknownInitializerIsRead;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayStoredAfterStartOfUnknownInitializerIsRead;.<clinit>:()V"
+        (
+          (sget "Lcom/redextest/arrayStoredAfterStartOfUnknownInitializerIsReadConfig;.flag:I")
+          (move-result-pseudo v2)
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayStoredAfterStartOfUnknownInitializerIsRead;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  config_cls->add_method(
+      DexMethod::make_method(
+          "Lcom/redextest/"
+          "arrayStoredAfterStartOfUnknownInitializerIsReadConfig;.load:()V")
+          ->make_concrete(ACC_STATIC | ACC_NATIVE, /* is_virtual */ false));
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_TRUE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
+// `ids` and `other` hold the same array. The initializer of `Config`, which
+// reading `Config.flag` starts, stores into it through `other`, so `ids` no
+// longer holds what the R class stored, although `other` then gets a new
+// array: the reader reports its arrays as unknown.
+TEST_F(RClassTest, arrayChangedThroughOtherFieldByStartedInitializerIsUnknown) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayChangedThroughOtherFieldByStartedInitializerIsUnknownConfig;"
+      (field (public static) "Lcom/redextest/arrayChangedThroughOtherFieldByStartedInitializerIsUnknownConfig;.flag:I")
+      (method (static constructor) "Lcom/redextest/arrayChangedThroughOtherFieldByStartedInitializerIsUnknownConfig;.<clinit>:()V"
+        (
+          (sget-object "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.other:[I")
+          (move-result-pseudo-object v0)
+          (const v1 0)
+          (const v2 2131230721)
+          (aput v2 v0 v1)
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;"
+      (field (public static final) "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.ids:[I")
+      (field (public static final) "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.other:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.ids:[I")
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.other:[I")
+          (sget "Lcom/redextest/arrayChangedThroughOtherFieldByStartedInitializerIsUnknownConfig;.flag:I")
+          (move-result-pseudo v0)
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v3)
+          (fill-array-data v3 #4 (7f080002))
+          (sput-object v3 "Lcom/redextest/R$styleable_arrayChangedThroughOtherFieldByStartedInitializerIsUnknown;.other:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
 // Reading a field of another class starts its initializer, which here writes
 // a scalar field of the R class that the R class then puts in its array:
 //   class R { static class color { static int flag = 0x7f010001;
@@ -1951,4 +2291,58 @@ TEST_F(RClassTest, arrayStoredBeforeStartOfUnknownInitializerIsUnknown) {
 
   resources::RClassReader r_class_reader(global_resources_config);
   EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
+// In an instrumented build the R class's initializer calls a tracking hook
+// between two stores of `ids`. The hook's class has an initializer of its
+// own, so the call starts it too, and the hook reads the first array. Rewriting
+// both stores with the final contents would change what the hook sees, so the
+// reader reports the array as unknown.
+TEST_F(RClassTest,
+       arrayReadByInstrumentationCallThatStartsInitializerIsUnknown) {
+  auto* hook_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/StartingHook;"
+      (field (public static) "Lcom/redextest/StartingHook;.seen:I")
+      (method (static constructor) "Lcom/redextest/StartingHook;.<clinit>:()V"
+        (
+          (const v0 0)
+          (sput v0 "Lcom/redextest/StartingHook;.seen:I")
+          (return-void)
+        )
+      )
+      (method (public static) "Lcom/redextest/StartingHook;.track:()V"
+        (
+          (sget-object "Lcom/redextest/R$styleable_starting_hook;.ids:[I")
+          (move-result-pseudo-object v0)
+          (const v1 0)
+          (aget v0 v1)
+          (move-result-pseudo v2)
+          (sput v2 "Lcom/redextest/StartingHook;.seen:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public final) "Lcom/redextest/R$styleable_starting_hook;"
+      (field (public static) "Lcom/redextest/R$styleable_starting_hook;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_starting_hook;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f010001))
+          (sput-object v1 "Lcom/redextest/R$styleable_starting_hook;.ids:[I")
+          (invoke-static () "Lcom/redextest/StartingHook;.track:()V")
+          (new-array v0 "[I")
+          (move-result-pseudo-object v2)
+          (fill-array-data v2 #4 (7f010002))
+          (sput-object v2 "Lcom/redextest/R$styleable_starting_hook;.ids:[I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  EXPECT_FALSE(r_class_arrays_known(instrumented_global_resources_config,
+                                    {hook_cls, r_cls}));
 }

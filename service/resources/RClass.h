@@ -71,10 +71,10 @@ class RClassReader {
   // field the clinit stores is unknown, e.g. when a call after the store of an
   // array the <clinit> builds may replace the array, or the array is not built
   // in the clinit nor read from a field in `known_field_values`.
-  // `started_writes` holds, for each instruction that is not a call but may
-  // start other class initializers, the fields of `cls` that those may write
-  // (`StaticFieldAccessAnalysis::analyze_started_clinit_writes`); a call, or
-  // such an instruction without an entry, may write any of them.
+  // `started_accesses` holds, for each instruction that is not a call but may
+  // start other class initializers, the fields of `cls` that those may read or
+  // write (`StaticFieldAccessAnalysis::analyze_started_clinit_accesses`); a
+  // call, or such an instruction without an entry, may access any of them.
   //
   // Every sput-object to a field of `cls` must target an int[] field and
   // store an array that the <clinit> either builds with constant elements,
@@ -88,8 +88,8 @@ class RClassReader {
   [[nodiscard]] std::optional<FieldArrayValues> analyze_clinit(
       DexClass* cls,
       const FieldArrayValues& known_field_values,
-      const constant_propagation::StaticFieldAccessAnalysis::ClinitWrites&
-          started_writes) const;
+      const constant_propagation::StaticFieldAccessAnalysis::ClinitAccesses&
+          started_accesses) const;
 
   // Analyzes the clinit of every R class in `scope`, each after the R classes
   // it depends on. Returns std::nullopt when the array values of any of them

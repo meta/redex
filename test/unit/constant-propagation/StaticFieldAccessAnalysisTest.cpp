@@ -596,12 +596,12 @@ TEST_F(StaticFieldAccessAnalysisTest,
 //     static native void load();
 //   }
 // Each read of another class's field gets the fields of `AStarted` that the
-// initializer it starts may write: `x` for `BStarted`, none for `CStarted`,
-// which writes only its own fields, and any for `DStarted`, which calls a
-// native method of the app, which may write any field through JNI. The call
+// initializer it starts may access: `x` for `BStarted`, none for `CStarted`,
+// which accesses only its own fields, and any for `DStarted`, which calls a
+// native method of the app, which may access any field through JNI. The call
 // of `helper` gets no entry.
 TEST_F(StaticFieldAccessAnalysisTest,
-       StartedClinitWritesAreTheClassFieldsThatStartedInitializersWrite) {
+       StartedClinitAccessesAreTheClassFieldsThatStartedInitializersAccess) {
   auto make_class = [](const char* name,
                        const char* field,
                        const char* clinit,
@@ -670,7 +670,7 @@ TEST_F(StaticFieldAccessAnalysisTest,
       call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
   cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
 
-  auto writes = analysis.analyze_started_clinit_writes(a);
+  auto writes = analysis.analyze_started_clinit_accesses(a);
 
   UnorderedMap<std::string, const IRInstruction*> insns;
   for (const auto& mie :
@@ -1252,11 +1252,11 @@ TEST_F(StaticFieldAccessAnalysisTest,
 //   }
 //   static void helper() {}
 // }
-// Each read of a B field gets an entry with what B's initializer may write;
+// Each read of a B field gets an entry with what B's initializer may access;
 // the entry is empty once B has started initializing on every path to the
 // read. The call gets none.
 TEST_F(StaticFieldAccessAnalysisTest,
-       StartedClinitWritesCountInitializersNotStartedOnEveryPath) {
+       StartedClinitAccessesCountInitializersNotStartedOnEveryPath) {
   auto* b = assembler::class_from_string(R"(
     (class (public) "LB;"
       (field (public static) "LB;.first:I")
@@ -1304,7 +1304,7 @@ TEST_F(StaticFieldAccessAnalysisTest,
   auto method_override_graph = method_override_graph::build_graph(scope);
   cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
 
-  auto writes = analysis.analyze_started_clinit_writes(a);
+  auto writes = analysis.analyze_started_clinit_accesses(a);
   auto* x = DexField::get_field("LA;.x:I")->as_def();
   auto entry =
       [&](const char* field) -> const cp::StaticFieldAccessAnalysis::Result* {

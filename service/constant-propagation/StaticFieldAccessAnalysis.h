@@ -77,15 +77,18 @@ class StaticFieldAccessAnalysis {
   /*
    * For instructions of a class initializer that may run other code (calls,
    * and instructions other than calls that may start other class
-   * initializers), the fields of its class that this code may write; top if
-   * it may run code whose writes the analysis cannot see. Each query says
-   * which instructions get entries; an instruction without one, such as one
-   * added after the analysis, may run any code. The keys are valid while the
-   * initializer's code is unchanged. An entry leaves out the class
-   * initializers of the classes that have started initializing on every path
-   * to the instruction.
+   * initializers), the fields of its class that this code may access: read,
+   * write or both, as the query asks; top if it may run code whose accesses
+   * the analysis cannot see. Each query says which instructions get entries;
+   * an instruction without one, such as one added after the analysis, may run
+   * any code. The keys are valid while the initializer's code is unchanged. An
+   * entry leaves out the class initializers of the classes that have started
+   * initializing on every path to the instruction.
    */
-  using ClinitWrites = UnorderedMap<const IRInstruction*, Result>;
+  using ClinitAccesses = UnorderedMap<const IRInstruction*, Result>;
+
+  // `ClinitAccesses` holding the fields that the code may write.
+  using ClinitWrites = ClinitAccesses;
 
   // `method_override_graph` must cover the whole app, as
   // `CallsRunningNoAppCode` requires, also when `call_graph` covers only some
@@ -137,31 +140,30 @@ class StaticFieldAccessAnalysis {
 
   // For a caller that tracks the contents of the arrays the fields hold: per
   // instruction of the class initializer of `cls` that may start other class
-  // initializers, other than a call, the fields of `cls` that those may write.
-  // Calls get no entry, so such a caller counts a call as writing every field.
-  // Requires `cls` to have a class initializer with code.
-  ClinitWrites analyze_started_clinit_writes(const DexClass* cls);
+  // initializers, other than a call, the fields of `cls` that those may read
+  // or write, since code that reads a field may change its array. Calls get no
+  // entry, so such a caller counts a call as accessing every field. Requires
+  // `cls` to have a class initializer with code.
+  ClinitAccesses analyze_started_clinit_accesses(const DexClass* cls);
 
  private:
   enum class Access : size_t { Read = 0, Write = 1 };
 
   // What `analyze_clinit_accesses` answers: the writes of the code that every
   // call and every instruction that may start a class initializer runs, or
-  // the writes of the class initializers that instructions other than calls
-  // start.
-  enum class ClinitAccessKind { WritesOfAllCode, WritesOfStartedClinits };
+  // the reads and writes of the class initializers that instructions other
+  // than calls start.
+  enum class ClinitAccessKind { WritesOfAllCode, AccessesOfStartedClinits };
 
   using ClinitSet = sparta::PatriciaTreeSet<const DexMethod*>;
   using TypeSet = sparta::PatriciaTreeSet<const DexType*>;
 
   /*
-   * What a method and the code it runs may access. For reads, `fields`
-   * includes what the class initializers it starts read, and `starts` is
-   * empty. For writes, `fields` holds only what the method and its callees
-   * write, and `starts` the class initializers that they may start: whether
-   * such an initializer runs depends on which classes have started
-   * initializing, so the writes of the initializers are added per context
-   * (`writes_in_context`).
+   * What a method and the code it runs may access: `fields` holds only what
+   * the method and its callees access, and `starts` the class initializers
+   * that they may start. Whether such an initializer runs depends on which
+   * classes have started initializing, so the accesses of the initializers
+   * are added per context (`accesses_in_context`).
    */
   struct Summary {
     Result fields;
@@ -178,7 +180,7 @@ class StaticFieldAccessAnalysis {
   };
 
   // The fields that a class initializer and the initializers it may start,
-  // transitively, write, regardless of which classes have started
+  // transitively, access, regardless of which classes have started
   // initializing, and those initializers' classes.
   struct Reach {
     Result fields;
@@ -188,7 +190,7 @@ class StaticFieldAccessAnalysis {
   const call_graph::Graph& m_graph;
   std::function<const method_override_graph::Graph&()> m_method_override_graph;
   std::array<Summaries, 2> m_summaries;
-  UnorderedMap<const DexMethod*, Reach> m_reaches;
+  std::array<UnorderedMap<const DexMethod*, Reach>, 2> m_reaches;
   size_t m_num_method_analyses{0};
   UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
   // Built on first use, since it needs the override graph.
@@ -208,21 +210,22 @@ class StaticFieldAccessAnalysis {
                               Access access);
 
   // The fields that the code of `summary` and the class initializers it
-  // starts may write, when the classes in `started` have started
+  // starts may access, when the classes in `started` have started
   // initializing: their initializers do not run again.
-  Result writes_in_context(const Summary& summary,
-                           const UnorderedSet<const DexClass*>& started);
+  Result accesses_in_context(const Summary& summary,
+                             Access access,
+                             const UnorderedSet<const DexClass*>& started);
 
-  const Reach& get_reach(const DexMethod* clinit);
+  const Reach& get_reach(const DexMethod* clinit, Access access);
 
-  ClinitWrites analyze_clinit_accesses(const DexClass* cls,
-                                       ClinitAccessKind kind);
+  ClinitAccesses analyze_clinit_accesses(const DexClass* cls,
+                                         ClinitAccessKind kind);
 
   // Calls `f(methods, deferred)` on the sets of methods that `insn` in
   // `method` may run whose accesses the analysis can see: first the class
   // initializers it may start, then its callees, until `f` returns false.
-  // `deferred` is true for the class initializers when writes are analyzed:
-  // the caller records them instead of joining their writes. Returns false if
+  // `deferred` is true for the class initializers: the caller records them
+  // instead of joining their accesses. Returns false if
   // `insn` may run code whose accesses are unknown: code decided at run time,
   // or, for writes, code the analysis cannot see. If `f` stops first, it
   // returns true without looking at the rest, which is safe because every

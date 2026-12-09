@@ -1150,7 +1150,8 @@ void forget_fields_unseen_code_may_write(const ClinitFieldAnalyzerState& state,
   });
 }
 
-// Forgets the tracked fields that the code `insn` runs may write.
+// Forgets the tracked fields that `invalidated_fields` names for `insn`: those
+// whose values the code it runs may change.
 void forget_fields_written_by_code_run_by(const ClinitFieldAnalyzerState& state,
                                           const IRInstruction* insn,
                                           ConstantEnvironment* env) {
@@ -1158,15 +1159,14 @@ void forget_fields_written_by_code_run_by(const ClinitFieldAnalyzerState& state,
     return;
   }
   const StaticFieldAccessAnalysis::Result* writes = nullptr;
-  if (state.clinit_writes != nullptr) {
-    auto it = state.clinit_writes->find(insn);
-    if (it != state.clinit_writes->end()) {
+  if (state.invalidated_fields != nullptr) {
+    auto it = state.invalidated_fields->find(insn);
+    if (it != state.invalidated_fields->end()) {
       writes = &it->second;
     }
   }
   if (writes == nullptr || writes->is_top()) {
-    // No write summary, or a top one: the code may be code the write
-    // analysis cannot see.
+    // No entry, or a top one: the code may be code the analysis cannot see.
     forget_fields_unseen_code_may_write(state, env);
     return;
   }
@@ -1239,8 +1239,8 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   if (state.class_under_init == nullptr) {
     return false;
   }
-  // A call's entry in `clinit_writes` decides which fields it may change: it
-  // counts the class initializers the call may start, and nothing for the
+  // A call's entry in `invalidated_fields` decides which fields it may change:
+  // it counts the class initializers the call may start, and nothing for the
   // methods of a call that runs no app code (liberty "Static Initializers",
   // `CallsRunningNoAppCode`). A call without an entry was created after the
   // entries were computed, as by IPCP's wrapped-primitives rewrite before its
@@ -1251,8 +1251,8 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   // rewrite runs no app code, and starts no class initializer, that the
   // original call could not.
   const bool summarized =
-      state.clinit_writes != nullptr &&
-      state.clinit_writes->find(insn) != state.clinit_writes->end();
+      state.invalidated_fields != nullptr &&
+      state.invalidated_fields->find(insn) != state.invalidated_fields->end();
   if (!summarized && state.calls_running_no_app_code != nullptr) {
     auto* callee_ref = insn->get_method();
     const auto* clinit = get_clinit_under_init(state);

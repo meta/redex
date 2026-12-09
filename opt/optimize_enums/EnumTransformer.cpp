@@ -7,6 +7,7 @@
 
 #include "EnumTransformer.h"
 
+#include <functional>
 #include <vector>
 
 #include "AtomicStatCounter.h"
@@ -21,6 +22,7 @@
 #include "DexUtil.h"
 #include "EnumUpcastAnalysis.h"
 #include "EnumUtilsHolders.h"
+#include "GraphUtil.h"
 #include "InitClassesWithSideEffects.h"
 #include "LiveRange.h"
 #include "MethodUtil.h"
@@ -29,6 +31,7 @@
 #include "RedexContext.h"
 #include "RefChecker.h"
 #include "Resolver.h"
+#include "ScopedCFG.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
@@ -88,6 +91,81 @@ using namespace optimize_enums;
 using namespace dex_asm;
 using EnumAttributeMap = UnorderedMap<const DexType*, EnumAttributes>;
 namespace ptrs = local_pointers;
+
+/**
+ * With counts, every block of a substitute method starts with the total of the
+ * calls it replaces, so each of its exclusive branches (a case of `name`'s
+ * switch, a match of `valueOf`'s comparisons) claims every call. Scales each
+ * block to its share of the calls instead, taking every path from the entry to
+ * an exit through distinct successors as equally likely, so that what a block
+ * sends to its successors adds up to its own count. A substitute's code has no
+ * loop; one with a cycle is left alone.
+ */
+void apportion_substitute_counts(DexMethod* method) {
+  cfg::ScopedCFG cfg(method->get_code());
+  // A block's distinct successors over GOTO and BRANCH edges: `name`'s switch
+  // also has a goto, never taken, to its first case
+  auto succs_of = [](cfg::Block* b) {
+    std::vector<cfg::Block*> succs;
+    for (auto* e : b->succs()) {
+      if ((e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) &&
+          std::find(succs.begin(), succs.end(), e->target()) == succs.end()) {
+        succs.push_back(e->target());
+      }
+    }
+    return succs;
+  };
+  // Paths from each block to an exit
+  UnorderedMap<cfg::Block*, double> paths;
+  UnorderedSet<cfg::Block*> on_stack;
+  bool cyclic = false;
+  std::function<double(cfg::Block*)> count_paths =
+      [&](cfg::Block* b) -> double {
+    auto it = paths.find(b);
+    if (it != paths.end()) {
+      return it->second;
+    }
+    if (!on_stack.insert(b).second) {
+      cyclic = true;
+      return 0.0;
+    }
+    const auto succs = succs_of(b);
+    double n = succs.empty() ? 1.0 : 0.0;
+    for (auto* s : succs) {
+      n += count_paths(s);
+    }
+    on_stack.erase(b);
+    return paths[b] = n;
+  };
+  auto* entry = cfg->entry_block();
+  if (count_paths(entry) <= 0.0 || cyclic) {
+    return;
+  }
+  // Share of the entry's flow, split at each block in proportion to the paths
+  // through each edge; reverse post-order visits every predecessor first
+  UnorderedMap<cfg::Block*, double> share;
+  share[entry] = 1.0;
+  auto rpo = graph::postorder_sort<cfg::GraphInterface>(*cfg);
+  std::reverse(rpo.begin(), rpo.end());
+  for (auto* b : rpo) {
+    const double from = share[b];
+    const double through = paths[b];
+    if (from <= 0.0 || through <= 0.0) {
+      continue;
+    }
+    for (auto* s : succs_of(b)) {
+      share[s] += from * paths[s] / through;
+    }
+  }
+  for (auto* b : cfg->blocks()) {
+    const double f = std::min(share[b], 1.0);
+    source_blocks::foreach_source_block(b, [&](auto* sb) {
+      for (size_t i = 0; i < sb->vals_size; ++i) {
+        source_blocks::apportion::scale_val(sb, i, f);
+      }
+    });
+  }
+}
 
 /**
  * A structure holding the enum utils and constant values.
@@ -1620,6 +1698,9 @@ class EnumTransformer final {
                 return source_blocks::clone_as_synthetic(source_block,
                                                          created_method);
               });
+        }
+        if (g_redex->preserve_count_integrity) {
+          apportion_substitute_counts(created_method);
         }
       }
     }

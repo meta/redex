@@ -37,6 +37,7 @@
 #include "RemoveNullcheckStringArg.h"
 #include "ScopedCFG.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
 
@@ -504,6 +505,53 @@ TEST_F(OptimizeEnumsTest, analyzeRConstMembers) {
   }
   EXPECT_EQ(const_count, 0);
   EXPECT_EQ(rconst_count, 2);
+}
+
+// With counts, the substitute for `Enum.name()` gets the calls' total at its
+// entry, and its switch's cases share it instead of each claiming every call.
+TEST_F(OptimizeEnumsTest, nameSubstituteSharesCountsAmongCases) {
+  g_redex->set_sb_interaction_index({{"Fake", 0}});
+  g_redex->preserve_count_integrity = true;
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* name_z = assembler::method_from_string(R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameZ:()Ljava/lang/String;" 0 (12.0 1.0))
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  name_z->get_code()->build_cfg();
+  bar->add_method(name_z);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+  g_redex->preserve_count_integrity = false;
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  cfg::ScopedCFG cfg(name->get_code());
+  std::vector<float> cases;
+  for (auto* b : cfg->blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    ASSERT_NE(sb, nullptr);
+    if (b == cfg->entry_block()) {
+      EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1), 12.0f);
+    } else {
+      cases.push_back(sb->get_val(0).value_or(-1));
+    }
+  }
+  EXPECT_THAT(cases, ::testing::ElementsAre(6.0f, 6.0f));
 }
 
 // The substitute for `Enum.hashCode()` multiplies the ordinal by an odd

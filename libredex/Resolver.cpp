@@ -25,7 +25,7 @@ inline bool match(const DexString* name,
 }
 
 // Adds all superinterfaces of `cls` to `intfs_in_hierarchy`. Returns false,
-// leaving the set incomplete, when one of them is undefined.
+// leaving the set incomplete, when one of them is missing from the input.
 [[nodiscard]] bool collect_all_intfs_in_hierarchy(
     DexClass* cls, UnorderedSet<const DexType*>* intfs_in_hierarchy) {
   for (const auto* intf : *(cls->get_interfaces())) {
@@ -75,7 +75,7 @@ DexMethod* resolve_intf_method_ref(const DexClass* cls,
 // Helper method to find the most specific interface method matching
 // name and proto in the interface hierarchy of the class or interface `cls`
 // including `cls` itself. Returns nullptr when there is none, and also when
-// an undefined type could change the answer: a superclass (with
+// a type missing from the input could change the answer: a superclass (with
 // `walk_through_super`), or a superinterface on a path the search has not
 // matched yet, could declare the method itself, and a superinterface of one of
 // several candidates could make another candidate less specific.
@@ -141,8 +141,8 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
     }
     cur_cls = type_class(super_type);
     if (cur_cls == nullptr) {
-      // The undefined superclass could declare the method, and a class method
-      // takes precedence over interface methods.
+      // The superclass, missing from the input, could declare the method, and
+      // a class method takes precedence over interface methods.
       return nullptr;
     }
   }
@@ -152,8 +152,8 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
   }
 
   if (candidates.size() == 1) {
-    // No other candidate can be more specific, so undefined superinterfaces of
-    // this one do not matter.
+    // No other candidate can be more specific, so superinterfaces of this one
+    // that are missing from the input do not matter.
     return *candidates.begin();
   }
 
@@ -165,8 +165,9 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
     always_assert_log(candidate_cls != nullptr, "%s is not defined in dex",
                       SHOW(candidate));
     if (!collect_all_intfs_in_hierarchy(candidate_cls, &super_intfs)) {
-      // The undefined superinterface could extend another candidate's
-      // interface, so which candidates are most specific is unknown.
+      // A superinterface missing from the input could extend another
+      // candidate's interface, so which candidates are most specific is
+      // unknown.
       return nullptr;
     }
   }
@@ -271,8 +272,8 @@ DexMethod* resolve_method_impl(const DexClass* cls,
 
   // For Virtual search (including Super converted to Virtual), if not found in
   // class hierarchy, check interfaces for default methods. This also runs when
-  // the class chain ends at an undefined superclass; the search then returns
-  // nullptr.
+  // the class chain ends at a superclass missing from the input; the search
+  // then returns nullptr.
   if (search == MethodSearch::Virtual && original_cls != nullptr) {
     // Search through all interfaces in the class hierarchy for default methods
     // We need to walk up the class hierarchy and collect all interface methods
@@ -373,7 +374,9 @@ DexMethod* resolve_invoke_method_impl(IROpcode opcode,
     if (search == MethodSearch::Virtual && callee != nullptr) {
       auto* callee_cls = type_class(callee->get_class());
       always_assert_log(callee_cls != nullptr,
-                        "Resolved method %s has undefined class", SHOW(callee));
+                        "the class of resolved method %s is missing from "
+                        "the input",
+                        SHOW(callee));
       *resolved_virtual_to_interface = is_interface(callee_cls);
     }
   }
@@ -392,7 +395,9 @@ DexMethod* resolve_invoke_method_impl(const IRInstruction* insn,
     if (search == MethodSearch::Virtual && callee != nullptr) {
       auto* callee_cls = type_class(callee->get_class());
       always_assert_log(callee_cls != nullptr,
-                        "Resolved method %s has undefined class", SHOW(callee));
+                        "the class of resolved method %s is missing from "
+                        "the input",
+                        SHOW(callee));
       *resolved_virtual_to_interface = is_interface(callee_cls);
     }
   }

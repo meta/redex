@@ -229,9 +229,9 @@ TEST_F(ClinitBatchingPassTest, test_config_binding) {
   run_pass(config);
 }
 
-// `I.go()` is declared only in the undefined superinterface of `I`, so its
-// target is unknown, although the call in attachBaseContext dispatches to
-// `Impl.go()`, which loads `Early` before the orchestrator runs.
+// `I.go()` is declared only in the superinterface of `I` that is missing from
+// the input, so its target is unknown, although the call in attachBaseContext
+// dispatches to `Impl.go()`, which loads `Early` before the orchestrator runs.
 TEST_F(ClinitBatchingPassTest, EarlyClassLoadsReportUnknownEarlyCallTarget) {
   auto* early = assembler::class_from_string(R"(
     (class (public) "LEarly;"

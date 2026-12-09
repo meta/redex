@@ -36,16 +36,17 @@ struct SubtypeMaps;
  * - For an Any search, the first vmethod or dmethod of the class chain; no
  *   interfaces are searched, and no invoke resolves this way.
  * - For an Interface search, the first match of a depth-first walk of the
- *   interface and its superinterfaces, skipping undefined ones, and never a
- *   method of java.lang.Object: looked up through `Comparable`, `hashCode()`
- *   resolves to nullptr. Which method an invoke-interface runs is decided by
- *   the receiver's class.
+ *   interface and its superinterfaces, skipping those missing from the input,
+ *   and never a method of java.lang.Object: looked up through `Comparable`,
+ *   `hashCode()` resolves to nullptr. Which method an invoke-interface runs is
+ *   decided by the receiver's class.
  * - nullptr when the resolver cannot determine that method from the input:
  *   there is none, several default methods are equally specific (the call
- *   throws an IncompatibleClassChangeError), or an undefined type could change
- *   the answer. For example, with `class C implements Known, Missing {}`,
- *   `Missing` could declare `m()` itself, as a default method that conflicts
- *   with `Known.m()`, so `C.m()` resolves to nullptr.
+ *   throws an IncompatibleClassChangeError), or a type missing from the
+ *   input could change the answer. For example, with
+ *   `class C implements Known, Missing {}`, `Missing` could declare `m()`
+ *   itself, as a default method that conflicts with `Known.m()`, so `C.m()`
+ *   resolves to nullptr.
  *
  * Because nullptr also covers targets the input leaves open, callers must not
  * read it as "no such method". Nor is such a call external unless the class the
@@ -88,9 +89,9 @@ struct SubtypeMaps;
  * reference that resolves is its own definition, and an invoke-virtual that
  * resolves only to an interface method has become an invoke-interface.
  * Resolution then still matters for invoke-super, for references that
- * `ResolveRefsPass` leaves alone (e.g. external methods missing from the
- * minimum SDK, or undefined types), and for lookups through another class,
- * such as an inferred receiver type.
+ * `ResolveRefsPass` leaves alone (e.g. references to external methods the
+ * minimum SDK lacks, or to classes missing from the input), and for lookups
+ * through another class, such as an inferred receiver type.
  *
  * `find_top_impl` and `find_top_intf_impl` answer structural questions about
  * the known hierarchy instead; their nullptr means "not in the known chain".

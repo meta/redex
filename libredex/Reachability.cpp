@@ -987,8 +987,9 @@ void MethodReferencesGatherer::gather_invoke_targets(
       refs->unknown_invoke_virtual_targets = true;
       // Base, not exact, targets: a possible target may be abstract. Each
       // target's base type is its own class, as the referenced class may be
-      // undefined, so every override of it is a target too, including ones in
-      // classes no receiver of the call can be: a safe superset.
+      // missing from the input, so every override of it is a target too,
+      // including ones in classes no receiver of the call can be: a safe
+      // superset.
       m_shared_state->possible_targets.for_each(
           method_ref, opcode_to_search(op), /* resolved */ nullptr,
           [&](DexMethod* target) {

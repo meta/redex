@@ -42,7 +42,7 @@
  *    class Q extends P {}
  *      class R extends Q implements I1_1 {}
  *      class S extends Q implements I1_2 {}
- * // external unknown type
+ * // Odd, IOut1 and IOut2 are missing from the input
  *  class Odd1 extends Odd implemnts IOut1 {}
  *    class Odd11 extends Odd1 implements I1 {}
  *    class Odd12 extends Odd1 {}

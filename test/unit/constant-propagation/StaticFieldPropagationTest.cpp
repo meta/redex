@@ -365,9 +365,9 @@ TEST_F(StaticFieldTest,
   EXPECT_EQ(env.get<SignedConstantDomain>(field).get_constant(), 7);
 }
 
-// `I.update()` is declared only in the undefined superinterface of `I`, so it
-// is unresolved, but the call dispatches to `Impl.update()`, which writes the
-// field.
+// `I.update()` is declared only in the superinterface of `I` that is missing
+// from the input, so it is unresolved, but the call dispatches to
+// `Impl.update()`, which writes the field.
 TEST_F(StaticFieldTest, ClinitUnresolvedCallsThroughProgramTypesInvalidate) {
   assembler::class_from_string(R"(
     (interface (public) "LI;" extends "LUndefined;")

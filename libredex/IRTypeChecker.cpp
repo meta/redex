@@ -125,8 +125,9 @@ bool has_stable_supertypes(const DexClass* cls) {
 }
 
 /*
- * We might not have the external DexClass to fully determine the hierarchy.
- * Therefore, be more lenient when assigning from or to external DexType.
+ * A class missing from the input, or an external class whose supertypes may
+ * differ at runtime, leaves the hierarchy open. Therefore, be more lenient
+ * when assigning from or to such a type.
  */
 bool check_cast_helper(const DexType* from, const DexType* to) {
   // We can always cast to Object
@@ -139,8 +140,8 @@ bool check_cast_helper(const DexType* from, const DexType* to) {
     always_assert(!type::check_cast(from, to));
     return false;
   }
-  // If we have any external types (aside from Object and the other well known
-  // types), allow them.
+  // Allow any cast from or to a type that has no class: a class missing from
+  // the input, or an array type.
   auto* from_cls = type_class(from);
   auto* to_cls = type_class(to);
   if ((from_cls == nullptr) || (to_cls == nullptr)) {
@@ -152,8 +153,10 @@ bool check_cast_helper(const DexType* from, const DexType* to) {
   if (!has_stable_supertypes(from_cls) || !has_stable_supertypes(to_cls)) {
     return true;
   }
-  // A class above `from` that Redex does not know is a library class, which
-  // may extend `to` if `to` is a library class too, and not a final one.
+  // A class above `from` may be missing from the input. Redex assumes that such
+  // a class is a subtype of no class or interface of the app
+  // (website/docs/fb/faq/specbreaker.md, "Types missing from the input"), so
+  // it can be a subtype of `to` only if `to` is external and not final.
   // (`to_cls` is not null here: a missing class returned true above.)
   return type::is_instance_of_if_known(from, to).value_or(
       to_cls->is_external() && !is_final(to_cls));
@@ -910,9 +913,9 @@ bool visit_supertypes(const DexClass* cls, const Visit& visit) {
 // see completely, `type` itself included, could still have it above `type`.
 // Unlike type::is_instance_of_if_known, it does not trust the supertypes that
 // library definitions list (see has_stable_supertypes). Like
-// check_cast_helper, it takes a type it cannot see to be a library type, which
-// never has an app interface above it, so for an app `intf` the answer is
-// never unknown.
+// check_cast_helper, it assumes that a type missing from the input has no app
+// interface above it, and an external class never has one, so for an app
+// `intf` the answer is never unknown.
 std::optional<bool> is_superinterface(const DexType* type,
                                       const DexType* intf) {
   const auto* intf_cls = type_class(intf);
@@ -935,7 +938,7 @@ std::optional<bool> is_superinterface(const DexType* type,
   return false;
 }
 
-// Whether a library interface, or an interface Redex cannot see, is
+// Whether an external interface, or an interface missing from the input, is
 // `intf_cls` or a superinterface of it at any depth, or may be one where a
 // definition does not fix its supertypes (see visit_supertypes). Only such an
 // interface can have a default method in input older than dex 037.

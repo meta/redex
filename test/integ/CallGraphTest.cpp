@@ -58,8 +58,8 @@ struct CallGraphTest : public RedexIntegrationTest {
  public:
   CallGraphTest() {}
   void SetUp() override {
-    // Apps always define java.lang.Object. Without it, every class has an
-    // undefined superclass.
+    // Apps always define java.lang.Object. Without it, every class has a
+    // superclass missing from the input.
     create_object_class();
     scope = build_class_scope(stores);
     method_override_graph = method_override_graph::build_graph(scope);

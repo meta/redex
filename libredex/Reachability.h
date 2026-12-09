@@ -559,9 +559,10 @@ using TransitiveClosureMarkerWorkerState = sparta::WorkerState<ReachableObject>;
 
 /*
  * The first method with the reference's name and proto that a depth-first walk
- * of `cls`, its superclasses and its interfaces finds, skipping undefined
- * types. It can be a method the call does not run, and it never answers that
- * the target is unknown: nullptr only means the walk found nothing.
+ * of `cls`, its superclasses and its interfaces finds, skipping types missing
+ * from the input. It can be a method the call does not run, and it never
+ * answers that the target is unknown: nullptr only means the walk found
+ * nothing.
  */
 const DexMethod* resolve_without_context(const DexMethodRef* method,
                                          const DexClass* cls);

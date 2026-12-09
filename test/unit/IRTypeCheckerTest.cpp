@@ -3396,8 +3396,8 @@ TEST_F(IRTypeCheckerInvokeSuperTest,
   EXPECT_EQ(check(run), "");
 }
 
-// A class the check cannot see is a library class, and no library class
-// implements the app interface `I`, so the call throws
+// `C`'s superclass `Missing` is missing from the input, so it is assumed not to
+// implement the app interface `I`, and the call throws
 // IncompatibleClassChangeError.
 TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfUndefinedSupertype) {
   make_interface("LI;", {}, Declares::kDefaultM);
@@ -3423,8 +3423,8 @@ TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfExternalSuperclass) {
                            "superinterface of LC;.*"));
 }
 
-// A caller class without a definition is taken to be a library class, which
-// does not implement the app interface `I`.
+// A caller class missing from the input is assumed not to implement the app
+// interface `I`.
 TEST_F(IRTypeCheckerInvokeSuperTest, appDefaultMethodFromUndefinedCallerClass) {
   make_interface("LI;", {}, Declares::kDefaultM);
   auto* run = assembler::method_from_string(R"(
@@ -4934,7 +4934,8 @@ TEST_F(IRTypeCheckerFinalFieldTest, iput_non_final_field_in_regular_method) {
   EXPECT_TRUE(checker.good()) << checker.what();
 }
 
-// IPUT to an unresolvable (external) final field should pass gracefully.
+// IPUT to an unresolvable final field, whose class is missing from the input,
+// should pass gracefully.
 TEST_F(IRTypeCheckerFinalFieldTest, iput_unresolvable_final_field) {
   using namespace dex_asm;
 
@@ -5048,8 +5049,8 @@ TEST_F(IRTypeCheckerMethodHandleAccessTest, privateMembersOfOwnClass) {
  * static void sink(RuntimeException[] a) {}
  * static void call(Bar[] b) { sink(b); }
  *
- * LibBase, a library class, may extend RuntimeException, so the call may be
- * well typed.
+ * LibBase, which is missing from the input, may extend RuntimeException, so
+ * the call may be well typed.
  */
 TEST_F(IRTypeCheckerTest, assignmentThroughUnknownSuperclassIsAllowed) {
   ClassCreator exception_creator(type::java_lang_RuntimeException());

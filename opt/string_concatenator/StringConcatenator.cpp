@@ -402,7 +402,8 @@ void StringConcatenatorPass::run_pass(DexStoresVector& stores,
     // We can delete the method without finding callsites because these are all
     // <clinit> methods, which don't have explicit callsites
     auto* cls = type_class(method->get_class());
-    always_assert_log(cls != nullptr, "%s comes from an unknown class",
+    always_assert_log(cls != nullptr,
+                      "the class of %s is missing from the input",
                       SHOW(method));
     cls->remove_method(method);
   }

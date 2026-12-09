@@ -5363,3 +5363,235 @@ TEST_F(FinalInlineTest, fieldNotWrittenByCallsThatRunNoAppCodeKeepsItsValue) {
 
   EXPECT_EQ(field_y->get_static_value()->value(), 1);
 }
+
+// `LFoo;.<clinit>` reads `LBar;.y`, which runs `LBar;.<clinit>`, whose
+// `helper` writes 7 to `LFoo;.x`. The following write of 0 to `x`, the
+// encoded value, is not redundant: without it `x` would stay 7.
+TEST_F(FinalInlineTest, writeAfterInitializerStartedBySgetKept) {
+  auto* field_x = create_field_with_zero_value("LFoo;.x:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LFoo;.<clinit>:()V"
+      (
+        (sget "LBar;.y:I")
+        (move-result-pseudo v0)
+        (const v0 0)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* foo = m_cc->create();
+
+  ClassCreator bar_creator(DexType::make_type("LBar;"));
+  bar_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBar;.y:I", &bar_creator);
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LBar;.<clinit>:()V"
+      (
+        (invoke-static () "LBar;.helper:()V")
+        (return-void)
+      )
+    )
+  )"));
+  bar_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LBar;.helper:()V"
+      (
+        (const v0 7)
+        (sput v0 "LFoo;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* bar = bar_creator.create();
+
+  run({foo, bar}, /* xstores */ nullptr);
+
+  ASSERT_NE(foo->get_clinit(), nullptr);
+  EXPECT_TRUE(writes_field(foo->get_clinit(), field_x));
+}
+
+// Java, after inlining `trigger()`:
+//   class A {
+//     static int x;
+//     static final int Y;
+//     static { Y = B.value + x; }   // was: Y = trigger() + x
+//   }
+//   class B {
+//     static int value;
+//     static { set(); }
+//     static void set() { A.x = 7; value = 1; }
+//   }
+// When A is initialized first, reading `B.value` runs B's initializer, which
+// writes 7 to `A.x` before A reads it. So Y is 8: `x` must not be folded to
+// its encoded value 0. Writing `B.value`, a `new-instance` of B and an
+// `init-class` of B, as inlining leaves behind, start B's initializer too.
+enum class InitializerStart { Sget, Sput, NewInstance, InitClass };
+
+class FinalInlineInitializerStartTest
+    : public FinalInlineTest,
+      public ::testing::WithParamInterface<InitializerStart> {};
+
+namespace {
+
+// The instructions of `LA;.<clinit>` that start `LB;.<clinit>` and leave a
+// value in v0.
+std::string start_b_initializer(InitializerStart start) {
+  switch (start) {
+  case InitializerStart::Sget:
+    return R"(
+        (sget "LB;.value:I")
+        (move-result-pseudo v0)
+    )";
+  case InitializerStart::Sput:
+    return R"(
+        (const v0 1)
+        (sput v0 "LB;.value:I")
+    )";
+  case InitializerStart::NewInstance:
+    return R"(
+        (new-instance "LB;")
+        (move-result-pseudo-object v2)
+        (const v0 1)
+    )";
+  case InitializerStart::InitClass:
+    return R"(
+        (init-class "LB;")
+        (const v0 1)
+    )";
+  }
+  not_reached();
+}
+
+} // namespace
+
+TEST_P(FinalInlineInitializerStartTest,
+       fieldWrittenByStartedInitializerNotFolded) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.x:I", &a_creator);
+  auto* field_y = create_field_with_zero_value(
+      "LA;.Y:I", &a_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(
+      R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+      ()" +
+      start_b_initializer(GetParam()) +
+      R"(
+        (sget "LA;.x:I")
+        (move-result-pseudo v1)
+        (add-int v0 v0 v1)
+        (sput v0 "LA;.Y:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LB;.value:I", &b_creator);
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LB;.<clinit>:()V"
+      (
+        (invoke-static () "LB;.set:()V")
+        (return-void)
+      )
+    )
+  )"));
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LB;.set:()V"
+      (
+        (const v0 7)
+        (sput v0 "LA;.x:I")
+        (const v0 1)
+        (sput v0 "LB;.value:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* b_cls = b_creator.create();
+
+  run({a_cls, b_cls}, /* xstores */ nullptr);
+
+  ASSERT_NE(a_cls->get_clinit(), nullptr);
+  EXPECT_NE(assembler::to_string(a_cls->get_clinit()->get_code())
+                .find("(sget \"LA;.x:I\")"),
+            std::string::npos);
+  EXPECT_EQ(field_y->get_static_value()->value(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    StartedBy,
+    FinalInlineInitializerStartTest,
+    ::testing::Values(InitializerStart::Sget,
+                      InitializerStart::Sput,
+                      InitializerStart::NewInstance,
+                      InitializerStart::InitClass),
+    [](const ::testing::TestParamInfo<InitializerStart>& info) {
+      switch (info.param) {
+      case InitializerStart::Sget:
+        return "Sget";
+      case InitializerStart::Sput:
+        return "Sput";
+      case InitializerStart::NewInstance:
+        return "NewInstance";
+      case InitializerStart::InitClass:
+        return "InitClass";
+      }
+      return "Unknown";
+    });
+
+// B's initializer writes only its own field, so reading `B.value` leaves the
+// tracked `x` alone: `Y = x` folds to 1. `reset` also writes `x`, so only what
+// B's initializer may write, not the rule for fields that only A's initializer
+// writes, keeps `x` known.
+TEST_F(FinalInlineTest,
+       fieldReadAfterInitializerWritingOnlyItsOwnFieldsFolded) {
+  ClassCreator a_creator(DexType::make_type("LA;"));
+  a_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LA;.x:I", &a_creator);
+  auto* field_y = create_field_with_zero_value(
+      "LA;.Y:I", &a_creator, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LA;.<clinit>:()V"
+      (
+        (const v0 1)
+        (sput v0 "LA;.x:I")
+        (sget "LB;.value:I")
+        (move-result-pseudo v1)
+        (sget "LA;.x:I")
+        (move-result-pseudo v0)
+        (sput v0 "LA;.Y:I")
+        (return-void)
+      )
+    )
+  )"));
+  a_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LA;.reset:()V"
+      (
+        (const v0 5)
+        (sput v0 "LA;.x:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* a_cls = a_creator.create();
+
+  ClassCreator b_creator(DexType::make_type("LB;"));
+  b_creator.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LB;.value:I", &b_creator);
+  b_creator.add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "LB;.<clinit>:()V"
+      (
+        (const v0 1)
+        (sput v0 "LB;.value:I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* b_cls = b_creator.create();
+
+  run({a_cls, b_cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(field_y->get_static_value()->value(), 1);
+}

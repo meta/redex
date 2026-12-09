@@ -259,7 +259,7 @@ TEST_F(RClassTest, analyzeStaticInitializers) {
 
   resources::RClassReader r_class_reader(global_resources_config);
 
-  auto field_values = *r_class_reader.analyze_clinit(base_r_class, {});
+  auto field_values = *r_class_reader.analyze_clinit(base_r_class, {}, {});
   dump_field_values(field_values);
 
   EXPECT_EQ(field_values.size(), 4);
@@ -295,7 +295,7 @@ TEST_F(RClassTest, analyzeStaticInitializers) {
   field_values.clear();
 
   auto styleable_field_values =
-      *r_class_reader.analyze_clinit(styleable_class, {});
+      *r_class_reader.analyze_clinit(styleable_class, {}, {});
   dump_field_values(styleable_field_values);
 
   EXPECT_EQ(styleable_field_values.size(), 1);
@@ -1702,3 +1702,253 @@ INSTANTIATE_TEST_SUITE_P(Bridges,
                          [](const testing::TestParamInfo<BridgeCase>& info) {
                            return std::string(info.param.name);
                          });
+
+// An R class can store another R class's array in its own field. Reading that
+// field starts the other class's initializer, which writes only its own
+// fields, so the arrays that this class stored before stay readable.
+TEST_F(RClassTest, arrayStoredBeforeReadOfAnotherRClassIsRead) {
+  auto* lib_r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/lib/R$styleable;"
+      (field (public static final) "Lcom/redextest/lib/R$styleable;.shared:[I")
+      (method (static constructor) "Lcom/redextest/lib/R$styleable;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080002))
+          (sput-object v1 "Lcom/redextest/lib/R$styleable;.shared:[I")
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/lib/R$styleable;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* app_r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/app/R$styleable;"
+      (field (public static final) "Lcom/redextest/app/R$styleable;.own:[I")
+      (field (public static final) "Lcom/redextest/app/R$styleable;.shared:[I")
+      (method (static constructor) "Lcom/redextest/app/R$styleable;.<clinit>:()V"
+        (
+          (const v0 2)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000 7f080001))
+          (sput-object v1 "Lcom/redextest/app/R$styleable;.own:[I")
+          (sget-object "Lcom/redextest/lib/R$styleable;.shared:[I")
+          (move-result-pseudo-object v1)
+          (sput-object v1 "Lcom/redextest/app/R$styleable;.shared:[I")
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/app/R$styleable;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{lib_r_cls, app_r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  UnorderedSet<DexField*> array_fields{
+      DexField::get_field("Lcom/redextest/app/R$styleable;.own:[I")->as_def(),
+      DexField::get_field("Lcom/redextest/app/R$styleable;.shared:[I")
+          ->as_def()};
+  auto arrays = r_class_reader.analyze_r_class_arrays(test_scope);
+  ASSERT_TRUE(arrays);
+  UnorderedSet<uint32_t> values;
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      *arrays, array_fields, &values);
+  EXPECT_EQ(values.count(0x7f080000), 1);
+  EXPECT_EQ(values.count(0x7f080001), 1);
+  EXPECT_EQ(values.count(0x7f080002), 1);
+}
+
+// Reading a field of a class that is not an R class starts its initializer.
+// That initializer writes no field of the R class, even through the method it
+// calls, so the arrays that the R class stored before stay readable.
+TEST_F(RClassTest, arrayStoredBeforeReadOfOtherClassIsRead) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/Config;"
+      (field (public static) "Lcom/redextest/Config;.flag:I")
+      (method (static constructor) "Lcom/redextest/Config;.<clinit>:()V"
+        (
+          (invoke-static () "Lcom/redextest/Config;.compute:()I")
+          (move-result v0)
+          (sput v0 "Lcom/redextest/Config;.flag:I")
+          (return-void)
+        )
+      )
+      (method (public static) "Lcom/redextest/Config;.compute:()I"
+        (
+          (const v0 1)
+          (return v0)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_config;"
+      (field (public static final) "Lcom/redextest/R$styleable_config;.two:[I")
+      (field (public static final) "Lcom/redextest/R$styleable_config;.flag:I")
+      (method (static constructor) "Lcom/redextest/R$styleable_config;.<clinit>:()V"
+        (
+          (const v0 2)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000 7f080001))
+          (sput-object v1 "Lcom/redextest/R$styleable_config;.two:[I")
+          (sget "Lcom/redextest/Config;.flag:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/R$styleable_config;.flag:I")
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/R$styleable_config;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  UnorderedSet<DexField*> array_fields{
+      DexField::get_field("Lcom/redextest/R$styleable_config;.two:[I")
+          ->as_def()};
+  auto arrays = r_class_reader.analyze_r_class_arrays(test_scope);
+  ASSERT_TRUE(arrays);
+  UnorderedSet<uint32_t> values;
+  resources::RClassReader::extract_resource_ids_from_static_arrays(
+      *arrays, array_fields, &values);
+  EXPECT_EQ(values.count(0x7f080000), 1);
+  EXPECT_EQ(values.count(0x7f080001), 1);
+}
+
+// Reading a field of another class starts its initializer, which here writes
+// a scalar field of the R class that the R class then puts in its array:
+//   class R { static class color { static int flag = 0x7f010001;
+//                                  static int t = Bridge.trigger;
+//                                  static int[] ids = {flag}; } }
+//   class Bridge { static int trigger;
+//                  static { R.color.flag = 0x7f010002; trigger = 1; } }
+// When R.color starts first, ids holds 0x7f010002, not the 0x7f010001 that
+// R.color stored, so the array is not known.
+TEST_F(RClassTest, scalarWrittenByStartedInitializerMakesArrayUnknown) {
+  auto* bridge_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/scalar/Bridge;"
+      (field (public static) "Lcom/redextest/scalar/Bridge;.trigger:I")
+      (method (static constructor) "Lcom/redextest/scalar/Bridge;.<clinit>:()V"
+        (
+          (const v0 2130771970)
+          (sput v0 "Lcom/redextest/scalar/R$color;.flag:I")
+          (const v0 1)
+          (sput v0 "Lcom/redextest/scalar/Bridge;.trigger:I")
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/scalar/Bridge;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/scalar/R$color;"
+      (field (public static) "Lcom/redextest/scalar/R$color;.flag:I")
+      (field (public static) "Lcom/redextest/scalar/R$color;.t:I")
+      (field (public static final) "Lcom/redextest/scalar/R$color;.ids:[I")
+      (method (static constructor) "Lcom/redextest/scalar/R$color;.<clinit>:()V"
+        (
+          (const v0 2130771969)
+          (sput v0 "Lcom/redextest/scalar/R$color;.flag:I")
+          (sget "Lcom/redextest/scalar/Bridge;.trigger:I")
+          (move-result-pseudo v0)
+          (sput v0 "Lcom/redextest/scalar/R$color;.t:I")
+          (sget "Lcom/redextest/scalar/R$color;.flag:I")
+          (move-result-pseudo v2)
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (const v3 0)
+          (aput v2 v1 v3)
+          (sput-object v1 "Lcom/redextest/scalar/R$color;.ids:[I")
+          (return-void)
+        )
+      )
+      (method (constructor) "Lcom/redextest/scalar/R$color;.<init>:()V"
+        (
+          (load-param-object v0)
+          (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope test_scope{bridge_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}
+
+// Reading `Config.flag` starts `Config`'s initializer, which calls the app's
+// native method `load`, which may change any field of the R class and the
+// arrays they hold through JNI. The R class stores `ids` before that read, so
+// the reader reports the array as unknown.
+TEST_F(RClassTest, arrayStoredBeforeStartOfUnknownInitializerIsUnknown) {
+  auto* config_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;"
+      (field (public static) "Lcom/redextest/arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;.flag:I")
+      (method (static constructor) "Lcom/redextest/arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;.<clinit>:()V"
+        (
+          (invoke-static () "Lcom/redextest/arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;.load:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* r_cls = assembler::class_from_string(R"(
+    (class (public) "Lcom/redextest/R$styleable_arrayStoredBeforeStartOfUnknownInitializerIsUnknown;"
+      (field (public static final) "Lcom/redextest/R$styleable_arrayStoredBeforeStartOfUnknownInitializerIsUnknown;.ids:[I")
+      (method (static constructor) "Lcom/redextest/R$styleable_arrayStoredBeforeStartOfUnknownInitializerIsUnknown;.<clinit>:()V"
+        (
+          (const v0 1)
+          (new-array v0 "[I")
+          (move-result-pseudo-object v1)
+          (fill-array-data v1 #4 (7f080000))
+          (sput-object v1 "Lcom/redextest/R$styleable_arrayStoredBeforeStartOfUnknownInitializerIsUnknown;.ids:[I")
+          (sget "Lcom/redextest/arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;.flag:I")
+          (move-result-pseudo v2)
+          (return-void)
+        )
+      )
+    )
+  )");
+  config_cls->add_method(
+      DexMethod::make_method(
+          "Lcom/redextest/"
+          "arrayStoredBeforeStartOfUnknownInitializerIsUnknownConfig;.load:()V")
+          ->make_concrete(ACC_STATIC | ACC_NATIVE, /* is_virtual */ false));
+  Scope test_scope{config_cls, r_cls};
+  prepare_methods_for_test(test_scope);
+
+  resources::RClassReader r_class_reader(global_resources_config);
+  EXPECT_FALSE(r_class_reader.analyze_r_class_arrays(test_scope));
+}

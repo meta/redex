@@ -3120,6 +3120,182 @@ INSTANTIATE_TEST_SUITE_P(
              (std::get<2>(info.param) ? "_with_call_graph" : "_no_call_graph");
     });
 
+// Reading `B.value` in `A.<clinit>` runs B's initializer when A is initialized
+// first, and that initializer's `set` writes 7 to `A.x`. So `x` is not its
+// encoded value 0 when A reads it, and neither is `Y`.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenByInitializerStartedBySgetThroughCallIsUnknownInClinit) {
+  auto* b_cls = assembler::class_from_string(R"(
+    (class (public) "LB;"
+      (field (public static) "LB;.value:I")
+      (method (public static constructor) "LB;.<clinit>:()V"
+        (
+          (invoke-static () "LB;.set:()V")
+          (return-void)
+        )
+      )
+      (method (public static) "LB;.set:()V"
+        (
+          (const v0 7)
+          (sput v0 "LA;.x:I")
+          (const v0 1)
+          (sput v0 "LB;.value:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* a_cls = assembler::class_from_string(R"(
+    (class (public) "LA;"
+      (field (public static) "LA;.x:I")
+      (field (public static) "LA;.Y:I")
+      (method (public static constructor) "LA;.<clinit>:()V"
+        (
+          (sget "LB;.value:I")
+          (move-result-pseudo v1)
+          (sget "LA;.x:I")
+          (move-result-pseudo v0)
+          (sput v0 "LA;.Y:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  a_cls->get_clinit()->rstate.set_root();
+  b_cls->get_clinit()->rstate.set_root();
+
+  Scope scope{b_cls, a_cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* field_y = DexField::get_field("LA;.Y:I")->as_def();
+  EXPECT_NE(wps.get_field_value(field_y), SignedConstantDomain(0));
+}
+
+// As above, without calls: reading `B.x` runs B's initializer, which writes 2
+// to `A.f` after A wrote 1.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldWrittenByInitializerThatSgetStartsIsUnknownInClinit) {
+  auto* b_cls = assembler::class_from_string(R"(
+    (class (public) "LB;"
+      (field (public static) "LB;.x:I")
+      (method (public static constructor) "LB;.<clinit>:()V"
+        (
+          (const v0 2)
+          (sput v0 "LA;.f:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* a_cls = assembler::class_from_string(R"(
+    (class (public) "LA;"
+      (field (public static) "LA;.f:I")
+      (field (public static) "LA;.seen:I")
+      (method (public static constructor) "LA;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LA;.f:I")
+          (sget "LB;.x:I")
+          (move-result-pseudo v1)
+          (sget "LA;.f:I")
+          (move-result-pseudo v0)
+          (sput v0 "LA;.seen:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  a_cls->get_clinit()->rstate.set_root();
+  b_cls->get_clinit()->rstate.set_root();
+
+  Scope scope{b_cls, a_cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* seen = DexField::get_field("LA;.seen:I")->as_def();
+  EXPECT_NE(wps.get_field_value(seen), SignedConstantDomain(1));
+}
+
+// As above, but B's initializer writes only its own field, so reading `B.x`
+// leaves `A.f` alone and `seen` is 1. `reset` also writes `A.f`, so only what
+// B's initializer may write, not the rule for fields that only A's
+// initializer writes, keeps `f` known.
+TEST_F(InterproceduralConstantPropagationTest,
+       fieldNotWrittenByStartedInitializerKeepsItsValueInClinit) {
+  auto* b_cls = assembler::class_from_string(R"(
+    (class (public) "LB;"
+      (field (public static) "LB;.x:I")
+      (method (public static constructor) "LB;.<clinit>:()V"
+        (
+          (const v0 2)
+          (sput v0 "LB;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* a_cls = assembler::class_from_string(R"(
+    (class (public) "LA;"
+      (field (public static) "LA;.f:I")
+      (field (public static) "LA;.seen:I")
+      (method (public static constructor) "LA;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LA;.f:I")
+          (sget "LB;.x:I")
+          (move-result-pseudo v1)
+          (sget "LA;.f:I")
+          (move-result-pseudo v0)
+          (sput v0 "LA;.seen:I")
+          (return-void)
+        )
+      )
+      (method (public static) "LA;.reset:()V"
+        (
+          (const v0 5)
+          (sput v0 "LA;.f:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  a_cls->get_clinit()->rstate.set_root();
+  b_cls->get_clinit()->rstate.set_root();
+  a_cls->find_method_from_simple_deobfuscated_name("reset")->rstate.set_root();
+
+  Scope scope{b_cls, a_cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 2;
+  auto fp_iter = InterproceduralConstantPropagationPass(config).analyze(
+      scope, &m_immut_analyzer_state, &m_api_level_analyzer_state,
+      &m_string_analyzer_state, &m_package_name_state, m_null_check_methods);
+  const auto& wps = fp_iter->get_whole_program_state();
+  auto* seen = DexField::get_field("LA;.seen:I")->as_def();
+  EXPECT_EQ(wps.get_field_value(seen), SignedConstantDomain(1));
+}
+
 TEST_F(InterproceduralConstantPropagationTest,
        nonConstantFieldDueToInvokeInClinit) {
   auto* cls_ty = DexType::make_type("LFoo;");

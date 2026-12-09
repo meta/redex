@@ -75,9 +75,11 @@ class StaticFieldAccessAnalysis {
   };
 
   /*
-   * For each invoke instruction in a class initializer, the fields of its
-   * class that the called code may write; top if it may run code whose writes
-   * the analysis cannot see. An instruction that is not a key, such as one
+   * For instructions of a class initializer that may run other code (calls,
+   * and instructions other than calls that may start other class
+   * initializers), the fields of its class that this code may write; top if
+   * it may run code whose writes the analysis cannot see. Each query says
+   * which instructions get entries; an instruction without one, such as one
    * added after the analysis, may run any code. The keys are valid while the
    * initializer's code is unchanged.
    */
@@ -127,11 +129,23 @@ class StaticFieldAccessAnalysis {
   // Requires `cls` to have a class initializer with code.
   ClinitReads analyze_clinit_reads(const DexClass* cls);
 
-  // Requires `cls` to have a class initializer with code.
+  // The writes of the calls in the class initializer of `cls`. Requires `cls`
+  // to have a class initializer with code.
   ClinitWrites analyze_clinit_writes(const DexClass* cls);
+
+  // Per instruction of the class initializer of `cls` that may start other
+  // class initializers, other than a call, the fields of `cls` that those may
+  // write. Calls get no entry. Requires `cls` to have a class initializer with
+  // code.
+  ClinitWrites analyze_started_clinit_writes(const DexClass* cls);
 
  private:
   enum class Access : size_t { Read = 0, Write = 1 };
+
+  // What `analyze_clinit_accesses` answers: the writes of the code that every
+  // call runs, or the writes of the class initializers that instructions other
+  // than calls start.
+  enum class ClinitAccessKind { WritesOfCalls, WritesOfStartedClinits };
 
   using ClinitSet = sparta::PatriciaTreeSet<const DexMethod*>;
   using TypeSet = sparta::PatriciaTreeSet<const DexType*>;
@@ -196,6 +210,9 @@ class StaticFieldAccessAnalysis {
                            const UnorderedSet<const DexClass*>& started);
 
   const Reach& get_reach(const DexMethod* clinit);
+
+  ClinitWrites analyze_clinit_accesses(const DexClass* cls,
+                                       ClinitAccessKind kind);
 
   // Calls `f(methods, deferred)` on the sets of methods that `insn` in
   // `method` may run whose accesses the analysis can see: first the class

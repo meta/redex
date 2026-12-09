@@ -96,28 +96,35 @@ ClinitReadsMap analyze_clinit_reads_in(
   return clinit_reads;
 }
 
-using WrittenBeforeClinitMap =
-    UnorderedMap<const DexType*, StaticFieldAccessAnalysis::Result>;
+// Per class: for each instruction of its initializer that is not a call but
+// may start other class initializers, the static fields of the class that those
+// may write; and the static fields of the class that the initializers that run
+// before it may write.
+struct ClinitWrites {
+  StaticFieldAccessAnalysis::ClinitWrites at_insn;
+  StaticFieldAccessAnalysis::Result written_before;
+};
+using ClinitWritesMap = UnorderedMap<const DexType*, ClinitWrites>;
 
-// For each class initializer, the static fields of its class that the class
-// initializers that run before it may write.
-WrittenBeforeClinitMap analyze_writes_before_clinits_in(
+ClinitWritesMap analyze_clinit_writes_in(
     const Scope& scope,
     const call_graph::Graph& call_graph,
     const method_override_graph::Graph& method_override_graph) {
-  Timer t("Analyze writes before class initializers");
+  Timer t("Analyze class initializer writes");
   // Sequential: the analysis memoizes summaries and is not thread-safe.
   StaticFieldAccessAnalysis analysis(call_graph, method_override_graph,
                                      /* allowed_opaque_callee_names */ {});
-  WrittenBeforeClinitMap written_before;
+  ClinitWritesMap clinit_writes;
   for (const auto* cls : scope) {
     const auto* clinit = cls->get_clinit();
     if (clinit != nullptr && clinit->get_code() != nullptr) {
-      written_before.emplace(cls->get_type(),
-                             analysis.analyze_writes_before_clinit(cls));
+      clinit_writes.emplace(
+          cls->get_type(),
+          ClinitWrites{analysis.analyze_started_clinit_writes(cls),
+                       analysis.analyze_writes_before_clinit(cls)});
     }
   }
-  return written_before;
+  return clinit_writes;
 }
 
 class AnalyzerGenerator {
@@ -127,7 +134,7 @@ class AnalyzerGenerator {
   // PassImpl::analyze(), which builds the graph.
   std::shared_ptr<const method_override_graph::Graph> m_method_override_graph;
   CallsRunningNoAppCode m_calls_running_no_app_code;
-  WrittenBeforeClinitMap m_written_before;
+  ClinitWritesMap m_clinit_writes;
   ImmutableAttributeAnalyzerState* m_immut_analyzer_state;
   ApiLevelAnalyzerState* m_api_level_analyzer_state;
   BoxedBooleanAnalyzerState m_boxed_boolean_analyzer_state{};
@@ -151,7 +158,7 @@ class AnalyzerGenerator {
             get_clinit_only_written_fields(scope, method_handle_pins)),
         m_method_override_graph(std::move(method_override_graph)),
         m_calls_running_no_app_code(*m_method_override_graph),
-        m_written_before(analyze_writes_before_clinits_in(
+        m_clinit_writes(analyze_clinit_writes_in(
             scope, call_graph, *m_method_override_graph)),
         m_immut_analyzer_state(immut_analyzer_state),
         m_api_level_analyzer_state(api_level_analyzer_state),
@@ -176,11 +183,14 @@ class AnalyzerGenerator {
 
     auto env = env_with_params(is_static(method), &code, args);
     DexType* class_under_init{nullptr};
+    const StaticFieldAccessAnalysis::ClinitWrites* clinit_writes{nullptr};
     if (method::is_clinit(method)) {
       class_under_init = method->get_class();
       // Every class initializer with code has an entry.
+      const auto& writes = m_clinit_writes.at(class_under_init);
+      clinit_writes = &writes.at_insn;
       set_clinit_entry_values(type_class(class_under_init),
-                              m_written_before.at(class_under_init), &env);
+                              writes.written_before, &env);
     }
     TRACE(ICONSTP, 5, "%s", SHOW(code.cfg()));
 
@@ -190,7 +200,8 @@ class AnalyzerGenerator {
         std::move(wps_accessor), code.cfg(),
         CombinedAnalyzer(
             ClinitFieldAnalyzerState(class_under_init, &m_clinit_only_fields,
-                                     &m_calls_running_no_app_code),
+                                     &m_calls_running_no_app_code,
+                                     clinit_writes),
             m_immut_analyzer_state, wps_accessor_ptr,
             m_enum_field_analyzer_state, m_boxed_boolean_analyzer_state,
             m_string_analyzer_state, nullptr, *m_api_level_analyzer_state,

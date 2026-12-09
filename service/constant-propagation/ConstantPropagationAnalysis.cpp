@@ -37,6 +37,7 @@ std::enable_if_t<std::is_integral<T>::value, int> fpclassify(T x) {
 #include "DexAccess.h"
 #include "DexAnnotation.h"
 #include "DexInstruction.h"
+#include "DexUtil.h"
 #include "EnumUtilsHolders.h"
 #include "Resolver.h"
 #include "Trace.h"
@@ -1128,9 +1129,81 @@ UnorderedSet<const DexField*> get_clinit_only_written_fields(
   return fields;
 }
 
+namespace {
+
+// Forgets the tracked fields that code the write analysis cannot see may
+// write: all of them, except those that only the <clinit> writes.
+void forget_fields_unseen_code_may_write(const ClinitFieldAnalyzerState& state,
+                                         ConstantEnvironment* env) {
+  if (state.clinit_only_fields == nullptr) {
+    env->clear_field_environment();
+    return;
+  }
+  env->mutate_field_environment([&](FieldEnvironment* fields) {
+    auto retained = *fields;
+    fields->visit([&](const auto& binding) {
+      if (state.clinit_only_fields->count(binding.first) == 0) {
+        retained.set(binding.first, ConstantValue::top());
+      }
+    });
+    *fields = std::move(retained);
+  });
+}
+
+// Forgets the tracked fields that the code `insn` runs may write.
+void forget_fields_written_by_code_run_by(const ClinitFieldAnalyzerState& state,
+                                          const IRInstruction* insn,
+                                          ConstantEnvironment* env) {
+  const StaticFieldAccessAnalysis::Result* writes = nullptr;
+  if (state.clinit_writes != nullptr) {
+    auto it = state.clinit_writes->find(insn);
+    if (it != state.clinit_writes->end()) {
+      writes = &it->second;
+    }
+  }
+  if (writes == nullptr || writes->is_top()) {
+    // No write summary, or a top one: the code may be code the write
+    // analysis cannot see.
+    forget_fields_unseen_code_may_write(state, env);
+    return;
+  }
+  env->mutate_field_environment([&](FieldEnvironment* fields) {
+    for (const auto* field : writes->elements()) {
+      fields->set(field, ConstantValue::top());
+    }
+  });
+}
+
+// The <clinit> of `state.class_under_init`, which must have one (see
+// `ClinitFieldAnalyzerState::class_under_init`).
+const DexMethod* get_clinit_under_init(const ClinitFieldAnalyzerState& state) {
+  const auto* cls = type_class(state.class_under_init);
+  const auto* clinit = cls == nullptr ? nullptr : cls->get_clinit();
+  always_assert_log(clinit != nullptr, "%s has no class initializer",
+                    SHOW(state.class_under_init));
+  return clinit;
+}
+
+// An sget, sput, new-instance or init-class that may start other class
+// initializers runs them, which may write the tracked fields like a call can.
+void forget_fields_written_by_started_clinits(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  if (state.class_under_init == nullptr) {
+    return;
+  }
+  if (!get_clinits_run_by(get_clinit_under_init(state), insn).empty()) {
+    forget_fields_written_by_code_run_by(state, insn, env);
+  }
+}
+
+} // namespace
+
 bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   auto* field = resolve_field(insn->get_field());
   if (field == nullptr) {
     return false;
@@ -1145,6 +1218,7 @@ bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
 bool ClinitFieldAnalyzer::analyze_sput(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   auto* field = resolve_field(insn->get_field());
   if (field == nullptr) {
     return false;
@@ -1180,19 +1254,7 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
           resolve_method(callee_ref, opcode_to_search(insn)))) {
     return false;
   }
-  if (state.clinit_only_fields == nullptr) {
-    env->clear_field_environment();
-  } else {
-    env->mutate_field_environment([&](FieldEnvironment* fields) {
-      auto retained = *fields;
-      fields->visit([&](const auto& binding) {
-        if (state.clinit_only_fields->count(binding.first) == 0) {
-          retained.set(binding.first, ConstantValue::top());
-        }
-      });
-      *fields = std::move(retained);
-    });
-  }
+  forget_fields_unseen_code_may_write(state, env);
   return false;
 }
 
@@ -1204,6 +1266,22 @@ bool ClinitFieldAnalyzer::analyze_dynamic_invoke(
     // The target of a dynamic invoke cannot be resolved here.
     env->clear_field_environment();
   }
+  return false;
+}
+
+bool ClinitFieldAnalyzer::analyze_new_instance(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
+  return false;
+}
+
+bool ClinitFieldAnalyzer::analyze_init_class(
+    const ClinitFieldAnalyzerState& state,
+    const IRInstruction* insn,
+    ConstantEnvironment* env) {
+  forget_fields_written_by_started_clinits(state, insn, env);
   return false;
 }
 

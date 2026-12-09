@@ -607,19 +607,37 @@ StaticFieldAccessAnalysis::analyze_writes_before_clinit(const DexClass* cls) {
 
 StaticFieldAccessAnalysis::ClinitWrites
 StaticFieldAccessAnalysis::analyze_clinit_writes(const DexClass* cls) {
+  return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfCalls);
+}
+
+StaticFieldAccessAnalysis::ClinitWrites
+StaticFieldAccessAnalysis::analyze_started_clinit_writes(const DexClass* cls) {
+  return analyze_clinit_accesses(cls, ClinitAccessKind::WritesOfStartedClinits);
+}
+
+StaticFieldAccessAnalysis::ClinitWrites
+StaticFieldAccessAnalysis::analyze_clinit_accesses(const DexClass* cls,
+                                                   ClinitAccessKind kind) {
   const auto* clinit = cls->get_clinit();
   always_assert_log(clinit != nullptr && clinit->get_code() != nullptr,
                     "%s has no class initializer with code", SHOW(cls));
-  ClinitWrites writes;
+  ClinitWrites accesses;
   Result own_fields;
   for (const auto* field : cls->get_sfields()) {
     own_fields.add(field);
   }
+  auto has_entry = [&](const IRInstruction* insn) {
+    if (opcode::is_an_invoke(insn->opcode())) {
+      return kind == ClinitAccessKind::WritesOfCalls;
+    }
+    return kind == ClinitAccessKind::WritesOfStartedClinits &&
+           !get_clinits_run_by(clinit, insn).empty();
+  };
   const auto started = get_classes_started_initializing(clinit);
   for (const auto& mie :
        cfg::ConstInstructionIterable(clinit->get_code()->cfg())) {
     const auto* insn = mie.insn;
-    if (!opcode::is_an_invoke(insn->opcode())) {
+    if (!has_entry(insn)) {
       continue;
     }
     auto at_insn = writes_in_context(
@@ -629,9 +647,9 @@ StaticFieldAccessAnalysis::analyze_clinit_writes(const DexClass* cls) {
     if (!at_insn.is_top()) {
       at_insn.meet_with(own_fields);
     }
-    writes.emplace(insn, std::move(at_insn));
+    accesses.emplace(insn, std::move(at_insn));
   }
-  return writes;
+  return accesses;
 }
 
 } // namespace constant_propagation

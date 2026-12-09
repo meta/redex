@@ -581,6 +581,119 @@ TEST_F(StaticFieldAccessAnalysisTest,
   EXPECT_TRUE(writes.contains(DexField::get_field("LACycle;.f:I")->as_def()));
 }
 
+// Java:
+//   class AStarted {
+//     static int x;
+//     static { int b = BStarted.f; helper(); int c = CStarted.g;
+//              int d = DStarted.h; }
+//     static void helper() {}
+//   }
+//   class BStarted { static int f; static { AStarted.x = 7; } }
+//   class CStarted { static int g; static { g = 1; } }
+//   class DStarted {
+//     static int h;
+//     static { load(); }
+//     static native void load();
+//   }
+// Each read of another class's field gets the fields of `AStarted` that the
+// initializer it starts may write: `x` for `BStarted`, none for `CStarted`,
+// which writes only its own fields, and any for `DStarted`, which calls a
+// native method of the app, which may write any field through JNI. The call
+// of `helper` gets no entry.
+TEST_F(StaticFieldAccessAnalysisTest,
+       StartedClinitWritesAreTheClassFieldsThatStartedInitializersWrite) {
+  auto make_class = [](const char* name,
+                       const char* field,
+                       const char* clinit,
+                       const char* other_method = nullptr) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    add_static_field(field, &creator);
+    creator.add_method(assembler::method_from_string(clinit));
+    if (other_method != nullptr) {
+      creator.add_method(assembler::method_from_string(other_method));
+    }
+    return creator.create();
+  };
+  auto* a = make_class("LAStarted;", "LAStarted;.x:I", R"(
+    (method (public static constructor) "LAStarted;.<clinit>:()V"
+      (
+        (sget "LBStarted;.f:I")
+        (move-result-pseudo v0)
+        (invoke-static () "LAStarted;.helper:()V")
+        (sget "LCStarted;.g:I")
+        (move-result-pseudo v0)
+        (sget "LDStarted;.h:I")
+        (move-result-pseudo v0)
+        (return-void)
+      )
+    )
+  )",
+                       R"(
+    (method (public static) "LAStarted;.helper:()V"
+      ((return-void))
+    )
+  )");
+  auto* b = make_class("LBStarted;", "LBStarted;.f:I", R"(
+    (method (public static constructor) "LBStarted;.<clinit>:()V"
+      (
+        (const v0 7)
+        (sput v0 "LAStarted;.x:I")
+        (return-void)
+      )
+    )
+  )");
+  auto* c = make_class("LCStarted;", "LCStarted;.g:I", R"(
+    (method (public static constructor) "LCStarted;.<clinit>:()V"
+      (
+        (const v0 1)
+        (sput v0 "LCStarted;.g:I")
+        (return-void)
+      )
+    )
+  )");
+  auto* d = make_class("LDStarted;", "LDStarted;.h:I", R"(
+    (method (public static constructor) "LDStarted;.<clinit>:()V"
+      (
+        (invoke-static () "LDStarted;.load:()V")
+        (return-void)
+      )
+    )
+  )");
+  d->add_method(DexMethod::make_method("LDStarted;.load:()V")
+                    ->make_concrete(ACC_STATIC | ACC_NATIVE,
+                                    /* is_virtual */ false));
+  Scope scope{a, b, c, d};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
+
+  auto writes = analysis.analyze_started_clinit_writes(a);
+
+  UnorderedMap<std::string, const IRInstruction*> insns;
+  for (const auto& mie :
+       cfg::InstructionIterable(a->get_clinit()->get_code()->cfg())) {
+    if (opcode::is_an_sget(mie.insn->opcode())) {
+      insns.emplace(show(mie.insn->get_field()), mie.insn);
+    } else if (opcode::is_an_invoke(mie.insn->opcode())) {
+      insns.emplace(show(mie.insn->get_method()), mie.insn);
+    }
+  }
+  ASSERT_EQ(insns.size(), 4);
+  EXPECT_EQ(writes.size(), 3);
+  EXPECT_EQ(writes.count(insns.at("LAStarted;.helper:()V")), 0);
+  const auto& at_b = writes.at(insns.at("LBStarted;.f:I"));
+  ASSERT_FALSE(at_b.is_top());
+  EXPECT_EQ(at_b.size(), 1);
+  EXPECT_TRUE(at_b.contains(DexField::get_field("LAStarted;.x:I")->as_def()));
+  const auto& at_c = writes.at(insns.at("LCStarted;.g:I"));
+  ASSERT_FALSE(at_c.is_top());
+  EXPECT_TRUE(at_c.empty());
+  EXPECT_TRUE(writes.at(insns.at("LDStarted;.h:I")).is_top());
+}
+
 // abstract class AbstractRun extends MissingBase implements IRun {}
 // class SubRun extends AbstractRun { public void run() {} }
 // class FooSub { static int x; static { FooSub.run.run(); } }

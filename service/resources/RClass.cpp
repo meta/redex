@@ -95,8 +95,9 @@ bool is_tolerable_instrumentation_invoke(
 }
 
 // R inner classes are expected to simply set up static final fields of the
-// class. There should be no invokes, but a class might dereference fields from
-// other classes (which should be fine).
+// class. There should be no invokes. A static field access, new-instance or
+// init-class may start another class's initializer; analyze_clinit treats as
+// unknown the fields of this class that the started initializer may write.
 bool valid_r_class_clinit(const DexMethod* clinit,
                           const ResourceConfig& global_resources_config) {
   const auto* const code = clinit->get_code();
@@ -355,6 +356,19 @@ ReadInitializers get_initializers_of_r_classes_read_by(
                : cfg_adapter::LoopExit::LOOP_BREAK;
   });
   return result;
+}
+
+// Whether the <clinit> of `cls` has an instruction that may start other class
+// initializers.
+bool may_start_other_clinits(const DexClass* cls) {
+  const auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr) {
+    return false;
+  }
+  auto iterable = cfg::ConstInstructionIterable(clinit->get_code()->cfg());
+  return std::any_of(iterable.begin(), iterable.end(), [&](const auto& mie) {
+    return !get_clinits_run_by(clinit, mie.insn).empty();
+  });
 }
 
 // For a method: the R class <clinit>s that running it may run, and whether it
@@ -619,7 +633,9 @@ using ArrayAnalyzer = InstructionAnalyzerCombiner<cp::ClinitFieldAnalyzer,
                                                   cp::PrimitiveAnalyzer>;
 
 std::optional<FieldArrayValues> RClassReader::analyze_clinit(
-    DexClass* cls, const FieldArrayValues& known_field_values) const {
+    DexClass* cls,
+    const FieldArrayValues& known_field_values,
+    const cp::StaticFieldAccessAnalysis::ClinitWrites& started_writes) const {
   FieldArrayValues values;
   auto* clinit = cls->get_clinit();
   if (clinit == nullptr) {
@@ -639,8 +655,9 @@ std::optional<FieldArrayValues> RClassReader::analyze_clinit(
   };
 
   cp::intraprocedural::FixpointIterator intra_cp(
-      cfg, ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type()), nullptr,
-                         nullptr, nullptr));
+      cfg, ArrayAnalyzer(cp::ClinitFieldAnalyzerState(cls->get_type(), nullptr,
+                                                      nullptr, &started_writes),
+                         nullptr, nullptr, nullptr));
   intra_cp.run(ConstantEnvironment());
 
   Lazy<live_range::UseDefChains> udchain(
@@ -827,9 +844,25 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   RClassArrayValues class_states;
   // State of all R class fields before remapping
   FieldArrayValues all_field_values;
+  // Only a <clinit> that may start other class initializers needs to know
+  // what they write, and the R classes that aapt generates start none, so the
+  // graph and the analysis are built on first need. The override graph is
+  // built only if the code they reach makes a call that needs it.
+  std::optional<call_graph::Graph> access_graph;
+  std::optional<cp::StaticFieldAccessAnalysis> access_analysis;
   for (auto* cls : clinit_order.ordered) {
     TRACE(OPTRES, 3, "analyze_r_class_arrays, considering class %s", SHOW(cls));
-    auto values = analyze_clinit(cls, all_field_values);
+    cp::StaticFieldAccessAnalysis::ClinitWrites clinit_writes;
+    if (may_start_other_clinits(cls)) {
+      if (!access_analysis) {
+        access_graph.emplace(
+            cp::ClassInitStrategy(get_override_graph, scope, r_classes));
+        access_analysis.emplace(*access_graph, get_override_graph,
+                                UnorderedSet<std::string>());
+      }
+      clinit_writes = access_analysis->analyze_started_clinit_writes(cls);
+    }
+    auto values = analyze_clinit(cls, all_field_values, clinit_writes);
     if (!values) {
       return std::nullopt;
     }

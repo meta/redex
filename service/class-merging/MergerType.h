@@ -385,6 +385,8 @@ struct MergerType {
   bool has_fields() const { return !field_map.empty(); }
 };
 
+using MergerToMethods = std::map<const MergerType*, std::vector<DexMethod*>>;
+
 } // namespace class_merging
 
 /**

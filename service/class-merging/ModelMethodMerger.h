@@ -31,7 +31,6 @@ using SwitchIndices = std::set<int>;
 using MethodOrderedSet = std::set<DexMethod*, dexmethods_comparator>;
 using TypeToMethod = UnorderedMap<const DexType*, const DexMethod*>;
 using MergerToField = std::map<const MergerType*, DexField*>;
-using MergerToMethods = std::map<const MergerType*, std::vector<DexMethod*>>;
 using MethodReplacementPair = std::pair<const std::string, const DexMethod*>;
 using TypeToMethodMap =
     UnorderedMap<const DexType*, std::vector<MethodReplacementPair>>;
@@ -53,9 +52,12 @@ struct MethodStats {
 
 class ModelMethodMerger {
  public:
+  // `relaxed_init_ctors` are the forwarding constructors created for relaxed
+  // inits of each merger's mergeables, merged after the merger's `dmethods`.
   ModelMethodMerger(
       const Scope& scope,
       const std::vector<const MergerType*>& mergers,
+      const MergerToMethods& relaxed_init_ctors,
       const MergerToField& type_tag_fields,
       const TypeTags* type_tags,
       const UnorderedMap<DexMethod*, std::string>& method_debug_map,

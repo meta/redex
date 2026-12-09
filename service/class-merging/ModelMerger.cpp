@@ -686,14 +686,15 @@ size_t redirect_relaxed_inits(
 
 } // namespace
 
-void ModelMerger::materialize_relaxed_inits(
+MergerToMethods ModelMerger::materialize_relaxed_inits(
     const Scope& scope,
     ConfigFiles& conf,
-    Model& model,
+    const Model& model,
     const std::vector<const MergerType*>& mergers,
     bool update_method_profiles_stats) {
   Forwarders forwarders;
   std::vector<DexMethod*> created;
+  MergerToMethods created_by_merger;
   for (const auto* merger : mergers) {
     for (const auto* mergeable : merger->mergeables) {
       const auto* relaxed_inits = model.get_relaxed_inits(mergeable);
@@ -709,7 +710,7 @@ void ModelMerger::materialize_relaxed_inits(
           ctor = create_forwarding_ctor(const_cast<DexType*>(mergeable),
                                         forwarder.super_ctor);
           type_class(mergeable)->add_method(ctor);
-          model.add_relaxed_init_ctor(merger->type, ctor);
+          created_by_merger[merger].push_back(ctor);
           created.push_back(ctor);
           ++m_stats.m_relaxed_init_ctors_created;
         }
@@ -718,7 +719,7 @@ void ModelMerger::materialize_relaxed_inits(
     }
   }
   if (forwarders.empty()) {
-    return;
+    return created_by_merger;
   }
 
   UnorderedMap<const DexMethod*, ForwarderCallSites> call_sites;
@@ -737,20 +738,21 @@ void ModelMerger::materialize_relaxed_inits(
       method_profiles.derive_stats(ctor, it->second.callers);
     }
   }
+  return created_by_merger;
 }
 
 std::vector<DexClass*> ModelMerger::merge_model(
     Scope& scope,
     DexStoresVector& stores,
     ConfigFiles& conf,
-    Model& model,
+    const Model& model,
     const TypeSystem& type_system,
     bool update_method_profiles_stats,
     const RefChecker& ref_checker) {
   Timer t("merge_model");
   std::vector<const MergerType*> to_materialize;
   std::vector<DexClass*> merger_classes;
-  const auto model_spec = model.get_model_spec();
+  const auto& model_spec = model.get_model_spec();
   bool input_has_type_tag = model_spec.input_has_type_tag();
 
   model.walk_hierarchy([&](const MergerType& merger) {
@@ -817,8 +819,8 @@ std::vector<DexClass*> ModelMerger::merge_model(
     to_materialize.emplace_back(&merger);
   });
 
-  materialize_relaxed_inits(scope, conf, model, to_materialize,
-                            update_method_profiles_stats);
+  auto relaxed_init_ctors = materialize_relaxed_inits(
+      scope, conf, model, to_materialize, update_method_profiles_stats);
 
   // Merging transformations.
   UnorderedMap<const DexType*, DexType*> mergeable_to_merger;
@@ -868,6 +870,7 @@ std::vector<DexClass*> ModelMerger::merge_model(
   ModelMethodMerger mm(
       scope,
       to_materialize,
+      relaxed_init_ctors,
       type_tag_fields,
       &type_tags,
       method_debug_map,

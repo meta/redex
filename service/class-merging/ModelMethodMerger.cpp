@@ -232,6 +232,7 @@ void MethodStats::print(const std::string& model_name,
 ModelMethodMerger::ModelMethodMerger(
     const Scope& scope,
     const std::vector<const MergerType*>& mergers,
+    const MergerToMethods& relaxed_init_ctors,
     const MergerToField& type_tag_fields,
     const TypeTags* type_tags,
     const UnorderedMap<DexMethod*, std::string>& method_debug_map,
@@ -262,6 +263,11 @@ ModelMethodMerger::ModelMethodMerger(
       } else if (!method::is_clinit(m)) {
         non_ctors.push_back(m);
       }
+    }
+    auto relaxed_init_ctors_it = relaxed_init_ctors.find(merger);
+    if (relaxed_init_ctors_it != relaxed_init_ctors.end()) {
+      ctors.insert(ctors.end(), relaxed_init_ctors_it->second.begin(),
+                   relaxed_init_ctors_it->second.end());
     }
     m_merger_ctors[merger] = ctors;
     m_merger_non_ctors[merger] = non_ctors;

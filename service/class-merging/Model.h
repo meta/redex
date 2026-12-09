@@ -43,7 +43,7 @@ class ModelBuilder;
  * to merge in order to define proper aggregation.
  * The Model retains all the class hierarchy and mergeable type information
  * that can be use to generated proper code.
- * Manipulation of the Model is done via calls to the Model public API.
+ * Model::build_model builds it, and it does not change afterwards.
  */
 class Model {
  public:
@@ -72,7 +72,7 @@ class Model {
   const std::string& get_name() const { return m_spec.name; }
 
   template <class HierarchyWalkerFn = void(const MergerType&)>
-  void walk_hierarchy(HierarchyWalkerFn walker) {
+  void walk_hierarchy(HierarchyWalkerFn walker) const {
     for (auto* const root_merger : m_roots) {
       if (!root_merger->dummy) {
         walker(*root_merger);
@@ -144,14 +144,6 @@ class Model {
     return it == m_relaxed_inits.end() ? nullptr : &it->second;
   }
 
-  /**
-   * Adds a forwarding constructor created for relaxed inits of a mergeable of
-   * the given merger to the methods to merge.
-   */
-  void add_relaxed_init_ctor(const DexType* merger_type, DexMethod* ctor) {
-    m_mergers.at(merger_type).dmethods.push_back(ctor);
-  }
-
  private:
   friend class ModelBuilder;
 
@@ -187,7 +179,8 @@ class Model {
 
   // walker helper
   template <class HierarchyWalkerFn = void(const MergerType&)>
-  void walk_hierarchy_helper(HierarchyWalkerFn walker, const DexType* type) {
+  void walk_hierarchy_helper(HierarchyWalkerFn walker,
+                             const DexType* type) const {
     const auto& children = m_hierarchy.find(type);
     if (children == m_hierarchy.end()) {
       return;

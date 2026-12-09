@@ -58,7 +58,19 @@ StaticFieldAccessAnalysis::StaticFieldAccessAnalysis(
     const call_graph::Graph& call_graph,
     const method_override_graph::Graph& method_override_graph,
     const UnorderedSet<std::string>& allowed_opaque_callee_names)
-    : m_graph(call_graph), m_calls_running_no_app_code(method_override_graph) {
+    : StaticFieldAccessAnalysis(
+          call_graph,
+          [&method_override_graph]() -> const method_override_graph::Graph& {
+            return method_override_graph;
+          },
+          allowed_opaque_callee_names) {}
+
+StaticFieldAccessAnalysis::StaticFieldAccessAnalysis(
+    const call_graph::Graph& call_graph,
+    std::function<const method_override_graph::Graph&()> method_override_graph,
+    const UnorderedSet<std::string>& allowed_opaque_callee_names)
+    : m_graph(call_graph),
+      m_method_override_graph(std::move(method_override_graph)) {
 
   // By default, the analysis gives up when it sees a true virtual callee.
   // However, we can allow some methods to be treated as if no field is read
@@ -338,6 +350,14 @@ StaticFieldAccessAnalysis::Result StaticFieldAccessAnalysis::writes_in_context(
   return ret;
 }
 
+const CallsRunningNoAppCode&
+StaticFieldAccessAnalysis::get_calls_running_no_app_code() {
+  if (!m_calls_running_no_app_code) {
+    m_calls_running_no_app_code.emplace(m_method_override_graph());
+  }
+  return *m_calls_running_no_app_code;
+}
+
 template <typename F>
 bool StaticFieldAccessAnalysis::for_each_method_set_run_by(
     const DexMethod* method, const IRInstruction* insn, Access access, F&& f) {
@@ -399,7 +419,7 @@ bool StaticFieldAccessAnalysis::for_each_method_set_run_by(
         return true;
       }
       if (is_external_callee(callee)) {
-        if (!m_calls_running_no_app_code.contains(op, method_ref, callee)) {
+        if (!get_calls_running_no_app_code().contains(op, method_ref, callee)) {
           give_up();
         }
         return true;

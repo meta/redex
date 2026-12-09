@@ -958,3 +958,171 @@ TEST_F(StaticFieldAccessAnalysisTest, UnresolvedVirtualCallWritesAny) {
 
   EXPECT_TRUE(writes_at_invoke(analysis, foo).is_top());
 }
+
+// Java:
+//   class RootLazy { static int x; static { HelperLazy.start(); } }
+//   class HelperLazy { static void start() { int unused = OtherLazy.y; } }
+//   class OtherLazy { static int y; static { RootLazy.x = 1; } }
+//   class UnrelatedLazy { static int z; static { z = 2; } }
+// A graph rooted at the initializer of `RootLazy` alone still links the
+// initializer of `OtherLazy`, which `start` starts, and leaves out the
+// initializer of `UnrelatedLazy`, which nothing it runs starts. The code makes
+// only static calls, so neither the graph nor the analysis asks for the
+// override graph.
+TEST_F(StaticFieldAccessAnalysisTest,
+       GraphRootedAtSomeClassesWithoutVirtualCallsNeedsNoOverrideGraph) {
+  auto* root = assembler::class_from_string(R"(
+    (class (public) "LRootLazy;"
+      (field (public static) "LRootLazy;.x:I")
+      (method (public static constructor) "LRootLazy;.<clinit>:()V"
+        (
+          (invoke-static () "LHelperLazy;.start:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* helper = assembler::class_from_string(R"(
+    (class (public) "LHelperLazy;"
+      (method (public static) "LHelperLazy;.start:()V"
+        (
+          (sget "LOtherLazy;.y:I")
+          (move-result-pseudo v0)
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* other = assembler::class_from_string(R"(
+    (class (public) "LOtherLazy;"
+      (field (public static) "LOtherLazy;.y:I")
+      (method (public static constructor) "LOtherLazy;.<clinit>:()V"
+        (
+          (const v0 1)
+          (sput v0 "LRootLazy;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* unrelated = assembler::class_from_string(R"(
+    (class (public) "LUnrelatedLazy;"
+      (field (public static) "LUnrelatedLazy;.z:I")
+      (method (public static constructor) "LUnrelatedLazy;.<clinit>:()V"
+        (
+          (const v0 2)
+          (sput v0 "LUnrelatedLazy;.z:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{root, helper, other, unrelated};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  std::unique_ptr<const method_override_graph::Graph> method_override_graph;
+  size_t queries = 0;
+  auto get_override_graph = [&]() -> const method_override_graph::Graph& {
+    ++queries;
+    if (!method_override_graph) {
+      method_override_graph = method_override_graph::build_graph(scope);
+    }
+    return *method_override_graph;
+  };
+  const Scope root_classes{root};
+  auto graph = call_graph::Graph(
+      cp::ClassInitStrategy(get_override_graph, scope, root_classes));
+  cp::StaticFieldAccessAnalysis analysis(graph, get_override_graph, {});
+
+  EXPECT_TRUE(graph.has_node(other->get_clinit()));
+  EXPECT_FALSE(graph.has_node(unrelated->get_clinit()));
+  auto writes = writes_at_invoke(analysis, root);
+  ASSERT_FALSE(writes.is_top());
+  EXPECT_EQ(writes.size(), 1);
+  EXPECT_TRUE(writes.contains(DexField::get_field("LRootLazy;.x:I")->as_def()));
+  EXPECT_EQ(queries, 0);
+  EXPECT_EQ(method_override_graph, nullptr);
+}
+
+// Java:
+//   class RootVirtual {
+//     static int x;
+//     static BaseVirtual b;
+//     static { b.run(); }
+//   }
+//   class BaseVirtual {
+//     void run() { System.nanoTime(); RootVirtual.x = 1; }
+//   }
+// Building the call graph asks for the override graph, since the graph links
+// the virtual call only if nothing overrides `run`. The analysis asks for it
+// only when it checks whether the call of `System.nanoTime`, a method of a
+// class that is not part of the app, runs no app code. An override graph built
+// on first use gives the same writes as one given up front.
+TEST_F(StaticFieldAccessAnalysisTest,
+       OverrideGraphBuiltOnFirstUseGivesTheSameWrites) {
+  auto* root = assembler::class_from_string(R"(
+    (class (public) "LRootVirtual;"
+      (field (public static) "LRootVirtual;.x:I")
+      (field (public static) "LRootVirtual;.b:LBaseVirtual;")
+      (method (public static constructor) "LRootVirtual;.<clinit>:()V"
+        (
+          (sget-object "LRootVirtual;.b:LBaseVirtual;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LBaseVirtual;.run:()V")
+          (return-void)
+        )
+      )
+    )
+  )");
+  auto* base = assembler::class_from_string(R"(
+    (class (public) "LBaseVirtual;"
+      (method (public) "LBaseVirtual;.run:()V"
+        (
+          (load-param-object v1)
+          (invoke-static () "Ljava/lang/System;.nanoTime:()J")
+          (const v0 1)
+          (sput v0 "LRootVirtual;.x:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  Scope scope{root, base};
+  walk::code(scope, [&](DexMethod*, IRCode& code) { code.build_cfg(); });
+  std::unique_ptr<const method_override_graph::Graph> lazy_override_graph;
+  auto build_on_first_use = [&]() -> const method_override_graph::Graph& {
+    if (!lazy_override_graph) {
+      lazy_override_graph = method_override_graph::build_graph(scope);
+    }
+    return *lazy_override_graph;
+  };
+  size_t graph_queries = 0;
+  size_t analysis_queries = 0;
+  const Scope root_classes{root};
+  auto lazy_graph = call_graph::Graph(cp::ClassInitStrategy(
+      [&]() -> const method_override_graph::Graph& {
+        ++graph_queries;
+        return build_on_first_use();
+      },
+      scope, root_classes));
+  cp::StaticFieldAccessAnalysis lazy(
+      lazy_graph,
+      [&]() -> const method_override_graph::Graph& {
+        ++analysis_queries;
+        return build_on_first_use();
+      },
+      {});
+  EXPECT_GT(graph_queries, 0);
+  EXPECT_EQ(analysis_queries, 0);
+  auto method_override_graph = method_override_graph::build_graph(scope);
+  auto eager_graph =
+      call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
+  cp::StaticFieldAccessAnalysis eager(eager_graph, *method_override_graph, {});
+
+  auto lazy_writes = writes_at_invoke(lazy, root);
+  EXPECT_GT(analysis_queries, 0);
+  ASSERT_FALSE(lazy_writes.is_top());
+  EXPECT_EQ(lazy_writes.size(), 1);
+  EXPECT_TRUE(
+      lazy_writes.contains(DexField::get_field("LRootVirtual;.x:I")->as_def()));
+  EXPECT_EQ(lazy_writes, writes_at_invoke(eager, root));
+}

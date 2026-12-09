@@ -36,7 +36,7 @@ call_graph::RootAndDynamic ClassInitStrategy::get_roots() const {
   call_graph::RootAndDynamic root_and_dynamic;
   auto& roots = root_and_dynamic.roots;
 
-  walk::methods(m_scope, [&](DexMethod* method) {
+  walk::methods(m_root_classes, [&](DexMethod* method) {
     if (method::is_clinit(method)) {
       roots.insert(method);
     }

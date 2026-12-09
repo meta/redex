@@ -8,6 +8,8 @@
 #pragma once
 
 #include <array>
+#include <functional>
+#include <optional>
 #include <string>
 
 #include <sparta/PatriciaTreeSet.h>
@@ -95,6 +97,16 @@ class StaticFieldAccessAnalysis {
       const method_override_graph::Graph& method_override_graph,
       const UnorderedSet<std::string>& allowed_opaque_callee_names);
 
+  // As above, but stores the getter and calls it first when the analysis
+  // checks whether a call into a class that is not part of the app, made by an
+  // invoke or by a method handle, runs no app code. Each call must return the
+  // same graph, which must outlive the analysis.
+  StaticFieldAccessAnalysis(
+      const call_graph::Graph& call_graph,
+      std::function<const method_override_graph::Graph&()>
+          method_override_graph,
+      const UnorderedSet<std::string>& allowed_opaque_callee_names);
+
   // The static fields that `method` and the code it runs may read.
   Result analyze_reads(const DexMethod* method);
 
@@ -156,11 +168,15 @@ class StaticFieldAccessAnalysis {
   };
 
   const call_graph::Graph& m_graph;
+  std::function<const method_override_graph::Graph&()> m_method_override_graph;
   std::array<Summaries, 2> m_summaries;
   UnorderedMap<const DexMethod*, Reach> m_reaches;
   size_t m_num_method_analyses{0};
   UnorderedSet<const DexMethodRef*> m_allowed_opaque_callees;
-  CallsRunningNoAppCode m_calls_running_no_app_code;
+  // Built on first use, since it needs the override graph.
+  std::optional<CallsRunningNoAppCode> m_calls_running_no_app_code;
+
+  const CallsRunningNoAppCode& get_calls_running_no_app_code();
 
   Summary analyze(const DexMethod* method, Access access);
 

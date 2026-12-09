@@ -21,6 +21,7 @@
 #include "InstructionAnalyzer.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
+#include "StaticFieldAccessAnalysis.h"
 #include "TypeUtil.h"
 
 namespace constant_propagation {
@@ -475,5 +476,14 @@ class WholeProgramAwareAnalyzer final
 InstructionAnalyzer<ConstantEnvironment> make_wps_aware_no_throw_analyzer(
     const NullCheckMethods* null_check_methods,
     const WholeProgramStateAccessor* wps_accessor);
+
+// Joins into `values` each field's value on entry to every initializer
+// instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
+// has run on `cfg`.
+void join_values_seen_during_clinit(
+    const StaticFieldAccessAnalysis::ClinitReads& reads,
+    const intraprocedural::FixpointIterator& fp_iter,
+    const cfg::ControlFlowGraph& cfg,
+    ConstantFieldPartition* values);
 
 } // namespace constant_propagation

@@ -154,35 +154,6 @@ void encode_values(DexClass* cls,
   }
 }
 
-// Joins into `values` each field's value on entry to every initializer
-// instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
-// has run on `cfg`.
-void join_values_seen_during_clinit(
-    const cp::StaticFieldAccessAnalysis::ClinitReads& reads,
-    const cp::intraprocedural::FixpointIterator& fp_iter,
-    const cfg::ControlFlowGraph& cfg,
-    cp::ConstantFieldPartition* values) {
-  if (reads.at_insn.empty()) {
-    return;
-  }
-  for (cfg::Block* b : cfg.blocks()) {
-    auto env = fp_iter.get_entry_state_at(b);
-    auto last_insn = b->get_last_insn();
-    for (const auto& mie : InstructionIterable(b)) {
-      auto* insn = mie.insn;
-      auto it = reads.at_insn.find(insn);
-      if (it != reads.at_insn.end()) {
-        for (const auto* field : it->second.elements()) {
-          values->update(field, [&](ConstantValue* value) {
-            value->join_with(env.get_field_environment().get(field));
-          });
-        }
-      }
-      fp_iter.analyze_instruction(insn, &env, insn == last_insn->insn);
-    }
-  }
-}
-
 } // namespace
 
 namespace final_inline {
@@ -251,7 +222,7 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         // constant-propagation run computed for them are the values those
         // reads see.
         const auto reads = analysis.analyze_clinit_reads(cls);
-        join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
+        cp::join_values_seen_during_clinit(reads, intra_cp, cfg, &seen);
 
         // Generate the new encoded_values and, if needed, re-run the analysis.
         // When what a clinit instruction runs is unknown, read_during_clinit

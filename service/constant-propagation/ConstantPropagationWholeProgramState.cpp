@@ -183,6 +183,32 @@ bool is_non_resource_root(DexField* field) {
 
 namespace constant_propagation {
 
+void join_values_seen_during_clinit(
+    const StaticFieldAccessAnalysis::ClinitReads& reads,
+    const intraprocedural::FixpointIterator& fp_iter,
+    const cfg::ControlFlowGraph& cfg,
+    ConstantFieldPartition* values) {
+  if (reads.at_insn.empty()) {
+    return;
+  }
+  for (cfg::Block* b : cfg.blocks()) {
+    auto env = fp_iter.get_entry_state_at(b);
+    auto last_insn = b->get_last_insn();
+    for (const auto& mie : InstructionIterable(b)) {
+      auto* insn = mie.insn;
+      auto it = reads.at_insn.find(insn);
+      if (it != reads.at_insn.end()) {
+        for (const auto* field : it->second.elements()) {
+          values->update(field, [&](ConstantValue* value) {
+            value->join_with(env.get_field_environment().get(field));
+          });
+        }
+      }
+      fp_iter.analyze_instruction(insn, &env, insn == last_insn->insn);
+    }
+  }
+}
+
 // TODO(T275196808): Remove this once the per-parameter exit-value summary is
 // fully rolled out. Declared in ConstantPropagationAnalysis.h.
 bool enable_param_exit_value_summary = false;

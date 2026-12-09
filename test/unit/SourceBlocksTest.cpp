@@ -787,6 +787,69 @@ TEST_F(SourceBlocksTest, chain_and_dom_magnitude_fires_below_entry_block) {
   EXPECT_EQ(violations, 1u);
 }
 
+// Counts are floats, so two source blocks of one block that both say "ran 3
+// times" can differ in the last bit: 3.0000002f is the float right above 3.0f.
+// Within a block, that is no violation in either order. A real difference is
+// one.
+TEST_F(SourceBlocksTest, chain_and_dom_ignores_float_noise_within_block) {
+  auto count = [&](const std::string& first, const std::string& second) {
+    auto* method = create_method("LChainNoise");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (load-param v0)
+        (.src_block "LChainNoise;.bar:()V" 0 ()" + first +
+                                                   R"( 1.0))
+        (const v1 0)
+        (.src_block "LChainNoise;.bar:()V" 1 ()" + second +
+                                                   R"( 1.0))
+        (return-void)
+      )
+    )"));
+    method->get_code()->build_cfg();
+    return source_blocks::compute(
+        source_blocks::ViolationsHelper::Violation::kChainAndDom,
+        method->get_code()->cfg());
+  };
+  EXPECT_EQ(count("3.0", "3.0000002"), 0u);
+  EXPECT_EQ(count("3.0000002", "3.0"), 0u);
+  EXPECT_EQ(count("3.0", "3.1"), 1u);
+  EXPECT_EQ(count("3.1", "3.0"), 1u);
+  EXPECT_EQ(count("0.0", "3.0"), 1u);
+}
+
+// The successors of a block that ran 3 times ran 1 + 2 times in exact
+// arithmetic, but the block's count can come out a float ulp above their sum.
+// That is no violation. Successors that ran fewer times than the block are
+// one.
+TEST_F(SourceBlocksTest, hot_all_children_cold_ignores_float_noise) {
+  auto count = [&](const std::string& head, const std::string& second) {
+    auto* method = create_method("LChildrenNoise");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (load-param v0)
+        (.src_block "LChildrenNoise;.bar:()V" 0 ()" +
+                                                   head + R"( 1.0))
+        (if-eqz v0 :second)
+
+        (.src_block "LChildrenNoise;.bar:()V" 1 (1.0 1.0))
+        (return-void)
+
+        (:second)
+        (.src_block "LChildrenNoise;.bar:()V" 2 ()" +
+                                                   second + R"( 1.0))
+        (return-void)
+      )
+    )"));
+    method->get_code()->build_cfg();
+    return source_blocks::compute(
+        source_blocks::ViolationsHelper::Violation::KHotAllChildrenCold,
+        method->get_code()->cfg());
+  };
+  EXPECT_EQ(count("3.0000002", "2.0"), 0u);
+  EXPECT_EQ(count("3.0", "2.0"), 0u);
+  EXPECT_EQ(count("3.0", "1.5"), 1u);
+}
+
 // The call can throw, so the source block before it does not cover the
 // `return-void` after it. A source block between the two covers it.
 TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {

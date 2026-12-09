@@ -252,7 +252,7 @@ class ModelBuilder {
   UnorderedSet<const DexMethod*> m_hot_methods;
 
   // Number of merger type names built for each shape in this model.
-  std::map<MergerType::Shape, size_t, MergerType::ShapeComp> m_shape_to_count;
+  std::map<MergerType::Shape, size_t> m_shape_to_count;
   // Cache of the mergeable hashes looked up by the matching Shape. We use this
   // cache to detect potential hash collisions.
   UnorderedMap<MergerType::Shape, UnorderedSet<size_t>> m_shape_hash_cache;
@@ -405,10 +405,12 @@ class ModelBuilder {
   std::string print(const DexType* type) const;
   std::string print(const DexType* type, int nest) const;
 
+  // Visits the mergers that have mergeable types, skipping the dummy mergers,
+  // in a pre-order walk of the hierarchy from the roots.
   template <class HierarchyWalkerFn = void(const MergerType&)>
   void walk_hierarchy(HierarchyWalkerFn walker) const {
     for (auto* const root_merger : m_roots) {
-      if (!root_merger->dummy) {
+      if (root_merger->has_mergeables()) {
         walker(*root_merger);
       }
       walk_hierarchy_helper(walker, root_merger->type);
@@ -427,7 +429,7 @@ class ModelBuilder {
       const auto& merger_it = m_mergers.find(child);
       if (merger_it != m_mergers.end()) {
         const auto& merger = merger_it->second;
-        if (!merger.dummy) {
+        if (merger.has_mergeables()) {
           walker(merger);
         }
       }
@@ -568,7 +570,6 @@ MergerType* ModelBuilder::build_mergers(const DexType* root) {
 MergerType& ModelBuilder::create_dummy_merger(const DexType* type) {
   auto& merger = m_mergers[type];
   merger.type = type;
-  merger.dummy = true;
   return merger;
 }
 
@@ -602,7 +603,6 @@ MergerType& ModelBuilder::create_merger_shape(
   auto& merger = m_mergers[shape_type];
   merger.type = shape_type;
   merger.shape = shape;
-  merger.from_shape = true;
 
   always_assert(classes.size() > 1);
   for (const auto& cls : classes) {
@@ -1114,7 +1114,7 @@ void ModelBuilder::flatten_shapes(const InterDexGrouping& interdex_grouping,
 void ModelBuilder::map_fields(MergerType& merger,
                               const std::vector<const DexType*>& classes) {
   TRACE(CLMG, 8, "Build field map for %s", SHOW(merger.type));
-  always_assert(merger.is_shape());
+  always_assert(merger.has_mergeables());
   if (merger.field_count() == 0) {
     return;
   }

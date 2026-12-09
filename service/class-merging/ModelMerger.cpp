@@ -744,6 +744,7 @@ std::vector<DexClass*> ModelMerger::merge_model(
     DexStoresVector& stores,
     ConfigFiles& conf,
     Model& model,
+    const TypeSystem& type_system,
     bool update_method_profiles_stats,
     const RefChecker& ref_checker) {
   Timer t("merge_model");
@@ -853,7 +854,7 @@ std::vector<DexClass*> ModelMerger::merge_model(
   auto type_tag_fields = get_type_tag_fields(to_materialize, input_has_type_tag,
                                              model_spec.generate_type_tag());
   UnorderedMap<DexMethod*, std::string> method_debug_map;
-  const auto& subtype_maps = model.get_type_system().get_subtype_maps();
+  const auto& subtype_maps = type_system.get_subtype_maps();
   update_refs_to_mergeable_types(
       scope, subtype_maps, to_materialize, mergeable_to_merger, type_tags,
       type_tag_fields, method_debug_map, model_spec.has_type_tag(),

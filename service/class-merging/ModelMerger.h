@@ -32,6 +32,7 @@ class ModelMerger {
                                      DexStoresVector& stores,
                                      ConfigFiles& conf,
                                      Model& model,
+                                     const TypeSystem& type_system,
                                      bool update_method_profiles_stats,
                                      const RefChecker& ref_checker);
 

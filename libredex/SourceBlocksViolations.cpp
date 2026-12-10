@@ -652,8 +652,8 @@ constexpr auto binary_transform = [](auto val) { return val > 0 ? 1 : 0; };
 } // namespace
 
 template <typename Fn>
-ViolationsAndPotentialViolations chain_hot_violations_tmpl(Block* block,
-                                                           const Fn& fn) {
+ViolationsAndPotentialViolations chain_hot_violations_tmpl(
+    Block* block, bool ignore_undefined, const Fn& fn) {
   size_t sum{0};
   size_t possible_violations{0};
   for (auto& mie : *block) {
@@ -664,18 +664,19 @@ ViolationsAndPotentialViolations chain_hot_violations_tmpl(Block* block,
     for (auto* sb = mie.src_block.get(); sb->next != nullptr;
          sb = sb->next.get()) {
       // Check that each interaction has at least as high a hit value as the
-      // next SourceBlock.
+      // next SourceBlock. The values compare as in the within-block ChainAndDom
+      // check, which also compares the members of a chain: a missing value
+      // counts as cold unless `ignore_undefined` skips the interaction, and
+      // counts within `kCountMagnitudeRelEps` of each other are equal.
       auto* next = sb->next.get();
       size_t local_sum{0};
       size_t local_possible_violations{0};
       for (size_t i = 0; i != sb->vals_size; ++i) {
         auto sb_val = sb->get_val(i);
         auto next_val = next->get_val(i);
-        if (sb_val) {
-          if (next_val && *sb_val < *next_val) {
-            ++local_sum;
-          }
-        } else if (next_val) {
+        if ((!ignore_undefined || (sb_val && next_val)) &&
+            sb_val.value_or(0) * (1.0f + kCountMagnitudeRelEps) <
+                next_val.value_or(0)) {
           ++local_sum;
         }
         ++local_possible_violations;
@@ -712,15 +713,15 @@ ViolationsAndPotentialViolations hot_method_cold_entry_violations_tmpl(
 ViolationsAndPotentialViolations chain_hot_violations(
     Block* block,
     const dominators::SimpleFastDominators<cfg::GraphInterface>&,
-    bool /*ignore_undefined*/) {
-  return chain_hot_violations_tmpl(block, identity_transform);
+    bool ignore_undefined) {
+  return chain_hot_violations_tmpl(block, ignore_undefined, identity_transform);
 }
 
 ViolationsAndPotentialViolations chain_hot_one_violations(
     Block* block,
     const dominators::SimpleFastDominators<cfg::GraphInterface>&,
-    bool /*ignore_undefined*/) {
-  return chain_hot_violations_tmpl(block, binary_transform);
+    bool ignore_undefined) {
+  return chain_hot_violations_tmpl(block, ignore_undefined, binary_transform);
 }
 
 ViolationsAndPotentialViolations hot_method_cold_entry_violations(

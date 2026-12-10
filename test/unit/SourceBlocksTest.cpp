@@ -2759,6 +2759,44 @@ TEST_F(SourceBlocksTest, coverage_tracking_leaves_linear_code_linear) {
   EXPECT_EQ(sink.get("~blocks~with~source~blocks"), 4);
 }
 
+// The members of a chain run together, so a later member must not claim more
+// runs than an earlier one. The values compare as in the ChainAndDom check: a
+// missing value is cold, so it is no violation before a member that never ran
+// but one before a member that ran, and counts within float noise of each other
+// are equal.
+TEST_F(SourceBlocksTest, in_chain_violations_compare_like_chain_and_dom) {
+  auto count = [&](const SourceBlock::Val& head, const SourceBlock::Val& tail) {
+    auto* method = create_method("LInChain");
+    method->set_code(assembler::ircode_from_string(R"(
+      (
+        (.src_block "LInChain;.bar:()V" 0 (1.0 1.0))
+        (return-void)
+      )
+    )"));
+    auto* code = method->get_code();
+    code->build_cfg();
+    auto* sb = source_blocks::get_first_source_block(code->cfg().entry_block());
+    sb->set_at(0, head);
+    sb->next = std::make_unique<SourceBlock>(
+        DexString::make_string("LInChain;.bar:()V"), 1,
+        std::vector<SourceBlock::Val>{tail});
+    auto stores = make_stores(type_class(method->get_class()));
+    RecordingSink sink;
+    track_source_block_coverage(sink, stores);
+    EXPECT_EQ(sink.get("~flow~violation~in~chain"),
+              sink.get("~flow~violation~in~chain~one"));
+    return sink.get("~flow~violation~in~chain").value_or(-1);
+  };
+  const auto none = SourceBlock::Val::none();
+  EXPECT_EQ(count(none, SourceBlock::Val(0, 0)), 0);
+  EXPECT_EQ(count(none, SourceBlock::Val(2, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(0, 0), SourceBlock::Val(2, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(1, 50), SourceBlock::Val(3, 50)), 1);
+  EXPECT_EQ(count(SourceBlock::Val(3, 50), SourceBlock::Val(1, 50)), 0);
+  EXPECT_EQ(count(SourceBlock::Val(3, 50), SourceBlock::Val(3.0000002f, 50)),
+            0);
+}
+
 TEST_F(SourceBlocksTest, parse_source_block_descriptor_round_trips_show) {
   SourceBlock sb(DexString::make_string("LFoo;.bar:()V"), 3,
                  {SourceBlock::Val(1.0f, 2.0f)});

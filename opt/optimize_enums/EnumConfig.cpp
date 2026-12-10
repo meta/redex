@@ -68,6 +68,12 @@ void ParamSummary::print(const DexMethodRef* method) const {
   }
 }
 
+const ParamSummary* find_static_callee_summary(const IRInstruction* insn,
+                                               const SummaryMap& summaries) {
+  return summaries.get(insn->get_method());
+}
+
+namespace {
 /**
  * Return true if a method signature contains java.lang.Object type.
  */
@@ -82,7 +88,6 @@ bool params_contain_object_type(const DexMethod* method,
   return false;
 }
 
-namespace {
 /**
  * The summary of `method`'s `Object` parameters, from its escape summary.
  */

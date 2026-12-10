@@ -679,14 +679,10 @@ class EnumUpcastDetector {
         return;
       }
     }
-    auto* method = resolve_method(method_ref, MethodSearch::Static);
-    if ((method != nullptr) &&
-        params_contain_object_type(method, OBJECT_TYPE)) {
-      auto summary_it = m_config->param_summary_map.find(method);
-      if (summary_it != m_config->param_summary_map.end()) {
-        process_general_invocation(insn, env, summary_it->second.safe_params);
-        return;
-      }
+    if (const auto* summary =
+            find_static_callee_summary(insn, m_config->param_summary_map)) {
+      process_general_invocation(insn, env, summary->safe_params);
+      return;
     }
     process_general_invocation(insn, env);
   }
@@ -1024,19 +1020,12 @@ void EnumFixpointIterator::analyze_instruction(const IRInstruction* insn,
       env->set(dest, env->get(insn->src(0)));
       break;
     case OPCODE_INVOKE_STATIC: {
-      auto* method = resolve_method(insn->get_method(), MethodSearch::Static);
-      if (method != nullptr) {
-        auto it = m_config.param_summary_map.find(method);
-        if (it != m_config.param_summary_map.end()) {
-          const auto& summary = it->second;
-          if (summary.returned_param) {
-            auto returned = *summary.returned_param;
-            if (summary.safe_params.count(returned) != 0u) {
-              env->set(dest, env->get(insn->src(returned)));
-              return;
-            }
-          }
-        }
+      const auto* summary =
+          find_static_callee_summary(insn, m_config.param_summary_map);
+      if (summary != nullptr && summary->returned_param &&
+          summary->safe_params.contains(*summary->returned_param)) {
+        env->set(dest, env->get(insn->src(*summary->returned_param)));
+        return;
       }
       env->set(dest, EnumTypes(insn->get_method()->get_proto()->get_rtype()));
     } break;

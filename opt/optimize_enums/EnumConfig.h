@@ -133,8 +133,13 @@ struct Config {
   explicit Config(uint32_t max_size) : max_enum_size(max_size) {}
 };
 
-bool params_contain_object_type(const DexMethod* method,
-                                const DexType* object_type);
+/**
+ * The summary of the method that the static call `insn` invokes, if it has
+ * one. Only methods with `Object` parameters that are not true virtuals have
+ * summaries, and they describe only those parameters.
+ */
+const ParamSummary* find_static_callee_summary(const IRInstruction* insn,
+                                               const SummaryMap& summaries);
 
 /**
  * Summarize the `Object` parameters of the methods in `scope` that are not

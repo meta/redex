@@ -137,12 +137,10 @@ bool params_contain_object_type(const DexMethod* method,
                                 const DexType* object_type);
 
 /**
- * Apply escape analysis on the method and transfrom the escape summary to param
- * summary.
+ * Summarize the `Object` parameters of the methods in `scope` that are not
+ * true virtuals and not marked `no_optimizations`, each from its own code, and
+ * add fixed summaries for the trusted Kotlin null assertions that have none.
  */
-ParamSummary calculate_param_summary(DexMethod* method,
-                                     const DexType* object_type);
-
 void calculate_param_summaries(
     const Scope& scope,
     const method_override_graph::Graph& override_graph,

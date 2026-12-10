@@ -132,21 +132,14 @@ bool params_contain_object_type(const DexMethod* method,
   return false;
 }
 
-ParamSummary calculate_param_summary(DexMethod* method,
-                                     const DexType* object_type) {
-  auto& code = *method->get_code();
-  auto& cfg = code.cfg();
-  cfg.calculate_exit_block();
+namespace {
+/**
+ * The summary of `method`'s `Object` parameters, from its escape summary.
+ */
+ParamSummary get_param_summary(const DexMethod* method,
+                               ptrs::EscapeSummary escape_summary,
+                               const DexType* object_type) {
   ParamSummary summary;
-
-  ptrs::FixpointIterator fp_iter(cfg, ptrs::InvokeToSummaryMap(),
-                                 &BOXED_ENUM_USES);
-  fp_iter.run(ptrs::Environment());
-  bool result_may_be_pointer =
-      !type::is_primitive(method->get_proto()->get_rtype());
-  auto escape_summary =
-      ptrs::get_escape_summary(fp_iter, code, result_may_be_pointer);
-
   auto* args = method->get_proto()->get_args();
   auto& escaping_params = escape_summary.escaping_parameters;
   // The parameters the method may return. A returned null hands the caller
@@ -189,11 +182,8 @@ ParamSummary calculate_param_summary(DexMethod* method,
   }
   return summary;
 }
+} // namespace
 
-/**
- * Calculate escape summaries for static methods whose arguments contain
- * java.lang.Object type. Then convert the escape summaries to param summaries.
- */
 void calculate_param_summaries(
     const Scope& scope,
     const method_override_graph::Graph& override_graph,
@@ -209,8 +199,18 @@ void calculate_param_summaries(
                                                        method) &&
                params_contain_object_type(method, object_type);
       },
-      [object_type, param_summary_map](DexMethod* method, IRCode&) {
-        auto summary = calculate_param_summary(method, object_type);
+      [object_type, param_summary_map](DexMethod* method, IRCode& code) {
+        auto& cfg = code.cfg();
+        cfg.calculate_exit_block();
+        ptrs::FixpointIterator fp_iter(cfg, ptrs::InvokeToSummaryMap(),
+                                       &BOXED_ENUM_USES);
+        fp_iter.run(ptrs::Environment());
+        bool result_may_be_pointer =
+            !type::is_primitive(method->get_proto()->get_rtype());
+        auto summary = get_param_summary(
+            method,
+            ptrs::get_escape_summary(fp_iter, code, result_may_be_pointer),
+            object_type);
         if (!summary.returned_param && summary.safe_params.empty()) {
           return;
         }

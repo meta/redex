@@ -46,11 +46,57 @@ using namespace testing;
 
 class OptimizeEnumsTest : public RedexTest {};
 
-optimize_enums::ParamSummary get_summary(const std::string& s_expr) {
-  auto* method = assembler::method_from_string(s_expr);
-  method->get_code()->build_cfg();
-  return optimize_enums::calculate_param_summary(method,
-                                                 type::java_lang_Object());
+// The parameter summaries of the methods of class `LFoo;`, given as s-exprs,
+// computed by `calculate_param_summaries` as the pass computes them. Each call
+// creates the class `LFoo<suffix>;`, so calls with different suffixes do not
+// collide.
+optimize_enums::SummaryMap foo_summaries(
+    std::vector<std::string> methods,
+    const std::function<void(DexMethod*)>& prepare = {},
+    const std::string& suffix = "") {
+  const std::string name = "LFoo" + suffix + ";";
+  for (auto& s_expr : methods) {
+    boost::replace_all(s_expr, "LFoo;", name);
+  }
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(ACC_PUBLIC);
+  for (const auto& s_expr : methods) {
+    auto* method = assembler::method_from_string(s_expr);
+    if (prepare) {
+      prepare(method);
+    }
+    if (method->get_code() != nullptr) {
+      method->get_code()->build_cfg();
+    }
+    creator.add_method(method);
+  }
+  Scope scope{creator.create()};
+  auto override_graph = method_override_graph::build_graph(scope);
+  optimize_enums::SummaryMap summaries;
+  optimize_enums::calculate_param_summaries(scope, *override_graph, &summaries);
+  return summaries;
+}
+
+// The summary of the one method `s_expr` of `LFoo;`, or an empty summary.
+optimize_enums::ParamSummary get_summary(
+    const std::string& s_expr,
+    const std::function<void(DexMethod*)>& prepare = {}) {
+  // Each method gets a class of its own, so a test may summarize another body
+  // under the same name.
+  static size_t count = 0;
+  const DexMethod* summarized = nullptr;
+  auto summaries = foo_summaries(
+      {s_expr},
+      [&](DexMethod* method) {
+        summarized = method;
+        if (prepare) {
+          prepare(method);
+        }
+      },
+      "Single" + std::to_string(count++));
+  const auto* summary = summaries.get(summarized);
+  return summary == nullptr ? optimize_enums::ParamSummary() : *summary;
 }
 
 TEST_F(OptimizeEnumsTest, test_param_summary_generating) {
@@ -4507,7 +4553,7 @@ TEST_F(OptimizeEnumsTest, inlineEnumValuesKeepsValuesCalledTwiceByClinit) {
 //
 //   static void print(Object value) throws Throwable { PRINT.invoke(value); }
 TEST_F(OptimizeEnumsTest, objectParamPassedToMethodHandleCallIsNotSafe) {
-  auto* method = assembler::method_from_string(R"(
+  auto summary = get_summary(R"(
     (method (public static) "LFoo;.call:(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)V"
      (
       (load-param-object v0)
@@ -4517,16 +4563,14 @@ TEST_F(OptimizeEnumsTest, objectParamPassedToMethodHandleCallIsNotSafe) {
      )
     )
   )");
-  method->get_code()->build_cfg();
-  auto summary =
-      optimize_enums::calculate_param_summary(method, type::java_lang_Object());
   EXPECT_FALSE(summary.safe_params.contains(1));
 }
 
 // The same for an Object parameter passed to a call site.
 TEST_F(OptimizeEnumsTest, objectParamPassedToCallSiteIsNotSafe) {
   // The `invoke-static` becomes an `invoke-custom`.
-  auto* method = assembler::method_from_string(R"(
+  auto summary = get_summary(
+      R"(
     (method (public static) "LFoo;.link:(Ljava/lang/Object;)V"
      (
       (load-param-object v0)
@@ -4534,11 +4578,11 @@ TEST_F(OptimizeEnumsTest, objectParamPassedToCallSiteIsNotSafe) {
       (return-void)
      )
     )
-  )");
-  redex::make_invoke_custom(method->get_code(), "run", "(Ljava/lang/Object;)V");
-  method->get_code()->build_cfg();
-  auto summary =
-      optimize_enums::calculate_param_summary(method, type::java_lang_Object());
+  )",
+      [](DexMethod* method) {
+        redex::make_invoke_custom(method->get_code(), "run",
+                                  "(Ljava/lang/Object;)V");
+      });
   EXPECT_FALSE(summary.safe_params.contains(0));
 }
 

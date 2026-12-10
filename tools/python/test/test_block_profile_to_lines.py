@@ -73,6 +73,14 @@ class JSONLParserTest(unittest.TestCase):
 class ProducerFormatTest(unittest.TestCase):
     """Profile expressions as libddata writes them."""
 
+    def test_rare_value_is_a_hit(self) -> None:
+        self.assertEqual(
+            ProfileExpressionParser().get_hit_block_ids(
+                "(0.000015258556:0.0015258556 g(1:100))"
+            ),
+            {0, 1},
+        )
+
     def test_measured_zero_is_not_a_hit(self) -> None:
         self.assertEqual(
             ProfileExpressionParser().get_hit_block_ids("(0:0.0000 g(x) b(2.5:40))"),
@@ -88,8 +96,8 @@ class LineMappingTest(unittest.TestCase):
             profile = os.path.join(tmp, "block_profiles_ColdStart_Whole.csv")
             with open(profile, "w") as f:
                 f.write(
-                    "interaction,appear#,build#\n"
-                    "ColdStart,4,1\n"
+                    "interaction,appear#,build#,unit\n"
+                    "ColdStart,4,1,executions_per_trace\n"
                     "name,profiled_srcblks_exprs\n"
                     f"LA;.f:()V,{expression}\n"
                 )
@@ -112,3 +120,9 @@ class LineMappingTest(unittest.TestCase):
 
     def test_lines_follow_the_block_after_an_unmeasured_one(self) -> None:
         self.assertEqual(self.executed_lines("(x g(1:100.0000) b(0:0.0000))"), [20])
+
+    def test_rare_block_runs_its_lines(self) -> None:
+        self.assertEqual(
+            self.executed_lines("(1:100 g(0.000015258556:0.0015258556) b(x))"),
+            [10, 20],
+        )

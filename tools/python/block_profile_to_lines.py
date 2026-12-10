@@ -121,8 +121,9 @@ class CSVParser:
     Parse block profile CSV files.
 
     Format:
-    - Line 1: "interaction,appear#" or "interaction,appear#,build#"
-    - Line 2: interaction name, interaction value, [build#]
+    - Line 1: "interaction,appear#", "interaction,appear#,build#" or
+      "interaction,appear#,build#,unit"
+    - Line 2: interaction name, interaction value, [build#, [unit]]
     - Line 3: "name,profiled_srcblks_exprs"
     - Lines 4+: method_name,profile_expression
     """

@@ -176,10 +176,18 @@
 //    cycles bounded. This is a sound cap: it can lower a fabricated
 //    over-estimate but never mislabels a hot method cold.
 // 5. VIRTUAL CALLS. A call with several possible targets splits its
-//    contribution evenly across them. A call with more than
-//    `kBigOverrideThreshold` targets (megamorphic) is dropped from the graph
-//    entirely -- it behaves as a sink and contributes nothing, rather than
-//    inventing a wide fan-out.
+//    contribution evenly across them. A virtual or interface call of one of
+//    the call graph's dynamic methods (`invoke_calls_dynamic_method`: an
+//    external method, an app method that an external method overrides, or an
+//    interface method a `Proxy` may implement) may also run methods the graph
+//    does not list, outside the app or created at run time; they count as one
+//    more target. So when a wrapper's `drawRect` calls `drawRect` on the
+//    platform `Canvas` it wraps, and is the app's only `drawRect`, half of
+//    each of its entries goes back to it, not all of them (only the listed
+//    targets count with `disable_violation_fixes`). A call whose
+//    callee has more than `kBigOverrideThreshold` overriding methods with code
+//    (megamorphic) is dropped from the graph entirely -- it behaves as a sink
+//    and contributes nothing, rather than inventing a wide fan-out.
 //    Possible targets come from class-hierarchy analysis (Dean, Grove &
 //    Chambers, "Optimization of Object-Oriented Programs Using Static Class
 //    Hierarchy Analysis," ECOOP 1995): CHA yields which targets are POSSIBLE,
@@ -1693,9 +1701,15 @@ static void build_method_ids(const Scope& scope,
   }
 }
 
-// ntargets(insn) = number of resolved call-graph targets for each invoke on a
-// cg edge. Call-graph-structural (interaction-independent), so it is resolved
-// once and reused across interactions and sweeps.
+// ntargets(insn) = number of possible targets of each invoke on a cg edge: its
+// resolved call-graph targets, plus one for the methods the graph does not list
+// when `invoke_calls_dynamic_method` holds (ALGORITHM step 5). So
+// ntargets == 1 means the solver treats the invoke as exact: the call graph
+// lists one target and, unless `disable_violation_fixes` is set (where only the
+// listed targets count, as before that rule), the call reaches none of the
+// graph's dynamic methods.
+// Call-graph-structural (interaction-independent), so it is resolved once and
+// reused across interactions and sweeps.
 static UnorderedMap<const IRInstruction*, size_t> compute_invoke_target_counts(
     const call_graph::Graph& cg) {
   UnorderedMap<const IRInstruction*, size_t> ntargets_by_insn;
@@ -1703,8 +1717,14 @@ static UnorderedMap<const IRInstruction*, size_t> compute_invoke_target_counts(
     for (const auto* e : n->callees()) {
       auto* insn = e->invoke_insn();
       if (insn != nullptr && ntargets_by_insn.count(insn) == 0u) {
+        const size_t unlisted =
+            !g_redex->disable_violation_fixes &&
+                    call_graph::invoke_calls_dynamic_method(cg, insn)
+                ? 1
+                : 0;
         ntargets_by_insn.emplace(
-            insn, call_graph::resolve_callees_in_graph(cg, insn).size());
+            insn,
+            call_graph::resolve_callees_in_graph(cg, insn).size() + unlisted);
       }
     }
   });
@@ -1764,8 +1784,10 @@ static std::vector<double> compute_hi_scale(
         continue; // only a finite, non-negative profiled callee yields a sound
                   // backward bound (see usable_call_count)
       }
-      // Sound only for exact (single-target) invokes; a true-virtual invoke's
-      // bound needs the sum over ALL its targets' counts (deferred), so skip.
+      // Only for exact (single-target) invokes; an invoke with several
+      // possible targets, the methods the graph does not list counting as
+      // one, would need the sum over ALL its targets' counts (deferred), so
+      // skip.
       auto ntit = ntargets_by_insn.find(insn);
       if (ntit == ntargets_by_insn.end() || ntit->second != 1) {
         continue;
@@ -2088,8 +2110,10 @@ SyntheticBlockCountsPass::run_intermethod_core(
           const double* kp = k_by_insn.get(insn);
           const double k = (kp != nullptr) ? *kp : 0.0;
           // True-virtual split: divide the caller's contribution uniformly
-          // among the invoke's resolved targets (structural prior). Exact
-          // (static/direct/super/non-true-virtual) invokes have N==1.
+          // among the invoke's possible targets (structural prior), the
+          // methods the graph does not list counting as one. Invokes the
+          // solver treats as exact (see `compute_invoke_target_counts`) have
+          // N==1.
           auto ntit = ntargets_by_insn.find(insn);
           const size_t ntargets =
               ntit != ntargets_by_insn.end() ? ntit->second : 0;

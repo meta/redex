@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
@@ -121,6 +122,68 @@ class SyntheticBlockCountsTest : public RedexTest {
     cc.create();
     m->get_code()->build_cfg();
     return m;
+  }
+
+  // The external virtual method `g:()V` of the external class `cls_name`, as a
+  // library class outside the app declares it.
+  static DexMethod* make_external_vmethod(const std::string& cls_name) {
+    ClassCreator cc{DexType::make_type(cls_name)};
+    cc.set_super(type::java_lang_Object());
+    cc.set_access(ACC_PUBLIC);
+    cc.set_external();
+    auto* m =
+        dynamic_cast<DexMethod*>(DexMethod::make_method(cls_name + ".g:()V"));
+    m->set_access(ACC_PUBLIC);
+    m->set_virtual(true);
+    m->set_external();
+    cc.add_method(m);
+    cc.create();
+    return m;
+  }
+
+  // Runs the inter-method mode on a profiled caller that calls the external
+  // virtual method `LExt;.g` 90 times, where `LWrap;.g` is the only override
+  // in the app. Returns `LWrap;.g`.
+  DexMethod* run_on_call_of_external_method() {
+    auto* ext = make_external_vmethod("LExt;");
+    auto* wrap = make_vmethod("LWrap;", ext->get_class(), R"((
+      (.src_block "LX;.g:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (return-void)
+    ))");
+    auto* caller = make(R"((
+      (.src_block "LC;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (invoke-virtual (v0) "LExt;.g:()V")
+      (return-void)
+    ))");
+    caller->rstate.set_root();
+    auto profiles = profile_with(caller, 90.0);
+    run_inter(scope_of({caller, wrap}), profiles);
+    return wrap;
+  }
+
+  // Runs the inter-method mode on `mid`, which calls the external virtual
+  // method `LExt;.g` on each of the 100 entries its profiled caller gives it,
+  // while `LWrap;.g`, the only override in the app, is profiled at 0 runs.
+  // Returns `mid`.
+  DexMethod* run_on_caller_of_external_method() {
+    auto* ext = make_external_vmethod("LExt;");
+    auto* wrap = make_vmethod("LWrap;", ext->get_class(), R"((
+      (.src_block "LX;.g:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (return-void)
+    ))");
+    auto* mid = make(R"((
+      (.src_block "LM;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (invoke-virtual (v0) "LExt;.g:()V")
+      (return-void)
+    ))");
+    auto* caller = make_caller(mid);
+    auto profiles = profiles_of({{caller, 100.0}, {wrap, 0.0}});
+    run_inter(scope_of({caller, mid, wrap}), profiles);
+    return mid;
   }
 
   SyntheticBlockCountsPass::InterStats run_inter(
@@ -986,6 +1049,44 @@ TEST_F(SyntheticBlockCountsTest, InterMethodTrueVirtualUniformSplit) {
   EXPECT_FLOAT_EQ(fv(base->get_code()->cfg().entry_block()), 30.0f);
   EXPECT_FLOAT_EQ(fv(s1->get_code()->cfg().entry_block()), 30.0f);
   EXPECT_FLOAT_EQ(fv(s2->get_code()->cfg().entry_block()), 30.0f);
+}
+
+// A virtual call of an external method may run methods outside the app, which
+// the call graph does not list; they count as one more target, so the app's
+// only override gets half of the caller's 90 calls, not all of them.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnlistedTargetsTakeAShare) {
+  auto* wrap = run_on_call_of_external_method();
+  EXPECT_FLOAT_EQ(fv(wrap->get_code()->cfg().entry_block()), 45.0f);
+}
+
+// With `disable_violation_fixes`, only the listed targets count, as before
+// the methods the call graph does not list counted as one: the app's only
+// override gets all 90 of the caller's calls.
+TEST_F(SyntheticBlockCountsTest,
+       InterMethodUnlistedTargetsDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* wrap = run_on_call_of_external_method();
+  EXPECT_FLOAT_EQ(fv(wrap->get_code()->cfg().entry_block()), 90.0f);
+}
+
+// A call that may run a method outside the app is not exact, so the
+// call_count of its one in-app target bounds nothing: `mid` keeps the 100
+// entries its profiled caller gives it.
+TEST_F(SyntheticBlockCountsTest, InterMethodUnlistedTargetsGiveNoExactBound) {
+  auto* mid = run_on_caller_of_external_method();
+  EXPECT_FLOAT_EQ(fv(mid->get_code()->cfg().entry_block()), 100.0f);
+}
+
+// With `disable_violation_fixes`, the call counts as exact, as before, so the
+// override's call_count of 0 caps `mid` at 0: the pass writes no count for
+// it, and it keeps its mark 1.
+TEST_F(SyntheticBlockCountsTest,
+       InterMethodUnlistedTargetsExactBoundDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* mid = run_on_caller_of_external_method();
+  EXPECT_FLOAT_EQ(fv(mid->get_code()->cfg().entry_block()), 1.0f);
 }
 
 // Recursion / SCC: a self-recursive unprofiled method called by a hot profiled

@@ -40,49 +40,75 @@ class BlockInfo:
     """Information about a source block from the profile expression."""
 
     block_id: int
-    hit_value: float
-    appear_value: float
+    # Both values are None when the profile has no data for the block.
+    hit_value: float | None
+    appear_value: float | None
 
     @property
     def is_hit(self) -> bool:
         """A block is 'hit' when the hit value is > 0."""
-        return self.hit_value > 0
+        return self.hit_value is not None and self.hit_value > 0
 
 
 class ProfileExpressionParser:
     """
     Parse S-expression profile strings from the block profile CSV.
 
-    Format: (X:Y ...) where X is hit value, Y is appear percentage
+    Format: (X:Y ...) where X is hit value, Y is appear percentage, or (x ...)
+    for a block without profile data.
     Nested parentheses represent child blocks.
     Edge markers: g (goto), b (branch), t (throw) separate siblings.
 
-    Example: "(0.2:0.3 g (0.1:0.1))" has two blocks:
+    Every opening parenthesis starts the next block, so block IDs follow the
+    order of the opening parentheses.
+
+    Example: "(0.2:0.3 g (x) b (0.1:0.1))" has three blocks:
       - Block 0: hit=0.2, appear=0.3
-      - Block 1: hit=0.1, appear=0.1
+      - Block 1: no data
+      - Block 2: hit=0.1, appear=0.1
     """
 
-    BLOCK_PATTERN: re.Pattern[str] = re.compile(r"\((\d+(?:\.\d+)?):(\d+(?:\.\d+)?)")
+    TOKEN_PATTERN: re.Pattern[str] = re.compile(r"[()]|[^\s()]+")
+    UNKNOWN_VALUE: str = "x"
 
     def parse(self, expression: str) -> list[BlockInfo]:
         """
         Parse a profile expression and extract block information.
 
-        Returns a list of BlockInfo objects in block ID order.
+        Returns a list of BlockInfo objects in block ID order. Raises
+        ValueError when the entry after an opening parenthesis is neither "x"
+        nor a hit:appear pair, or when the parentheses do not balance.
         """
-        if not expression or expression.strip() == "":
-            return []
+        tokens = self.TOKEN_PATTERN.findall(expression)
+        blocks: list[BlockInfo] = []
+        depth = 0
 
-        blocks = []
-        block_id = 0
+        for idx, token in enumerate(tokens):
+            if token == "(":
+                value = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                blocks.append(self._parse_block(len(blocks), value, expression))
+                depth += 1
+            elif token == ")":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError(f"Unbalanced profile expression: {expression}")
 
-        for match in self.BLOCK_PATTERN.finditer(expression):
-            hit_value = float(match.group(1))
-            appear_value = float(match.group(2))
-            blocks.append(BlockInfo(block_id, hit_value, appear_value))
-            block_id += 1
+        if depth != 0:
+            raise ValueError(f"Unbalanced profile expression: {expression}")
 
         return blocks
+
+    def _parse_block(self, block_id: int, value: str, expression: str) -> BlockInfo:
+        if value == self.UNKNOWN_VALUE:
+            return BlockInfo(block_id, None, None)
+        hit, _, appear = value.partition(":")
+        try:
+            return BlockInfo(block_id, float(hit), float(appear))
+        except ValueError as e:
+            raise ValueError(
+                f"Block {block_id} has malformed value '{value}' in profile "
+                f"expression: {expression}"
+            ) from e
 
     def get_hit_block_ids(self, expression: str) -> set[int]:
         """Get the set of block IDs that were hit (value > 0)."""

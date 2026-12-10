@@ -793,11 +793,6 @@ static bool can_outline_insn(
   return true;
 }
 
-static bool is_uniquely_reached_via_pred(cfg::Block* block) {
-  const auto& pred_edges = block->preds();
-  return pred_edges.size() == 1 && block != block->cfg().entry_block();
-}
-
 // Check if starting from the given iterator, we have a tree-shaped
 // branching structure, and gather a common eventual target block where
 // the leaf blocks would unconditionally go to.
@@ -811,7 +806,7 @@ static UnorderedSet<cfg::Block*> get_eventual_targets_after_outlining(
     // eligible targets, or the target(s) we find at the end of further
     // conditional control-flow.
     UnorderedSet<cfg::Block*> targets{start_block};
-    if (is_uniquely_reached_via_pred(start_block)) {
+    if (start_block->is_uniquely_reached_via_pred()) {
       auto big_block = big_blocks::get_big_block(start_block);
       if (big_block && big_block->same_try(first_block)) {
         auto* last_block = big_block->get_last_block();
@@ -932,8 +927,8 @@ static bool explore_candidates_from(
           auto succ_big_block = big_blocks::get_big_block(succ_edge->target());
           always_assert(succ_big_block);
           always_assert(succ_big_block->same_try(first_block));
-          always_assert(
-              is_uniquely_reached_via_pred(succ_big_block->get_first_block()));
+          always_assert(succ_big_block->get_first_block()
+                            ->is_uniquely_reached_via_pred());
           auto succ_ii = big_blocks::InstructionIterable(*succ_big_block);
           if (!explore_candidates_from(
                   uninitialized_envs, uninitialized_receiver_envs, config,

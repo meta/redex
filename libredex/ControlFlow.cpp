@@ -585,6 +585,10 @@ Block* Block::goes_to_only_edge() const {
   return nullptr;
 }
 
+bool Block::is_uniquely_reached_via_pred() const {
+  return preds().size() == 1 && this != m_parent->entry_block();
+}
+
 bool Block::cannot_throw() const {
   for (const auto& mie : ir_list::ConstInstructionIterable(this)) {
     if (opcode::can_throw(mie.insn->opcode())) {

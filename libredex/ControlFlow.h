@@ -394,6 +394,12 @@ class Block final {
   // Otherwise, return nullptr
   Block* goes_to() const;
 
+  // Whether this block has exactly one predecessor edge and is not the entry
+  // block, so that control enters it only through that edge. The entry block
+  // never qualifies: the method's start also enters it, and no edge in
+  // `preds()` records that (see `ControlFlowGraph::entry_block`).
+  bool is_uniquely_reached_via_pred() const;
+
   // If this block contains no instructions that can throw.
   bool cannot_throw() const;
 

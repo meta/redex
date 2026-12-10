@@ -263,11 +263,10 @@ struct RedexContext {
   // supported flag for as long as both behaviours need to coexist.
   // When set, transforms preserve the INTEGRITY of SourceBlock execution
   // counts rather than treating `val` as 0/1 coverage: a duplicated block has
-  // its count apportioned across the copies instead of copied verbatim, a
+  // its count apportioned across the copies instead of copied verbatim, and a
   // block that loses a predecessor sheds the inflow that departed instead of
-  // being clamped to the MAX over the survivors, and a synthesized callsite
-  // takes its count from the profile instead of a literal. All three are
-  // correct for coverage and wrong once vals carry counts.
+  // being clamped to the MAX over the survivors. Both are correct for coverage
+  // and wrong once vals carry counts.
   //
   // Global rather than per-pass, following disable_violation_fixes above,
   // because the affected code is shared services with several owners:

@@ -1023,16 +1023,16 @@ struct SBHelper {
     };
   }
 
-  // The synthesized callsite for a dispatch arm, carrying `callee`'s own entry
-  // count: the arm is taken exactly as often as that method was called.
+  // The dispatch arm executes exactly when the overriding method does, so its
+  // source block carries that method's entry profile in both coverage and count
+  // modes.
   //
-  // The plain creator above fills one SCALAR across every interaction, which
-  // was adequate when a val meant "hot" but is meaningless as a count -- so the
-  // values are copied per interaction here, bounded by the shorter of the two
-  // as SourceBlock::add/max/min all do.
+  // Each slot describes a different interaction, so copy the values
+  // independently, bounded by the shorter of the two as
+  // SourceBlock::add/max/min all do.
   //
-  // A callee with no SourceBlock gives no basis for a count, so it falls back
-  // to the historical literal rather than inventing one or writing `none`,
+  // A callee with no SourceBlock has no profile to copy, so it falls back to
+  // the historical literal rather than inventing values or writing `none`,
   // which would propagate as NaN through inlining's normalization.
   std::function<std::unique_ptr<SourceBlock>()> get_source_block_creator_from(
       const DexMethod* callee) const {
@@ -1275,7 +1275,11 @@ VirtualMergingStats apply_ordering(
             param_regs.push_back(load_param_insn->dest());
           }
 
-          if (sb_helper_ref.create_source_blocks) {
+          // The first arm's source block, pushed below, becomes this body's
+          // entry source block. `disable_violation_fixes` keeps the synthetic
+          // one in front of it, which building the CFG combines with it.
+          if (sb_helper_ref.create_source_blocks &&
+              g_redex->disable_violation_fixes) {
             overridden_code->push_back(
                 sb_helper_ref.get_source_block_creator()());
           }
@@ -1388,17 +1392,12 @@ VirtualMergingStats apply_ordering(
         }
 
         if (sb_helper_ref.create_source_blocks) {
-          // The literal 1.0 was the coverage era's "hot": inlining's factor is
-          // callsite/callee_entry, so 1.0 over a callee entry of 1.0 was a
-          // no-op. Once vals carry counts, 1.0 means ONE execution and the
-          // factor collapses to 1/callee_entry -- a callee with entry 50000
-          // has its whole inlined body scaled by 2e-5 and pinned to the
-          // positive floor. Take the arm's count from the profile instead.
-          push_sb(
-              g_redex->preserve_count_integrity
-                  ? sb_helper_ref.get_source_block_creator_from(
-                        overriding_method)()
-                  : sb_helper_ref.get_source_block_creator(/* val */ 1.0)());
+          // `disable_violation_fixes` keeps the literal `1` every arm got
+          // before.
+          push_sb(g_redex->disable_violation_fixes
+                      ? sb_helper_ref.get_source_block_creator(/* val */ 1.0)()
+                      : sb_helper_ref.get_source_block_creator_from(
+                            overriding_method)());
         }
 
         always_assert(1 + proto->get_args()->size() == param_regs.size());

@@ -7,11 +7,13 @@
 
 #include <gtest/gtest.h>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "ApiLevelChecker.h"
 #include "BaselineProfile.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "Debug.h"
 #include "DedupVirtualMethods.h"
@@ -1040,3 +1042,255 @@ TEST_F(VirtualMergingTest, MergedFooAppear100NotPollutedByVal) {
     });
   }
 }
+
+TEST_F(VirtualMergingTest, ColdOverrideDoesNotCreateHotDispatchArm) {
+  stores[0].get_dexen() = {
+      {const_cast<DexClass*>(types.at(0)), const_cast<DexClass*>(types.at(1))}};
+  for (size_t idx : {0, 1}) {
+    auto* method = const_cast<DexMethod*>(get_method(idx, "foo"));
+    source_blocks::foreach_source_block(
+        method->get_code()->cfg().entry_block(),
+        [](auto* sb) { sb->fill(SourceBlock::Val(0, 0)); });
+  }
+  auto scope = build_class_scope(stores);
+  api::LevelChecker::init(19, scope);
+  inliner::InlinerConfig inliner_config;
+  inliner_config.populate(scope);
+  VirtualMerging vm{stores, conf, inliner_config, 100};
+  vm.run(method_profiles::MethodProfiles{},
+         VirtualMerging::Strategy::kLexicographical,
+         VirtualMerging::InsertionStrategy::kJumpTo);
+
+  EXPECT_EQ(nullptr, get_method(1, "foo"));
+  const auto& cfg = get_method(0, "foo")->get_code()->cfg();
+  ASSERT_GT(cfg.num_blocks(), 1);
+  for (auto* block : cfg.blocks()) {
+    source_blocks::foreach_source_block(block, [&](auto* sb) {
+      EXPECT_EQ(0, sb->get_val(0).value_or(-1)) << show(cfg);
+    });
+  }
+}
+
+class VirtualMergingProfilesTest
+    : public VirtualMergingTest,
+      public testing::WithParamInterface<
+          std::tuple<bool, VirtualMerging::InsertionStrategy>> {
+ protected:
+  void set_profiles(size_t idx, const std::vector<SourceBlock::Val>& vals) {
+    for (auto* method : types.at(idx)->get_vmethods()) {
+      auto* entry = method->get_code()->cfg().entry_block();
+      for (auto& mie : *entry) {
+        if (mie.type == MFLOW_SOURCE_BLOCK) {
+          mie.src_block =
+              std::make_unique<SourceBlock>(mie.src_block->src, 0, vals);
+        }
+      }
+    }
+  }
+
+  void merge() {
+    auto [count_integrity, strategy] = GetParam();
+    // As redex-all does: `disable_violation_fixes` clears count integrity.
+    g_redex->preserve_count_integrity =
+        count_integrity && !g_redex->disable_violation_fixes;
+    g_redex->set_sb_interaction_index(
+        {{"Cold", 0}, {"Hot", 1}, {"Unknown", 2}});
+    auto scope = build_class_scope(stores);
+    api::LevelChecker::init(19, scope);
+    inliner::InlinerConfig inliner_config;
+    inliner_config.populate(scope);
+    // As VirtualMergingPass does: it inlines at the top level, outside any
+    // try region.
+    inliner_config.respect_sketchy_methods = false;
+    VirtualMerging vm{stores, conf, inliner_config, 100};
+    vm.run(method_profiles::MethodProfiles{},
+           VirtualMerging::Strategy::kLexicographical, strategy);
+  }
+
+  // Merges `LAbstractHostSub;.foo`, whose entry values are 0, 5 and unknown
+  // in the three interactions, into the abstract `LAbstractHost;.foo` and
+  // returns the host's entry source block.
+  const SourceBlock* merge_into_abstract_host() {
+    auto* host_type = DexType::make_type("LAbstractHost;");
+    ClassCreator host_creator(host_type);
+    host_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+    host_creator.set_super(type::java_lang_Object());
+    auto* host_foo =
+        DexMethod::make_method("LAbstractHost;.foo:()I")
+            ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+    host_creator.add_method(host_foo);
+    auto* host = host_creator.create();
+
+    ClassCreator sub_creator(DexType::make_type("LAbstractHostSub;"));
+    sub_creator.set_super(host_type);
+    auto* sub_foo = assembler::method_from_string(R"(
+      (method (public) "LAbstractHostSub;.foo:()I"
+        (
+          (load-param-object v1)
+          (.src_block "LAbstractHostSub;.foo:()I" 0 (0 8) (5 25) ())
+          (const v0 7)
+          (return v0)
+        )
+      ))");
+    sub_foo->get_code()->build_cfg();
+    sub_creator.add_method(sub_foo);
+    auto* sub = sub_creator.create();
+    stores[0].get_dexen() = {{host, sub}};
+    merge();
+
+    EXPECT_FALSE(is_abstract(host_foo));
+    if (host_foo->get_code() == nullptr) {
+      ADD_FAILURE() << "LAbstractHost;.foo has no code";
+      return nullptr;
+    }
+    return source_blocks::get_first_source_block(
+        host_foo->get_code()->cfg().entry_block());
+  }
+
+  void expect_arm_values(const cfg::ControlFlowGraph& cfg,
+                         const DexType* type,
+                         const std::vector<SourceBlock::Val>& vals) {
+    size_t arms = 0;
+    for (auto* block : cfg.blocks()) {
+      for (auto& mie : InstructionIterable(block)) {
+        if (mie.insn->opcode() != OPCODE_CHECK_CAST ||
+            mie.insn->get_type() != type) {
+          continue;
+        }
+        ++arms;
+        auto* sb = source_blocks::get_first_source_block(block);
+        ASSERT_NE(nullptr, sb);
+        ASSERT_EQ(vals.size(), sb->vals_size);
+        for (size_t i = 0; i < vals.size(); ++i) {
+          EXPECT_EQ(vals[i], sb->get_at(i)) << show(cfg);
+        }
+      }
+    }
+    EXPECT_EQ(1, arms);
+  }
+};
+
+TEST_P(VirtualMergingProfilesTest, DispatchArmKeepsEveryInteraction) {
+  bool count_integrity = std::get<0>(GetParam());
+  stores[0].get_dexen() = {
+      {const_cast<DexClass*>(types.at(0)), const_cast<DexClass*>(types.at(1))}};
+  const std::vector<SourceBlock::Val> callee_values{
+      SourceBlock::Val(0, 8), SourceBlock::Val(count_integrity ? 37 : 1, 25),
+      SourceBlock::Val::none()};
+  auto host_values = callee_values;
+  host_values[1] = SourceBlock::Val(0, 0);
+  set_profiles(0, host_values);
+  set_profiles(1, callee_values);
+  merge();
+
+  EXPECT_EQ(nullptr, get_method(1, "foo"));
+  expect_arm_values(get_method(0, "foo")->get_code()->cfg(), get_type(1),
+                    callee_values);
+}
+
+// An abstract host gets the first override's body as its own, so that
+// override's entry values, the unknown one included, become the host's entry
+// values.
+TEST_P(VirtualMergingProfilesTest, AbstractHostEntryTakesFirstOverride) {
+  const auto* sb = merge_into_abstract_host();
+  ASSERT_NE(nullptr, sb);
+  ASSERT_EQ(3u, sb->vals_size);
+  EXPECT_EQ(SourceBlock::Val(0, 8), sb->get_at(0));
+  EXPECT_EQ(SourceBlock::Val(5, 25), sb->get_at(1));
+  EXPECT_EQ(SourceBlock::Val::none(), sb->get_at(2));
+}
+
+// With `disable_violation_fixes` set, a synthetic 0 stays in front of the
+// arm's literal `1`, as before the fix; chaining keeps the two apart.
+TEST_P(VirtualMergingProfilesTest, AbstractHostEntryWithDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  const auto* sb = merge_into_abstract_host();
+  ASSERT_NE(nullptr, sb);
+  ASSERT_NE(nullptr, sb->next);
+  ASSERT_EQ(3u, sb->vals_size);
+  ASSERT_EQ(3u, sb->next->vals_size);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(SourceBlock::Val(0, 0), sb->get_at(i));
+    EXPECT_EQ(SourceBlock::Val(1, 0), sb->next->get_at(i));
+  }
+}
+
+// With `disable_violation_fixes` set, every arm gets the literal `1`, as
+// before the fix.
+TEST_P(VirtualMergingProfilesTest, DispatchArmWithDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  stores[0].get_dexen() = {
+      {const_cast<DexClass*>(types.at(0)), const_cast<DexClass*>(types.at(1))}};
+  const std::vector<SourceBlock::Val> cold_values(3, SourceBlock::Val(0, 0));
+  set_profiles(0, cold_values);
+  set_profiles(1, cold_values);
+  merge();
+
+  EXPECT_EQ(nullptr, get_method(1, "foo"));
+  expect_arm_values(get_method(0, "foo")->get_code()->cfg(), get_type(1),
+                    std::vector<SourceBlock::Val>(3, SourceBlock::Val(1, 0)));
+}
+
+TEST_P(VirtualMergingProfilesTest, NestedArmUsesMergedChildEntry) {
+  bool count_integrity = std::get<0>(GetParam());
+  stores[0].get_dexen() = {{const_cast<DexClass*>(types.at(0)),
+                            const_cast<DexClass*>(types.at(1)),
+                            const_cast<DexClass*>(types.at(11))}};
+  const std::vector<SourceBlock::Val> child_values{
+      SourceBlock::Val(0, 8), SourceBlock::Val(count_integrity ? 5 : 0, 25),
+      SourceBlock::Val::none()};
+  const std::vector<SourceBlock::Val> leaf_values{
+      SourceBlock::Val(0, 8), SourceBlock::Val(count_integrity ? 37 : 1, 75),
+      SourceBlock::Val::none()};
+  set_profiles(0, {SourceBlock::Val(0, 0), SourceBlock::Val(0, 0),
+                   SourceBlock::Val::none()});
+  set_profiles(1, child_values);
+  set_profiles(11, leaf_values);
+  merge();
+
+  EXPECT_EQ(nullptr, get_method(1, "foo"));
+  EXPECT_EQ(nullptr, get_method(11, "foo"));
+  const auto& cfg = get_method(0, "foo")->get_code()->cfg();
+  auto merged_values = leaf_values;
+  merged_values[1] = SourceBlock::Val(count_integrity ? 42 : 1, 75);
+  expect_arm_values(cfg, get_type(1), merged_values);
+  expect_arm_values(cfg, get_type(11), leaf_values);
+}
+
+TEST_P(VirtualMergingProfilesTest, MissingEntryKeepsExistingFallback) {
+  stores[0].get_dexen() = {{const_cast<DexClass*>(types.at(0)),
+                            const_cast<DexClass*>(types.at(1)),
+                            const_cast<DexClass*>(types.at(2))}};
+  const std::vector<SourceBlock::Val> cold_values(3, SourceBlock::Val(0, 0));
+  set_profiles(0, cold_values);
+  set_profiles(2, cold_values);
+  for (auto* method : types.at(1)->get_vmethods()) {
+    auto* entry = method->get_code()->cfg().entry_block();
+    for (auto it = entry->begin(); it != entry->end();) {
+      if (it->type == MFLOW_SOURCE_BLOCK) {
+        it = entry->remove_mie(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  merge();
+
+  EXPECT_EQ(nullptr, get_method(1, "foo"));
+  EXPECT_EQ(nullptr, get_method(2, "foo"));
+  const auto& cfg = get_method(0, "foo")->get_code()->cfg();
+  expect_arm_values(cfg, get_type(1),
+                    std::vector<SourceBlock::Val>(3, SourceBlock::Val(1, 0)));
+  expect_arm_values(cfg, get_type(2), cold_values);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Modes,
+    VirtualMergingProfilesTest,
+    testing::Combine(
+        testing::Bool(),
+        testing::Values(VirtualMerging::InsertionStrategy::kJumpTo,
+                        VirtualMerging::InsertionStrategy::kFallthrough)));

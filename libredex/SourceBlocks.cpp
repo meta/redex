@@ -7,6 +7,7 @@
 
 #include "SourceBlocks.h"
 
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "Debug.h"
 #include "DexClass.h"
 #include "Dominators.h"
+#include "GraphUtil.h"
 #include "IRList.h"
 #include "IROpcode.h"
 #include "RedexContext.h"
@@ -1282,6 +1284,74 @@ void shrink_by_departed(cfg::Block* b,
       scale_val(sb, i, std::clamp(1.0 - leaving_share[i], 0.0, 1.0));
     }
   });
+}
+
+void among_paths(DexMethod* method) {
+  cfg::ScopedCFG cfg(method->get_code());
+  // A block's distinct successors over GOTO and BRANCH edges: a block reached
+  // over several edges, such as both a switch's goto (its default) and one of
+  // its cases, counts once. The switch of OptimizeEnums' `name` substitute has
+  // such a goto, never taken, to its first case
+  auto succs_of = [](cfg::Block* b) {
+    std::vector<cfg::Block*> succs;
+    for (auto* e : b->succs()) {
+      if ((e->type() == cfg::EDGE_GOTO || e->type() == cfg::EDGE_BRANCH) &&
+          std::find(succs.begin(), succs.end(), e->target()) == succs.end()) {
+        succs.push_back(e->target());
+      }
+    }
+    return succs;
+  };
+  // Paths from each block to an exit
+  UnorderedMap<cfg::Block*, double> paths;
+  UnorderedSet<cfg::Block*> on_stack;
+  bool cyclic = false;
+  std::function<double(cfg::Block*)> count_paths =
+      [&](cfg::Block* b) -> double {
+    auto it = paths.find(b);
+    if (it != paths.end()) {
+      return it->second;
+    }
+    if (!on_stack.insert(b).second) {
+      cyclic = true;
+      return 0.0;
+    }
+    const auto succs = succs_of(b);
+    double n = succs.empty() ? 1.0 : 0.0;
+    for (auto* s : succs) {
+      n += count_paths(s);
+    }
+    on_stack.erase(b);
+    return paths[b] = n;
+  };
+  auto* entry = cfg->entry_block();
+  if (count_paths(entry) <= 0.0 || cyclic) {
+    return;
+  }
+  // Share of the entry's flow, split at each block in proportion to the paths
+  // through each edge; reverse post-order visits every predecessor first
+  UnorderedMap<cfg::Block*, double> share;
+  share[entry] = 1.0;
+  auto rpo = graph::postorder_sort<cfg::GraphInterface>(*cfg);
+  std::reverse(rpo.begin(), rpo.end());
+  for (auto* b : rpo) {
+    const double from = share[b];
+    const double through = paths[b];
+    if (from <= 0.0 || through <= 0.0) {
+      continue;
+    }
+    for (auto* s : succs_of(b)) {
+      share[s] += from * paths[s] / through;
+    }
+  }
+  for (auto* b : cfg->blocks()) {
+    const double f = std::min(share[b], 1.0);
+    foreach_source_block(b, [&](auto* sb) {
+      for (size_t i = 0; i < sb->vals_size; ++i) {
+        scale_val(sb, i, f);
+      }
+    });
+  }
 }
 
 } // namespace apportion

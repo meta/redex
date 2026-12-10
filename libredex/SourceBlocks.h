@@ -836,14 +836,16 @@ inline void normalize(ControlFlowGraph& cfg,
 
 namespace apportion {
 
-// Count-conserving apportionment, shared by every transform that duplicates a
-// block or drops one of its predecessors.
+// Count-conserving apportionment. Most of these serve every transform that
+// duplicates a block or drops one of its predecessors; `among_paths` instead
+// splits the counts of a generated method among its paths from the entry to
+// an exit.
 //
-// Needs only PREDECESSOR counts, never edge counts: Redex does not track edge
-// hotness, and a predecessor's share of a block's inflow is the standard
-// estimate when block counts are known and edge counts are not. It is an
-// estimate -- a predecessor with branch successors does not send all its flow
-// to one successor -- but it never invents mass.
+// The former need only PREDECESSOR counts, never edge counts: Redex does not
+// track edge hotness, and a predecessor's share of a block's inflow is the
+// standard estimate when block counts are known and edge counts are not. It is
+// an estimate -- a predecessor with branch successors does not send all its
+// flow to one successor -- but it never invents mass.
 //
 // `appear100` is never scaled by any of these: it is an appearance
 // probability, MAX-unioned across copies, so a verbatim carry is right for it.
@@ -878,6 +880,20 @@ void scale_val(SourceBlock* sb, size_t i, double f);
 // `leaving_share` to the copies that took it.
 void shrink_by_departed(cfg::Block* b,
                         const std::vector<double>& leaving_share);
+
+// For a method generated to stand for many call sites, whose every block
+// starts with the total of the calls it replaces, such as the substitute
+// methods of OptimizeEnums: each of its exclusive branches (a case of a switch,
+// one outcome of a test) then claims every call. Scales each block to its share
+// of the calls instead, taking every path from the entry to an exit through
+// distinct successors as equally likely, so that what a block sends to its
+// successors adds up to its own count. Such generated code has no loop; a
+// method with a cycle is left alone.
+//
+// Only GOTO and BRANCH edges carry flow: a block reached only over a THROW
+// edge is scaled to 0. The values must be execution counts, so callers apply
+// it only under `preserve_count_integrity`.
+void among_paths(DexMethod* method);
 
 } // namespace apportion
 

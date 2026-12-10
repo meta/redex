@@ -7,10 +7,13 @@
 
 #pragma once
 
+#include <variant>
+
 #include "DexClass.h"
 #include "DexStore.h"
 #include "EnumClinitAnalysis.h"
 #include "EnumConfig.h"
+#include "OptimizeEnumsUnsafeType.h"
 #include "PassManager.h"
 
 namespace optimize_enums {
@@ -21,6 +24,21 @@ struct Stats {
   size_t num_erased_enum_objs{0};
   size_t num_int_objs{0};
 };
+
+/**
+ * What `transform_enums` needs to know about the candidate `enum_cls`, found by
+ * analyzing its `<clinit>`, or why it could not box it: its `<clinit>` does not
+ * show each constant's name and ordinal, it has more constants than
+ * `config.max_enum_size` and is not in
+ * `config.breaking_reference_equality_allowlist`, or the values of its instance
+ * fields cannot be kept per constant. `transform_enums` checks each candidate
+ * and boxes only the ones that pass. `reads` holds the summaries of what the
+ * methods the analysis follows may read, shared across the candidates.
+ */
+std::variant<UnsafeType, EnumAttributes> check_transformable(
+    const DexClass* enum_cls,
+    const Config& config,
+    ConstantReadSummaries* reads);
 
 Stats transform_enums(PassManager& mgr,
                       const Config& config,

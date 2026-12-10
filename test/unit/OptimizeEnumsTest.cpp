@@ -24,6 +24,7 @@
 #include "EnumAnalyzeGeneratedMethods.h"
 #include "EnumClinitAnalysis.h"
 #include "EnumConfig.h"
+#include "EnumTransformer.h"
 #include "EnumUpcastAnalysis.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
@@ -432,6 +433,30 @@ DexStore create_enum_store(const std::string& values_name = "$VALUES") {
   return store;
 }
 
+// Read summaries over every class the test created, for the analyses that
+// take them. `TestReadSummaries().get()` may be passed straight to a call: the
+// temporary outlives the call.
+class TestReadSummaries {
+ public:
+  TestReadSummaries()
+      : m_override_graph(method_override_graph::build_graph(all_classes())),
+        m_reads(*m_override_graph) {}
+
+  optimize_enums::ConstantReadSummaries* get() { return &m_reads; }
+
+ private:
+  static Scope all_classes() {
+    Scope scope;
+    g_redex->walk_type_class([&](const DexType*, const DexClass* cls) {
+      scope.push_back(const_cast<DexClass*>(cls));
+    });
+    return scope;
+  }
+
+  std::unique_ptr<const method_override_graph::Graph> m_override_graph;
+  optimize_enums::ConstantReadSummaries m_reads;
+};
+
 // Analyzes `cls`'s <clinit> with summaries built over every class the test
 // created.
 optimize_enums::EnumAttributes analyze_clinit(const DexClass* cls,
@@ -779,6 +804,36 @@ TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
   manager.run_passes(stores, conf);
 
   EXPECT_EQ(baz->get_super_class(), type::java_lang_Enum());
+}
+
+namespace {
+
+void build_cfgs(const DexClass* cls) {
+  for (auto* m : cls->get_all_methods()) {
+    if (m->get_code() != nullptr && !m->get_code()->cfg_built()) {
+      m->get_code()->build_cfg();
+    }
+  }
+}
+
+} // namespace
+
+// An enum with more constants than `max_enum_size` allows is kept, for that
+// reason.
+TEST_F(OptimizeEnumsTest, enumWithTooManyConstantsIsKeptWithReason) {
+  auto store = create_enum_store();
+  const auto* bar = type_class(DexType::get_type("LBar;"));
+  build_cfgs(bar);
+  optimize_enums::Config roomy(100);
+  auto attributes = std::get<optimize_enums::EnumAttributes>(
+      optimize_enums::check_transformable(bar, roomy,
+                                          TestReadSummaries().get()));
+  optimize_enums::Config tight(
+      static_cast<uint32_t>(attributes.m_constants_map.size() - 1));
+  EXPECT_EQ(
+      std::get<optimize_enums::UnsafeType>(optimize_enums::check_transformable(
+          bar, tight, TestReadSummaries().get())),
+      optimize_enums::UnsafeType::kTooManyConstants);
 }
 
 // An enum without <clinit>, as an enum without constants is left once passes
@@ -7950,6 +8005,20 @@ TEST_F(OptimizeEnumsTest, storedFieldHoldsConstantCopiedBeforeItsAssignment) {
             type::java_lang_Object());
   EXPECT_THAT(outer_method_opcodes("<clinit>"),
               ::testing::Not(::testing::Contains(OPCODE_NEW_INSTANCE)));
+}
+
+// An enum whose instance field holds values of a class missing from the input
+// is kept, because no array type is known to hold them.
+TEST_F(OptimizeEnumsTest, enumWithUnstorableFieldIsKeptWithReason) {
+  auto store = create_enum_store();
+  build_outer_storing(store, "LUnknown;", "LUnknown;");
+  const auto* outer = type_class(DexType::get_type("LOuter;"));
+  build_cfgs(outer);
+  optimize_enums::Config config(100);
+  EXPECT_EQ(
+      std::get<optimize_enums::UnsafeType>(optimize_enums::check_transformable(
+          outer, config, TestReadSummaries().get())),
+      optimize_enums::UnsafeType::kUnstorableInstanceFields);
 }
 
 // Like `enumUpcastByConstructorStoreStaysEnum`, through a delegating

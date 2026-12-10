@@ -22,6 +22,9 @@ enum class UnsafeType {
   kUnexpectedSynthFields,
   kMultipleCtors,
   kComplexCtor,
+  kUnknownConstants,
+  kTooManyConstants,
+  kUnstorableInstanceFields,
   kKeptDmethod,
   kKeptVmethod,
   kComplexField,
@@ -78,6 +81,15 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
     break;
   case UnsafeType::kComplexCtor:
     os << "ComplexCtor";
+    break;
+  case UnsafeType::kUnknownConstants:
+    os << "UnknownConstants";
+    break;
+  case UnsafeType::kTooManyConstants:
+    os << "TooManyConstants";
+    break;
+  case UnsafeType::kUnstorableInstanceFields:
+    os << "UnstorableInstanceFields";
     break;
   case UnsafeType::kKeptDmethod:
     os << "KeptDmethod";

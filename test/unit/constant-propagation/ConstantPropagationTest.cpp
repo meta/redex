@@ -240,6 +240,139 @@ TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
   EXPECT_EQ(value->val, 2) << SHOW(cfg);
 }
 
+namespace {
+
+const SourceBlock* find_source_block(cfg::ControlFlowGraph& cfg, uint32_t id) {
+  for (auto* block : cfg.blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      if (sb->id == id) {
+        return sb;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// `:p1` always sets v2 to 1, so its edge into `:join` is forwarded past the
+// branch to `:nz`. `:join` keeps the inflow of `:p2` (15 runs in 40% of the
+// traces) and `:p3` (10 runs in 30%). Returns `:join`'s value afterwards.
+SourceBlock::Val join_after_forwarding_one_of_three_preds() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (load-param v1)
+     (.src_block "LFoo;.bar:(II)V" 0 (40 90))
+     (if-eqz v0 :p1)
+     (.src_block "LFoo;.bar:(II)V" 1 (25 70))
+     (if-eqz v1 :p2)
+     (.src_block "LFoo;.bar:(II)V" 2 (10 30))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v2)
+     (goto :join)
+     (:p2)
+     (.src_block "LFoo;.bar:(II)V" 3 (15 40))
+     (invoke-static () "LFoo;.d:()I")
+     (move-result v2)
+     (goto :join)
+     (:p1)
+     (.src_block "LFoo;.bar:(II)V" 4 (15 40))
+     (invoke-static () "LFoo;.f:()V")
+     (const v2 1)
+     (:join)
+     (.src_block "LFoo;.bar:(II)V" 5 (40 90))
+     (if-eqz v2 :z)
+     (:nz)
+     (.src_block "LFoo;.bar:(II)V" 6 (30 80))
+     (invoke-static () "LFoo;.e:()V")
+     (return-void)
+     (:z)
+     (.src_block "LFoo;.bar:(II)V" 7 (10 30))
+     (return-void)
+    )
+  )");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto* join = find_source_block(code->cfg(), 5);
+  always_assert(join != nullptr);
+  return join->get_at(0);
+}
+
+} // namespace
+
+// `:join` can run as often as its two remaining predecessors together, and
+// appear in as many runs as both together (capped at 100), so it is bounded by
+// their sum, not by the larger of the two.
+TEST_F(ConstantPropagationTest, SourceBlockBoundedBySumOfRemainingPreds) {
+  auto value = join_after_forwarding_one_of_three_preds();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 25);
+  EXPECT_EQ(value->appear100, 70);
+}
+
+// With `disable_violation_fixes` set, the larger remaining predecessor bounds
+// `:join`, as before the sum.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedByLargestRemainingPredWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = join_after_forwarding_one_of_three_preds();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 15);
+  EXPECT_EQ(value->appear100, 40);
+}
+
+// `:sw` reaches `:join` over two switch cases, and `:p1` always sets v2 to 1,
+// so its edge into `:join` is forwarded past the branch to `:nz`. `:join` then
+// runs at most once per run of `:sw`: a block hands control to one successor
+// per execution, however many of its edges lead to the same block.
+TEST_F(ConstantPropagationTest, SourceBlockCountsEachPredecessorOnce) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (load-param v1)
+     (.src_block "LFoo;.bar:(II)V" 0 (20 100))
+     (if-eqz v0 :p1)
+     (:sw)
+     (.src_block "LFoo;.bar:(II)V" 1 (10 50))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v2)
+     (switch v1 (:a :b))
+     (.src_block "LFoo;.bar:(II)V" 2 (0 0))
+     (return-void)
+     (:p1)
+     (.src_block "LFoo;.bar:(II)V" 3 (10 50))
+     (const v2 1)
+     (goto :join)
+     (:a 0)
+     (:b 1)
+     (:join)
+     (.src_block "LFoo;.bar:(II)V" 4 (20 100))
+     (if-eqz v2 :z)
+     (:nz)
+     (.src_block "LFoo;.bar:(II)V" 5 (20 100))
+     (return-void)
+     (:z)
+     (.src_block "LFoo;.bar:(II)V" 6 (0 0))
+     (return-void)
+    )
+  )");
+
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto* join = find_source_block(code->cfg(), 4);
+  ASSERT_NE(join, nullptr);
+  auto value = join->get_at(0);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 10);
+  EXPECT_EQ(value->appear100, 50);
+}
+
 // A method handle call has no callee to resolve. The analyzers that model
 // particular callees must leave it alone, and its result is unknown.
 TEST_F(ConstantPropagationTest, MethodHandleCallWithBoxedAnalyzers) {

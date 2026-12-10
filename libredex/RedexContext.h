@@ -265,8 +265,8 @@ struct RedexContext {
   // counts rather than treating `val` as 0/1 coverage: a duplicated block has
   // its count apportioned across the copies instead of copied verbatim, and a
   // block that loses a predecessor sheds the inflow that departed instead of
-  // being clamped to the MAX over the survivors. Both are correct for coverage
-  // and wrong once vals carry counts.
+  // being bounded by the survivors (`scale_source_blocks`). Both are correct
+  // for coverage and wrong once vals carry counts.
   //
   // Global rather than per-pass, following disable_violation_fixes above,
   // because the affected code is shared services with several owners:

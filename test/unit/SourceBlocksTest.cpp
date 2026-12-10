@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1138,6 +1139,73 @@ TEST_F(SourceBlocksTest, normalize_cfg_raises_to_the_callsite_with_counts) {
   EXPECT_FLOAT_EQ(vals.at(1), 2.5f);
   EXPECT_FLOAT_EQ(vals.at(2), 5.0f);
   EXPECT_FLOAT_EQ(vals.at(3), 5.0f);
+}
+
+namespace {
+
+// The value of a join at (4 80) after `scale_source_blocks`, when its four
+// predecessors ran once each, with the given appearances, in this order.
+SourceBlock::Val scaled_join_after_arms(
+    const std::vector<std::string>& appearances) {
+  std::string arms;
+  for (size_t i = 0; i < appearances.size(); ++i) {
+    arms += "(:arm" + std::to_string(i) + " " + std::to_string(i) + ")\n" +
+            "(.src_block \"LFoo;.bar:(I)V\" " + std::to_string(i + 2) + " (1 " +
+            appearances[i] + "))\n" +
+            "(invoke-static () \"LFoo;.f:()V\")\n(goto :join)\n";
+  }
+  auto code = assembler::ircode_from_string(
+      R"((
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)V" 0 (4 100))
+        (switch v0 (:arm0 :arm1 :arm2 :arm3))
+        (.src_block "LFoo;.bar:(I)V" 1 (0 0))
+        (return-void)
+      )" +
+      arms + R"(
+        (:join)
+        (.src_block "LFoo;.bar:(I)V" 6 (4 80))
+        (return-void)
+      ))");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb != nullptr && sb->id == 6) {
+      always_assert(b->preds().size() == appearances.size());
+      source_blocks::scale_source_blocks(b);
+      return sb->get_at(0);
+    }
+  }
+  not_reached();
+}
+
+} // namespace
+
+// A join's appearance bound is the sum of its predecessors' appearances,
+// summed in ascending order, so it does not depend on the order of the
+// predecessors. Summed in their order in float, 79.5 + 0.1 + 0.2 + 0.2 reads
+// 79.999992 when 79.5 comes first and 80 otherwise, and 80 is a hotness
+// threshold. The second set sums, in ascending order in double, to the float
+// just below 80, whichever order its predecessors come in.
+TEST_F(SourceBlocksTest, scale_source_blocks_sum_ignores_predecessor_order) {
+  auto value = scaled_join_after_arms({"79.5", "0.1", "0.2", "0.2"});
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 4);
+  EXPECT_EQ(value->appear100, 80);
+  auto reversed = scaled_join_after_arms({"0.2", "0.2", "0.1", "79.5"});
+  ASSERT_TRUE(reversed);
+  EXPECT_EQ(reversed->appear100, 80);
+
+  const std::vector<std::string> tiny{"79.999992370605", "3.6954879760742e-6",
+                                      "5.9604637669963e-8",
+                                      "5.9604637669963e-8"};
+  auto forward = scaled_join_after_arms(tiny);
+  auto backward = scaled_join_after_arms({tiny.rbegin(), tiny.rend()});
+  ASSERT_TRUE(forward);
+  ASSERT_TRUE(backward);
+  EXPECT_EQ(forward->appear100, std::nextafter(80.0f, 0.0f));
+  EXPECT_EQ(backward->appear100, forward->appear100);
 }
 
 // With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as

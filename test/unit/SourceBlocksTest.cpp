@@ -513,6 +513,47 @@ TEST_F(SourceBlocksTest, fuzzing_fills_every_block) {
   }
 }
 
+// Fuzzed hot methods get an appear100 drawn from the whole percentage range
+// [0, 100], so an appear100 threshold such as InsertSourceBlocks'
+// `block_appear100_threshold` keeps some of them hot.
+TEST_F(SourceBlocksTest, fuzzing_appear100_is_a_percentage) {
+  constexpr size_t kMethods = 50;
+  constexpr int32_t kThreshold = 50;
+  size_t hot_methods = 0;
+  size_t hot_at_threshold = 0;
+  for (size_t i = 0; i < kMethods; ++i) {
+    auto* method = create_method();
+    method->get_code()->build_cfg();
+    auto& cfg = method->get_code()->cfg();
+
+    insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg,
+                                {SourceBlock::Val::none()},
+                                /*serialize=*/false,
+                                /*insert_after_excs=*/false,
+                                /*enable_fuzzing=*/true);
+
+    auto* sb = get_first_source_block(cfg.entry_block());
+    ASSERT_NE(sb, nullptr);
+    auto appear100 = sb->get_appear100(0);
+    ASSERT_TRUE(appear100);
+    EXPECT_GE(*appear100, 0.0f);
+    EXPECT_LE(*appear100, 100.0f);
+    if (!is_hot(cfg.entry_block())) {
+      continue;
+    }
+    ++hot_methods;
+
+    adjust_block_hits_with_appear100_threshold(&cfg, kThreshold);
+    if (is_hot(cfg.entry_block())) {
+      EXPECT_GE(*appear100, static_cast<float>(kThreshold));
+      ++hot_at_threshold;
+    }
+  }
+  ASSERT_GT(hot_methods, 0u);
+  EXPECT_GT(hot_at_threshold, 0u);
+  EXPECT_LT(hot_at_threshold, hot_methods);
+}
+
 TEST_F(SourceBlocksTest, complex_deserialize_default) {
   auto* method = create_method();
   method->get_code()->build_cfg();

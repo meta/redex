@@ -560,8 +560,10 @@ struct RandomGenerator {
         cold_to_hot_generation_ratio(cold_to_hot_generation_ratio),
         hot_throw_cold_generation_ratio(hot_throw_cold_generation_ratio) {}
 
+  // appear100 is a percentage, in [0, 100].
   float generate_appear100() {
-    return static_cast<float>(uniform_distribution(random_number_generator));
+    return 100.0f *
+           static_cast<float>(uniform_distribution(random_number_generator));
   }
 
   float generate_block_hit() {

@@ -660,6 +660,28 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
   return no_methods;
 }
 
+namespace {
+
+// Whether `insn`, whose callee resolves to `callee`, is a virtual or interface
+// call of one of the graph's dynamic methods.
+bool is_dynamic_dispatch(const Graph& graph,
+                         const IRInstruction* insn,
+                         const DexMethod* callee) {
+  if (insn->opcode() != OPCODE_INVOKE_VIRTUAL &&
+      insn->opcode() != OPCODE_INVOKE_INTERFACE) {
+    return false;
+  }
+  return graph.get_dynamic_methods().count(callee) != 0u;
+}
+
+} // namespace
+
+bool invoke_calls_dynamic_method(const Graph& graph,
+                                 const IRInstruction* insn) {
+  auto* callee = resolve_invoke_method(insn);
+  return callee != nullptr && is_dynamic_dispatch(graph, insn, callee);
+}
+
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn) {
   auto* callee = resolve_invoke_method(insn);
   if (callee == nullptr) {
@@ -670,11 +692,7 @@ bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn) {
   if (callee->rstate.dont_inline()) {
     return true;
   }
-  if (insn->opcode() != OPCODE_INVOKE_VIRTUAL &&
-      insn->opcode() != OPCODE_INVOKE_INTERFACE) {
-    return false;
-  }
-  return graph.get_dynamic_methods().count(callee) != 0u;
+  return is_dynamic_dispatch(graph, insn, callee);
 }
 
 CallgraphStats get_num_nodes_edges(const Graph& graph) {

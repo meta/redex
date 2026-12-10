@@ -471,10 +471,13 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 const MethodBag& get_callee_to_callers(const Graph& graph,
                                        const DexMethod* callee);
 
+// Whether `insn` is a virtual or interface call of one of the graph's dynamic
+// methods (`Graph::get_dynamic_methods`).
+bool invoke_calls_dynamic_method(const Graph& graph, const IRInstruction* insn);
+
 // Whether the graph cannot name the one method `insn` runs: its target is
-// unknown, it is a virtual or interface call of one of the graph's dynamic
-// methods, or its callee is marked DoNotInline. It resolves an invoke-super
-// without its caller.
+// unknown, `invoke_calls_dynamic_method` holds, or its callee is marked
+// DoNotInline. It resolves an invoke-super without its caller.
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn);
 
 struct CallgraphStats {

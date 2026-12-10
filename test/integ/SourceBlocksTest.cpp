@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <json/reader.h>
 
@@ -26,6 +27,7 @@
 #include "DexUtil.h"
 #include "Inliner.h"
 #include "InlinerConfig.h"
+#include "Macros.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -1871,4 +1873,75 @@ TEST_F(SourceBlocksTest, lines_mapping_keeps_same_file_inlined_lines) {
   ASSERT_TRUE(row.isObject());
   EXPECT_EQ(row["default_file"].asString(), "SourceBlocksLinesMapping.kt");
   EXPECT_EQ(lines_of_all_blocks(row), std::set<uint32_t>({16, 21, 22, 23}));
+}
+
+namespace {
+
+constexpr char kProfileFilesSeparator = IS_WINDOWS ? ';' : ':';
+
+Json::Value profile_files_config(const std::string& profile_files) {
+  Json::Value pass_conf = Json::objectValue;
+  pass_conf["profile_files"] = profile_files;
+  pass_conf["force_run"] = true;
+  Json::Value conf_val = Json::objectValue;
+  conf_val["InsertSourceBlocksPass"] = pass_conf;
+  return conf_val;
+}
+
+} // namespace
+
+// A profile list such as "a.csv::b.csv" or "a.csv:" has an entry that names
+// no file. Reading the configuration rejects it before the loader looks for
+// a profile under that name.
+TEST_F(SourceBlocksTest, empty_profile_files_entry_is_rejected) {
+  auto write_profile = [&](const std::string& name,
+                           const std::string& interaction) {
+    auto path = get_configfiles_out_dir() + "/" + name;
+    std::ofstream out(path);
+    out << "interaction,appear#\n"
+        << interaction << ",4\n"
+        << "name,profiled_srcblks_exprs\n";
+    return path;
+  };
+  auto cold_start = write_profile("cold_start.csv", "ColdStart");
+  auto other = write_profile("other.csv", "Other");
+
+  for (const auto& profile_files :
+       {cold_start + kProfileFilesSeparator + kProfileFilesSeparator + other,
+        cold_start + kProfileFilesSeparator}) {
+    InsertSourceBlocksPass isbp{};
+    EXPECT_THAT(
+        [&] {
+          run_passes({&isbp}, nullptr, profile_files_config(profile_files));
+        },
+        ::testing::ThrowsMessage<RedexException>(
+            ::testing::HasSubstr("empty entry")))
+        << profile_files;
+  }
+}
+
+// Each profile file contributes the values of the interaction its header
+// names, and interactions are looked up by name. Two files for the same
+// interaction would leave one of them unreachable by name, so the pass
+// rejects them and names the interaction.
+TEST_F(SourceBlocksTest, duplicate_profile_interaction_is_rejected) {
+  auto write_profile = [&](const std::string& name) {
+    auto path = get_configfiles_out_dir() + "/" + name;
+    std::ofstream out(path);
+    out << "interaction,appear#\n"
+        << "ColdStart,4\n"
+        << "name,profiled_srcblks_exprs\n"
+        << "Lcom/facebook/redextest/SourceBlocksTest;.bar:()V,(0.1:0.2)\n";
+    return path;
+  };
+  auto profile_files = write_profile("first.csv") + kProfileFilesSeparator +
+                       write_profile("second.csv");
+
+  InsertSourceBlocksPass isbp{};
+  EXPECT_THAT(
+      [&] {
+        run_passes({&isbp}, nullptr, profile_files_config(profile_files));
+      },
+      ::testing::ThrowsMessage<RedexException>(::testing::HasSubstr(
+          "More than one profile declares interaction ColdStart")));
 }

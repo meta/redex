@@ -336,9 +336,6 @@ struct ProfileFile {
 
   static std::unique_ptr<ProfileFile> prepare_profile_file(
       const std::string& profile_file_name) {
-    if (profile_file_name.empty()) {
-      return std::unique_ptr<ProfileFile>();
-    }
     auto file = RedexMappedFile::open(profile_file_name, /*read_only=*/true);
     MethodMeta meta;
     UnresolvedMethods unresolved_methods;
@@ -441,6 +438,29 @@ struct ProfileFile {
         std::move(unresolved_methods), std::move(access_methods));
   }
 };
+
+// Splits the `profile_files` option into file names. An empty entry, as in
+// "a.csv::b.csv" or "a.csv:", names no file and is rejected.
+std::vector<std::string> split_profile_files(const std::string& profile_files) {
+  std::vector<std::string> files;
+  if (profile_files.empty()) {
+    return files;
+  }
+  boost::split(files, profile_files, [](const auto& c) {
+    constexpr char separator =
+#if IS_WINDOWS
+        ';';
+#else
+        ':';
+#endif
+    return c == separator;
+  });
+  for (const auto& file : files) {
+    always_assert_log(!file.empty(), "profile_files has an empty entry: \"%s\"",
+                      profile_files.c_str());
+  }
+  return files;
+}
 
 struct Injector {
   ConfigFiles& conf;
@@ -1049,7 +1069,11 @@ struct Injector {
 
     UnorderedMap<std::string, size_t> interaction_indices;
     for (size_t i = 0; i != container.size(); ++i) {
-      interaction_indices[fn(container[i])] = i;
+      const auto& interaction = fn(container[i]);
+      bool inserted = interaction_indices.emplace(interaction, i).second;
+      always_assert_log(inserted,
+                        "More than one profile declares interaction %s.",
+                        interaction.c_str());
     }
     g_redex->set_sb_interaction_index(interaction_indices);
   }
@@ -1089,19 +1113,9 @@ struct Injector {
       return lhs < rhs;
     };
 
-    if (!profile_files_str.empty()) {
+    auto files = split_profile_files(profile_files_str);
+    if (!files.empty()) {
       Timer t("reading files");
-      std::vector<std::string> files;
-      boost::split(files, profile_files_str, [](const auto& c) {
-        constexpr char separator =
-#if IS_WINDOWS
-            ';';
-#else
-          ':';
-#endif
-        return c == separator;
-      });
-
       profile_files.resize(files.size());
       workqueue_run_for<size_t>(0, files.size(), [&](size_t i) {
         profile_files.at(i) = ProfileFile::prepare_profile_file(files.at(i));
@@ -1180,6 +1194,9 @@ void InsertSourceBlocksPass::bind_config() {
        "inserts no source blocks unless source-block injection is "
        "enabled; then their values normally come from method-profile "
        "coverage.");
+  // Reject a malformed list once the configuration is read, before any
+  // profile is read.
+  after_configuration([this] { split_profile_files(m_profile_files); });
   bind("default_value", m_use_default_value, m_use_default_value,
        "Use a default value for the inserted source blocks. The default value "
        "is defined in SourceBlocks.cpp");

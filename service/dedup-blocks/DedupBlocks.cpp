@@ -67,6 +67,7 @@
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "SourceBlocksUtils.h"
 #include "Trace.h"
 #include "TypeInference.h"
 
@@ -1164,15 +1165,56 @@ class DedupBlocksImpl {
     return it;
   }
 
-  // copy over the last source block of the main block to the commmon block
-  void copy_last_source_block(cfg::Block* block, cfg::Block* split_block) {
-    SourceBlock* last_src_blk = source_blocks::get_last_source_block(block);
-    if (last_src_blk == nullptr) {
-      return;
+  // The source block whose counts hold at the start of `split_block`, the
+  // part of `block` after the split point. Execution can leave a block early
+  // only at an instruction that can throw, so every point between two such
+  // instructions runs equally often. The nearest source block before the split
+  // point in `block` (the last of its chain), or after it in `split_block`,
+  // counts the split point only if no instruction that can throw lies in
+  // between. nullptr when no source block qualifies.
+  static SourceBlock* find_split_entry_source_block(cfg::Block* block,
+                                                    cfg::Block* split_block) {
+    for (auto it = block->rbegin(); it != block->rend(); ++it) {
+      if (it->type == MFLOW_SOURCE_BLOCK) {
+        return it->src_block->get_last_in_chain();
+      }
+      if (it->type == MFLOW_OPCODE && opcode::can_throw(it->insn->opcode())) {
+        break;
+      }
     }
-    auto new_sb = std::make_unique<SourceBlock>(*last_src_blk);
-    new_sb->id = SourceBlock::kSyntheticId;
-    new_sb->next = nullptr;
+    for (auto& mie : *split_block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        return mie.src_block.get();
+      }
+      if (mie.type == MFLOW_OPCODE && opcode::can_throw(mie.insn->opcode())) {
+        break;
+      }
+    }
+    return nullptr;
+  }
+
+  // Give the split block an entry source block with the counts of its start.
+  // When no source block records them, as right after a call with no source
+  // block behind it, the entry source block's counts are unknown.
+  // `disable_violation_fixes` keeps the copy of `block`'s last source block
+  // this replaced.
+  void insert_split_entry_source_block(cfg::Block* block,
+                                       cfg::Block* split_block) {
+    auto* entry_src_blk =
+        g_redex->disable_violation_fixes
+            ? source_blocks::get_last_source_block(block)
+            : find_split_entry_source_block(block, split_block);
+    std::unique_ptr<SourceBlock> new_sb;
+    if (entry_src_blk != nullptr) {
+      new_sb = source_blocks::clone_as_synthetic(entry_src_blk);
+    } else {
+      SourceBlock* last_src_blk = source_blocks::get_last_source_block(block);
+      if (last_src_blk == nullptr) {
+        return;
+      }
+      new_sb = source_blocks::clone_as_synthetic(last_src_blk, nullptr,
+                                                 SourceBlock::Val::none());
+    }
     auto it = first_non_remark(split_block);
     if (it != split_block->end() && it->type == MFLOW_OPCODE &&
         opcode::is_move_result_any(it->insn->opcode())) {
@@ -1211,7 +1253,7 @@ class DedupBlocksImpl {
                                          cfg::Block* split_block) {
     auto head = first_non_remark(split_block);
     if (head == split_block->end() || head->type != MFLOW_SOURCE_BLOCK) {
-      copy_last_source_block(block, split_block);
+      insert_split_entry_source_block(block, split_block);
     } else if (!g_redex->disable_violation_fixes) {
       copy_first_source_block(block, split_block);
     }

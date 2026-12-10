@@ -8,6 +8,7 @@
 #include <array>
 #include <gtest/gtest.h>
 #include <map>
+#include <optional>
 #include <utility>
 
 #include "CppUtil.h"
@@ -3474,4 +3475,236 @@ TEST_F(DedupBlocksTest, mergeIfEqComparingInts) {
   )";
   auto expected_code = assembler::ircode_from_string(expected_str);
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
+}
+
+namespace {
+
+// Runs DedupBlocks on `method` and returns the count of the first source block
+// of the one block left that sets v3, or nullopt if that count is unknown.
+std::optional<float> run_and_get_v3_block_count(DexMethod* method) {
+  auto* code = method->get_code();
+  code->build_cfg();
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+  std::vector<cfg::Block*> v3_blocks;
+  for (auto* b : code->cfg().blocks()) {
+    for (const auto& mie : InstructionIterable(b)) {
+      if (mie.insn->opcode() == OPCODE_CONST && mie.insn->dest() == 3) {
+        v3_blocks.push_back(b);
+        break;
+      }
+    }
+  }
+  EXPECT_EQ(v3_blocks.size(), 1u);
+  std::optional<float> count;
+  if (v3_blocks.size() == 1) {
+    auto* sb = source_blocks::get_first_source_block(v3_blocks[0]);
+    EXPECT_NE(sb, nullptr);
+    if (sb != nullptr) {
+      count = sb->get_val(0);
+    }
+  }
+  code->clear_cfg();
+  return count;
+}
+
+} // namespace
+
+// Each arm calls a method and then sets the same constants, so the constants
+// are split off into one shared block. The arms' source blocks come before the
+// calls and count every run that made the call, also the runs in which the call
+// threw; here each call returns in one run of ten, which the join's count
+// shows. Neither arm has a source block after its call, so nothing records
+// how often each call returns, and the shared block's count is unknown, not
+// the 2.0 of the two arms' entries.
+TEST_F(DedupBlocksTest, splitPostfixAfterCallLeavesSharedTailCountUnknown) {
+  auto* method = get_fresh_method("splitPostfixAfterCall");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixAfterCall:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (.src_block "LTestClass;.splitPostfixAfterCall:()V" 1 (1.0 1.0))
+      (invoke-static () "LFoo;.callA:()V")
+      (const v1 7)
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (.src_block "LTestClass;.splitPostfixAfterCall:()V" 2 (1.0 1.0))
+      (invoke-static () "LFoo;.callB:()V")
+      (const v1 7)
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixAfterCall:()V" 3 (0.2 1.0))
+      (return-void)
+    )
+  )"));
+  EXPECT_EQ(run_and_get_v3_block_count(method), std::nullopt);
+}
+
+// A call inside the shared tail separates its source block from the split
+// point, so that source block does not count the split point either.
+TEST_F(DedupBlocksTest, splitPostfixAfterCallSkipsSourceBlockBehindTailCall) {
+  auto* method = get_fresh_method("splitPostfixBehindTailCall");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 1 (1.0 1.0))
+      (invoke-static () "LFoo;.callA:()V")
+      (invoke-static () "LFoo;.callC:()V")
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 2 (0.1 1.0))
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 3 (1.0 1.0))
+      (invoke-static () "LFoo;.callB:()V")
+      (invoke-static () "LFoo;.callC:()V")
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 4 (0.1 1.0))
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixBehindTailCall:()V" 5 (0.2 1.0))
+      (return-void)
+    )
+  )"));
+  EXPECT_EQ(run_and_get_v3_block_count(method), std::nullopt);
+}
+
+// Source blocks with no instruction between them form a chain, whose last
+// member is the one nearest the split point after the arms' own `const v2`:
+// each arm's chain ends with 0.1, so the shared block counts 0.2, not the
+// 1.0 + 1.0 of the chain heads.
+TEST_F(DedupBlocksTest, splitPostfixTakesLastSourceBlockOfChain) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  auto* method = get_fresh_method("splitPostfixAfterChain");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (invoke-static () "LFoo;.callA:()V")
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 1 (1.0 1.0))
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 2 (0.1 1.0))
+      (const v2 1)
+      (const v1 7)
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (invoke-static () "LFoo;.callB:()V")
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 3 (1.0 1.0))
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 4 (0.1 1.0))
+      (const v2 2)
+      (const v1 7)
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixAfterChain:()V" 5 (0.2 1.0))
+      (return-void)
+    )
+  )"));
+  auto count = run_and_get_v3_block_count(method);
+  ASSERT_TRUE(count);
+  EXPECT_FLOAT_EQ(*count, 0.2f);
+}
+
+// With `disable_violation_fixes` set, each split-off tail gets a copy of its
+// arm's last source block, across the call, as before the fix; the fold then
+// keeps the max of the two copies, 1.0.
+TEST_F(DedupBlocksTest, splitPostfixAfterCallWithDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* method = get_fresh_method("splitPostfixAfterCallDisabledFixes");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixAfterCallDisabledFixes:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (.src_block "LTestClass;.splitPostfixAfterCallDisabledFixes:()V" 1 (1.0 1.0))
+      (invoke-static () "LFoo;.callA:()V")
+      (const v1 7)
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (.src_block "LTestClass;.splitPostfixAfterCallDisabledFixes:()V" 2 (1.0 1.0))
+      (invoke-static () "LFoo;.callB:()V")
+      (const v1 7)
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixAfterCallDisabledFixes:()V" 3 (0.2 1.0))
+      (return-void)
+    )
+  )"));
+  auto count = run_and_get_v3_block_count(method);
+  ASSERT_TRUE(count);
+  EXPECT_FLOAT_EQ(*count, 1.0f);
+}
+
+// The arms call a method and then set the same constants, with a source block
+// between the constants that records how often the call returned. Nothing
+// between the call and that source block can throw, so the shared block starts
+// with its count.
+TEST_F(DedupBlocksTest, splitPostfixAfterCallTakesCountFromSharedTail) {
+  auto* method = get_fresh_method("splitPostfixAfterCallCounted");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 1 (1.0 1.0))
+      (invoke-static () "LFoo;.callA:()V")
+      (const v1 7)
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 2 (0.1 1.0))
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 3 (1.0 1.0))
+      (invoke-static () "LFoo;.callB:()V")
+      (const v1 7)
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 4 (0.1 1.0))
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixAfterCallCounted:()V" 5 (0.2 1.0))
+      (return-void)
+    )
+  )"));
+  auto count = run_and_get_v3_block_count(method);
+  ASSERT_TRUE(count);
+  EXPECT_FLOAT_EQ(*count, 0.2f);
+}
+
+// When nothing between the arms' source blocks and the split point can throw,
+// every run that enters an arm reaches the shared block, which runs as often
+// as both arms together.
+TEST_F(DedupBlocksTest, splitPostfixAfterNonThrowingInsnKeepsArmCounts) {
+  auto* method = get_fresh_method("splitPostfixAfterConst");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LTestClass;.splitPostfixAfterConst:()V" 0 (2.0 1.0))
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (if-eqz v0 :b)
+      (.src_block "LTestClass;.splitPostfixAfterConst:()V" 1 (1.0 1.0))
+      (const v2 1)
+      (const v1 7)
+      (const v3 8)
+      (goto :join)
+      (:b)
+      (.src_block "LTestClass;.splitPostfixAfterConst:()V" 2 (1.0 1.0))
+      (const v2 2)
+      (const v1 7)
+      (const v3 8)
+      (:join)
+      (.src_block "LTestClass;.splitPostfixAfterConst:()V" 3 (2.0 1.0))
+      (return-void)
+    )
+  )"));
+  auto count = run_and_get_v3_block_count(method);
+  ASSERT_TRUE(count);
+  EXPECT_FLOAT_EQ(*count, 2.0f);
 }

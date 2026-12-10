@@ -3420,15 +3420,25 @@ void write_classes_to_multiple_dexes(
         static_cast<size_t>(options.parallel_dex_writing_max_batch_size));
     std::vector<DexState> states(batch_size);
 
-    // Gather in dex order before any dex-local mutations start.
+    // Gather before any dex-local mutations start. Building a dex's
+    // GatheredTypes reads that dex's classes, with their code, annotations and
+    // debug items, and the strings, types, fields, methods, protos, call sites
+    // and method handles they reference. Dexes may share those, but nothing
+    // changes them while the batch is gathered, and its only shared writes,
+    // creating the empty string and trace logging, are thread-safe. So the
+    // dexes of a batch are gathered in parallel; the trace lines of different
+    // dexes may interleave.
+    auto batch_gtypes = workqueue_map<std::shared_ptr<GatheredTypes>>(
+        batch_size, [&](size_t i, std::shared_ptr<GatheredTypes>& gtypes) {
+          gtypes = std::make_shared<GatheredTypes>(&dexen[batch_start + i]);
+        });
     for (size_t i = 0; i < batch_size; ++i) {
       auto& state = states[i];
       const size_t dex_number = batch_start + i;
       auto* classes = &dexen[dex_number];
-      auto gtypes = std::make_shared<GatheredTypes>(classes);
       state.filename = context.output_dir + "/" + dex_name(store, dex_number);
       state.output = std::make_unique<DexOutput>(
-          state.filename.c_str(), classes, std::move(gtypes),
+          state.filename.c_str(), classes, std::move(batch_gtypes[i]),
           conf.normal_primary_dex(), store_number, &store_name, dex_number,
           context.debug_info_kind, context.iodi_metadata, conf,
           context.position_mapper, context.method_to_id,

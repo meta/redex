@@ -3011,3 +3011,162 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
   EXPECT_FALSE(add_source_blocks_pairwise(block, other->cfg().entry_block()));
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
 }
+
+namespace {
+
+// Logs `method` the way `methods_to_vis` asks for, with the
+// `print_all_violations` listing when `print_all` is set, and returns the log.
+std::string log_hot_no_hot_pred(DexMethod* method,
+                                bool ignore_undefined = false,
+                                bool print_all = false) {
+  ::Scope scope{type_class(method->get_class())};
+  ViolationsHelper::Params params;
+  params.kinds = {ViolationsHelper::Violation::kHotNoHotPred};
+  params.to_vis = {show(method)};
+  params.ignore_undefined = ignore_undefined;
+  params.print_all_violations = print_all;
+  testing::internal::CaptureStderr();
+  ViolationsHelper vh(std::move(params), scope);
+  auto log = testing::internal::GetCapturedStderr();
+  vh.silence();
+  return log;
+}
+
+// The ids of the source blocks the HotNoHotPred printout in `log` marks as
+// violations. A marker sits on the line right after the source block it marks.
+std::vector<uint32_t> marked_hot_no_hot_pred(const std::string& log) {
+  static const std::regex kSourceBlockLine(R"(SOURCE-BLOCKS: \S+@(\d+)\()");
+  std::vector<uint32_t> marked;
+  std::string previous;
+  std::istringstream lines(log);
+  for (std::string line; std::getline(lines, line); previous = line) {
+    if (line.find("!!! HOT BLOCK NO HOT PRED") == std::string::npos) {
+      continue;
+    }
+    std::smatch match;
+    if (std::regex_search(previous, match, kSourceBlockLine)) {
+      marked.push_back(static_cast<uint32_t>(std::stoul(match[1].str())));
+    } else {
+      ADD_FAILURE() << "marker after a line without a source block:\n" << log;
+    }
+  }
+  return marked;
+}
+
+std::vector<uint32_t> marked_hot_no_hot_pred(DexMethod* method,
+                                             bool ignore_undefined = false) {
+  return marked_hot_no_hot_pred(log_hot_no_hot_pred(method, ignore_undefined));
+}
+
+size_t count_hot_no_hot_pred(DexMethod* method, bool ignore_undefined = false) {
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto count = compute(ViolationsHelper::Violation::kHotNoHotPred, code->cfg(),
+                       ignore_undefined);
+  code->clear_cfg();
+  return count;
+}
+
+} // namespace
+
+// The `then` block runs in the second interaction, where its only predecessor
+// never ran. The printout must mark the block the count counts, rather than
+// accept it because the predecessor ran in some other interaction.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_compares_each_interaction) {
+  auto* method = create_method("LNoHotPredInteraction");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (1.0 1.0) (0.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (0.0 1.0) (1.0 1.0))
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0) (1.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{1});
+
+  // The `print_all_violations` listing names the block's predecessor.
+  auto log = log_hot_no_hot_pred(method, /*ignore_undefined=*/false,
+                                 /*print_all=*/true);
+  EXPECT_NE(log.find("HotNoHotPred: B0, "), std::string::npos) << log;
+}
+
+// The `then` block runs twice as often as its only predecessor.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_compares_counts) {
+  auto* method = create_method("LNoHotPredCounts");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (2.0 1.0))
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (2.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{1});
+}
+
+// A block is judged by its first source block. Source block 2 is hot after a
+// cold source block in the same block, which is a chain problem, not a block
+// without hot predecessors.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_printout_checks_first_source_block) {
+  auto* method = create_method("LNoHotPredFirst");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (0.0 0.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (0.0 0.0))
+      (invoke-static () "LFoo;.baz:()V")
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method), 0u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method), std::vector<uint32_t>{});
+}
+
+// With `ignore_undefined`, the `then` block's missing second value must not
+// hide the violation in its first interaction from the printout when the count
+// counts it.
+TEST_F(SourceBlocksTest,
+       hot_no_hot_pred_printout_handles_undefined_like_count) {
+  auto* method = create_method("LNoHotPredUndefined");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (0.0 1.0) (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LFoo;.bar:()V" 1 (1.0 1.0) ())
+      (const v1 0)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0) (1.0 1.0))
+      (return-void)
+    )
+  )"));
+
+  EXPECT_EQ(count_hot_no_hot_pred(method, /*ignore_undefined=*/true), 1u);
+  EXPECT_EQ(marked_hot_no_hot_pred(method, /*ignore_undefined=*/true),
+            std::vector<uint32_t>{1});
+}

@@ -739,7 +739,8 @@ TEST_F(OptimizeEnumsTest, substituteTakesLastSourceBlockOfChain) {
   EXPECT_EQ(*sb->get_val(0), 3.0f);
 }
 
-// An enum with an instance kept only in its values array is not boxed.
+// An enum with an instance kept only in its values array is not boxed, and the
+// pass records why.
 TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
   DexStoresVector stores({create_enum_store()});
   ClassCreator cc(DexType::make_type("LBaz;"));
@@ -799,11 +800,14 @@ TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
 
   optimize_enums::OptimizeEnumsPass pass;
   PassManager manager({&pass});
+  auto dir = redex::make_tmp_dir("OptimizeEnumsTest%%%%%%%%");
   ConfigFiles conf(Json::nullValue);
   conf.parse_global_config();
+  conf.set_outdir(dir.path);
   manager.run_passes(stores, conf);
 
   EXPECT_EQ(baz->get_super_class(), type::java_lang_Enum());
+  EXPECT_THAT(read_unsafe_enums(conf), HasSubstr("LBaz;: UnknownConstants\n"));
 }
 
 namespace {
@@ -837,7 +841,8 @@ TEST_F(OptimizeEnumsTest, enumWithTooManyConstantsIsKeptWithReason) {
 }
 
 // An enum without <clinit>, as an enum without constants is left once passes
-// delete its empty values array and then the empty <clinit>, is kept.
+// delete its empty values array and then the empty <clinit>, is kept, and the
+// pass records why.
 TEST_F(OptimizeEnumsTest, enumWithoutClinitIsKept) {
   DexStoresVector stores({create_enum_store()});
   ClassCreator cc(DexType::make_type("LNoInit;"));
@@ -862,12 +867,16 @@ TEST_F(OptimizeEnumsTest, enumWithoutClinitIsKept) {
   Json::Value conf_obj;
   conf_obj["OptimizeEnumsPass"] =
       pass_option("box_enums_without_values_array", true);
+  auto dir = redex::make_tmp_dir("OptimizeEnumsTest%%%%%%%%");
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
+  conf.set_outdir(dir.path);
   PassManager manager({&pass}, conf, RedexOptions{});
   manager.run_passes(stores, conf);
 
   EXPECT_EQ(no_init->get_super_class(), type::java_lang_Enum());
+  EXPECT_THAT(read_unsafe_enums(conf),
+              HasSubstr("LNoInit;: UnknownConstants\n"));
 }
 
 // One allocation instruction inside a loop can create both a named constant

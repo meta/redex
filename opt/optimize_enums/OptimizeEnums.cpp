@@ -317,8 +317,11 @@ class OptimizeEnums {
      * rejects an enum that code uses as one of its interfaces.
      */
 
+    always_assert(config.override_graph != nullptr);
+    optimize_enums::ConstantReadSummaries reads(*config.override_graph);
     auto is_safe_enum = [this, &base_enum_check, support_kt_19_enum_entries,
-                         &config](const DexClass* cls, UnsafeTypes& utypes) {
+                         &config,
+                         &reads](const DexClass* cls, UnsafeTypes& utypes) {
       if (!base_enum_check(cls)) {
         return false;
       }
@@ -397,6 +400,20 @@ class OptimizeEnums {
             return type::is_primitive(type) || type == type::java_lang_String();
           })) {
         utypes.insert(UnsafeType::kComplexField);
+      }
+
+      if (utypes.empty()) {
+        // Before the usage analysis, so that every enum that passes the checks
+        // and the usage analysis is boxed, and redex-unsafe-enums.txt names the
+        // check each rejected enum fails.
+        auto result = optimize_enums::check_transformable(cls, config, &reads);
+        if (const auto* blocker = std::get_if<UnsafeType>(&result)) {
+          utypes.insert(*blocker);
+        } else {
+          config.enum_attributes.emplace(
+              cls->get_type(),
+              std::get<optimize_enums::EnumAttributes>(std::move(result)));
+        }
       }
 
       return utypes.empty();

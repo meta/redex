@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "ConcurrentContainers.h"
+#include "EnumClinitAnalysis.h"
 #include "MethodOverrideGraph.h"
 
 class XStoreRefs;
@@ -122,6 +123,12 @@ struct Config {
    */
   bool create_init_class_insns{true};
   ConcurrentSet<const DexType*> candidate_enums;
+  /**
+   * What `check_transformable` found in the `<clinit>` of each enum it
+   * admitted, recorded before the usage analysis and before the transformation
+   * changes any code.
+   */
+  InsertOnlyConcurrentMap<const DexType*, EnumAttributes> enum_attributes;
 
   explicit Config(uint32_t max_size) : max_enum_size(max_size) {}
 };

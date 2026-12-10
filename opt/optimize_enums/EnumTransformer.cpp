@@ -1647,20 +1647,15 @@ class EnumTransformer final {
   EnumTransformer(const Config& config, DexStoresVector* stores)
       : m_stores(*stores), m_int_objs(0) {
     m_enum_util = std::make_unique<EnumUtil>(config);
-    always_assert(config.override_graph != nullptr);
-    optimize_enums::ConstantReadSummaries reads(*config.override_graph);
     for (const auto& enum_type : UnorderedIterable(config.candidate_enums)) {
       auto* enum_cls = type_class(enum_type);
-      auto result =
-          optimize_enums::check_transformable(enum_cls, config, &reads);
-      const auto* checked = std::get_if<EnumAttributes>(&result);
-      if (checked == nullptr) {
-        continue;
-      }
-      const auto& attributes = *checked;
+      // check_transformable analyzed the candidate before the transformation
+      // changed any code.
+      const auto& attributes = config.enum_attributes.at(enum_type);
       size_t num_enum_constants = attributes.m_constants_map.size();
-      // check_transformable computed this too, from the same constructors and
-      // instance fields, and nothing has changed them since.
+      // Recomputed rather than recorded: it reads only this enum's constructors
+      // and instance fields, and earlier iterations, each of which changes only
+      // its own enum, leave them as check_transformable saw them.
       auto stored_fields = collect_stored_fields(enum_cls, attributes, config);
       always_assert_log(stored_fields, "%s", SHOW(enum_cls));
       store_instance_fields(enum_cls, *stored_fields, attributes,

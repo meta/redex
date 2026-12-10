@@ -598,8 +598,9 @@ AnalyzeScopeResult analyze_scope(
   summary_map_ptr->emplace(method::java_lang_Object_ctor(), EscapeSummary{});
 
   auto affected_methods = std::make_unique<ConcurrentSet<const DexMethod*>>();
-  walk::parallel::code(scope, [&](const DexMethod* method, IRCode&) {
+  walk::parallel::code(scope, [&](const DexMethod* method, IRCode& code) {
     if (!only_methods_in_call_graph || call_graph.has_node(method)) {
+      code.cfg().calculate_exit_block();
       affected_methods->insert(method);
     }
   });

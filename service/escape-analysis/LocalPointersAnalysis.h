@@ -422,6 +422,8 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  * call graph are analyzed. Every callee of such a method has a node too, so
  * their summaries are the same as when analyzing the whole scope; the other
  * methods get neither a summary nor a FixpointIterator.
+ *
+ * The exit block of every analyzed method is computed first.
  */
 AnalyzeScopeResult analyze_scope(
     const Scope&,

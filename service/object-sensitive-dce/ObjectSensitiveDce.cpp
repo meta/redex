@@ -72,11 +72,6 @@ class CallGraphStrategy final : public ptrs::EscapeCallGraphStrategy {
 } // namespace
 
 void ObjectSensitiveDce::dce() {
-  walk::parallel::code(m_scope, [&](const DexMethod* /*method*/, IRCode& code) {
-    always_assert(code.cfg_built());
-    // The backwards used_vars::FixpointIterator analysis will need it later.
-    code.cfg().calculate_exit_block();
-  });
   auto call_graph = call_graph::Graph(CallGraphStrategy(
       m_method_override_graph, m_scope, m_pure_methods, *m_escape_summaries,
       *m_effect_summaries, m_big_override_threshold));
@@ -115,6 +110,8 @@ void ObjectSensitiveDce::dce() {
         local_invokes_with_summaries[insn->opcode()]++;
       }
     }
+    // This backwards analysis needs the exit block, which `analyze_scope`
+    // computed.
     uv::FixpointIterator used_vars_fp_iter(*ptrs_fp_iter_map.at_unsafe(method),
                                            std::move(summary_map), cfg, method);
     used_vars_fp_iter.run(uv::UsedVarsSet());

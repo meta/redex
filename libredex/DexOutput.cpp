@@ -3075,6 +3075,12 @@ int check_class_order(DexClasses* dex) {
 
 } // namespace
 
+void write_empty_class_rename_map(const ConfigFiles& config_files) {
+  const auto filename = config_files.metafile(REDEX_PG_MAPPING);
+  std::ofstream ofs(filename, std::ofstream::trunc);
+  always_assert_log(ofs.good(), "Cannot write %s", filename.c_str());
+}
+
 void DexOutput::write_symbol_files() {
   if (m_debug_info_kind != DebugInfoKind::NoCustomSymbolication) {
     write_method_mapping(m_method_mapping_filename, &m_dodx, m_classes,

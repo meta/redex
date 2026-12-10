@@ -1799,6 +1799,7 @@ void redex_backend(ConfigFiles& conf,
       conf.get_json_config().get("preserve_input_dexes", false);
   if (should_preserve_input_dexes) {
     TRACE(MAIN, 1, "Skipping writing output dexes as configured");
+    write_empty_class_rename_map(conf);
   } else {
     always_assert(!stores.empty());
     const auto& dex_magic = stores[0].get_dex_magic();

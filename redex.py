@@ -1639,7 +1639,7 @@ def get_compression_list() -> typing.List[CompressionEntry]:
         ),
         CompressionEntry(
             "Redex Class Rename Map",
-            lambda args: not _is_preserve_input_dexes(args),
+            lambda args: True,
             False,
             ["redex-class-rename-map.txt"],
             [],

@@ -150,10 +150,12 @@ bool UpCodeMotionPass::gather_instructions_to_insert(
     cfg::Edge* goto_edge,
     std::vector<IRInstruction*>* instructions_to_insert) {
   cfg::Block* branch_block = branch_edge->target();
-  // The branch edge target block must end in a goto, and
-  // have a unique predecessor.
+  // The branch edge target block must end in a goto, and the branch edge must
+  // be the only way into it: otherwise its moved instructions would no longer
+  // run on the other ways in. That excludes the entry block, which the
+  // method's start also enters.
   if (branch_block->branchingness() != opcode::BRANCH_GOTO ||
-      branch_block->preds().size() != 1) {
+      !branch_block->is_uniquely_reached_via_pred()) {
     TRACE(UCM, 5, "[up code motion] giving up: branch block");
     return false;
   }

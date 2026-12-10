@@ -9,8 +9,10 @@
 
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "IROpcode.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
+#include "Show.h"
 #include "UpCodeMotion.h"
 
 class UpCodeMotionTest : public RedexTest {};
@@ -524,4 +526,70 @@ TEST_F(UpCodeMotionTest, transformation_proceeds_without_instrument_mode) {
   )";
 
   test(code_str, expected_str, 1, 1, 0, 0);
+}
+
+// The entry block is also entered at the method's start, which no edge in
+// `preds()` records. Moving its instructions before a branch to it and
+// removing it would leave the method starting at its successor, which reads
+// the moved register before any definition. Unlike `test`, this asserts the
+// CFG shape first, so a fixture the assembler builds differently fails instead
+// of passing without reaching the check, and compares the CFG itself, which
+// does not depend on how linearization orders the blocks.
+void expect_entry_block_kept(const std::string& code_str) {
+  auto code = assembler::ircode_from_string(code_str);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* entry = cfg.entry_block();
+  ASSERT_EQ(opcode::BRANCH_GOTO, entry->branchingness());
+  ASSERT_EQ(1u, entry->preds().size());
+  ASSERT_EQ(opcode::BRANCH_IF, entry->preds().front()->src()->branchingness());
+  ASSERT_NE(entry, entry->goes_to());
+  const auto before = show(cfg);
+  const auto stats = UpCodeMotionPass::process_code(
+      /* is_static */ true, /* declaring_type */ nullptr,
+      DexTypeList::make_type_list({}), code.get(),
+      /* is_branch_hot_check */ false);
+  EXPECT_EQ(0u, stats.branches_moved_over);
+  EXPECT_EQ(before, show(cfg));
+}
+
+// The loop backedge to the entry block is the branch edge.
+TEST_F(UpCodeMotionTest, entry_backedge_keeps_first_definition) {
+  expect_entry_block_kept(R"(
+    (
+      (:entry)
+      (const v0 7)
+      (:header)
+      (invoke-static (v0) "LFoo;.use:(I)Z")
+      (move-result v1)
+      (if-nez v1 :header)
+      (invoke-static () "LFoo;.again:()Z")
+      (move-result v0)
+      (if-nez v0 :entry)
+      (const v0 0)
+      (return v0)
+    )
+  )");
+}
+
+// The loop backedge to the entry block is the goto edge, so the pass would
+// invert the branch before moving.
+TEST_F(UpCodeMotionTest, entry_backedge_on_goto_edge_keeps_first_definition) {
+  expect_entry_block_kept(R"(
+    (
+      (:entry)
+      (const v0 7)
+      (:header)
+      (invoke-static (v0) "LFoo;.use:(I)Z")
+      (move-result v1)
+      (if-nez v1 :header)
+      (invoke-static () "LFoo;.again:()Z")
+      (move-result v0)
+      (if-eqz v0 :exit)
+      (goto :entry)
+      (:exit)
+      (const v0 0)
+      (return v0)
+    )
+  )");
 }

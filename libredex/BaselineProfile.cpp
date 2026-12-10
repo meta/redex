@@ -392,10 +392,10 @@ get_baseline_profiles(
     uint32_t huge_method_max,
     UnorderedSet<const DexMethodRef*>* method_refs_without_def,
     bool apply_forced_flags) {
-  UnorderedSet<const DexMethodRef*> method_candidates;
+  InsertOnlyConcurrentSet<const DexMethodRef*> method_candidates;
   UnorderedSet<DexClass*> class_candidates;
   walk::classes(scope, [&](DexClass* cls) { class_candidates.insert(cls); });
-  walk::code(scope, [&](DexMethod* method, const IRCode&) {
+  walk::parallel::code(scope, [&](DexMethod* method, const IRCode&) {
     method_candidates.insert(method);
   });
   UnorderedMap<std::string, BaselineProfile> baseline_profiles;

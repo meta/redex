@@ -754,19 +754,29 @@ ViolationsAndPotentialViolations hot_no_hot_pred_violations(
 struct ChainAndDomState {
   const SourceBlock* last{nullptr};
   cfg::Block* dom_block{nullptr};
+  // True until the first source block of the current basic block is checked.
+  bool first_in_block{true};
+  // True if any instruction that we've encountered since the last source
+  // block can throw.
+  bool prev_insn_can_throw{false};
   size_t violations{0};
   size_t possible_violations{0};
 };
 
+// Checks `sb`, a chain head or a later member, against the previous source
+// block, then records `sb` as the previous one and clears both flags. For the
+// first source block of a basic block, the previous one is the last source
+// block entry of the nearest dominator that has one (the entry's head, if it
+// is a chain). Members of a chain are adjacent, so a throwing instruction can
+// only sit before the head.
 template <uint32_t kMaxInteraction>
 void chain_and_dom_update(
     cfg::Block* block,
     const SourceBlock* sb,
-    bool first_in_block,
-    bool prev_insn_can_throw,
     ChainAndDomState& state,
     const dominators::SimpleFastDominators<cfg::GraphInterface>& dom,
     bool ignore_undefined) {
+  const bool first_in_block = state.first_in_block;
   if (first_in_block) {
     state.last = nullptr;
     // Reset alongside `last`: the two must describe the same block, and a walk
@@ -821,7 +831,7 @@ void chain_and_dom_update(
     bool hot_precedes_cold =
         is_less_than_for_any_value(sb, state.last, kMaxInteraction,
                                    ignore_undefined, kCountMagnitudeRelEps) &&
-        !first_in_block && !prev_insn_can_throw;
+        !first_in_block && !state.prev_insn_can_throw;
     if (cold_precedes_hot || hot_precedes_cold) {
       state.violations++;
     }
@@ -829,6 +839,8 @@ void chain_and_dom_update(
   }
 
   state.last = sb;
+  state.first_in_block = false;
+  state.prev_insn_can_throw = false;
 }
 
 template <uint32_t kMaxInteraction>
@@ -837,23 +849,16 @@ ViolationsAndPotentialViolations chain_and_dom_violations_impl(
     const dominators::SimpleFastDominators<cfg::GraphInterface>& dom,
     bool ignore_undefined) {
   ChainAndDomState state{};
-  bool first = true;
-  // True if any instruction that we've encountered since the last source
-  // block can throw
-  bool prev_insn_can_throw = false;
   for (const auto& mie : *block) {
     switch (mie.type) {
     case MFLOW_OPCODE:
-      prev_insn_can_throw =
-          prev_insn_can_throw || opcode::can_throw(mie.insn->opcode());
+      state.prev_insn_can_throw =
+          state.prev_insn_can_throw || opcode::can_throw(mie.insn->opcode());
       break;
     case MFLOW_SOURCE_BLOCK:
       for (auto* sb = mie.src_block.get(); sb != nullptr; sb = sb->next.get()) {
-        chain_and_dom_update<kMaxInteraction>(block, sb, first,
-                                              prev_insn_can_throw, state, dom,
+        chain_and_dom_update<kMaxInteraction>(block, sb, state, dom,
                                               ignore_undefined);
-        first = false;
-        prev_insn_can_throw = false;
       }
       break;
     default:
@@ -1996,8 +2001,6 @@ struct ViolationsHelper::ViolationsHelperImpl {
     case Violation::kChainAndDom: {
       struct ChainAndDom : ViolationVisitorBase<ChainAndDom> {
         ChainAndDomState state{};
-        bool first_in_block{false};
-        bool prev_insn_can_throw{false};
         dominators::SimpleFastDominators<cfg::GraphInterface> dom;
 
         using Base = ViolationVisitorBase<ChainAndDom>;
@@ -2012,16 +2015,16 @@ struct ViolationsHelper::ViolationsHelperImpl {
 
         void start_block(std::ostream& os, cfg::Block* b) {
           Base::start_block(os, b);
-          first_in_block = true;
+          state = ChainAndDomState{};
         }
 
         void mie_after_impl(std::ostream& os,
                             const MethodItemEntry& mie,
                             bool ignore_undefined) {
           if (mie.type != MFLOW_SOURCE_BLOCK) {
-            prev_insn_can_throw =
-                prev_insn_can_throw || (mie.type == MFLOW_OPCODE &&
-                                        opcode::can_throw(mie.insn->opcode()));
+            state.prev_insn_can_throw = state.prev_insn_can_throw ||
+                                        (mie.type == MFLOW_OPCODE &&
+                                         opcode::can_throw(mie.insn->opcode()));
             return;
           }
 
@@ -2030,22 +2033,16 @@ struct ViolationsHelper::ViolationsHelperImpl {
           auto* sb = mie.src_block.get();
 
           chain_and_dom_update<std::numeric_limits<uint32_t>::max()>(
-              cur, sb, first_in_block, prev_insn_can_throw, state, dom,
-              ignore_undefined);
+              cur, sb, state, dom, ignore_undefined);
 
           const bool head_error = state.violations > old_count;
           const auto* dom_block = state.dom_block;
 
-          first_in_block = false;
-
           for (auto* cur_sb = sb->next.get(); cur_sb != nullptr;
                cur_sb = cur_sb->next.get()) {
             chain_and_dom_update<std::numeric_limits<uint32_t>::max()>(
-                cur, cur_sb, first_in_block, prev_insn_can_throw, state, dom,
-                ignore_undefined);
+                cur, cur_sb, state, dom, ignore_undefined);
           }
-
-          prev_insn_can_throw = false;
 
           if (state.violations > old_count) {
             os << " !!!";

@@ -438,6 +438,58 @@ TEST_F(ConstantPropagationTest,
   EXPECT_EQ(value->appear100, 0);
 }
 
+// `x instanceof ArrayList ? (ArrayList) x : null`, then a null check. The
+// branch over the cast reaches the null check only with the constant null, so
+// forwarding sends it straight to the null path. Of the 10 runs of the block
+// holding the branch, the 5 that take the cast go to it, so only the other 5
+// leave the null check, which keeps the 5 that come through the cast.
+TEST_F(ConstantPropagationTest, ForwardedBranchTakesOnlyItsOwnCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 0 (10.0 1.0))
+     (const v2 0)
+     (instance-of v0 "Ljava/util/ArrayList;")
+     (move-result-pseudo v1)
+     (if-eqz v1 :join)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 1 (5.0 1.0))
+     (move-object v2 v0)
+     (check-cast v2 "Ljava/util/ArrayList;")
+     (move-result-pseudo-object v2)
+     (:join)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 2 (10.0 1.0))
+     (if-eqz v2 :null)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 3 (5.0 1.0))
+     (invoke-static () "LFwd;.nonnull:()V")
+     (return-void)
+     (:null)
+     (.src_block "LFwd;.f:(Ljava/lang/Object;)V" 4 (5.0 1.0))
+     (invoke-static () "LFwd;.isnull:()V")
+     (return-void)
+    )
+  )");
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+  code->build_cfg();
+  std::map<uint32_t, float> counts;
+  cfg::Block* join = nullptr;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      counts[sb->id] = sb->get_val(0).value_or(-1.0f);
+      if (sb->id == 2) {
+        join = block;
+      }
+    }
+  }
+  ASSERT_NE(join, nullptr);
+  // The forwarding happened: the null check is only reached through the cast
+  ASSERT_EQ(join->preds().size(), 1u);
+  EXPECT_FLOAT_EQ(counts.at(2), 5.0f);
+  EXPECT_LE(counts.at(3), counts.at(2));
+}
+
 // A method handle call has no callee to resolve. The analyzers that model
 // particular callees must leave it alone, and its result is unknown.
 TEST_F(ConstantPropagationTest, MethodHandleCallWithBoxedAnalyzers) {

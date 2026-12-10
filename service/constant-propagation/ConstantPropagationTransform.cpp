@@ -1372,6 +1372,43 @@ void Transform::legacy_apply_constants_and_prune_unreachable(
   cfg.simplify();
 }
 
+namespace {
+
+// The executions in interaction `i` that `src` sends into its successor `b`:
+// `src`'s outflow (its last SourceBlock, `src_sb`), less the count of each
+// other successor that only `src` reaches, which is exactly what `src` sends
+// there. Clamped to [0, outflow], so counts that disagree never make it
+// negative
+double flow_into(const cfg::Block* src,
+                 const SourceBlock* src_sb,
+                 const cfg::Block* b,
+                 size_t i) {
+  const double out = src_sb->get_val(i).value_or(0.0f);
+  if (out <= 0.0) {
+    return out;
+  }
+  double elsewhere = 0.0;
+  UnorderedSet<const cfg::Block*> seen;
+  for (const cfg::Edge* se : src->succs()) {
+    if (se->type() != cfg::EDGE_GOTO && se->type() != cfg::EDGE_BRANCH) {
+      continue;
+    }
+    const auto* s = se->target();
+    if (s == b || !seen.insert(s).second) {
+      continue;
+    }
+    const auto* ssb = source_blocks::get_first_source_block(s);
+    if (ssb != nullptr &&
+        std::all_of(s->preds().begin(), s->preds().end(),
+                    [src](const cfg::Edge* pe) { return pe->src() == src; })) {
+      elsewhere += ssb->get_val(i).value_or(0.0f);
+    }
+  }
+  return std::clamp(out - elsewhere, 0.0, out);
+}
+
+} // namespace
+
 void Transform::forward_targets(
     const intraprocedural::FixpointIterator& intra_cp,
     const ConstantEnvironment& env,
@@ -1540,24 +1577,56 @@ void Transform::forward_targets(
     // fraction: a later block with additional predecessors loses the same
     // executions but a smaller share of its own count.
     //
-    // Estimate, not exact: `share_of` divides `block`'s outflow by the target's
-    // predecessor total, and `block` may send only part of its flow here, so
-    // this can over-shed. It cannot go negative -- shares are clamped to [0,1].
+    // The head loses its count in proportion to what this edge brings it
+    // among what all its predecessors, each counted once, send into it (see
+    // `flow_into`). Estimate, not exact: what a predecessor sends is only
+    // known exactly when each of its other successors is reached only from it,
+    // so this can over-shed. It cannot go negative -- shares are in [0,1].
     const bool preserve_counts = g_redex->preserve_count_integrity;
     std::vector<double> departed_abs;
     if (preserve_counts && !unconditional_targets.empty()) {
       auto* head = unconditional_targets.front().target;
       auto* head_sb = source_blocks::get_first_source_block(head);
       const size_t n_slots = head_sb != nullptr ? head_sb->vals_size : 0;
-      const auto pred_total =
-          source_blocks::apportion::predecessor_totals(head, n_slots);
+      std::vector<double> inflow(n_slots, 0.0);
+      // Negative where `block` has no SourceBlock: no count evidence. A block
+      // with several edges into the head sends each an equal part
+      std::vector<double> from_edge(n_slots, -1.0);
+      const auto edges_from_block = std::count_if(
+          head->preds().begin(), head->preds().end(),
+          [&](const cfg::Edge* pe) { return pe->src() == block; });
+      UnorderedSet<const cfg::Block*> preds;
+      for (const cfg::Edge* pe : head->preds()) {
+        const auto* pred = pe->src();
+        const auto* pred_sb = source_blocks::get_last_source_block(pred);
+        if (!preds.insert(pred).second || pred_sb == nullptr) {
+          continue;
+        }
+        for (size_t i = 0; i < n_slots; ++i) {
+          const double flow = flow_into(pred, pred_sb, head, i);
+          inflow[i] += flow;
+          if (pred == block) {
+            from_edge[i] = flow / static_cast<double>(edges_from_block);
+          }
+        }
+      }
+      // The entry block also runs once per call of the method, an inflow that
+      // no edge carries: at least its own count comes in, as
+      // `apportion::predecessor_totals` counts it
+      if (head == cfg.entry_block()) {
+        for (size_t i = 0; i < n_slots; ++i) {
+          inflow[i] =
+              std::max(inflow[i],
+                       static_cast<double>(head_sb->get_val(i).value_or(0.0f)));
+        }
+      }
       departed_abs.reserve(n_slots);
       for (size_t i = 0; i < n_slots; ++i) {
-        const double share =
-            source_blocks::apportion::share_of(pred_total, block, i);
-        // A negative share means no count evidence for this slot: shed nothing.
-        departed_abs.push_back(
-            share < 0.0 ? 0.0 : head_sb->get_val(i).value_or(0.0f) * share);
+        // No count evidence for this slot: shed nothing
+        departed_abs.push_back(from_edge[i] < 0.0 || inflow[i] <= 0.0
+                                   ? 0.0
+                                   : head_sb->get_val(i).value_or(0.0f) *
+                                         from_edge[i] / inflow[i]);
       }
     }
 

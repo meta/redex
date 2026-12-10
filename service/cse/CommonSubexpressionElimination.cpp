@@ -72,8 +72,10 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "ReachableClasses.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "Trace.h"
 #include "TypeInference.h"
 #include "TypeUtil.h"
@@ -1763,6 +1765,9 @@ static std::pair<IROpcode, std::optional<int64_t>> get_move_or_const_literal(
 
 bool CommonSubexpressionElimination::patch(bool runtime_assertions) {
   if (!m_dead_edges.empty()) {
+    if (g_redex->preserve_count_integrity) {
+      source_blocks::apportion::move_counts_of_deleted_edges(m_dead_edges, {});
+    }
     m_cfg.delete_edges(m_dead_edges.begin(), m_dead_edges.end());
     m_stats.instructions_eliminated += m_cfg.remove_unreachable_blocks().first;
     m_stats.branches_eliminated += m_dead_edges.size();

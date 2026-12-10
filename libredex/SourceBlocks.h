@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "ControlFlow.h"
@@ -893,6 +894,26 @@ void shrink_by_departed(cfg::Block* b,
 // edge is scaled to 0. The values must be execution counts, so callers apply
 // it only under `preserve_count_integrity`.
 void among_paths(DexMethod* method);
+
+// For a transform that is about to delete the edges in `deletes`, because an
+// analysis proved that no execution takes them, and to add the edges in
+// `adds`. The deleted edges carried part of their branch's count: the profile
+// has some executions take them. After the deletion every execution of the
+// branch goes to its one remaining successor, so that successor, and every
+// block whose inflow comes only from it until the paths of the deleted edges
+// rejoin, is scaled up to receive the branch's whole count. Blocks the deleted
+// edges reach keep their counts, which already include that flow. Scaling
+// raises no block above the branch's count: every execution of the region
+// enters it through the branch, so a block that already reads that much
+// already counts the executions that move, although its count disagrees with
+// the lower one of the successor. A branch left with more than one successor,
+// or whose remaining successor has other predecessors, is left alone. The
+// values must be execution counts, so callers apply it only under
+// `preserve_count_integrity`.
+void move_counts_of_deleted_edges(
+    const std::vector<cfg::Edge*>& deletes,
+    const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
+        adds);
 
 } // namespace apportion
 

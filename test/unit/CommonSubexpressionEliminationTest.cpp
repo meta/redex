@@ -6,6 +6,7 @@
  */
 
 #include <functional>
+#include <map>
 
 #include <gtest/gtest.h>
 
@@ -18,6 +19,7 @@
 #include "InitClassesWithSideEffects.h"
 #include "Purity.h"
 #include "RedexTest.h"
+#include "SourceBlocks.h"
 #include "Walkers.h"
 
 class CommonSubexpressionEliminationTest : public RedexTest {
@@ -91,6 +93,38 @@ void test(const Scope& scope,
 
   EXPECT_CODE_EQ(code.get(), expected.get());
 };
+
+// Runs CSE on `code_str` and returns the first value of each source block
+// left, by id
+std::map<uint32_t, float> dead_edge_counts(const char* code_str, bool counts) {
+  g_redex->preserve_count_integrity = counts;
+  auto code = assembler::ircode_from_string(code_str);
+  code->build_cfg();
+  Scope scope{type_class(type::java_lang_Object())};
+  auto pure_methods = get_pure_methods();
+  UnorderedSet<const DexField*> finalish_fields;
+  cse_impl::SharedState shared_state(pure_methods, {}, finalish_fields);
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  method::ClInitHasNoSideEffectsPredicate clinit_has_no_side_effects =
+      [&](const DexType* type) {
+        return init_classes_with_side_effects.refine(type) == nullptr;
+      };
+  shared_state.init_scope(scope, clinit_has_no_side_effects);
+  cse_impl::CommonSubexpressionElimination cse(
+      &shared_state, code->cfg(), /* is_static */ true,
+      /* is_init_or_clinit */ false, /* declaring_type */ nullptr,
+      DexTypeList::make_type_list({}));
+  cse.patch();
+  g_redex->preserve_count_integrity = false;
+  std::map<uint32_t, float> res;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      res[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  return res;
+}
 
 TEST_F(CommonSubexpressionEliminationTest, simple) {
   const auto* code_str = R"(
@@ -2515,6 +2549,38 @@ TEST_F(CommonSubexpressionEliminationTest, if_eq_commutative) {
     )
   )";
   test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str, 2);
+}
+
+// The profile has 1 of the second test's 4 executions take the edge CSE
+// proves dead, as the first test already found the values equal. All 4 now go
+// to the other successor, so it gets all of them.
+TEST_F(CommonSubexpressionEliminationTest, deadEdgeCountMovesToKeptSuccessor) {
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (.src_block "LFoo;.f:(II)I" 0 (10.0 1.0))
+      (if-eq v0 v1 :L1)
+      (.src_block "LFoo;.f:(II)I" 1 (6.0 1.0))
+      (const v0 1)
+      (return v0)
+    (:L1)
+      (.src_block "LFoo;.f:(II)I" 2 (4.0 1.0))
+      (if-eq v1 v0 :L2)
+      (.src_block "LFoo;.f:(II)I" 3 (1.0 1.0))
+      (const v0 2)
+      (return v0)
+    (:L2)
+      (.src_block "LFoo;.f:(II)I" 4 (3.0 1.0))
+      (const v0 3)
+      (return v0)
+    )
+  )";
+  auto counts = dead_edge_counts(code_str, /* counts */ true);
+  EXPECT_EQ(counts.count(3), 0u);
+  EXPECT_EQ(counts.at(4), 4.0f);
+  // Coverage values are left alone
+  EXPECT_EQ(dead_edge_counts(code_str, /* counts */ false).at(4), 3.0f);
 }
 
 TEST_F(CommonSubexpressionEliminationTest, if_lt_negation) {

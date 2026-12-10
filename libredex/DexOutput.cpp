@@ -224,8 +224,9 @@ GatheredTypes::build_coldstart_strings_map() {
   auto visit_insn = [&](const DexInstruction* insn) {
     ++coldstart_insns;
     if (insn->has_string()) {
-      const auto* literal =
-          static_cast<const DexOpcodeString*>(insn)->get_string();
+      const auto* string_insn = dynamic_cast<const DexOpcodeString*>(insn);
+      always_assert(string_insn != nullptr);
+      const auto* literal = string_insn->get_string();
       if (seen_literals.insert(literal).second) {
         literals.push_back(literal);
       }

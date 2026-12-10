@@ -107,6 +107,11 @@ bool may_be_implemented_at_run_time(const DexClass* intf,
  * virtual interface method that is kept or whose name is kept.
  * `may_run_runtime_implementation` answers for one invoke, from its opcode and
  * the class its receiver is known to be an instance of.
+ *
+ * It asks only about `method` and its own class, so it misses a proxy for an
+ * interface that a keep rule without `allowshrinking` keeps but whose methods
+ * no rule names; use
+ * `method_override_graph::may_be_implemented_at_runtime` instead.
  */
 bool may_have_runtime_implementations(const DexMethod* method);
 

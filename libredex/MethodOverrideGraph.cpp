@@ -895,7 +895,7 @@ CallTargets resolve_call_targets(
   always_assert_log(callee != nullptr && !callee->is_external(),
                     "%s does not resolve to an app method", SHOW(method_ref));
   CallTargets targets;
-  if (dispatches && method::may_have_runtime_implementations(callee)) {
+  if (dispatches && may_be_implemented_at_runtime(graph, callee)) {
     targets.unknown =
         show(callee) + ", which a class created at run time may implement";
     return targets;

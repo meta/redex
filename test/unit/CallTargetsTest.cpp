@@ -173,6 +173,46 @@ TEST_F(CallTargetsTest, callOfAnnotationMethodIsUnknown) {
             "LA;.value:()I, which a class created at run time may implement");
 }
 
+// interface I { void m(); }  // -keep interface I, which keeps no method
+// class Impl implements I { public void m() {} }
+// A `Proxy` created at run time may still implement I, so a call of I.m() may
+// run code that is not in the app.
+TEST_F(CallTargetsTest,
+       callOfMethodOfRootInterfaceWithoutRootMethodsIsUnknown) {
+  auto* i = make_class("LI;", type::java_lang_Object(), {abstract("LI;.m:()V")},
+                       ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  i->rstate.set_root();
+  auto* impl =
+      make_class("LImpl;", type::java_lang_Object(),
+                 {returning_void("LImpl;.m:()V")}, ACC_PUBLIC, {"LI;"});
+
+  auto result =
+      targets({i, impl}, OPCODE_INVOKE_INTERFACE, "LI;.m:()V", "LI;.m:()V");
+
+  EXPECT_TRUE(result.unknown);
+}
+
+// interface I { void m(); }
+// interface Kept extends I {}  // a root
+// class Impl implements I { public void m() {} }
+// A `Proxy` for Kept implements I.m() too, so a call of I.m() may run code
+// that is not in the app.
+TEST_F(CallTargetsTest, callOfMethodOfInterfaceARootInterfaceExtendsIsUnknown) {
+  auto* i = make_class("LI;", type::java_lang_Object(), {abstract("LI;.m:()V")},
+                       ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* kept = make_class("LKept;", type::java_lang_Object(), {},
+                          ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, {"LI;"});
+  kept->rstate.set_root();
+  auto* impl =
+      make_class("LImpl;", type::java_lang_Object(),
+                 {returning_void("LImpl;.m:()V")}, ACC_PUBLIC, {"LI;"});
+
+  auto result = targets({i, kept, impl}, OPCODE_INVOKE_INTERFACE, "LI;.m:()V",
+                        "LI;.m:()V");
+
+  EXPECT_TRUE(result.unknown);
+}
+
 // interface I { void m(); }
 // class Impl extends LibBase implements I {}
 // where the external class LibBase declares m(): a call of I.m() on an Impl

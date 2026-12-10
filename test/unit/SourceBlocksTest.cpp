@@ -3264,15 +3264,16 @@ TEST_F(SourceBlocksTest, add_of_several_does_not_depend_on_order) {
 
 namespace {
 
-// Logs `method` the way `methods_to_vis` asks for, with the
-// `print_all_violations` listing when `print_all` is set, and returns the log.
-std::string log_hot_no_hot_pred(DexMethod* method,
+// Logs the method `entry` names in `scope` the way `methods_to_vis` asks for,
+// with the `print_all_violations` listing when `print_all` is set, and returns
+// the log.
+std::string log_hot_no_hot_pred(const ::Scope& scope,
+                                const std::string& entry,
                                 bool ignore_undefined = false,
                                 bool print_all = false) {
-  ::Scope scope{type_class(method->get_class())};
   ViolationsHelper::Params params;
   params.kinds = {ViolationsHelper::Violation::kHotNoHotPred};
-  params.to_vis = {show(method)};
+  params.to_vis = {entry};
   params.ignore_undefined = ignore_undefined;
   params.print_all_violations = print_all;
   testing::internal::CaptureStderr();
@@ -3280,6 +3281,23 @@ std::string log_hot_no_hot_pred(DexMethod* method,
   auto log = testing::internal::GetCapturedStderr();
   vh.silence();
   return log;
+}
+
+// Logs `method`, in a scope of its own class, by its current name.
+std::string log_hot_no_hot_pred(DexMethod* method,
+                                bool ignore_undefined = false,
+                                bool print_all = false) {
+  return log_hot_no_hot_pred(::Scope{type_class(method->get_class())},
+                             show(method), ignore_undefined, print_all);
+}
+
+size_t count_occurrences(const std::string& text, const std::string& what) {
+  size_t count = 0;
+  for (auto pos = text.find(what); pos != std::string::npos;
+       pos = text.find(what, pos + what.size())) {
+    ++count;
+  }
+  return count;
 }
 
 // The ids of the source blocks the HotNoHotPred printout in `log` marks as
@@ -3419,6 +3437,38 @@ TEST_F(SourceBlocksTest,
   EXPECT_EQ(count_hot_no_hot_pred(method, /*ignore_undefined=*/true), 1u);
   EXPECT_EQ(marked_hot_no_hot_pred(method, /*ignore_undefined=*/true),
             std::vector<uint32_t>{1});
+}
+
+// `methods_to_vis` names a method by the name its source blocks record, which
+// a class rename does not change. After the rename, the named method is logged
+// once, under its own heading and not as a carrier, and a method that carries
+// its source blocks is logged as their carrier.
+TEST_F(SourceBlocksTest, methods_to_vis_logs_method_once_after_class_rename) {
+  auto* method = create_method("LVisRenamed");
+  auto name = show(method);
+  auto code = "((.src_block \"" + name + "\" 0 (1.0 1.0)) (return-void))";
+  method->set_code(assembler::ircode_from_string(code));
+  auto* carrier = create_method("LVisCarrier");
+  carrier->set_code(assembler::ircode_from_string(code));
+
+  // What RenameClassesPassV2 does to each class it renames.
+  method->get_class()->set_name(DexString::make_string("LVisRenamedTo;"));
+  ASSERT_NE(show(method), name);
+  ASSERT_EQ(DexMethod::get_method(name), method);
+
+  auto log = log_hot_no_hot_pred(::Scope{type_class(method->get_class()),
+                                         type_class(carrier->get_class())},
+                                 name);
+
+  EXPECT_EQ(count_occurrences(log, "=== " + show(method) + " ==="), 1u) << log;
+  EXPECT_EQ(count_occurrences(log, "### METHOD " + show(method) + " "), 0u)
+      << log;
+  EXPECT_EQ(count_occurrences(log, "=== " + show(carrier) + " ==="), 1u) << log;
+  EXPECT_EQ(
+      count_occurrences(log, "### METHOD " + show(carrier) +
+                                 " HAS SOURCE BLOCKS FROM " + name + " ###"),
+      1u)
+      << log;
 }
 
 namespace {

@@ -483,6 +483,36 @@ B3: LFoo;.bar:()V@2(1:1)
 B4: LFoo;.bar:()V@3(1:1))");
 }
 
+// Fuzzing visits every block of the method and gives each one a value.
+TEST_F(SourceBlocksTest, fuzzing_fills_every_block) {
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  auto* b2 = cfg.create_block();
+  auto* b3 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+  cfg.add_edge(b, b2, EDGE_BRANCH);
+  cfg.add_edge(b1, b3, EDGE_GOTO);
+  cfg.add_edge(b2, b3, EDGE_GOTO);
+
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg,
+                              {SourceBlock::Val::none()},
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/true);
+
+  for (auto* block : {b, b1, b2, b3}) {
+    auto* sb = get_first_source_block(block);
+    ASSERT_NE(sb, nullptr);
+    auto val = sb->get_val(0);
+    ASSERT_TRUE(val);
+    EXPECT_TRUE(*val == 0.0f || *val == 1.0f) << "B" << block->id();
+  }
+}
+
 TEST_F(SourceBlocksTest, complex_deserialize_default) {
   auto* method = create_method();
   method->get_code()->build_cfg();

@@ -982,12 +982,12 @@ void topo_traverse(CustomValueInsertHelper& helper,
   ++insertion_order_id;
 
   while (!process_queue.empty()) {
-    auto current = process_queue.begin();
+    Block* current = *process_queue.begin();
     process_queue.erase(process_queue.begin());
 
-    block_fn(*current);
+    block_fn(current);
 
-    for (const auto& edge : (*current)->succs()) {
+    for (const auto& edge : current->succs()) {
       auto* neighbor = edge->target();
       bool re_add_neighbor = false;
 

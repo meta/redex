@@ -197,6 +197,7 @@ check_PROGRAMS = \
     obfuscate_method_handle_test \
     object_inliner_test \
     object_propagation_test \
+    object_sensitive_dce_test \
     optimize_enums_test \
     outliner_type_analysis_test \
     package_private_preprocessor_method_handle_test \
@@ -757,6 +758,9 @@ object_inliner_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 object_propagation_test_SOURCES = constant-propagation/ObjectPropagationTest.cpp
 object_propagation_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/sparta/test
+
+object_sensitive_dce_test_SOURCES = object-sensitive-dce/ObjectSensitiveDceTest.cpp
+object_sensitive_dce_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 optimize_enums_test_SOURCES = OptimizeEnumsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 optimize_enums_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

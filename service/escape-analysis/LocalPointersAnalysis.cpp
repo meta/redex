@@ -494,7 +494,8 @@ EscapeCallGraphStrategy::EscapeCallGraphStrategy(
     const std::function<bool(const DexMethod*)>& is_root)
     : call_graph::MultipleCalleeStrategy(
           method_override_graph, scope, big_override_threshold),
-      m_external_summaries(get_external_summaries()) {
+      m_external_summaries(get_external_summaries()),
+      m_missing_inheritance(scope) {
   // The methods of classes created at runtime still decide which calls get
   // edges; only the roots are chosen here. A method that no root reaches gets
   // no edges, and so no summary that uses its callees' summaries.
@@ -570,6 +571,11 @@ call_graph::CallSites EscapeCallGraphStrategy::get_callsites(
         m_root_and_dynamic.dynamic_methods.count(callee) != 0u) {
       // A class created at runtime, such as a `java.lang.reflect.Proxy`, may
       // implement the method, even when no class in the app overrides it.
+      continue;
+    }
+    if ((opcode::is_invoke_virtual(insn->opcode()) ||
+         opcode::is_invoke_interface(insn->opcode())) &&
+        m_missing_inheritance.may_run_missing_method(insn->get_method())) {
       continue;
     }
     if (is_definitely_virtual(callee) &&

@@ -18,6 +18,7 @@
 
 #include "BaseIRAnalyzer.h"
 #include "CallGraph.h"
+#include "ClassUtil.h"
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
 #include "DexClass.h"
@@ -369,8 +370,9 @@ struct AnalyzeScopeResult {
  * root may call, and a call gets edges only when they reach every method that
  * can run for it. A call that may reach a native method, a method of a class
  * created at runtime, an overridable or unsummarized external method, an
- * abstract method, or one of more than `big_override_threshold` overrides gets
- * none, so `analyze_scope` treats it as a call to unknown code.
+ * abstract method, one of more than `big_override_threshold` overrides, or a
+ * method that a class of the app inherits from a type missing from the input
+ * gets none, so `analyze_scope` treats it as a call to unknown code.
  */
 class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  public:
@@ -402,6 +404,7 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
  private:
   call_graph::RootAndDynamic m_root_and_dynamic;
   SummaryMap m_external_summaries;
+  klass::MissingInheritance m_missing_inheritance;
 };
 
 /*

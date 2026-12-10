@@ -48,6 +48,14 @@ DexMethod* get_or_create_clinit(DexClass* cls, bool need_cfg = false);
 bool has_hierarchy_in_scope(DexClass* cls);
 
 /**
+ * Adds the superclasses and interfaces of `cls`, transitively, to
+ * `supertypes`, and returns whether the input defines all of them. A supertype
+ * the input does not define may declare any method.
+ */
+bool add_supertypes(const DexClass* cls,
+                    UnorderedSet<const DexType*>* supertypes);
+
+/**
  * Return true if the name matches "$$Lambda$", "$$ExternalSyntheticLambda"
  */
 bool maybe_d8_desugared_anonymous_class(const DexClass* cls);

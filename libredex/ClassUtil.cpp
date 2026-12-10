@@ -84,6 +84,38 @@ bool has_hierarchy_in_scope(DexClass* cls) {
   return super == type::java_lang_Object();
 }
 
+bool add_supertypes(const DexClass* cls,
+                    UnorderedSet<const DexType*>* supertypes) {
+  bool defined = true;
+  std::vector<const DexClass*> work{cls};
+  // Separate from `supertypes`, which may hold types from earlier calls whose
+  // own supertypes this call must still check.
+  UnorderedSet<const DexType*> visited;
+  auto visit = [&](const DexType* type) {
+    if (!visited.insert(type).second) {
+      return;
+    }
+    supertypes->insert(type);
+    const auto* type_cls = type_class(type);
+    if (type_cls == nullptr) {
+      defined = false;
+    } else {
+      work.push_back(type_cls);
+    }
+  };
+  while (!work.empty()) {
+    const auto* current = work.back();
+    work.pop_back();
+    if (current->get_super_class() != nullptr) {
+      visit(current->get_super_class());
+    }
+    for (const auto* intf : *current->get_interfaces()) {
+      visit(intf);
+    }
+  }
+  return defined;
+}
+
 bool may_be_instantiated_at_runtime(const DexClass* intf) {
   always_assert(is_interface(intf));
   if (is_annotation(intf) || root(intf) || !can_rename(intf)) {

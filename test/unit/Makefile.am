@@ -65,6 +65,7 @@ check_PROGRAMS = \
     class_merging_models_test \
     class_merging_relaxed_init_test \
     class_order_sample_test \
+    class_util_test \
     check_breadcrumbs_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
@@ -382,6 +383,8 @@ check_breadcrumbs_test_SOURCES = CheckBreadCrumbsTest.cpp $(top_srcdir)/test/com
 check_cast_analysis_test_SOURCES = CheckCastAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 class_order_sample_test_SOURCES = ClassOrderSampleTest.cpp
+
+class_util_test_SOURCES = ClassUtilTest.cpp
 
 clinit_batching_pass_test_SOURCES = ClinitBatchingPassTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 EXTRA_clinit_batching_pass_test_DEPENDENCIES = clinit_batching_pass_test.env

@@ -1165,6 +1165,16 @@ void scale_source_blocks(cfg::Block* block) {
   // iterating from the front, and have filtered out back-edges.
   auto* template_sb = source_blocks::get_first_source_block(block);
   always_assert(template_sb);
+
+  // The entry block also runs once per invocation of the method, an inflow that
+  // no predecessor edge carries. So its predecessors do not bound it, even when
+  // it has none left. With `disable_violation_fixes` set, they bound it like
+  // any other block, as before.
+  if (block == block->cfg().entry_block() &&
+      !g_redex->disable_violation_fixes) {
+    return;
+  }
+
   SourceBlock limit_sb(*template_sb);
   limit_sb.fill(SourceBlock::Val(0, 0));
 

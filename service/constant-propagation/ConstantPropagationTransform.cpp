@@ -1694,7 +1694,8 @@ void Transform::forward_targets(
 
     // When we apply this transformation, some blocks might have predecessors
     // removed In this case, the block's source block values should at most be
-    // the sum of the other predecessor blocks.
+    // the sum of the other predecessor blocks, except for the entry block,
+    // which also runs once per call (see `scale_source_blocks`).
 
     // This is an optimization, if block wasn't hit, we don't need to fix up
     // source blocks

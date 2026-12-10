@@ -373,6 +373,71 @@ TEST_F(ConstantPropagationTest, SourceBlockCountsEachPredecessorOnce) {
   EXPECT_EQ(value->appear100, 50);
 }
 
+namespace {
+
+// The entry block `:head` is also the head of a loop. Its back edge from
+// `:tail` is forwarded to `:body`, which leaves the entry block with no
+// predecessors. Returns the entry block's value afterwards.
+SourceBlock::Val entry_after_forwarding_its_back_edge() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (:head)
+     (.src_block "LFoo;.bar:()V" 0 (3 100))
+     (const v0 0)
+     (:loop)
+     (.src_block "LFoo;.bar:()V" 1 (6 100))
+     (if-nez v0 :tail)
+     (:body)
+     (.src_block "LFoo;.bar:()V" 2 (3 100))
+     (invoke-static () "LFoo;.a:()V")
+     (const v0 1)
+     (goto :loop)
+     (:tail)
+     (.src_block "LFoo;.bar:()V" 3 (3 100))
+     (invoke-static () "LFoo;.b:()Z")
+     (move-result v1)
+     (if-eqz v1 :head)
+     (.src_block "LFoo;.bar:()V" 4 (1 100))
+     (return-void)
+    )
+  )");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  always_assert(code->cfg().entry_block()->preds().empty());
+  const auto* head =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  always_assert(head != nullptr && head->id == 0);
+  return head->get_at(0);
+}
+
+} // namespace
+
+// The entry block still runs once per invocation, an inflow that no
+// predecessor edge carries, so its values must not be bounded by those edges.
+TEST_F(ConstantPropagationTest, SourceBlockEntryNotBoundedByPreds) {
+  auto value = entry_after_forwarding_its_back_edge();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 3);
+  EXPECT_EQ(value->appear100, 100);
+}
+
+// With `disable_violation_fixes` set, the entry block is bounded by its
+// predecessors like any other block, as before: with none left, it reads as
+// never run.
+TEST_F(ConstantPropagationTest,
+       SourceBlockEntryBoundedByPredsWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = entry_after_forwarding_its_back_edge();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 0);
+  EXPECT_EQ(value->appear100, 0);
+}
+
 // A method handle call has no callee to resolve. The analyzers that model
 // particular callees must leave it alone, and its result is unknown.
 TEST_F(ConstantPropagationTest, MethodHandleCallWithBoxedAnalyzers) {

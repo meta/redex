@@ -2994,6 +2994,107 @@ TEST_F(ControlFlowTest, split_block) {
       RedexException);
 }
 
+TEST_F(ControlFlowTest, split_block_before_in_entry_block) {
+  const auto* src = R"(
+    (
+      (load-param v0)
+      (const v1 1)
+      (add-int v0 v0 v1)
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+  auto add_it = std::find_if(
+      old_entry->begin(), old_entry->end(), [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_OPCODE && mie.insn->opcode() == OPCODE_ADD_INT;
+      });
+
+  auto* head = cfg.split_block_before(old_entry, add_it);
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  EXPECT_TRUE(head->preds().empty());
+  EXPECT_EQ(head->begin()->insn->opcode(), IOPCODE_LOAD_PARAM);
+  EXPECT_EQ(old_entry->preds().size(), 1);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_first_insn_of_entry_block) {
+  const auto* src = R"(
+    (
+      (const v0 0)
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+
+  auto* head = cfg.split_block_before(
+      old_entry->to_cfg_instruction_iterator(old_entry->get_first_insn()));
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  EXPECT_TRUE(head->preds().empty());
+  EXPECT_EQ(head->num_opcodes(), 0);
+  EXPECT_EQ(old_entry->preds().size(), 1);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_in_entry_loop_header) {
+  // The entry block of a static method without parameters can be a loop
+  // header; its back edge moves to the new first part with the entry.
+  const auto* src = R"(
+    (
+      (:loop)
+      (const v0 0)
+      (const v1 1)
+      (if-eqz v0 :loop)
+      (return-void)
+    )
+  )";
+  auto code = assembler::ircode_from_string(src);
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* old_entry = cfg.entry_block();
+  ASSERT_EQ(old_entry->preds().size(), 1);
+  auto const1_it = std::next(old_entry->get_first_insn());
+
+  auto* head = cfg.split_block_before(old_entry, const1_it);
+
+  EXPECT_EQ(cfg.entry_block(), head);
+  ASSERT_EQ(head->preds().size(), 1);
+  EXPECT_EQ(head->preds()[0]->src(), old_entry);
+  ASSERT_EQ(old_entry->preds().size(), 1);
+  EXPECT_EQ(old_entry->preds()[0]->src(), head);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(src);
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+TEST_F(ControlFlowTest, split_block_before_load_param_of_entry_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (add-int v0 v0 v1)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* entry = cfg.entry_block();
+  auto second_param_it = std::next(entry->get_first_insn());
+
+  EXPECT_THROW(cfg.split_block_before(entry, second_param_it), RedexException);
+}
+
 TEST_F(ControlFlowTest, block_begins_with) {
   auto full_code = assembler::ircode_from_string(R"(
     (

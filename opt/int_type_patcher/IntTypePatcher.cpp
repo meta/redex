@@ -128,9 +128,6 @@ void IntTypePatcherPass::convert_to_boolean(cfg::ControlFlowGraph& cfg,
   if_insn->set_src(0, reg);
 
   cfg::Block* pred = cfg.split_block_before(cfg.find_insn(insn));
-  if (cfg.entry_block() == exit_block) {
-    cfg.set_entry_block(pred);
-  }
   cfg.remove_block(exit_block);
 
   auto* true_block = cfg.create_block();

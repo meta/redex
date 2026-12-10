@@ -2827,11 +2827,20 @@ Block* ControlFlowGraph::split_block_before(Block* old_block,
   // likely end up being illegal.
   always_assert(raw_it == old_block->end() || raw_it->type != MFLOW_OPCODE ||
                 !opcode::is_move_result_any(raw_it->insn->opcode()));
+  always_assert_log(
+      old_block != m_entry_block ||
+          std::none_of(raw_it, old_block->end(),
+                       [](const MethodItemEntry& mie) {
+                         return mie.type == MFLOW_OPCODE &&
+                                opcode::is_a_load_param(mie.insn->opcode());
+                       }),
+      "Cannot split the entry block before one of its load-param "
+      "instructions");
 
   // new_block will be the predecessor.
   Block* new_block = create_block();
 
-  // move the rest of the instructions after the split point into the new block
+  // move the instructions before the split point into the new block
   new_block->m_entries.splice_selection(
       new_block->begin(), old_block->m_entries, old_block->begin(), raw_it);
 
@@ -2854,6 +2863,11 @@ Block* ControlFlowGraph::split_block_before(Block* old_block,
 
   // connect the halves of the block we just split up
   add_edge(new_block, old_block, EDGE_GOTO);
+
+  // The method's first instructions are now in new_block.
+  if (m_entry_block == old_block) {
+    m_entry_block = new_block;
+  }
   return new_block;
 }
 

@@ -797,6 +797,13 @@ class ControlFlowGraph {
   //
   // Note: Incoming edges are changed. Outgoing edges of type EDGE_THROW are
   //       duplicated.
+  //
+  // When `block` is the entry block, the new block becomes the entry block,
+  // since it holds the code that runs first; it takes over the entry block's
+  // incoming edges, if any (see `entry_block()`). Then `it` must not precede
+  // any of the entry block's load-param instructions, which must all stay in
+  // the entry block, the only place code such as `insert_after_param_loads()`
+  // looks for them; this is asserted.
   Block* split_block_before(const cfg::InstructionIterator& it);
   Block* split_block_before(Block* block, const IRList::iterator& it);
 

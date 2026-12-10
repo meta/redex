@@ -8,7 +8,12 @@ import os
 import tempfile
 import unittest
 
-from ..block_profile_to_lines import BlockInfo, JSONLParser, ProfileExpressionParser
+from ..block_profile_to_lines import (
+    BlockInfo,
+    CSVParser,
+    JSONLParser,
+    ProfileExpressionParser,
+)
 
 # Five source blocks; blocks 1, 2 and 4 have no profile data ("x").
 PROFILE_WITH_UNKNOWN_BLOCKS = "(0.1:0.1 g(x g(x) t(0.4:0.2 g)) b(x g))"
@@ -63,3 +68,47 @@ class JSONLParserTest(unittest.TestCase):
                 f.write(json.dumps(mapping) + "\n")
             parser = JSONLParser({"LFoo;.bar:()V": PROFILE_WITH_UNKNOWN_BLOCKS})
             self.assertEqual({"Foo.java": {10, 13}}, parser.parse_and_extract(path))
+
+
+class ProducerFormatTest(unittest.TestCase):
+    """Profile expressions as libddata writes them."""
+
+    def test_measured_zero_is_not_a_hit(self) -> None:
+        self.assertEqual(
+            ProfileExpressionParser().get_hit_block_ids("(0:0.0000 g(x) b(2.5:40))"),
+            {2},
+        )
+
+
+class LineMappingTest(unittest.TestCase):
+    # Each source line belongs to one block of LA;.f:()V: block 0 is line 10,
+    # block 1 line 20, block 2 line 30.
+    def executed_lines(self, expression: str) -> list[int]:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = os.path.join(tmp, "block_profiles_ColdStart_Whole.csv")
+            with open(profile, "w") as f:
+                f.write(
+                    "interaction,appear#,build#\n"
+                    "ColdStart,4,1\n"
+                    "name,profiled_srcblks_exprs\n"
+                    f"LA;.f:()V,{expression}\n"
+                )
+            mapping = os.path.join(tmp, "mapping.jsonl")
+            with open(mapping, "w") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "name": "LA;.f:()V",
+                            "default_file": "A.java",
+                            "block_list": [[10], [20], [30]],
+                        }
+                    )
+                    + "\n"
+                )
+            file_lines = JSONLParser(CSVParser().parse(profile)).parse_and_extract(
+                mapping
+            )
+            return sorted(file_lines.get("A.java", set()))
+
+    def test_lines_follow_the_block_after_an_unmeasured_one(self) -> None:
+        self.assertEqual(self.executed_lines("(x g(1:100.0000) b(0:0.0000))"), [20])

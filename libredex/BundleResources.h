@@ -94,6 +94,10 @@ class ResourcesPbFile : public ResourceTableFile {
           modifications,
       const std::vector<std::string>& resources_pb_paths) override;
 
+  // Each resource's config values as read from its file, except that every
+  // source file and line is reset and each style's items are sorted by
+  // attribute, so that comparisons ignore both: read and compare them, never
+  // write them.
   const std::map<uint32_t, const ConfigValues>& get_res_id_to_configvalue()
       const;
   std::string resolve_module_name_for_resource_id(uint32_t res_id);

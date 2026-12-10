@@ -1522,50 +1522,53 @@ void ResourcesPbFile::remap_res_ids_and_serialize(
             auto* package = pb_restable.mutable_package(i);
             auto current_package_id = package->package_id().id();
             int original_type_size = package->type_size();
-            // Apply newly added types. Source res ids must have their data
-            // remapped, according to the given map, which we will do based off
-            // of the cached "ConfigValues" map.
-            for (auto& type_def : m_added_types) {
-              if (type_def.package_id == current_package_id) {
-                TRACE(RES, 9, "Appending type %s (ID 0x%x) to package 0x%x",
-                      type_def.name.c_str(), type_def.type_id,
-                      type_def.package_id);
-                auto* new_type = package->add_type();
-                new_type->set_name(type_def.name);
-                new_type->mutable_type_id()->set_id(type_def.type_id);
-
-                google::protobuf::RepeatedPtrField<aapt::pb::Entry> new_entries;
-                size_t current_entry_id = 0;
-                for (const auto& source_id : type_def.source_res_ids) {
-                  auto& source_name = id_to_name.at(source_id);
-                  const auto& source_config_values =
-                      m_internals->m_res_id_to_configvalue.at(source_id);
-
-                  auto source_entry = std::make_shared<aapt::pb::Entry>();
-                  // Entry id needs to really just be the entry id, i.e. YYYY
-                  // from 0x7fXXYYYY
-                  source_entry->mutable_entry_id()->set_id(source_id & 0xFFFF);
-                  source_entry->set_name(source_name);
-                  source_entry->set_allocated_visibility(
-                      new aapt::pb::Visibility(
-                          m_internals->m_res_id_to_entry.at(source_id)
-                              .visibility()));
-                  for (const auto& source_cv : source_config_values) {
-                    auto* new_config_value = source_entry->add_config_value();
-                    new_config_value->set_allocated_config(
-                        new aapt::pb::Configuration(source_cv.config()));
-                    new_config_value->set_allocated_value(
-                        new aapt::pb::Value(source_cv.value()));
-                  }
-                  auto* remapped_entry =
-                      new_remapped_entry(*source_entry, source_id, old_to_new);
-                  remapped_entry->mutable_entry_id()->set_id(
-                      static_cast<uint32_t>(current_entry_id++));
-                  new_entries.AddAllocated(remapped_entry);
-                }
-                new_type->clear_entry();
-                new_type->mutable_entry()->Swap(&new_entries);
+            // Apply newly added types. Each moved entry is a copy of the whole
+            // entry this file holds at the resource's original id, with its
+            // data remapped according to the given map. The values cached when
+            // the file was read have their sources reset for comparisons, so
+            // the output never copies them.
+            UnorderedMap<uint32_t, const aapt::pb::Entry*> res_id_to_entry;
+            for (const auto& type : package->type()) {
+              for (const auto& entry : type.entry()) {
+                res_id_to_entry.emplace(MAKE_RES_ID(current_package_id,
+                                                    type.type_id().id(),
+                                                    entry.entry_id().id()),
+                                        &entry);
               }
+            }
+            for (auto& type_def : m_added_types) {
+              // An added type belongs to the table that defines the resources
+              // it moves. Another file's table with this package id holds no
+              // resources, since collect_resource_data_for_file asserts that
+              // at most one table per package id does, and gets no copy.
+              if (type_def.package_id != current_package_id ||
+                  res_id_to_entry.empty()) {
+                continue;
+              }
+              TRACE(RES, 9, "Appending type %s (ID 0x%x) to package 0x%x",
+                    type_def.name.c_str(), type_def.type_id,
+                    type_def.package_id);
+              auto* new_type = package->add_type();
+              new_type->set_name(type_def.name);
+              new_type->mutable_type_id()->set_id(type_def.type_id);
+
+              google::protobuf::RepeatedPtrField<aapt::pb::Entry> new_entries;
+              size_t current_entry_id = 0;
+              for (const auto& source_id : type_def.source_res_ids) {
+                auto search = res_id_to_entry.find(source_id);
+                always_assert_log(search != res_id_to_entry.end(),
+                                  "Type %s moves resource 0x%x, which %s does "
+                                  "not define",
+                                  type_def.name.c_str(), source_id,
+                                  resources_pb_path.c_str());
+                auto* remapped_entry =
+                    new_remapped_entry(*search->second, source_id, old_to_new);
+                remapped_entry->mutable_entry_id()->set_id(
+                    static_cast<uint32_t>(current_entry_id++));
+                new_entries.AddAllocated(remapped_entry);
+              }
+              new_type->clear_entry();
+              new_type->mutable_entry()->Swap(&new_entries);
             }
             // Remap and apply deletions for the original types in the table.
             for (int j = 0; j < original_type_size; j++) {
@@ -1891,9 +1894,13 @@ void ResourcesPbFile::collect_resource_data_for_file(
         always_assert_log(read_finish, "BundleResource failed to read %s",
                           resources_pb_path.c_str());
         if (pb_restable.has_source_pool()) {
-          // Source positions refer to ResStringPool entries which are file
-          // paths from the perspective of the build machine. Not relevant for
-          // further operations, set them to a predictable value.
+          // Source positions refer to ResStringPool entries, which are file
+          // paths on the build machine. The entries and values cached below
+          // are compared, for example to deduplicate resources, and a
+          // comparison must not depend on where a value was defined. So reset
+          // every source position to a predictable value. Code that writes a
+          // table copies its entries from the file it rewrites, so the output
+          // keeps its sources.
           // NOTE: Not all input .aab files will have this data; release style
           // bundles should omit this data.
           redex::reset_pb_source(&pb_restable);

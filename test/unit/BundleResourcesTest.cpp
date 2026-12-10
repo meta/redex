@@ -140,6 +140,25 @@ std::optional<float> read_style_float_value(const std::string& path,
   }
   return std::nullopt;
 }
+
+// Every entry of the table in `path`, keyed by its type name and entry name.
+std::map<std::pair<std::string, std::string>, aapt::pb::Entry>
+read_entries_by_type_and_name(const std::string& path,
+                              aapt::pb::StringPool* source_pool) {
+  aapt::pb::ResourceTable table;
+  std::ifstream in(path, std::ifstream::binary);
+  EXPECT_TRUE(table.ParseFromIstream(&in)) << "Could not parse " << path;
+  *source_pool = table.source_pool();
+  std::map<std::pair<std::string, std::string>, aapt::pb::Entry> entries;
+  for (const auto& pkg : table.package()) {
+    for (const auto& type : pkg.type()) {
+      for (const auto& entry : type.entry()) {
+        entries.emplace(std::make_pair(type.name(), entry.name()), entry);
+      }
+    }
+  }
+  return entries;
+}
 } // namespace
 
 class BundleResourcesTest : public ::testing::Test {
@@ -664,6 +683,94 @@ TEST_F(BundleResourcesTest, WriteResource) {
   padding_right_ids = res_table_new->get_res_ids_by_name("padding_right");
   EXPECT_EQ(padding_right_ids.size(), 1);
   EXPECT_EQ(padding_right_ids[0], unused_dimen_2_id);
+}
+
+// Moves the last `dimen` and the last `style` to new types, as
+// SplitResourceTablesPass does when it splits a type. Each moved entry keeps
+// everything aapt2 wrote for it, including the source each value names in the
+// table's source pool and its `<add-resource>` declaration.
+TEST_F(BundleResourcesTest, SplitTypeKeepsSources) {
+  const auto path = extract_dir + "/base/resources.pb";
+  {
+    aapt::pb::ResourceTable table;
+    std::ifstream in(path, std::ifstream::binary);
+    ASSERT_TRUE(table.ParseFromIstream(&in));
+    for (auto& pkg : *table.mutable_package()) {
+      for (auto& type : *pkg.mutable_type()) {
+        if (type.name() != "dimen" && type.name() != "style") {
+          continue;
+        }
+        for (auto& entry : *type.mutable_entry()) {
+          entry.mutable_allow_new()->mutable_source()->set_path_idx(1);
+        }
+      }
+    }
+    std::ofstream out(path, std::ofstream::binary | std::ofstream::trunc);
+    ASSERT_TRUE(table.SerializeToOstream(&out));
+  }
+  aapt::pb::StringPool source_pool;
+  auto entries_before = read_entries_by_type_and_name(path, &source_pool);
+
+  auto res_table = resources.load_res_table();
+  std::vector<std::string> type_names;
+  res_table->get_type_names(&type_names);
+  auto new_type_idx = static_cast<uint8_t>(type_names.size() + 1);
+  std::map<uint32_t, uint32_t> old_to_new;
+  std::vector<std::pair<std::string, std::string>> moved;
+  for (const std::string type_name : {"dimen", "style"}) {
+    auto type_ids =
+        res_table->get_types_by_name(UnorderedSet<std::string>{type_name});
+    ASSERT_EQ(type_ids.size(), 1);
+    auto type_id = *unordered_any(type_ids);
+    uint32_t last_id = 0;
+    for (auto id : res_table->sorted_res_ids) {
+      if ((id & TYPE_MASK_BIT) == type_id) {
+        last_id = id;
+      }
+    }
+    ASSERT_NE(last_id, 0);
+    std::vector<android::ResTable_config> configs;
+    res_table->get_configurations(APPLICATION_PACKAGE, type_name, &configs);
+    std::vector<android::ResTable_config*> config_ptrs;
+    config_ptrs.reserve(configs.size());
+    for (auto& config : configs) {
+      config_ptrs.emplace_back(&config);
+    }
+    auto new_type_name = type_name + ".2";
+    res_table->define_type(APPLICATION_PACKAGE, new_type_idx, new_type_name,
+                           config_ptrs, {last_id});
+    res_table->delete_resource(last_id);
+    old_to_new.emplace(last_id, PACKAGE_RESID_START |
+                                    (new_type_idx << TYPE_INDEX_BIT_SHIFT));
+    moved.emplace_back(type_name, res_table->id_to_name.at(last_id));
+    new_type_idx++;
+  }
+  res_table->remap_res_ids_and_serialize({path}, old_to_new);
+
+  aapt::pb::StringPool source_pool_after;
+  auto entries_after = read_entries_by_type_and_name(path, &source_pool_after);
+  EXPECT_EQ(source_pool_after.data(), source_pool.data());
+  for (const auto& [type_name, entry_name] : moved) {
+    SCOPED_TRACE(type_name + "/" + entry_name);
+    auto before = entries_before.at({type_name, entry_name});
+    auto after = entries_after.at({type_name + ".2", entry_name});
+    EXPECT_EQ(entries_after.count({type_name, entry_name}), 0);
+    ASSERT_GT(before.config_value_size(), 0);
+    ASSERT_EQ(after.config_value_size(), before.config_value_size());
+    for (int i = 0; i < before.config_value_size(); i++) {
+      // The input names a real source; its index survives the move.
+      ASSERT_NE(before.config_value(i).value().source().path_idx(), 0);
+      EXPECT_EQ(after.config_value(i).value().source().path_idx(),
+                before.config_value(i).value().source().path_idx());
+    }
+    EXPECT_TRUE(after.has_allow_new());
+    // Only the entry id differs. Compared serialized, not as text: text
+    // format builds protobuf's descriptors, and building them aborts in the
+    // ASAN test build.
+    before.clear_entry_id();
+    after.clear_entry_id();
+    EXPECT_EQ(after.SerializeAsString(), before.SerializeAsString());
+  }
 }
 
 TEST_F(BundleResourcesTest, ChangeResourceIdInLayout) {

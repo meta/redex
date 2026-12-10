@@ -5,7 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <functional>
 #include <gtest/gtest.h>
+#include <map>
 
 #include "BranchPrefixHoisting.h"
 #include "CppUtil.h"
@@ -1407,4 +1409,298 @@ TEST_F(BranchPrefixHoistingTest, hoisting_in_a_fileless_method_does_not_crash) {
   EXPECT_EQ(result.position->line, 40u);
   EXPECT_TRUE(result.position->is_unreliable());
   EXPECT_EQ(result.position->alt_id(), 0u);
+}
+
+namespace {
+
+// Runs the pass on `if (v0 == 0) { <arm_true> } else { <arm_false> }`, whose
+// entry block carries SourceBlock 0, after `prepare` edits the built CFG, and
+// returns the first value of every SourceBlock outside the entry block, chained
+// ones included, by id.
+std::map<uint32_t, float> hoist_and_read_arm_source_blocks(
+    const char* class_name,
+    const std::string& arm_false,
+    const std::string& arm_true,
+    size_t expected_hoisted,
+    const std::function<void(cfg::ControlFlowGraph&)>& prepare = nullptr) {
+  auto* method = make_position_test_method(class_name, R"(
+    (
+      (load-param v0)
+      (.src_block "LS;.test:(I)V" 0 (10.0 1.0))
+      (if-eqz v0 :true)
+)" + arm_false + R"(
+      (:true)
+)" + arm_true + R"(
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  if (prepare) {
+    prepare(cfg);
+  }
+  Lazy<const constant_uses::ConstantUses> constant_uses([&] {
+    return std::make_unique<const constant_uses::ConstantUses>(
+        cfg, method, /* force_type_inference */ true);
+  });
+  auto hoisted = branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses);
+  EXPECT_EQ(hoisted, expected_hoisted);
+  std::map<uint32_t, float> vals;
+  for (auto* b : cfg.blocks()) {
+    if (b == cfg.entry_block()) {
+      continue;
+    }
+    for (auto* sb : source_blocks::gather_source_blocks(b)) {
+      EXPECT_TRUE(vals.emplace(sb->id, sb->get_val(0).value_or(-1)).second)
+          << "duplicate SourceBlock id " << sb->id;
+    }
+  }
+  return vals;
+}
+
+} // namespace
+
+// After hoisting a prefix that can throw, the SourceBlock in front of it takes
+// the values of the SourceBlock that follows it in the same arm. That holds
+// whether or not a remark precedes the arm's first SourceBlock: remarks never
+// change what a pass does.
+TEST_F(BranchPrefixHoistingTest, leading_source_block_fixup_ignores_remarks) {
+  auto run = [](const char* class_name, const std::string& lead) {
+    return hoist_and_read_arm_source_blocks(class_name, lead + R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 3 (2.0 1.0))
+      (const v2 1)
+      (return-void)
+    )",
+                                            lead + R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 4 (5.0 1.0))
+      (const v2 2)
+      (return-void)
+    )",
+                                            2);
+  };
+  auto without = run("LHoistLeadSB;", "");
+  auto with = run("LHoistLeadSBRemark;", R"((.remark "P" "s" 1))");
+  EXPECT_EQ(without, with);
+  // The leading SourceBlocks 1 and 2 take the values of 3 and 4.
+  EXPECT_EQ(without,
+            (std::map<uint32_t, float>{{1, 2}, {2, 5}, {3, 2}, {4, 5}}));
+}
+
+// The same with a position between the arm's first SourceBlock and the hoisted
+// static field store, and a zero SourceBlock after it: the arm's first
+// SourceBlock takes the zero, however hot it was. On a consistent profile the
+// later SourceBlock is the arm's count once the store runs before the branch.
+TEST_F(BranchPrefixHoistingTest,
+       source_block_before_hoisted_throwing_store_takes_later_values) {
+  auto vals = hoist_and_read_arm_source_blocks("LHoistStoreSB;", R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (.pos:dbg_0 "LS;.test:(I)V" "S.java" 10)
+      (sput v0 "LS;.i:I")
+      (.src_block "LS;.test:(I)V" 3 (0.0 0.0))
+      (const v2 1)
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (.pos:dbg_1 "LS;.test:(I)V" "S.java" 10)
+      (sput v0 "LS;.i:I")
+      (.src_block "LS;.test:(I)V" 4 (0.0 0.0))
+      (const v2 2)
+      (return-void)
+    )",
+                                               1);
+  EXPECT_EQ(vals, (std::map<uint32_t, float>{{1, 0}, {2, 0}, {3, 0}, {4, 0}}));
+}
+
+// The values never come from a SourceBlock after the arm's next instruction
+// that can throw: SourceBlock 1, with no SourceBlock between the hoisted read
+// and the next one, keeps its counts rather than take those of 7, while 2
+// takes those of 4.
+TEST_F(BranchPrefixHoistingTest,
+       source_block_fixup_stops_at_next_throwing_insn) {
+  auto vals = hoist_and_read_arm_source_blocks("LHoistNextThrowSB;", R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (sget "LS;.g:I")
+      (move-result-pseudo v2)
+      (.src_block "LS;.test:(I)V" 7 (1.0 1.0))
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 4 (5.0 1.0))
+      (sget "LS;.h:I")
+      (move-result-pseudo v2)
+      (.src_block "LS;.test:(I)V" 8 (3.0 1.0))
+      (return-void)
+    )",
+                                               2);
+  EXPECT_EQ(
+      vals,
+      (std::map<uint32_t, float>{{1, 4}, {2, 5}, {4, 5}, {7, 1}, {8, 3}}));
+}
+
+// Every SourceBlock of a chain in front of the hoisted code takes the values of
+// the first SourceBlock of the chain after it, its neighbor.
+TEST_F(BranchPrefixHoistingTest, source_block_fixup_rewrites_whole_chains) {
+  auto chain = [](cfg::ControlFlowGraph& cfg) {
+    // Chain a SourceBlock with id `id + 10` and value `val` onto each of
+    // SourceBlocks 1 to 4.
+    const std::map<uint32_t, float> next_vals{{1, 4}, {2, 6}, {3, 1}, {4, 3}};
+    for (auto* b : cfg.blocks()) {
+      for (auto* sb : source_blocks::gather_source_blocks(b)) {
+        auto it = next_vals.find(sb->id);
+        if (it != next_vals.end()) {
+          sb->next = std::make_unique<SourceBlock>(
+              sb->src, sb->id + 10,
+              std::vector<SourceBlock::Val>{{it->second, 1.0}});
+        }
+      }
+    }
+  };
+  auto vals = hoist_and_read_arm_source_blocks("LHoistChainSB;", R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 3 (2.0 1.0))
+      (const v2 1)
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 4 (5.0 1.0))
+      (const v2 2)
+      (return-void)
+    )",
+                                               2, chain);
+  EXPECT_EQ(
+      vals,
+      (std::map<uint32_t, float>{
+          {1, 2}, {11, 2}, {3, 2}, {13, 1}, {2, 5}, {12, 5}, {4, 5}, {14, 3}}));
+}
+
+// Hoisting code that cannot throw changes no count: each arm still runs as
+// often as before, even when its profile reads hot in front of the hoisted
+// code and cold after it, and whether or not a remark comes first.
+TEST_F(BranchPrefixHoistingTest, hoisting_non_throwing_code_keeps_counts) {
+  auto run = [](const char* class_name, const std::string& lead) {
+    return hoist_and_read_arm_source_blocks(class_name, lead + R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (add-int v1 v0 v0)
+      (.src_block "LS;.test:(I)V" 3 (0.0 0.0))
+      (const v2 1)
+      (return-void)
+    )",
+                                            lead + R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (add-int v1 v0 v0)
+      (.src_block "LS;.test:(I)V" 4 (0.0 0.0))
+      (const v2 2)
+      (return-void)
+    )",
+                                            1);
+  };
+  const std::map<uint32_t, float> unchanged{{1, 4}, {2, 6}, {3, 0}, {4, 0}};
+  EXPECT_EQ(run("LHoistNoThrowSB;", ""), unchanged);
+  EXPECT_EQ(run("LHoistNoThrowSBRemark;", R"((.remark "P" "s" 1))"), unchanged);
+}
+
+// Only the SourceBlocks in front of a hoisted instruction that can throw take
+// later values, those of their neighbor. SourceBlocks 5 and 6 follow the
+// hoisted field read, and the hoisted code after them cannot throw, so they
+// keep their counts, and 1 and 2 take them: they disagree with 3 and 4, which
+// the hoist does not change.
+TEST_F(BranchPrefixHoistingTest,
+       source_block_after_last_hoisted_throwing_insn_keeps_counts) {
+  auto vals = hoist_and_read_arm_source_blocks("LHoistAfterThrowSB;", R"(
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 5 (3.0 1.0))
+      (add-int v2 v1 v1)
+      (.src_block "LS;.test:(I)V" 3 (1.0 1.0))
+      (const v3 1)
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 6 (2.0 1.0))
+      (add-int v2 v1 v1)
+      (.src_block "LS;.test:(I)V" 4 (0.5 1.0))
+      (const v3 2)
+      (return-void)
+    )",
+                                               3);
+  EXPECT_EQ(vals,
+            (std::map<uint32_t, float>{
+                {1, 3}, {2, 2}, {3, 1}, {4, 0.5}, {5, 3}, {6, 2}}));
+}
+
+// When no SourceBlock follows the last hoisted instruction that can throw, the
+// last one before it keeps its counts, the closest count left, and the earlier
+// ones take them: here both stores are hoisted, and SourceBlock 1 takes the 5
+// of SourceBlock 3.
+TEST_F(BranchPrefixHoistingTest,
+       source_block_fixup_without_source_block_after_last_hoisted_throw) {
+  auto vals = hoist_and_read_arm_source_blocks("LHoistTwoStoresSB;", R"(
+      (.src_block "LS;.test:(I)V" 1 (8.0 1.0))
+      (sput v0 "LS;.i:I")
+      (.src_block "LS;.test:(I)V" 3 (5.0 1.0))
+      (sput v0 "LS;.j:I")
+      (const v2 1)
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (9.0 1.0))
+      (sput v0 "LS;.i:I")
+      (.src_block "LS;.test:(I)V" 4 (7.0 1.0))
+      (sput v0 "LS;.j:I")
+      (const v2 2)
+      (return-void)
+    )",
+                                               2);
+  EXPECT_EQ(vals, (std::map<uint32_t, float>{{1, 5}, {2, 7}, {3, 5}, {4, 7}}));
+}
+
+// With `disable_violation_fixes` set, the pass skips the SourceBlock fix-up
+// altogether, as before the fix-up was added: every arm SourceBlock keeps its
+// values. The remark in front of one arm's first SourceBlock tells this apart
+// from the fix-up before this change, which rewrote that SourceBlock and left
+// the other arm's alone.
+TEST_F(BranchPrefixHoistingTest,
+       source_block_fixup_skipped_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto vals = hoist_and_read_arm_source_blocks("LHoistFixesDisabledSB;", R"(
+      (.remark "P" "s" 1)
+      (.src_block "LS;.test:(I)V" 1 (4.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 3 (2.0 1.0))
+      (const v2 1)
+      (return-void)
+    )",
+                                               R"(
+      (.src_block "LS;.test:(I)V" 2 (6.0 1.0))
+      (sget "LS;.f:I")
+      (move-result-pseudo v1)
+      (.src_block "LS;.test:(I)V" 4 (5.0 1.0))
+      (const v2 2)
+      (return-void)
+    )",
+                                               2);
+  EXPECT_EQ(vals, (std::map<uint32_t, float>{{1, 4}, {2, 6}, {3, 2}, {4, 5}}));
 }

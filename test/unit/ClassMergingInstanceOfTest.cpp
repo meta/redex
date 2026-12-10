@@ -6,10 +6,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <optional>
 
 #include "ClassMergingTestFixture.h"
+#include "CppUtil.h"
 #include "IRInstruction.h"
 #include "ModelMethodMerger.h"
+#include "RedexContext.h"
 #include "ScopeHelper.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -45,22 +48,31 @@ class ClassMergingInstanceOfTest : public ClassMergingTest {
   }
 
   // Adds `static boolean is<n>(Object)` to Use, which tests whether its
-  // argument is an instance of `cls`.
-  DexMethod* add_instance_of_site(const DexClass* cls) {
+  // argument is an instance of `cls`, after a source block with the given
+  // count, if any.
+  DexMethod* add_instance_of_site(const DexClass* cls,
+                                  std::optional<float> count = std::nullopt) {
     auto name = m_use->get_type()->str_copy() + ".is" +
                 std::to_string(m_num_sites++) + ":(Ljava/lang/Object;)Z";
-    return add_method(
-        m_use, ir(R"(
+    const std::string source_block = count
+                                         ? "(.src_block \"" + name + "\" 0 (" +
+                                               std::to_string(*count) + " 1.0))"
+                                         : "";
+    return add_method(m_use,
+                      ir(R"(
       (method (public static) "$METHOD"
        (
         (load-param-object v0)
+        $SOURCE_BLOCK
         (instance-of v0 "$CLS")
         (move-result-pseudo v1)
         (return v1)
        )
       )
     )",
-                  {{"$METHOD", name}, {"$CLS", cls->get_type()->str_copy()}}));
+                         {{"$METHOD", name},
+                          {"$SOURCE_BLOCK", source_block},
+                          {"$CLS", cls->get_type()->str_copy()}}));
   }
 
   // Puts a source block at the entry of every method in scope, as in a
@@ -104,6 +116,21 @@ class ClassMergingInstanceOfTest : public ClassMergingTest {
       }
     }
     return callees;
+  }
+
+  // The `$instanceof` stub that the rewritten `site` calls, with its CFG
+  // built.
+  static DexMethod* stub_called_by(DexMethod* site) {
+    auto called = callees(site);
+    if (called.size() != 1 || !called.front()->is_def()) {
+      ADD_FAILURE() << show(site) << " calls no single stub";
+      return nullptr;
+    }
+    auto* stub = called.front()->as_def();
+    if (!stub->get_code()->cfg_built()) {
+      stub->get_code()->build_cfg();
+    }
+    return stub;
   }
 
   DexClass* m_use{nullptr};
@@ -159,6 +186,102 @@ TEST_F(ClassMergingInstanceOfTest, OnlyMergersWithInstanceOfSitesGetStubs) {
   EXPECT_EQ(type_class(stub->get_class())->get_super_class(),
             m_base->get_type());
   EXPECT_EQ(callees(site), std::vector<DexMethodRef*>{stub});
+}
+
+// `instance-of A` becomes a call to the merged class's `$instanceof`, which
+// runs once for each time one of the replaced checks runs.
+TEST_F(ClassMergingInstanceOfTest, StubSumsTheReplacedChecks) {
+  auto* a = make_mergeable("Lcom/redex/test/A;");
+  auto* b = make_mergeable("Lcom/redex/test/B;");
+  auto* is_a = add_instance_of_site(a, 3);
+  add_instance_of_site(b, 5);
+
+  run_merging({model(m_base, "Shape")});
+
+  auto* stub = stub_called_by(is_a);
+  ASSERT_NE(stub, nullptr);
+  auto& cfg = stub->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " of " << show(stub)
+                           << " has no source block:\n"
+                           << show(cfg);
+    EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(3 + 5, 1)) << show(cfg);
+  }
+}
+
+// With counts, the stub's entry gets the checks' total, and its exclusive
+// returns share it instead of each claiming every check.
+TEST_F(ClassMergingInstanceOfTest, StubSharesCountsAmongItsPaths) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* a = make_mergeable("Lcom/redex/test/A;");
+  auto* b = make_mergeable("Lcom/redex/test/B;");
+  auto* is_a = add_instance_of_site(a, 3);
+  add_instance_of_site(b, 5);
+
+  run_merging({model(m_base, "Shape")});
+
+  auto* stub = stub_called_by(is_a);
+  ASSERT_NE(stub, nullptr);
+  auto& cfg = stub->get_code()->cfg();
+  float exits = 0;
+  size_t num_exits = 0;
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << show(cfg);
+    const float val = sb->get_val(0).value_or(-1);
+    if (block == cfg.entry_block()) {
+      EXPECT_FLOAT_EQ(val, 3 + 5) << show(cfg);
+    }
+    if (block->succs().empty()) {
+      EXPECT_LT(val, 3 + 5) << show(cfg);
+      exits += val;
+      ++num_exits;
+    }
+  }
+  EXPECT_GT(num_exits, 1u) << show(cfg);
+  EXPECT_FLOAT_EQ(exits, 3 + 5) << show(cfg);
+}
+
+// A merger whose `instance-of` sites have no source blocks still gets its
+// stub, without source blocks, like the code that calls it.
+TEST_F(ClassMergingInstanceOfTest, StubOfUnprofiledChecksHasNoSourceBlocks) {
+  auto* a = make_mergeable("Lcom/redex/test/A;");
+  make_mergeable("Lcom/redex/test/B;");
+  auto* is_a = add_instance_of_site(a);
+
+  run_merging({model(m_base, "Shape")});
+
+  auto* stub = stub_called_by(is_a);
+  ASSERT_NE(stub, nullptr);
+  auto& cfg = stub->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr)
+        << show(cfg);
+  }
+}
+
+// With `disable_violation_fixes`, the stub gets no source blocks, as before.
+TEST_F(ClassMergingInstanceOfTest, StubHasNoSourceBlocksWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* a = make_mergeable("Lcom/redex/test/A;");
+  auto* b = make_mergeable("Lcom/redex/test/B;");
+  auto* is_a = add_instance_of_site(a, 3);
+  add_instance_of_site(b, 5);
+
+  run_merging({model(m_base, "Shape")});
+
+  auto* stub = stub_called_by(is_a);
+  ASSERT_NE(stub, nullptr);
+  auto& cfg = stub->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr)
+        << show(cfg);
+  }
 }
 
 } // namespace

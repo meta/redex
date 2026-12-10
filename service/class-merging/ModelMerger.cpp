@@ -19,6 +19,7 @@
 #include "MethodHandleRewriter.h"
 #include "MethodReference.h"
 #include "ModelMethodMerger.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -321,25 +322,50 @@ DexMethod* create_instanceof_method(const DexType* merger_type,
   return mc.create();
 }
 
-// The mergers whose mergeables some `instance-of` in scope tests for. Only
-// they need a `$instanceof` stub: a stub without a site would have no caller.
-InsertOnlyConcurrentSet<const DexType*> collect_instance_of_mergers(
+// The mergers whose mergeables some `instance-of` in scope tests for, each
+// with the source blocks governing those sites, ordered by caller and
+// position. Only these mergers need a `$instanceof` method: one without a site
+// would have no caller. A site without a source block adds none, so a merger
+// can map to an empty list.
+UnorderedMap<const DexType*, std::vector<SourceBlock*>>
+gather_instance_of_source_blocks(
     const Scope& scope,
     const UnorderedMap<const DexType*, DexType*>& mergeable_to_merger) {
-  InsertOnlyConcurrentSet<const DexType*> mergers;
-  walk::parallel::code(scope, [&](DexMethod* /*caller*/, IRCode& code) {
+  ConcurrentMap<DexMethod*,
+                std::vector<std::pair<const DexType*, SourceBlock*>>>
+      sites_by_caller;
+  walk::parallel::code(scope, [&](DexMethod* caller, IRCode& code) {
     always_assert(code.cfg_built());
-    for (const auto& mie : cfg::InstructionIterable(code.cfg())) {
-      if (mie.insn->opcode() != OPCODE_INSTANCE_OF) {
+    std::vector<std::pair<const DexType*, SourceBlock*>> sites;
+    auto ii = cfg::InstructionIterable(code.cfg());
+    for (auto it = ii.begin(); it != ii.end(); ++it) {
+      auto* insn = it->insn;
+      if (insn->opcode() != OPCODE_INSTANCE_OF) {
         continue;
       }
-      auto it = mergeable_to_merger.find(mie.insn->get_type());
-      if (it != mergeable_to_merger.end()) {
-        mergers.insert(it->second);
+      auto merger_it = mergeable_to_merger.find(insn->get_type());
+      if (merger_it == mergeable_to_merger.end()) {
+        continue;
       }
+      sites.emplace_back(
+          merger_it->second,
+          source_blocks::get_last_source_block_before(it.block(), it.unwrap()));
+    }
+    if (!sites.empty()) {
+      sites_by_caller.emplace(caller, std::move(sites));
     }
   });
-  return mergers;
+  UnorderedMap<const DexType*, std::vector<SourceBlock*>> sbs_by_merger;
+  for (auto* caller :
+       unordered_to_ordered_keys(sites_by_caller, compare_dexmethods)) {
+    for (const auto& [merger_type, sb] : sites_by_caller.at_unsafe(caller)) {
+      auto& sbs = sbs_by_merger[merger_type];
+      if (sb != nullptr) {
+        sbs.push_back(sb);
+      }
+    }
+  }
+  return sbs_by_merger;
 }
 
 void update_instance_of(
@@ -458,17 +484,32 @@ void update_refs_to_mergeable_types(
     update_instance_of_no_type_tag(scope, mergeable_to_merger);
     return;
   }
-  const auto instance_of_mergers =
-      collect_instance_of_mergers(scope, mergeable_to_merger);
+  // Each `$instanceof` method runs once per execution of the sites it
+  // replaces. Its source blocks are in place before the sites are rewritten,
+  // so that inlining it gives each copy the counts of its own site.
+  auto sbs_by_merger =
+      gather_instance_of_source_blocks(scope, mergeable_to_merger);
   UnorderedMap<const DexType*, DexMethod*> merger_to_instance_of_meth;
   for (const auto* merger : mergers) {
     const auto* type = merger->type;
-    if (instance_of_mergers.count(type) == 0) {
+    auto sbs_it = sbs_by_merger.find(type);
+    if (sbs_it == sbs_by_merger.end()) {
       continue;
     }
     auto* type_tag_field = type_tag_fields.at(merger);
     auto* instance_of_meth = create_instanceof_method(type, type_tag_field);
     instance_of_meth->get_code()->build_cfg();
+    // With `disable_violation_fixes`, the method gets no source blocks, as
+    // before.
+    if (!g_redex->disable_violation_fixes) {
+      source_blocks::insert_source_blocks_summing_call_sites(instance_of_meth,
+                                                             sbs_it->second);
+      // With counts, its exclusive returns share the checks' total instead of
+      // each claiming all of it.
+      if (g_redex->preserve_count_integrity) {
+        source_blocks::apportion::among_paths(instance_of_meth);
+      }
+    }
     merger_to_instance_of_meth[type] = instance_of_meth;
     type_class(type)->add_method(instance_of_meth);
   }

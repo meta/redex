@@ -31,6 +31,11 @@ bool ThrowPropagator::will_throw_or_not_terminate_or_unreachable(
   UnorderedSet<IRInstruction*> visited{it->insn};
   while (true) {
     it = m_cfg.next_following_gotos(it);
+    if (it.is_end()) {
+      // `next_following_gotos` returns the end iterator for a loop of empty
+      // blocks, such as `while (true) {}`, which does not terminate.
+      return true;
+    }
     if (!visited.insert(it->insn).second) {
       // We found a loop
       return true;

@@ -283,6 +283,34 @@ TEST_F(ThrowPropagationTest, cannot_return_simple_already_does_not_terminate) {
        code_str);
 }
 
+// Java: `Foo.bar(); while (true) {}`. d8 compiles the loop to a `nop` and a
+// `goto` back to it. Redex drops the `nop` when it loads the code, which
+// leaves an empty block whose goto edge loops back to it.
+TEST_F(ThrowPropagationTest, cannot_return_simple_already_empty_self_loop) {
+  ClassCreator foo_creator(DexType::make_type("LFoo;"));
+  foo_creator.set_super(type::java_lang_Object());
+
+  auto* method =
+      DexMethod::make_method("LFoo;.bar:()V")
+          ->make_concrete(ACC_STATIC | ACC_PUBLIC, false /* is_virtual */);
+  method->set_code(assembler::ircode_from_string(R"(
+        (const v0 0)
+        (throw v0)
+      )"));
+  foo_creator.add_method(method);
+
+  const auto* code_str = R"(
+    (
+      (invoke-static () "LFoo;.bar:()V")
+      (:b)
+      (goto :b)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object()), foo_creator.create()},
+       code_str,
+       code_str);
+}
+
 TEST_F(ThrowPropagationTest, dont_change_throw_result) {
   ClassCreator foo_creator(DexType::make_type("LFoo;"));
   foo_creator.set_super(type::java_lang_Object());

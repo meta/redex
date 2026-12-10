@@ -321,15 +321,12 @@ void do_simple_method_tracing(DexClass* analysis_cls,
 
   // Patch method count constant.
   always_assert(method_id == kTotalSize);
-  auto* field = analysis_cls->find_field_from_simple_deobfuscated_name(
-      "sNumStaticallyInstrumented");
-  always_assert(field != nullptr);
+  auto* field = InstrumentPass::get_required_field(
+      analysis_cls, "sNumStaticallyInstrumented");
   InstrumentPass::patch_static_field(analysis_cls, field->get_name()->str(),
                                      static_cast<int>(kTotalSize));
 
-  field =
-      analysis_cls->find_field_from_simple_deobfuscated_name("sProfileType");
-  always_assert(field != nullptr);
+  field = InstrumentPass::get_required_field(analysis_cls, "sProfileType");
   InstrumentPass::patch_static_field(
       analysis_cls, field->get_name()->str(),
       static_cast<int>(ProfileTypeFlags::SimpleMethodTracing));
@@ -408,12 +405,30 @@ void count_source_block_chain_length(DexStoresVector& stores, PassManager& pm) {
 InstrumentPass::InstrumentPass() : Pass("InstrumentPass") {}
 InstrumentPass::~InstrumentPass() {}
 
+DexField* InstrumentPass::get_required_field(DexClass* analysis_cls,
+                                             const std::string& field_name) {
+  auto* field =
+      analysis_cls->find_field_from_simple_deobfuscated_name(field_name);
+  always_assert_log(field != nullptr,
+                    "[InstrumentPass] error: analysis class %s has no field %s",
+                    SHOW(analysis_cls), field_name.c_str());
+  return field;
+}
+
+DexMethod* InstrumentPass::get_required_clinit(DexClass* analysis_cls) {
+  auto* clinit = analysis_cls->get_clinit();
+  always_assert_log(
+      clinit != nullptr,
+      "[InstrumentPass] error: analysis class %s has no static initializer",
+      SHOW(analysis_cls));
+  return clinit;
+}
+
 // Find a sequence of opcode that creates a static array. Patch the array size.
 void InstrumentPass::patch_array_size(DexClass* analysis_cls,
                                       const std::string_view array_name,
                                       const int array_size) {
-  DexMethod* clinit = analysis_cls->get_clinit();
-  always_assert(clinit != nullptr);
+  DexMethod* clinit = InstrumentPass::get_required_clinit(analysis_cls);
 
   auto* code = clinit->get_code();
   always_assert(code->cfg_built());
@@ -465,8 +480,7 @@ void InstrumentPass::patch_array_size(DexClass* analysis_cls,
 void InstrumentPass::patch_static_field(DexClass* analysis_cls,
                                         const std::string_view field_name,
                                         const int new_number) {
-  DexMethod* clinit = analysis_cls->get_clinit();
-  always_assert(clinit != nullptr);
+  DexMethod* clinit = InstrumentPass::get_required_clinit(analysis_cls);
 
   // Find the sput with the given field name.
   auto* code = clinit->get_code();
@@ -648,6 +662,16 @@ void InstrumentPass::bind_config() {
       always_assert_log(
           !m_options.methods_replacement.empty(),
           "Invalid configuration, `methods_replacement` should not be empty\n");
+    }
+    if (m_options.instrumentation_strategy == BASIC_BLOCK_TRACING ||
+        m_options.instrumentation_strategy == BASIC_BLOCK_HIT_COUNT) {
+      always_assert_log(
+          m_options.analysis_method_names.size() == 5,
+          "Invalid configuration, %s needs five `analysis_method_names`: "
+          "[onMethodBegin, onMethodExit, onMethodExitUnchecked, onBlockHit, "
+          "onNonLoopBlockHit], but %zu were given\n",
+          m_options.instrumentation_strategy.c_str(),
+          m_options.analysis_method_names.size());
     }
   });
 }
@@ -965,7 +989,7 @@ InstrumentPass::patch_sharded_arrays(
   // Add => OPCODE: IOPCODE_MOVE_RESULT_PSEUDO_OBJECT v1
   // Add => OPCODE: SPUT_OBJECT v1, Lcom/foo/Bar;.sMethodStats2:[S
   always_assert(num_shards > 0);
-  DexMethod* clinit = cls->get_clinit();
+  DexMethod* clinit = InstrumentPass::get_required_clinit(cls);
   IRCode* code = clinit->get_code();
   always_assert(code->cfg_built());
   auto& cfg = code->cfg();
@@ -1053,9 +1077,7 @@ InstrumentPass::patch_sharded_arrays(
   // Add => OPCODE: APUT_OBJECT vY, vX, vN
   //        ...
   // Add => OPCODE: APUT_OBJECT vY, vX, vN
-  auto* field =
-      cls->find_field_from_simple_deobfuscated_name("sMethodStatsArray");
-  always_assert(field != nullptr);
+  auto* field = InstrumentPass::get_required_field(cls, "sMethodStatsArray");
   InstrumentPass::patch_array_size(cls, field->get_name()->str(),
                                    static_cast<int>(num_shards));
   patched = false;
@@ -1224,29 +1246,14 @@ void InstrumentPass::run_pass(DexStoresVector& stores,
 
   UnorderedSet<const DexField*> finalish_fields;
   if (m_options.apply_CSE_CopyProp) {
-    auto* field =
-        analysis_cls->find_field_from_simple_deobfuscated_name("sHitStats");
-    finalish_fields.insert(field);
-    field->rstate.unset_root();
-    always_assert(field->rstate.can_delete() && field->rstate.can_rename());
-
-    field =
-        analysis_cls->find_field_from_simple_deobfuscated_name("sIsEnabled");
-    finalish_fields.insert(field);
-    field->rstate.unset_root();
-    always_assert(field->rstate.can_delete() && field->rstate.can_rename());
-
-    field = analysis_cls->find_field_from_simple_deobfuscated_name(
-        "sNumStaticallyHitsInstrumented");
-    finalish_fields.insert(field);
-    field->rstate.unset_root();
-    always_assert(field->rstate.can_delete() && field->rstate.can_rename());
-
-    field = analysis_cls->find_field_from_simple_deobfuscated_name(
-        "sNumStaticallyInstrumented");
-    finalish_fields.insert(field);
-    field->rstate.unset_root();
-    always_assert(field->rstate.can_delete() && field->rstate.can_rename());
+    for (const auto* name :
+         {"sHitStats", "sIsEnabled", "sNumStaticallyHitsInstrumented",
+          "sNumStaticallyInstrumented"}) {
+      auto* field = get_required_field(analysis_cls, name);
+      finalish_fields.insert(field);
+      field->rstate.unset_root();
+      always_assert(field->rstate.can_delete() && field->rstate.can_rename());
+    }
   }
 
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(

@@ -74,6 +74,13 @@ class InstrumentPass : public Pass {
   constexpr static const char* STATS_FIELD_NAME = "sMethodStats";
   constexpr static const char* HIT_STATS_FIELD_NAME = "sHitStats";
 
+  // The field named `field_name` that the analysis class must declare for
+  // the configured instrumentation strategy.
+  static DexField* get_required_field(DexClass* analysis_cls,
+                                      const std::string& field_name);
+  // The static initializer of the analysis class, which the pass patches to
+  // size its stats arrays and set its counts.
+  static DexMethod* get_required_clinit(DexClass* analysis_cls);
   static void patch_array_size(DexClass* analysis_cls,
                                const std::string_view array_name,
                                const int array_size);

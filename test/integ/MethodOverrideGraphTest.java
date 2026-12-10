@@ -54,3 +54,17 @@ class ConcreteD1 extends AbstractD {
 class ConcreteD2 extends AbstractD {
   public void p() {}
 }
+
+interface ProxiedI {
+  public void get();
+
+  public void other();
+}
+
+interface ProxiedJ extends ProxiedI {}
+
+class ProxiedImpl implements ProxiedI {
+  public void get() {}
+
+  public void other() {}
+}

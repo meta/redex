@@ -117,6 +117,19 @@ InsertOnlyConcurrentSet<DexMethod*> get_non_true_virtuals(const Graph& graph,
                                                           const Scope& scope);
 
 /*
+ * Whether a class the runtime creates, such as a java.lang.reflect.Proxy, may
+ * implement `method`. Such a class runs code that no method in scope defines.
+ * It may, unless a class or definition Redex knows rules it out: `method`'s
+ * class is not an interface, or `method` is a definition that is not virtual.
+ * Otherwise the answer is Graph::is_implemented_at_runtime of `method`'s
+ * class, which holds for every interface outside the input. So a method of a
+ * class missing from the input counts, whether `method` is a definition or
+ * only a reference.
+ */
+bool may_be_implemented_at_runtime(const Graph& graph,
+                                   const DexMethodRef* method);
+
+/*
  * When a class method implements interface methods only in a subclass of the
  * method's declaring class, then we need to track additional information.
  */
@@ -187,6 +200,23 @@ class Graph {
   // GraphBuilder during the miranda synthesis pass.
   void mark_miranda(const DexMethod* method);
 
+  // Whether the runtime may create a class that implements the interface
+  // `intf`: a java.lang.reflect.Proxy for it or for one of its
+  // sub-interfaces, or the implementation of an annotation. The graph builder
+  // records the annotations of its scope, the interfaces of its scope that
+  // are roots or have a root virtual method (keep rules with
+  // `allowshrinking` make nothing a root), and their super-interfaces. An
+  // interface outside the input (no class, or an external class) always counts:
+  // keep rules do not govern it, and code may create a proxy for it without
+  // one.
+  bool is_implemented_at_runtime(const DexType* intf) const;
+
+  // Internal: called by GraphBuilder. Returns whether `intf` was not recorded
+  // yet.
+  bool add_interface_implemented_at_runtime(const DexType* intf) {
+    return m_interfaces_implemented_at_runtime.insert(intf).second;
+  }
+
  private:
   static const Node& get_empty_node() {
     static const Node empty_node;
@@ -194,6 +224,7 @@ class Graph {
   }
   ConcurrentMap<const DexMethod*, Node> m_nodes;
   bool m_has_miranda{false};
+  UnorderedSet<const DexType*> m_interfaces_implemented_at_runtime;
 };
 
 bool all_overriding_methods(const Graph& graph,

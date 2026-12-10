@@ -11,6 +11,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "Creators.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "TypeUtil.h"
@@ -168,4 +169,143 @@ TEST_F(MethodOverrideGraphTest, miranda_synthesis) {
   auto plain_graph = mog::build_graph(build_class_scope(stores));
   EXPECT_FALSE(plain_graph->has_miranda());
   EXPECT_EQ(mog::find_class_dispatch_root(*plain_graph, d1_p), d1_p);
+}
+
+namespace {
+
+struct ProxiedInterfaceCase {
+  std::string name;
+  std::string keep_rules;
+  bool may_be_proxied;
+};
+
+} // namespace
+
+class MethodOverrideGraphProxiedInterfaceTest
+    : public MethodOverrideGraphTest,
+      public ::testing::WithParamInterface<ProxiedInterfaceCase> {};
+
+// A java.lang.reflect.Proxy for ProxiedI or ProxiedJ implements every method
+// of ProxiedI, whichever of them the keep rules name. A keep rule with
+// allowshrinking (-keepnames included) makes nothing a root, so it does not
+// count.
+TEST_P(MethodOverrideGraphProxiedInterfaceTest, mayBeImplementedAtRuntime) {
+  const auto& test_case = GetParam();
+  auto scope = build_class_scope(stores);
+  apply_keep_rules(scope, test_case.keep_rules);
+  auto graph = mog::build_graph(scope);
+
+  auto may_be_implemented_at_runtime = [&](const char* name) {
+    auto* method = DexMethod::get_method(name);
+    always_assert(method != nullptr && method->is_def());
+    return mog::may_be_implemented_at_runtime(*graph, method->as_def());
+  };
+  EXPECT_EQ(may_be_implemented_at_runtime(
+                "Lcom/facebook/redextest/ProxiedI;.get:()V"),
+            test_case.may_be_proxied);
+  EXPECT_EQ(may_be_implemented_at_runtime(
+                "Lcom/facebook/redextest/ProxiedI;.other:()V"),
+            test_case.may_be_proxied);
+  EXPECT_FALSE(may_be_implemented_at_runtime(
+      "Lcom/facebook/redextest/ProxiedImpl;.get:()V"));
+  EXPECT_FALSE(
+      may_be_implemented_at_runtime("Lcom/facebook/redextest/IA;.m:()V"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MethodOverrideGraphProxiedInterfaceTests,
+    MethodOverrideGraphProxiedInterfaceTest,
+    ::testing::Values(
+        ProxiedInterfaceCase{"no_keep_rule", "", false},
+        ProxiedInterfaceCase{
+            "keep_method",
+            "-keepclassmembers interface com.facebook.redextest.ProxiedI { "
+            "void get(); }",
+            true},
+        ProxiedInterfaceCase{"keep_interface",
+                             "-keep interface com.facebook.redextest.ProxiedI",
+                             true},
+        ProxiedInterfaceCase{"keep_sub_interface",
+                             "-keep interface com.facebook.redextest.ProxiedJ",
+                             true},
+        ProxiedInterfaceCase{
+            "keepnames_interface",
+            "-keepnames interface com.facebook.redextest.ProxiedI", false},
+        ProxiedInterfaceCase{"keep_method_allowshrinking",
+                             "-keepclassmembers,allowshrinking interface "
+                             "com.facebook.redextest.ProxiedI { void get(); }",
+                             false}),
+    [](const auto& info) { return info.param.name; });
+
+// Only a class or definition Redex knows can rule out a class created at run
+// time. A method of a class missing from the input may be implemented by one,
+// whether Redex has a definition of it or only a reference:
+//
+//   missing.MissingI i = ...;  // not in the input
+//   i.get();                   // may run a Proxy's handler
+//
+// So may a reference to a method of an interface a Proxy may implement, here
+// ProxiedJ (kept), that the interface only inherits, ProxiedI.get. A method
+// that is not virtual may not, nor may a reference to a method of an interface
+// that no Proxy may implement.
+TEST_F(MethodOverrideGraphTest, mayBeImplementedAtRuntimeWithoutAClassOrDef) {
+  auto scope = build_class_scope(stores);
+  apply_keep_rules(scope, "-keep interface com.facebook.redextest.ProxiedJ");
+  auto* proxied_i =
+      type_class(DexType::make_type("Lcom/facebook/redextest/ProxiedI;"));
+  ASSERT_NE(proxied_i, nullptr);
+  auto* static_method =
+      DexMethod::make_method("Lcom/facebook/redextest/ProxiedI;.helper:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  proxied_i->add_method(static_method);
+  auto graph = mog::build_graph(scope);
+
+  auto* missing_def = DexMethod::make_method("Lmissing/MissingI;.get:()V")
+                          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                          /* is_virtual */ true);
+  EXPECT_TRUE(mog::may_be_implemented_at_runtime(*graph, missing_def));
+  const auto* missing_ref =
+      DexMethod::make_method("Lmissing/MissingJ;.get:()V");
+  ASSERT_FALSE(missing_ref->is_def());
+  EXPECT_TRUE(mog::may_be_implemented_at_runtime(*graph, missing_ref));
+  const auto* inherited_ref =
+      DexMethod::make_method("Lcom/facebook/redextest/ProxiedJ;.get:()V");
+  ASSERT_FALSE(inherited_ref->is_def());
+  EXPECT_TRUE(mog::may_be_implemented_at_runtime(*graph, inherited_ref));
+
+  EXPECT_FALSE(mog::may_be_implemented_at_runtime(*graph, static_method));
+  const auto* unproxied_ref =
+      DexMethod::make_method("Lcom/facebook/redextest/IB;.get:()V");
+  ASSERT_FALSE(unproxied_ref->is_def());
+  EXPECT_FALSE(mog::may_be_implemented_at_runtime(*graph, unproxied_ref));
+}
+
+// Keep rules do not govern an interface outside the input: code may create a
+// java.lang.reflect.Proxy for it without one.
+TEST_F(MethodOverrideGraphTest, externalInterfaceIsImplementedAtRuntime) {
+  auto make_external_class = [](const char* name, DexAccessFlags access,
+                                const char* method_name) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(access);
+    creator.set_external();
+    auto* method =
+        dynamic_cast<DexMethod*>(DexMethod::make_method(method_name));
+    method->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+    method->set_virtual(true);
+    method->set_external();
+    creator.add_method(method);
+    creator.create();
+    return method;
+  };
+  auto* interface_method = make_external_class(
+      "Lexternal/ExternalI;", ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+      "Lexternal/ExternalI;.get:()V");
+  auto* class_method =
+      make_external_class("Lexternal/ExternalBase;", ACC_PUBLIC | ACC_ABSTRACT,
+                          "Lexternal/ExternalBase;.get:()V");
+  auto graph = mog::build_graph(build_class_scope(stores));
+
+  EXPECT_TRUE(mog::may_be_implemented_at_runtime(*graph, interface_method));
+  EXPECT_FALSE(mog::may_be_implemented_at_runtime(*graph, class_method));
 }

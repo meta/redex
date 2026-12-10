@@ -7,9 +7,11 @@
 
 #include "MethodOverrideGraph.h"
 
+#include <algorithm>
 #include <iterator>
 #include <sparta/PatriciaTreeMap.h>
 #include <sparta/PatriciaTreeSet.h>
+#include <vector>
 
 #include "BinarySerialization.h"
 #include "ClassHierarchy.h"
@@ -18,6 +20,7 @@
 #include "DeterministicContainers.h"
 #include "DexUtil.h"
 #include "MethodUtil.h"
+#include "ReachableClasses.h"
 #include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -93,9 +96,13 @@ class GraphBuilder {
 
   std::unique_ptr<Graph> run() {
     m_graph = std::make_unique<Graph>();
+    InsertOnlyConcurrentSet<const DexClass*> instantiable_interfaces;
     walk::parallel::classes(m_scope, [&](const DexClass* cls) {
       if (is_interface(cls)) {
         analyze_interface(cls);
+        if (may_be_proxied(cls)) {
+          instantiable_interfaces.insert(cls);
+        }
       } else {
         analyze_non_interface(cls);
       }
@@ -104,10 +111,47 @@ class GraphBuilder {
       synthesize_miranda_nodes();
       m_graph->set_has_miranda(true);
     }
+    record_interfaces_implemented_at_runtime(instantiable_interfaces);
     return std::move(m_graph);
   }
 
  private:
+  // Whether the runtime may create a class that implements `intf`: the
+  // implementation of an annotation, or a java.lang.reflect.Proxy, which
+  // reflection can create only for an interface it names. Code can name an
+  // interface after Redex only when a keep rule without `allowshrinking`
+  // makes the interface or one of its methods a root: a rule with
+  // `allowshrinking` (`-keepnames` included) protects nothing that code
+  // Redex sees uses, so it does not count.
+  static bool may_be_proxied(const DexClass* intf) {
+    return is_annotation(intf) || root(intf) ||
+           std::any_of(intf->get_vmethods().begin(),
+                       intf->get_vmethods().end(),
+                       [](const DexMethod* method) { return root(method); });
+  }
+
+  // A class created at runtime for an interface implements the methods of the
+  // interface's super-interfaces too.
+  void record_interfaces_implemented_at_runtime(
+      const InsertOnlyConcurrentSet<const DexClass*>& instantiable_interfaces) {
+    std::vector<const DexClass*> worklist;
+    insert_unordered_iterable(worklist, worklist.end(),
+                              instantiable_interfaces);
+    while (!worklist.empty()) {
+      const auto* intf = worklist.back();
+      worklist.pop_back();
+      if (!m_graph->add_interface_implemented_at_runtime(intf->get_type())) {
+        continue;
+      }
+      for (const auto* super_intf : *intf->get_interfaces()) {
+        const auto* super_cls = type_class(super_intf);
+        if (super_cls != nullptr) {
+          worklist.push_back(super_cls);
+        }
+      }
+    }
+  }
+
   const ClassSignatureMap& analyze_non_interface(const DexClass* cls) {
     always_assert(!is_interface(cls));
     const auto* res = m_class_signature_maps.get(cls);
@@ -548,6 +592,12 @@ void Graph::mark_miranda(const DexMethod* method) {
   });
 }
 
+bool Graph::is_implemented_at_runtime(const DexType* intf) const {
+  const auto* cls = type_class(intf);
+  return cls == nullptr || cls->is_external() ||
+         m_interfaces_implemented_at_runtime.contains(intf);
+}
+
 void Graph::add_edge(const DexMethod* overridden, const DexMethod* overriding) {
   // The type-class lookup should only ever fail during testing if the
   // environment isn't fully built up.
@@ -696,6 +746,20 @@ bool is_true_virtual(const Graph& graph, const DexMethod* method) {
   }
   const auto& node = graph.get_node(method);
   return !node.parents.empty() || !node.children.empty();
+}
+
+bool may_be_implemented_at_runtime(const Graph& graph,
+                                   const DexMethodRef* method) {
+  const auto* type = method->get_class();
+  const auto* cls = type_class(type);
+  if (cls != nullptr && !is_interface(cls)) {
+    return false;
+  }
+  const auto* def = method->as_def();
+  if (def != nullptr && !def->is_virtual()) {
+    return false;
+  }
+  return graph.is_implemented_at_runtime(type);
 }
 
 InsertOnlyConcurrentSet<DexMethod*> get_non_true_virtuals(const Graph& graph,

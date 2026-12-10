@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <json/value.h>
 #include <optional>
+#include <sstream>
 
 #if __has_include(<unistd.h>)
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "IRList.h"
 #include "PassManager.h"
 #include "ProguardConfiguration.h"
+#include "ProguardMap.h"
 #include "ProguardMatcher.h"
 #include "ProguardParser.h"
 #include "RedexContext.h"
@@ -107,21 +109,27 @@ struct RedexTest : public testing::Test {
     return android_sdk + "/platforms/" + android_target + "/android.jar";
   }
 
+  // Marks the classes and members of `scope` as the ProGuard keep rules in
+  // `rules` say, as Redex does when it loads its input, and returns the parsed
+  // rules.
+  static std::unique_ptr<keep_rules::ProguardConfiguration> apply_keep_rules(
+      const Scope& scope, const std::string& rules) {
+    auto pg_config = std::make_unique<keep_rules::ProguardConfiguration>();
+    std::istringstream pg_config_text(rules);
+    keep_rules::proguard_parser::parse(pg_config_text, pg_config.get());
+    always_assert_log(pg_config->ok, "Cannot parse keep rules: %s",
+                      rules.c_str());
+    ProguardMap pg_map;
+    apply_deobfuscated_names({scope}, pg_map);
+    process_proguard_rules(pg_map, scope, /* external_classes */ {}, *pg_config,
+                           /* keep_all_annotation_classes */ true);
+    return pg_config;
+  }
+
   static std::unique_ptr<keep_rules::ProguardConfiguration>
   process_and_get_proguard_config(const std::vector<DexClasses>& dexen,
                                   const std::string& config) {
-    auto pg_config = std::make_unique<keep_rules::ProguardConfiguration>();
-    std::istringstream pg_config_text(config);
-    keep_rules::proguard_parser::parse(pg_config_text, pg_config.get());
-
-    ProguardMap pm;
-    // We aren't loading any external jars for this test
-    // so external_classes is empty
-    Scope external_classes;
-    apply_deobfuscated_names(dexen, pm);
-    Scope scope = build_class_scope(dexen);
-    process_proguard_rules(pm, scope, external_classes, *pg_config, true);
-    return pg_config;
+    return apply_keep_rules(build_class_scope(dexen), config);
   }
 
  private:

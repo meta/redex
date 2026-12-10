@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <ostream>
 
+#include "ClassHierarchy.h"
 #include "Debug.h"
 #include "KotlinNullCheckMethods.h"
+#include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -495,7 +497,9 @@ EscapeCallGraphStrategy::EscapeCallGraphStrategy(
     : call_graph::MultipleCalleeStrategy(
           method_override_graph, scope, big_override_threshold),
       m_external_summaries(get_external_summaries()),
-      m_missing_inheritance(scope) {
+      m_missing_inheritance(scope),
+      m_subtype_maps(
+          std::make_unique<const SubtypeMaps>(build_subtype_maps(scope))) {
   // The methods of classes created at runtime still decide which calls get
   // edges; only the roots are chosen here. A method that no root reaches gets
   // no edges, and so no summary that uses its callees' summaries.
@@ -509,6 +513,8 @@ EscapeCallGraphStrategy::EscapeCallGraphStrategy(
     }
   });
 }
+
+EscapeCallGraphStrategy::~EscapeCallGraphStrategy() = default;
 
 bool EscapeCallGraphStrategy::has_external_summary(
     const DexMethod* callee) const {
@@ -583,18 +589,19 @@ call_graph::CallSites EscapeCallGraphStrategy::get_callsites(
       if (m_big_virtuals.count_unsafe(callee) != 0u) {
         continue;
       }
-      const auto& overriding_methods =
-          get_ordered_overriding_methods_with_code_or_native(callee);
-      if (is_native(callee) ||
-          std::any_of(overriding_methods.begin(), overriding_methods.end(),
+      // Every method the call may run; when that is not known, as when a class
+      // created at run time may implement the method, the call gets no edge
+      // and counts as unknown code.
+      const auto targets = method_override_graph::resolve_call_targets(
+          m_method_override_graph, insn->opcode(), insn->get_method(), callee,
+          [this]() -> const SubtypeMaps& { return *m_subtype_maps; });
+      if (targets.unknown ||
+          std::any_of(targets.methods.begin(), targets.methods.end(),
                       [](const auto* m) { return is_native(m); })) {
         continue;
       }
-      if (callee->get_code() != nullptr) {
-        callsites.emplace_back(callee, insn);
-      }
-      for (const auto* overriding_method : overriding_methods) {
-        callsites.emplace_back(overriding_method, insn);
+      for (const auto* target : targets.methods) {
+        callsites.emplace_back(target, insn);
       }
     } else if (callee->get_code() != nullptr) {
       // An `invoke-super` may resolve to an abstract method, which has no code.

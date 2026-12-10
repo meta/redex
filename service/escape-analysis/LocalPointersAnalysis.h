@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <iosfwd>
+#include <memory>
 #include <utility>
 
 #include <sparta/PatriciaTreeMapAbstractEnvironment.h>
@@ -22,6 +23,8 @@
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
 #include "DexClass.h"
+
+struct SubtypeMaps;
 
 /*
  * This analysis identifies heap values that are allocated within a given
@@ -384,6 +387,8 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
       uint32_t big_override_threshold = DEFAULT_BIG_OVERRIDE_THRESHOLD,
       const std::function<bool(const DexMethod*)>& is_root = {});
 
+  ~EscapeCallGraphStrategy() override;
+
   call_graph::CallSites get_callsites(const DexMethod* method) const override;
 
   call_graph::RootAndDynamic get_roots() const override;
@@ -405,6 +410,10 @@ class EscapeCallGraphStrategy : public call_graph::MultipleCalleeStrategy {
   call_graph::RootAndDynamic m_root_and_dynamic;
   SummaryMap m_external_summaries;
   klass::MissingInheritance m_missing_inheritance;
+  // For `method_override_graph::resolve_call_targets`. Held by pointer to a
+  // declared type, as `MethodOverrideGraph.h` does, so that this header does
+  // not bring the global `TypeSet` of `ClassHierarchy.h` to its includers.
+  std::unique_ptr<const SubtypeMaps> m_subtype_maps;
 };
 
 /*

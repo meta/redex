@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <functional>
+
 #include <gtest/gtest.h>
 
 #include <boost/algorithm/string/replace.hpp>
@@ -34,8 +36,8 @@ namespace {
 
 // Runs ObjectSensitiveDcePass over this code, with `ADAPTER_SUPER`,
 // `ADAPTER_SINK` and `ADAPTER_METHODS` replaced by `adapter_super`,
-// `adapter_sink` (`LSink;` or `LSubSink;`) and `adapter_methods`, and returns
-// `send`:
+// `adapter_sink` (`LSink;` or `LSubSink;`) and `adapter_methods`, after `keep`
+// marks the keep rules on Sink and SubSink, and returns `send`:
 //
 //   interface Sink { void consume(Object o); }
 //   interface SubSink extends Sink {}
@@ -49,9 +51,11 @@ namespace {
 //     box.value = 1;
 //     sink.consume(box);
 //   }
-DexMethod* run_pass_on_send(const std::string& adapter_super,
-                            const std::string& adapter_methods,
-                            const std::string& adapter_sink = "LSink;") {
+DexMethod* run_pass_on_send(
+    const std::string& adapter_super,
+    const std::string& adapter_methods,
+    const std::string& adapter_sink = "LSink;",
+    const std::function<void(DexClass* sink, DexClass* sub_sink)>& keep = {}) {
   ClassCreator sink_creator(DexType::make_type("LSink;"));
   sink_creator.set_super(type::java_lang_Object());
   sink_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
@@ -64,6 +68,9 @@ DexMethod* run_pass_on_send(const std::string& adapter_super,
   sub_sink_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
   sub_sink_creator.add_interface(sink->get_type());
   auto* sub_sink = sub_sink_creator.create();
+  if (keep) {
+    keep(sink, sub_sink);
+  }
 
   std::string adapter = R"(
     (class (public final) "LAdapter;" extends "ADAPTER_SUPER"
@@ -164,4 +171,44 @@ TEST_F(ObjectSensitiveDceTest, callWhoseImplementationsAreAllKnownIsRemoved) {
        (return-void)))
   )");
   EXPECT_EQ(count_insns(send), 2) << show(send->get_code());
+}
+
+namespace {
+
+// `send` over an Adapter whose own `consume` does nothing either, with Sink,
+// or SubSink with `kept_subinterface`, kept by a rule that keeps none of its
+// methods.
+DexMethod* run_pass_on_send_with_kept_interface(bool kept_subinterface) {
+  return run_pass_on_send(
+      "Ljava/lang/Object;", R"(
+    (method (public) "LAdapter;.consume:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (return-void)))
+  )",
+      "LSink;", [&](DexClass* sink, DexClass* sub_sink) {
+        (kept_subinterface ? sub_sink : sink)->rstate.set_root();
+      });
+}
+
+} // namespace
+
+// A `java.lang.reflect.Proxy` created at run time may implement Sink, which a
+// rule keeps without its methods, and its handler may keep the box. So `send`
+// keeps the allocation, the store and the call, though every `consume` in the
+// app does nothing.
+TEST_F(ObjectSensitiveDceTest, callThatAProxyMayImplementKeepsEffects) {
+  auto* code = run_pass_on_send_with_kept_interface(false)->get_code();
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_NEW_INSTANCE}), 1);
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_IPUT}), 1);
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_INVOKE_INTERFACE}), 1);
+}
+
+// The same when the rule keeps SubSink: a proxy for SubSink is a Sink too.
+TEST_F(ObjectSensitiveDceTest,
+       callThatAProxyOfASubinterfaceMayImplementKeepsEffects) {
+  auto* code = run_pass_on_send_with_kept_interface(true)->get_code();
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_NEW_INSTANCE}), 1);
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_IPUT}), 1);
+  EXPECT_EQ(method::count_opcode_of_types(code, {OPCODE_INVOKE_INTERFACE}), 1);
 }

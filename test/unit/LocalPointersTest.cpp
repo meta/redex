@@ -15,9 +15,11 @@
 #include "DexMethodHandle.h"
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
+#include "ProguardConfiguration.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 
 namespace ptrs = local_pointers;
 
@@ -790,6 +792,112 @@ TEST_F(LocalPointersTest, argumentToKeptInterfaceDefaultMethodEscapes) {
   ptrs::analyze_scope(scope, call_graph, &summaries);
   EXPECT_THAT(unordered_unsafe_unwrap(summaries.at(notify).escaping_parameters),
               UnorderedElementsAre(0, 1));
+}
+
+namespace {
+
+enum class ProxyKeep {
+  // -keep,allowobfuscation interface Listener { *; }
+  kMethodsRenamable,
+  // -keep interface Listener
+  kInterfaceOnly,
+  // -keep interface KeptListener, with interface KeptListener extends Listener
+  kSubinterface,
+};
+
+// Whether `notify` lets `event` escape, with the keep rules `keep` on its
+// listener interface:
+//
+//   interface Listener { void onEvent(Object event); }
+//   class Noop implements Listener { public void onEvent(Object event) {} }
+//   static void notify(Listener listener, Object event) {
+//     listener.onEvent(event);
+//   }
+bool notify_lets_event_escape(const std::string& suffix, ProxyKeep keep) {
+  auto name = [&](const std::string& base) {
+    return "L" + base + suffix + ";";
+  };
+  if (type_class(type::java_lang_Object()) == nullptr) {
+    ClassCreator oc(type::java_lang_Object());
+    oc.set_external();
+    oc.create();
+  }
+  ClassCreator ic(DexType::make_type(name("Listener")));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* on_event =
+      DexMethod::make_method(name("Listener") +
+                             ".onEvent:(Ljava/lang/Object;)V")
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  ic.add_method(on_event);
+  auto* listener = ic.create();
+  Scope scope{listener};
+  switch (keep) {
+  case ProxyKeep::kMethodsRenamable:
+    keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+    keep_rules::impl::KeepState::set_allowobfuscation(listener);
+    keep_rules::impl::KeepState::set_has_keep(on_event, keep_reason::UNKNOWN);
+    keep_rules::impl::KeepState::set_allowobfuscation(on_event);
+    break;
+  case ProxyKeep::kInterfaceOnly:
+    keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+    break;
+  case ProxyKeep::kSubinterface: {
+    ClassCreator kc(DexType::make_type(name("KeptListener")));
+    kc.set_super(type::java_lang_Object());
+    kc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    kc.add_interface(listener->get_type());
+    auto* kept_listener = kc.create();
+    kept_listener->rstate.set_root();
+    scope.push_back(kept_listener);
+    break;
+  }
+  }
+  ClassCreator nc(DexType::make_type(name("Noop")));
+  nc.set_super(type::java_lang_Object());
+  nc.set_access(ACC_PUBLIC);
+  nc.add_interface(listener->get_type());
+  nc.add_method(assembler::method_from_string(
+      "(method (public) \"" + name("Noop") +
+      ".onEvent:(Ljava/lang/Object;)V\" ((load-param-object v0) "
+      "(load-param-object v1) (return-void)))"));
+  scope.push_back(nc.create());
+  ClassCreator uc(DexType::make_type(name("Notifier")));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  auto* notify = assembler::method_from_string(
+      "(method (public static) \"" + name("Notifier") + ".notify:(" +
+      name("Listener") +
+      "Ljava/lang/Object;)V\" ((load-param-object v0) (load-param-object v1) "
+      "(invoke-interface (v0 v1) \"" +
+      name("Listener") + ".onEvent:(Ljava/lang/Object;)V\") (return-void)))");
+  uc.add_method(notify);
+  scope.push_back(uc.create());
+  walk::code(scope, [](DexMethod*, IRCode& code) {
+    code.build_cfg();
+    code.cfg().calculate_exit_block();
+  });
+
+  auto override_graph = method_override_graph::build_graph(scope);
+  call_graph::Graph call_graph(
+      ptrs::EscapeCallGraphStrategy(*override_graph, scope));
+  ptrs::SummaryMap summaries;
+  ptrs::analyze_scope(scope, call_graph, &summaries);
+  return summaries.at(notify).escaping_parameters.count(1) != 0u;
+}
+
+} // namespace
+
+// A `java.lang.reflect.Proxy` created at runtime may implement a listener
+// interface a keep rule names, and hand `event` to its `InvocationHandler`:
+// whether the rule allows renaming the interface's methods, keeps none of
+// them, or keeps an interface that extends it, which a proxy for that
+// interface implements as well.
+TEST_F(LocalPointersTest, argumentToMethodOfProxiedInterfaceEscapes) {
+  EXPECT_TRUE(
+      notify_lets_event_escape("Renamable", ProxyKeep::kMethodsRenamable));
+  EXPECT_TRUE(notify_lets_event_escape("ClassOnly", ProxyKeep::kInterfaceOnly));
+  EXPECT_TRUE(notify_lets_event_escape("Sub", ProxyKeep::kSubinterface));
 }
 
 TEST_F(LocalPointersTest, argumentToInvokeSuperOfAbstractMethodEscapes) {

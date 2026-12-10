@@ -187,26 +187,28 @@ struct EnumUtil {
 
   void collect_callsite_source_blocks(DexMethodRef* method,
                                       SourceBlock* prev_sb) {
-    m_substitute_methods.update(
-        method, [method, prev_sb](auto&, auto& value, bool exists) {
-          if (!exists || value == nullptr) {
-            if (prev_sb == nullptr) {
-              value = nullptr;
-            } else {
-              std::unique_ptr<SourceBlock> synthetic_block =
-                  source_blocks::clone_as_synthetic(prev_sb, method->as_def());
-              value = std::move(synthetic_block);
-            }
-          } else if (prev_sb != nullptr) {
-            // Distinct candidate methods' source blocks accumulate into the one
-            // substitute method, so their counts must sum (appear100 maxes).
-            if (g_redex->disable_violation_fixes) {
-              value->max(*prev_sb);
-            } else {
-              value->add(*prev_sb);
-            }
-          }
-        });
+    m_substitute_methods.update(method, [method, prev_sb](auto&, auto& value,
+                                                          bool exists) {
+      if (!exists || value == nullptr) {
+        if (prev_sb == nullptr) {
+          value = nullptr;
+        } else if (g_redex->disable_violation_fixes) {
+          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def());
+        } else {
+          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def(),
+                                                    SourceBlock::Val::none());
+          source_blocks::add_call_site_source_block(*value, *prev_sb);
+        }
+      } else if (prev_sb != nullptr) {
+        // Distinct candidate methods' calls all reach the one substitute
+        // method, so their counts add up
+        if (g_redex->disable_violation_fixes) {
+          value->max(*prev_sb);
+        } else {
+          source_blocks::add_call_site_source_block(*value, *prev_sb);
+        }
+      }
+    });
   }
 
   /**

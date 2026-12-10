@@ -554,6 +554,60 @@ TEST_F(OptimizeEnumsTest, nameSubstituteSharesCountsAmongCases) {
   EXPECT_THAT(cases, ::testing::ElementsAre(6.0f, 6.0f));
 }
 
+// The substitute for `Enum.name()` appears only in the runs of its calls that
+// ran: `nameZ`'s call never runs, though `nameZ` appears in most runs.
+TEST_F(OptimizeEnumsTest, nameSubstituteAppearsOnlyWhereACallRan) {
+  g_redex->set_sb_interaction_index({{"A", 0}, {"B", 1}});
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  for (const auto* code : {R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameZ:()Ljava/lang/String;" 0 (0.0 80.0) (0.0 50.0))
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )",
+                           R"(
+    (method (public static) "LBar;.nameY:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 0 (1.0 40.0) (0.0 20.0))
+      (sget-object "LBar;.Y:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )"}) {
+    auto* method = assembler::method_from_string(code);
+    method->get_code()->build_cfg();
+    bar->add_method(method);
+  }
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  cfg::ScopedCFG cfg(name->get_code());
+  auto* sb = source_blocks::get_first_source_block(cfg->entry_block());
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1), 1.0f);
+  EXPECT_FLOAT_EQ(sb->get_appear100(0).value_or(-1), 40.0f);
+  EXPECT_FLOAT_EQ(sb->get_val(1).value_or(-1), 0.0f);
+  EXPECT_FLOAT_EQ(sb->get_appear100(1).value_or(-1), 0.0f);
+}
+
 // The substitute for `Enum.hashCode()` multiplies the ordinal by an odd
 // constant, adds a seed derived from the enum's name ("LBar;" gives 8261) and
 // xors the result with its upper half.

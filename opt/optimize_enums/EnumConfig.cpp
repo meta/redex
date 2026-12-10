@@ -7,6 +7,7 @@
 
 #include "EnumConfig.h"
 
+#include "CallGraph.h"
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "IRCode.h"
@@ -17,8 +18,6 @@
 #include "TypeUtil.h"
 #include "Walkers.h"
 #include <algorithm>
-
-#include "KotlinNullCheckMethods.h"
 
 namespace ptrs = local_pointers;
 
@@ -50,55 +49,6 @@ bool may_tell_boxed_enum_apart(const DexType* type) {
 // The uses of a value that can tell an enum constant apart from its boxed
 // Integer.
 const ptrs::TypeAndIdentityUses BOXED_ENUM_USES{may_tell_boxed_enum_apart};
-void sanity_check_method_summary(const DexMethodRef* method,
-                                 const optimize_enums::ParamSummary& summary,
-                                 const DexType* object_type) {
-  auto* args = method->get_proto()->get_args();
-  for (auto param : UnorderedIterable(summary.safe_params)) {
-    always_assert_log(param < args->size() &&
-                          *(args->begin() + param) == object_type,
-                      "%u is not Object;\n", param);
-  }
-  if (summary.returned_param) {
-    always_assert(summary.safe_params.count(*summary.returned_param) &&
-                  method->get_proto()->get_rtype() == object_type);
-  }
-  summary.print(method);
-  if (method->is_def() && !method->is_external()) {
-    // To improve:
-    // 1. `equals` method is final on Integer and Enum, we can specialize equals
-    // call.
-    // 2. Run the method summary analysis multiple times until no new discovery.
-    TRACE(ENUM, 9, "%s is not external but its method summary is hardcoded",
-          SHOW(method));
-    const auto* code = method->as_def()->get_code();
-    TRACE(ENUM, 9, "%s", (code ? SHOW(code) : "**no code**"));
-  }
-}
-
-/**
- * Hardcode some empirical summaries for some external methods.
- */
-void load_external_method_summaries(
-    const DexType* object_type, optimize_enums::SummaryMap* param_summary_map) {
-  // Load summaries for kotlin null assertion methods.
-  const auto trusted_null_checks =
-      kotlin_nullcheck_wrapper::get_trusted_kotlin_null_assertions();
-  for (auto* method : UnorderedIterable(trusted_null_checks)) {
-    if (param_summary_map->count(method) != 0u) {
-      // Already summarized from its code.
-      continue;
-    }
-    // Kotlin's null checks, and the wrappers Redex makes for them, only test
-    // the nullity of their first argument and return void, wherever their code
-    // lives. A summary of a wrapper from its code alone would count the call
-    // to the null check it wraps as an escape.
-    optimize_enums::ParamSummary summary({0}, std::nullopt);
-    always_assert(method->get_proto()->get_rtype() == type::_void());
-    sanity_check_method_summary(method, summary, object_type);
-    param_summary_map->emplace(method, summary);
-  }
-}
 } // namespace
 
 namespace optimize_enums {
@@ -184,40 +134,59 @@ ParamSummary get_param_summary(const DexMethod* method,
 }
 } // namespace
 
+/**
+ * Summarize how the methods in `scope` use their `Object` parameters. Escape
+ * analysis follows each call into the methods it can reach, so a helper that
+ * only passes its argument to another helper that tests it against null keeps
+ * it as safe as that helper does. A cast, lock or comparison of the argument
+ * with a value that is not provably null counts as an escape, as does a type
+ * check that the enum and its boxed Integer may answer differently.
+ */
 void calculate_param_summaries(
     const Scope& scope,
     const method_override_graph::Graph& override_graph,
     SummaryMap* param_summary_map) {
   auto* object_type = type::java_lang_Object();
-  walk::parallel::code(
-      scope,
-      [object_type, &override_graph](DexMethod* method) {
-        // The code of a method marked `no_optimizations` may not be what
-        // runs, so its body says nothing about what it does.
-        return method::is_optimizable(method) &&
-               !method_override_graph::is_true_virtual(override_graph,
-                                                       method) &&
-               params_contain_object_type(method, object_type);
-      },
-      [object_type, param_summary_map](DexMethod* method, IRCode& code) {
-        auto& cfg = code.cfg();
-        cfg.calculate_exit_block();
-        ptrs::FixpointIterator fp_iter(cfg, ptrs::InvokeToSummaryMap(),
-                                       &BOXED_ENUM_USES);
-        fp_iter.run(ptrs::Environment());
-        bool result_may_be_pointer =
-            !type::is_primitive(method->get_proto()->get_rtype());
-        auto summary = get_param_summary(
-            method,
-            ptrs::get_escape_summary(fp_iter, code, result_may_be_pointer),
-            object_type);
-        if (!summary.returned_param && summary.safe_params.empty()) {
-          return;
-        }
-        param_summary_map->emplace(method, summary);
-        summary.print(method);
-      });
-  TRACE(ENUM, 9, "External method summaries");
-  load_external_method_summaries(object_type, param_summary_map);
+  auto is_summarized = [object_type, &override_graph](const DexMethod* method) {
+    // The code of a method marked `no_optimizations` may not be what runs, so
+    // its body says nothing about what it does.
+    return method::is_optimizable(method) &&
+           !method_override_graph::is_true_virtual(override_graph, method) &&
+           params_contain_object_type(method, object_type);
+  };
+  // Only the summarized methods and what they may call need analyzing.
+  call_graph::Graph call_graph(ptrs::EscapeCallGraphStrategy(
+      override_graph, scope,
+      ptrs::EscapeCallGraphStrategy::DEFAULT_BIG_OVERRIDE_THRESHOLD,
+      is_summarized));
+  ptrs::SummaryMap escape_summaries;
+  // Only the escape summaries are needed, not the fixpoint iterators.
+  ptrs::analyze_scope(
+      scope, call_graph, &escape_summaries,
+      /* excluded_classes */ nullptr, &BOXED_ENUM_USES,
+      /* keep_fixpoint_iterator */
+      [](const DexMethod*) { return false; },
+      /* only_methods_in_call_graph */ true);
+  auto add_param_summary = [&](const DexMethod* method,
+                               const ptrs::EscapeSummary& escape_summary) {
+    auto summary = get_param_summary(method, escape_summary, object_type);
+    if (!summary.returned_param && summary.safe_params.empty()) {
+      return;
+    }
+    summary.print(method);
+    param_summary_map->emplace(method, std::move(summary));
+  };
+  walk::parallel::code(scope, is_summarized, [&](DexMethod* method, IRCode&) {
+    add_param_summary(method, escape_summaries.at(method));
+  });
+  // `analyze_scope` also summarizes some external methods by their contracts,
+  // like Kotlin's null assertions.
+  for (auto&& [ref, escape_summary] : UnorderedIterable(escape_summaries)) {
+    const auto* method = ref->as_def();
+    if (method != nullptr && method->is_external() &&
+        params_contain_object_type(method, object_type)) {
+      add_param_summary(method, escape_summary);
+    }
+  }
 }
 } // namespace optimize_enums

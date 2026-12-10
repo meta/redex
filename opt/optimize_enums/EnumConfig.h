@@ -138,8 +138,8 @@ bool params_contain_object_type(const DexMethod* method,
 
 /**
  * Summarize the `Object` parameters of the methods in `scope` that are not
- * true virtuals and not marked `no_optimizations`, each from its own code, and
- * add fixed summaries for the trusted Kotlin null assertions that have none.
+ * true virtuals and not marked `no_optimizations`, following calls into the
+ * methods they can reach.
  */
 void calculate_param_summaries(
     const Scope& scope,

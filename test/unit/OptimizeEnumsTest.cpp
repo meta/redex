@@ -47,9 +47,9 @@ using namespace testing;
 class OptimizeEnumsTest : public RedexTest {};
 
 // The parameter summaries of the methods of class `LFoo;`, given as s-exprs,
-// computed by `calculate_param_summaries` as the pass computes them. Each call
-// creates the class `LFoo<suffix>;`, so calls with different suffixes do not
-// collide.
+// computed together by `calculate_param_summaries` as the pass computes them,
+// so that calls between them follow their callees. Each call creates the class
+// `LFoo<suffix>;`, so calls with different suffixes do not collide.
 optimize_enums::SummaryMap foo_summaries(
     std::vector<std::string> methods,
     const std::function<void(DexMethod*)>& prepare = {},
@@ -355,7 +355,7 @@ DexStore create_enum_store(const std::string& values_name = "$VALUES") {
       (
         (load-param-object v0)
         (const v1 0)
-        (return v1)
+        (return-object v1)
       )
     )
   )"));
@@ -2321,8 +2321,50 @@ constexpr const char* kNullCheckBody = R"(
   (return-void)
 )";
 
+// An external Kotlin null check is modeled by its contract: it only tests
+// its first argument against null.
+TEST_F(OptimizeEnumsTest, externalNullCheckLetsEnumBeBoxed) {
+  auto store = create_enum_store();
+  ClassCreator cc(DexMethod::make_method(kCheckNotNullParameter)->get_class());
+  cc.set_super(type::java_lang_Object());
+  cc.set_access(ACC_PUBLIC);
+  cc.set_external();
+  auto* check =
+      dynamic_cast<DexMethod*>(DexMethod::make_method(kCheckNotNullParameter));
+  check->set_access(ACC_PUBLIC | ACC_STATIC);
+  check->set_external();
+  cc.add_method(check);
+  cc.create();
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(std::string(R"(
+    (method (public static) "LUser;.use:(LBar;)I"
+      (
+        (load-param-object v0)
+        (const-string "bar")
+        (move-result-pseudo-object v1)
+        (invoke-static (v0 v1) ")") + kCheckNotNullParameter +
+                                              R"(")
+        (iget v0 "LBar;.x:I")
+        (move-result-pseudo v0)
+        (return v0)
+      )
+    )
+  )"));
+  store.add_classes({uc.create()});
+  DexStoresVector stores({std::move(store)});
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Object());
+}
+
 // The code of an in-APK Kotlin null check marked `no_optimizations` may not be
-// what runs, so it gets no summary at all.
+// what runs, so its argument escapes.
 TEST_F(OptimizeEnumsTest, noOptimizationsInApkNullCheckKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
       kNullCheckBody, /* no_optimizations */ true));
@@ -2335,16 +2377,16 @@ TEST_F(OptimizeEnumsTest, inApkNullCheckLetsEnumBeBoxed) {
 
 // Apps ship the Kotlin standard library, and RemoveNullcheckStringArg routes
 // each parameter check through a wrapper in `Intrinsics` that passes the
-// argument on to the original check. Kotlin specifies what both do, so their
-// code in the APK does not decide whether the argument escapes.
+// argument on to the original check. The wrapper's summary follows that call,
+// so the argument is as safe as the check's code keeps it.
 TEST_F(OptimizeEnumsTest, inApkNullCheckBehindRedexWrapperLetsEnumBeBoxed) {
   EXPECT_TRUE(bar_boxed_through_in_apk_null_check(
       kNullCheckBody, /* no_optimizations */ false, kCheckNotNullParameter,
       /* wrap_null_checks */ true));
 }
 
-// A wrapper does what the null check it calls does, so it is no more trusted
-// than one marked `no_optimizations`.
+// A wrapper's summary follows its call into the null check, so a check marked
+// `no_optimizations` makes the wrapper's argument escape too.
 TEST_F(OptimizeEnumsTest,
        noOptimizationsInApkNullCheckBehindRedexWrapperKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
@@ -2352,8 +2394,7 @@ TEST_F(OptimizeEnumsTest,
       /* wrap_null_checks */ true));
 }
 
-// An unknown helper of the same shape is summarized from its code alone, so
-// one that lets its argument escape keeps the enum.
+// A helper of the same shape that lets its argument escape keeps the enum.
 TEST_F(OptimizeEnumsTest, inApkHelperLettingArgumentEscapeKeepsEnum) {
   EXPECT_FALSE(bar_boxed_through_in_apk_null_check(
       R"(
@@ -9199,4 +9240,458 @@ TEST_F(OptimizeEnumsTest, clinitWithoutEffectOutsideClassAddsNoInitClass) {
   EXPECT_THAT(init_class_types(read), ::testing::IsEmpty());
   EXPECT_EQ(metrics["num_boxed_enums_with_clinit_side_effects"], 0);
   EXPECT_EQ(metrics["num_init_class_insns"], 0);
+}
+
+namespace transitive_summaries {
+
+bool is_safe(const optimize_enums::SummaryMap& summaries,
+             const char* method,
+             uint16_t param) {
+  const auto* summary = summaries.get(DexMethod::get_method(method));
+  return summary != nullptr && summary->safe_params.contains(param);
+}
+
+constexpr const char* kPass = R"(
+  (method (public static) "LFoo;.pass:(Ljava/lang/Object;)V"
+    (
+      (load-param-object v0)
+      (invoke-static (v0) "LFoo;.inner:(Ljava/lang/Object;)V")
+      (return-void)
+    )
+  )
+)";
+
+std::string inner_with(const std::string& use) {
+  return R"(
+    (method (public static) "LFoo;.inner:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+)" + use +
+         R"(
+        (return-void)
+      )
+    )
+  )";
+}
+
+} // namespace transitive_summaries
+
+// static void pass(Object o) { inner(o); }
+// static void inner(Object o) { if (o == null) throw ...; }
+// `pass` keeps its argument as safe as `inner` does.
+TEST_F(OptimizeEnumsTest, paramPassedToNullTestingHelperIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({kPass, inner_with(R"(
+        (if-nez v0 :ok)
+        (new-instance "Ljava/lang/NullPointerException;")
+        (move-result-pseudo-object v1)
+        (throw v1)
+        (:ok)
+  )")});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.inner:(Ljava/lang/Object;)V", 0));
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+// Letting the argument escape, or checking its type, identity or lock, one call
+// away is as unsafe as doing it in the method itself.
+TEST_F(OptimizeEnumsTest, paramObservedByHelperIsUnsafe) {
+  using namespace transitive_summaries;
+  int i = 0;
+  for (const auto* use : {
+           R"((instance-of v0 "Ljava/lang/Integer;")
+              (move-result-pseudo v1))",
+           R"((check-cast v0 "Ljava/lang/Integer;")
+              (move-result-pseudo-object v1))",
+           R"((monitor-enter v0)
+              (monitor-exit v0))",
+           R"((sget-object "LFoo;.other:Ljava/lang/Object;")
+              (move-result-pseudo-object v1)
+              (if-eq v0 v1 :same)
+              (:same))",
+           R"((sput-object v0 "LFoo;.other:Ljava/lang/Object;"))",
+       }) {
+    const auto suffix = std::to_string(i++);
+    auto summaries = foo_summaries({kPass, inner_with(use)}, {}, suffix);
+    EXPECT_FALSE(
+        is_safe(summaries,
+                ("LFoo" + suffix + ";.pass:(Ljava/lang/Object;)V").c_str(),
+                0))
+        << use;
+  }
+}
+
+// static void loop(Object o, int n) { if (n > 0) loop(o, n - 1); }
+TEST_F(OptimizeEnumsTest, paramPassedToItselfIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.loop:(Ljava/lang/Object;I)V"
+      (
+        (load-param-object v0)
+        (load-param v1)
+        (if-lez v1 :done)
+        (add-int/lit v1 v1 -1)
+        (invoke-static (v0 v1) "LFoo;.loop:(Ljava/lang/Object;I)V")
+        (:done)
+        (return-void)
+      )
+    )
+  )"});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.loop:(Ljava/lang/Object;I)V", 0));
+}
+
+// Nothing is known about a native method, or about a method marked
+// `no_optimizations`, whose code may not be what runs.
+TEST_F(OptimizeEnumsTest, paramPassedToUnknownCodeIsUnsafe) {
+  using namespace transitive_summaries;
+  auto native =
+      foo_summaries({kPass, inner_with("(const v1 0)")}, [](DexMethod* method) {
+        if (method->get_name()->str() == "inner") {
+          method->set_code(nullptr);
+          method->set_access(method->get_access() | ACC_NATIVE);
+        }
+      });
+  EXPECT_FALSE(is_safe(native, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+
+  auto no_optimizations = foo_summaries(
+      {kPass, inner_with("")},
+      [](DexMethod* method) {
+        if (method->get_name()->str() == "inner") {
+          method->rstate.set_no_optimizations();
+        }
+      },
+      "NoOpt");
+  EXPECT_FALSE(
+      is_safe(no_optimizations, "LFooNoOpt;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+namespace {
+
+// The parameter summaries of `Relay.relay`, which calls `Sink.sawEnum`, over
+// Sink, its implementation Noop, whose `sawEnum` does nothing, and an
+// implementation Adapter that extends `adapter_super` and has the given
+// methods:
+//
+//   interface Sink { void sawEnum(Object o); }
+//   class Noop implements Sink { public void sawEnum(Object o) {} }
+//   class Adapter extends <adapter_super> implements Sink { <methods> }
+//   static void relay(Sink s, Object o) { s.sawEnum(o); }
+optimize_enums::SummaryMap relay_summaries(const std::string& suffix,
+                                           const std::string& adapter_super,
+                                           const std::string& adapter_methods) {
+  auto with_suffix = [&](std::string s) {
+    for (const auto* name : {"Sink", "Noop", "Adapter", "Relay"}) {
+      boost::replace_all(s, std::string("L") + name + ";",
+                         std::string("L") + name + suffix + ";");
+    }
+    return s;
+  };
+  ClassCreator sink_creator(DexType::make_type(with_suffix("LSink;")));
+  sink_creator.set_super(type::java_lang_Object());
+  sink_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  sink_creator.add_method(
+      DexMethod::make_method(
+          with_suffix("LSink;.sawEnum:(Ljava/lang/Object;)V"))
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+  auto* sink = sink_creator.create();
+  auto* noop = assembler::class_from_string(with_suffix(R"(
+    (class (public final) "LNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LNoop;.sawEnum:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )"));
+  auto* adapter = assembler::class_from_string(
+      with_suffix(R"((class (public final) "LAdapter;" extends ")" +
+                  adapter_super + "\"\n" + adapter_methods + ")"));
+  auto* relay = assembler::class_from_string(with_suffix(R"(
+    (class (public) "LRelay;" extends "Ljava/lang/Object;"
+      (method (public static) "LRelay;.relay:(LSink;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LSink;.sawEnum:(Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )"));
+  for (auto* cls : {noop, adapter}) {
+    cls->set_interfaces(DexTypeList::make_type_list({sink->get_type()}));
+  }
+  Scope scope{sink, noop, adapter, relay};
+  for (auto* cls : scope) {
+    for (auto* method : cls->get_all_methods()) {
+      if (method->get_code() != nullptr) {
+        method->get_code()->build_cfg();
+      }
+    }
+  }
+  auto override_graph = method_override_graph::build_graph(scope);
+  optimize_enums::SummaryMap summaries;
+  optimize_enums::calculate_param_summaries(scope, *override_graph, &summaries);
+  return summaries;
+}
+
+} // namespace
+
+// The `sawEnum` an Adapter runs comes from VendorRoot, which is missing from
+// the input and may do anything with its argument, so `relay` lets `o` escape.
+// With an Adapter whose own `sawEnum` does nothing, `relay` keeps `o` safe.
+TEST_F(OptimizeEnumsTest,
+       paramPassedToMethodInheritedFromMissingClassIsUnsafe) {
+  using namespace transitive_summaries;
+  auto inherited = relay_summaries("Missing", "LVendorRoot;", "");
+  EXPECT_FALSE(is_safe(
+      inherited, "LRelayMissing;.relay:(LSinkMissing;Ljava/lang/Object;)V", 1));
+
+  auto own = relay_summaries("Own", "Ljava/lang/Object;", R"(
+    (method (public) "LAdapter;.sawEnum:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (return-void)))
+  )");
+  EXPECT_TRUE(
+      is_safe(own, "LRelayOwn;.relay:(LSinkOwn;Ljava/lang/Object;)V", 1));
+}
+
+// static Object pass(Object o) { return inner(o); }
+// static Object inner(Object o) { return o; }
+TEST_F(OptimizeEnumsTest, paramReturnedByHelperIsReturned) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.pass:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (invoke-static (v0) "LFoo;.inner:(Ljava/lang/Object;)Ljava/lang/Object;")
+        (move-result-object v1)
+        (return-object v1)
+      )
+    )
+  )",
+                                  R"(
+    (method (public static) "LFoo;.inner:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  const auto* summary = summaries.get(DexMethod::get_method(
+      "LFoo;.pass:(Ljava/lang/Object;)Ljava/lang/Object;"));
+  ASSERT_NE(summary, nullptr);
+  EXPECT_EQ(summary->returned_param, std::optional<uint16_t>(0));
+  EXPECT_TRUE(summary->safe_params.contains(0));
+}
+
+// interface Reader { int read(); }  // Bar implements it
+// static int probe(Object o) { return ((Reader) o).read(); }  // cast removed
+// `probe(Bar.Y)` runs `Bar.read()`; on the boxed Integer the call would throw
+// IncompatibleClassChangeError, so the enum is kept.
+TEST_F(OptimizeEnumsTest, objectParameterDispatchedOnKeepsEnum) {
+  auto store = create_enum_store();
+  ClassCreator rc(DexType::make_type("LReader;"));
+  rc.set_super(type::java_lang_Object());
+  rc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* read =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LReader;.read:()I"));
+  read->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  rc.add_method(read);
+  auto* reader = rc.create();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  bar->set_interfaces(DexTypeList::make_type_list({reader->get_type()}));
+  bar->add_method(assembler::method_from_string(R"(
+    (method (public) "LBar;.read:()I"
+      (
+        (load-param-object v0)
+        (const v1 7)
+        (return v1)
+      )
+    )
+  )"));
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.probe:(Ljava/lang/Object;)I"
+      (
+        (load-param-object v0)
+        (invoke-interface (v0) "LReader;.read:()I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )"));
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.use:()I"
+      (
+        (sget-object "LBar;.Y:LBar;")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LUser;.probe:(Ljava/lang/Object;)I")
+        (move-result v1)
+        (return v1)
+      )
+    )
+  )"));
+  store.add_classes({reader, uc.create()});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  optimize_enums::OptimizeEnumsPass pass;
+  Json::Value conf_obj;
+  conf_obj["OptimizeEnumsPass"]["box_enums_with_interfaces"] = true;
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  PassManager manager({&pass}, conf, RedexOptions{});
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+}
+
+// -keep,allowobfuscation interface Listener { *; }
+// interface Listener { void onEvent(Object event); }
+// class Noop implements Listener { public void onEvent(Object event) {} }
+// static void pass(Listener l, Object o) { l.onEvent(o); }
+// pass(listener, Bar.Y): a `java.lang.reflect.Proxy` may implement the kept
+// interface, though its methods may be renamed, and see the boxed constant,
+// so Bar is kept.
+TEST_F(OptimizeEnumsTest, enumPassedOnToRenamableKeptInterfaceMethodIsKept) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LListener;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* on_event = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LListener;.onEvent:(Ljava/lang/Object;)V"));
+  on_event->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  ic.add_method(on_event);
+  auto* listener = ic.create();
+  keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(listener);
+  keep_rules::impl::KeepState::set_has_keep(on_event, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(on_event);
+  auto* noop = assembler::class_from_string(R"(
+    (class (public final) "LNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LNoop;.onEvent:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )");
+  noop->set_interfaces(DexTypeList::make_type_list({listener->get_type()}));
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "LUser;" extends "Ljava/lang/Object;"
+      (method (public static) "LUser;.pass:(LListener;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LListener;.onEvent:(Ljava/lang/Object;)V")
+         (return-void)))
+      (method (public static) "LUser;.use:(LListener;)V"
+        ((load-param-object v0)
+         (sget-object "LBar;.Y:LBar;")
+         (move-result-pseudo-object v1)
+         (invoke-static (v0 v1) "LUser;.pass:(LListener;Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )");
+  DexMethod::get_method("LUser;.use:(LListener;)V")
+      ->as_def()
+      ->rstate.set_root();
+  store.add_classes({listener, noop, user});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// -keep interface Listener
+// interface Listener { void onEvent(Object event); }
+// class Noop implements Listener { public void onEvent(Object event) {} }
+// static void pass(Listener l, Object o) { l.onEvent(o); }
+// pass(listener, Bar.Y): a `java.lang.reflect.Proxy` may implement the kept
+// interface, though no rule keeps its methods, and see the boxed constant, so
+// Bar is kept.
+TEST_F(OptimizeEnumsTest, enumPassedOnToMethodOfKeptInterfaceIsKept) {
+  auto store = create_enum_store();
+  ClassCreator ic(DexType::make_type("LKeptListener;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* on_event = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LKeptListener;.onEvent:(Ljava/lang/Object;)V"));
+  on_event->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, true);
+  ic.add_method(on_event);
+  auto* listener = ic.create();
+  keep_rules::impl::KeepState::set_has_keep(listener, keep_reason::UNKNOWN);
+  auto* noop = assembler::class_from_string(R"(
+    (class (public final) "LKeptNoop;" extends "Ljava/lang/Object;"
+      (method (public) "LKeptNoop;.onEvent:(Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (return-void)))
+    )
+  )");
+  noop->set_interfaces(DexTypeList::make_type_list({listener->get_type()}));
+  auto* user = assembler::class_from_string(R"(
+    (class (public) "LKeptUser;" extends "Ljava/lang/Object;"
+      (method (public static) "LKeptUser;.pass:(LKeptListener;Ljava/lang/Object;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-interface (v0 v1) "LKeptListener;.onEvent:(Ljava/lang/Object;)V")
+         (return-void)))
+      (method (public static) "LKeptUser;.use:(LKeptListener;)V"
+        ((load-param-object v0)
+         (sget-object "LBar;.Y:LBar;")
+         (move-result-pseudo-object v1)
+         (invoke-static (v0 v1) "LKeptUser;.pass:(LKeptListener;Ljava/lang/Object;)V")
+         (return-void)))
+    )
+  )");
+  DexMethod::get_method("LKeptUser;.use:(LKeptListener;)V")
+      ->as_def()
+      ->rstate.set_root();
+  store.add_classes({listener, noop, user});
+  DexStoresVector stores({std::move(store)});
+  walk::code(build_class_scope(stores),
+             [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  manager.run_passes(stores, conf);
+  EXPECT_EQ(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+}
+
+// static void pass(Object o) { if (o == id(null)) { ... } }
+// static Object id(Object o) { return o; }
+// In the first round, pass sees no summary for id yet, so id(null) holds no
+// object; with id's summary it holds only null. Either way the comparison
+// cannot tell what o is, so pass's summary never has to shrink, which
+// analyze_scope asserts.
+TEST_F(OptimizeEnumsTest, paramComparedWithNullFromHelperIsSafe) {
+  using namespace transitive_summaries;
+  auto summaries = foo_summaries({R"(
+    (method (public static) "LFoo;.pass:(Ljava/lang/Object;)V"
+      (
+        (load-param-object v0)
+        (const v1 0)
+        (invoke-static (v1) "LFoo;.id:(Ljava/lang/Object;)Ljava/lang/Object;")
+        (move-result-object v2)
+        (if-eq v0 v2 :same)
+        (:same)
+        (return-void)
+      )
+    )
+  )",
+                                  R"(
+    (method (public static) "LFoo;.id:(Ljava/lang/Object;)Ljava/lang/Object;"
+      (
+        (load-param-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  EXPECT_TRUE(is_safe(summaries, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
 }

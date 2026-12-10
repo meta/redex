@@ -9,6 +9,7 @@
 #include "Debug.h"
 #include "SourceBlocksViolations.h"
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <memory>
@@ -33,6 +34,7 @@
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "SourceBlockConsistencyCheck.h"
 
 using namespace cfg;
 using namespace source_blocks;
@@ -3305,4 +3307,69 @@ TEST_F(SourceBlocksTest,
   EXPECT_EQ(count_hot_no_hot_pred(method, /*ignore_undefined=*/true), 1u);
   EXPECT_EQ(marked_hot_no_hot_pred(method, /*ignore_undefined=*/true),
             std::vector<uint32_t>{1});
+}
+
+namespace {
+
+void remove_source_blocks_with_ids(ControlFlowGraph& cfg,
+                                   const std::vector<uint32_t>& ids) {
+  for (auto* b : cfg.blocks()) {
+    for (auto it = b->begin(); it != b->end();) {
+      if (it->type == MFLOW_SOURCE_BLOCK &&
+          std::find(ids.begin(), ids.end(), it->src_block->id) != ids.end()) {
+        always_assert(!it->src_block->next);
+        it = b->remove_mie(it);
+        continue;
+      }
+      ++it;
+    }
+  }
+}
+
+} // namespace
+
+TEST_F(SourceBlocksTest, consistency_check_no_false_report_after_violation) {
+  // Dominator tree of the source blocks: 0 -> {1, 2}, 2 -> {3, 4} and
+  // 4 -> {5, 6}. Removing a source block models a pass that drops it.
+  auto* method = create_method("LSbcc");
+  method->set_code(assembler::ircode_from_string(R"((
+    (.src_block "LSbcc;.bar:()V" 0 (1.0 1.0))
+    (const v0 0)
+    (if-eqz v0 :a)
+    (.src_block "LSbcc;.bar:()V" 1 (1.0 1.0))
+    (return-void)
+    (:a)
+    (.src_block "LSbcc;.bar:()V" 2 (1.0 1.0))
+    (if-eqz v0 :b)
+    (.src_block "LSbcc;.bar:()V" 3 (1.0 1.0))
+    (return-void)
+    (:b)
+    (.src_block "LSbcc;.bar:()V" 4 (1.0 1.0))
+    (if-eqz v0 :c)
+    (.src_block "LSbcc;.bar:()V" 5 (1.0 1.0))
+    (return-void)
+    (:c)
+    (.src_block "LSbcc;.bar:()V" 6 (1.0 1.0))
+    (return-void)
+  ))"));
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  Scope scope{type_class(method->get_class())};
+
+  SourceBlockConsistencyCheck sbcc;
+  sbcc.initialize(scope);
+  EXPECT_EQ(sbcc.run(scope), 0u);
+
+  // 4 goes while 5 and 6, which it dominates, stay: inconsistent.
+  remove_source_blocks_with_ids(cfg, {4});
+  EXPECT_EQ(sbcc.run(scope), 1u);
+
+  // The rest of 4's subtree goes: consistent.
+  remove_source_blocks_with_ids(cfg, {5, 6});
+  EXPECT_EQ(sbcc.run(scope), 0u);
+
+  // The rest of 2's subtree goes. Nothing 2 dominates survives, so this is
+  // consistent; the removal of 4 was reported when it happened.
+  remove_source_blocks_with_ids(cfg, {2, 3});
+  EXPECT_EQ(sbcc.run(scope), 0u);
 }

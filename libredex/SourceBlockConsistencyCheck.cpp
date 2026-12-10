@@ -150,19 +150,22 @@ size_t SourceBlockConsistencyCheck::run(const Scope& scope) {
                             source_blocks_in_ir.end(),
                             std::back_inserter(missing));
 
-        missing.erase(std::remove_if(
-                          missing.begin(), missing.end(),
-                          [&sbcc](const auto& s) {
-                            return sbcc.m_known_missing_source_blocks.find(s) !=
-                                   sbcc.m_known_missing_source_blocks.end();
-                          }),
-                      missing.end());
+        std::vector<SourceBlockInfo> new_missing;
+        std::set_difference(
+            missing.begin(), missing.end(), known_missing_source_blocks.begin(),
+            known_missing_source_blocks.end(), std::back_inserter(new_missing));
 
-        if (missing.empty()) {
+        if (new_missing.empty()) {
           return {};
         }
-        known_missing_source_blocks.insert(missing.begin(), missing.end());
+        known_missing_source_blocks.insert(new_missing.begin(),
+                                           new_missing.end());
 
+        // Blocks that went missing in an earlier pass take part in the leaf
+        // removal too: one reported then, because it still dominated a
+        // surviving block, is still in the tree and would keep its dominator
+        // from ever becoming removable. Only blocks new in this pass are
+        // reported.
         std::sort(missing.begin(), missing.end());
 
         for (bool changed = true; changed;) {
@@ -197,11 +200,16 @@ size_t SourceBlockConsistencyCheck::run(const Scope& scope) {
           }
         }
 
-        if (missing.empty()) {
+        std::vector<SourceBlockInfo> inconsistent;
+        std::set_intersection(missing.begin(), missing.end(),
+                              new_missing.begin(), new_missing.end(),
+                              std::back_inserter(inconsistent));
+
+        if (inconsistent.empty()) {
           return {};
         }
 
-        return std::vector<Failure>{{dex_method, std::move(missing)}};
+        return std::vector<Failure>{{dex_method, std::move(inconsistent)}};
       });
 
   if (!res.empty()) {

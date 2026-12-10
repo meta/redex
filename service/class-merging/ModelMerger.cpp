@@ -227,7 +227,9 @@ void update_refs_to_mergeable_fields(
       SourceBlock* prev_sb = nullptr;
       for (auto& mie : *block) {
         if (mie.type == MFLOW_SOURCE_BLOCK) {
-          prev_sb = mie.src_block.get();
+          // With the `chain` style, the last block of a chain governs the
+          // code after it.
+          prev_sb = mie.src_block->get_last_in_chain();
         }
         if (mie.type == MFLOW_OPCODE) {
           auto* insn = mie.insn;

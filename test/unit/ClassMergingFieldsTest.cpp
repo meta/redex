@@ -13,6 +13,8 @@
 #include "DexStore.h"
 #include "RefChecker.h"
 #include "ScopeHelper.h"
+#include "Show.h"
+#include "SourceBlocks.h"
 #include "TypeUtil.h"
 
 using namespace class_merging;
@@ -127,23 +129,34 @@ class ClassMergingFieldTypesTest : public ClassMergingFieldMetricsTest {
     return nullptr;
   }
 
-  size_t count_casts_to(const DexType* type) {
-    size_t count = 0;
+  // Calls `visit(cfg, it)` for each check-cast to `type` in the scope, where
+  // `it` points at the check-cast in `cfg`.
+  template <typename Visitor>
+  void for_each_cast_to(const DexType* type, const Visitor& visit) {
     for (auto* cls : m_scope) {
       for (auto* method : cls->get_all_methods()) {
         auto* code = method->get_code();
         if (code == nullptr) {
           continue;
         }
-        code->build_cfg();
-        for (const auto& mie : cfg::InstructionIterable(code->cfg())) {
-          if (mie.insn->opcode() == OPCODE_CHECK_CAST &&
-              mie.insn->get_type() == type) {
-            ++count;
+        if (!code->cfg_built()) {
+          code->build_cfg();
+        }
+        auto& cfg = code->cfg();
+        auto ii = cfg::InstructionIterable(cfg);
+        for (auto it = ii.begin(); it != ii.end(); ++it) {
+          if (it->insn->opcode() == OPCODE_CHECK_CAST &&
+              it->insn->get_type() == type) {
+            visit(cfg, it);
           }
         }
       }
     }
+  }
+
+  size_t count_casts_to(const DexType* type) {
+    size_t count = 0;
+    for_each_cast_to(type, [&](const auto&, const auto&) { ++count; });
     return count;
   }
 };
@@ -320,6 +333,42 @@ TEST_F(ClassMergingFieldTypesTest, DefaultKeepsErasedStorage) {
   EXPECT_EQ(find_slot()->get_type(), type::java_lang_Object());
   EXPECT_GT(count_casts_to(payload), 0u);
   EXPECT_EQ(metrics.at("FieldMetrics_typed_merger_fields"), 0);
+}
+
+// With the `chain` style, one entry holds consecutive source blocks, and the
+// last of them governs the code after it. The check-cast that recovers an
+// erased field's type gets a copy of that last block.
+TEST_F(ClassMergingFieldTypesTest, RecoveryCastCopiesLastSourceBlockOfChain) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  auto* payload = make_payload();
+  auto* a = make_mergeable("Lcom/redex/test/A;");
+  add_field(a, "capture", payload, ACC_PUBLIC);
+  add_method(a, ir(R"(
+      (method (public) "Lcom/redex/test/A;.get:()$TYPE"
+        ((load-param-object v0)
+         (.src_block "Lcom/redex/test/A;.get:()$TYPE" 0 (11.0 1.0))
+         (.src_block "Lcom/redex/test/A;.get:()$TYPE" 1 (3.0 1.0))
+         (iget-object v0 "Lcom/redex/test/A;.capture:$TYPE")
+         (move-result-pseudo-object v1)
+         (return-object v1)))
+    )",
+                   {{"$TYPE", payload->str_copy()}}));
+  add_capture(make_mergeable("Lcom/redex/test/B;"), payload);
+
+  run_merging({field_metrics_model()});
+
+  size_t casts = 0;
+  for_each_cast_to(payload, [&](const auto& cfg, const auto& it) {
+    auto* sb =
+        source_blocks::get_last_source_block_before(it.block(), it.unwrap());
+    if (sb == nullptr) {
+      return;
+    }
+    ++casts;
+    EXPECT_EQ(sb->id, SourceBlock::kSyntheticId) << show(cfg);
+    EXPECT_EQ(sb->get_val(0), 3.0f) << show(cfg);
+  });
+  EXPECT_EQ(casts, 1u);
 }
 
 TEST_F(ClassMergingFieldTypesTest, UnanimousTypeAvoidsRecoveryCasts) {

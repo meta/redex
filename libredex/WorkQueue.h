@@ -12,6 +12,8 @@
 #include <exception>
 #include <optional>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
 #include <sparta/WorkQueue.h>
 
@@ -181,4 +183,34 @@ void workqueue_run_for(
     wq.add_item(i);
   }
   wq.run_all();
+}
+
+/*
+ * Computes `n` values in parallel and returns them in index order: makes `n`
+ * value-initialized slots, then calls `fill(i, slot)` for each index i in
+ * [0, n) with slot i, which no other call touches. On successful return, each
+ * index was passed to `fill` exactly once. A slot that `fill` leaves alone
+ * keeps its value-initialized value, and the helper never copies or moves a
+ * slot. Anything else `fill` updates must be safe to update from several
+ * threads at once.
+ *
+ * `num_threads` must be positive; it is lowered to `n` when there are fewer
+ * items than threads. If `fill` throws, the indices not yet started are
+ * dropped, the calls already running finish, and the first exception is
+ * rethrown; the slots are destroyed.
+ */
+template <class T, typename Fn>
+std::vector<T> workqueue_map(
+    size_t n,
+    const Fn& fill,
+    size_t num_threads = redex_parallel::default_num_threads()) {
+  static_assert(!std::is_same_v<T, bool>,
+                "std::vector<bool> packs its slots into shared words");
+  if (n > 0 && n < num_threads) {
+    num_threads = n;
+  }
+  std::vector<T> slots(n);
+  workqueue_run_for<size_t>(
+      0, n, [&fill, &slots](size_t i) { fill(i, slots[i]); }, num_threads);
+  return slots;
 }

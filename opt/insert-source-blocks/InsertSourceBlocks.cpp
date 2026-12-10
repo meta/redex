@@ -20,6 +20,7 @@
 #include <set>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include <boost/format.hpp>
 #include <json/value.h>
@@ -1303,6 +1304,10 @@ struct SourceBlockToLinesMappingCollectionResult {
   SourceBlockToLinesMappingStats stats;
 };
 
+// Only the method's own frames vote: the outermost positions, which have no
+// parent. An inlined position stands for code of another function, e.g. a
+// Kotlin inline function whose lines Redex decodes from SourceDebugExtension
+// into positions in that function's file, with the call site as parent.
 DefaultFileResolutionResult resolve_default_file(DexMethod* m,
                                                  ControlFlowGraph& cfg) {
   UnorderedMap<const DexString*, size_t> file_counts;
@@ -1310,7 +1315,7 @@ DefaultFileResolutionResult resolve_default_file(DexMethod* m,
   bool has_source_blocks{false};
   for (auto* b : cfg.blocks()) {
     for (auto& mie : *b) {
-      if (mie.type == MFLOW_POSITION) {
+      if (mie.type == MFLOW_POSITION && mie.pos->parent == nullptr) {
         auto* dex_pos = mie.pos.get();
         if (dex_pos->file != nullptr) {
           ++file_counts[dex_pos->file];
@@ -1442,13 +1447,18 @@ collect_source_block_to_lines_mapping_method(DexMethod* m) {
   // But deal with not-so-nice MIEs.
   for (auto* b : cfg->blocks()) {
     std::optional<ActiveSourceBlock> active;
-    std::optional<uint32_t> last_line;
+    // The lines of the default file that the current position runs: its own
+    // and those of its call sites, as code inlined from another file still
+    // runs the line that calls it.
+    std::vector<uint32_t> last_lines;
     for (auto& mie : *b) {
       if (mie.type == MFLOW_POSITION) {
-        if (majority_file == mie.pos->file) {
-          last_line = mie.pos->line;
-        } else {
-          last_line = std::nullopt;
+        last_lines.clear();
+        for (const auto* pos = mie.pos.get(); pos != nullptr;
+             pos = pos->parent) {
+          if (pos->file == majority_file) {
+            last_lines.push_back(pos->line);
+          }
         }
         continue;
       }
@@ -1465,9 +1475,7 @@ collect_source_block_to_lines_mapping_method(DexMethod* m) {
       // The set will deduplicate.
       if (mie.type == MFLOW_OPCODE && active) {
         active->saw_opcode = true;
-        if (last_line) {
-          active->lines->insert(*last_line);
-        }
+        active->lines->insert(last_lines.begin(), last_lines.end());
       }
     }
     if (active) {

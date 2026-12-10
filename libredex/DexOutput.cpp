@@ -2491,8 +2491,11 @@ static void fix_method_jumbos(DexMethod* method, const DexOutputIdx* dodx) {
   }
 }
 
-static void fix_jumbos(DexClasses* classes, DexOutputIdx* dodx) {
-  walk::methods(*classes, [&](DexMethod* m) { fix_method_jumbos(m, dodx); });
+// Each method's instructions belong to that method alone, and `dodx` is only
+// read, so the methods are fixed in parallel.
+static void fix_jumbos(DexClasses* classes, const DexOutputIdx* dodx) {
+  walk::parallel::methods(*classes,
+                          [&](DexMethod* m) { fix_method_jumbos(m, dodx); });
 }
 
 void DexOutput::init_header_offsets(const std::string& dex_magic) {

@@ -427,6 +427,38 @@ void write_metadata(const ConfigFiles& cfg,
   TRACE(INSTRUMENT, 2, "Metadata file was written to: %s", SHOW(file_name));
 }
 
+// The source block of the last throw-delineated segment of `b`: the last one
+// after the last instruction of `b` that may throw, or nullptr when that
+// segment has none.
+SourceBlock* get_last_segment_source_block(cfg::Block* b) {
+  for (auto it = b->rbegin(); it != b->rend(); ++it) {
+    if (it->type == MFLOW_SOURCE_BLOCK) {
+      return it->src_block->get_last_in_chain();
+    }
+    if (it->type == MFLOW_OPCODE && opcode::may_throw(it->insn->opcode())) {
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
+// The source blocks of `b` and of every block reachable from it.
+std::vector<SourceBlock*> gather_reachable_source_blocks(cfg::Block* b) {
+  std::vector<SourceBlock*> sbs;
+  std::vector<cfg::Block*> visited{b};
+  for (size_t i = 0; i != visited.size(); ++i) {
+    source_blocks::foreach_source_block(
+        visited[i], [&](SourceBlock* sb) { sbs.push_back(sb); });
+    for (auto* e : visited[i]->succs()) {
+      if (std::find(visited.begin(), visited.end(), e->target()) ==
+          visited.end()) {
+        visited.push_back(e->target());
+      }
+    }
+  }
+  return sbs;
+}
+
 std::vector<cfg::Block*> only_terminal_return_or_throw_blocks(
     cfg::ControlFlowGraph& cfg) {
 
@@ -695,9 +727,14 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
       std::max<size_t>(1, static_cast<size_t>(std::ceil(
                               double(num_vectors) / double(max_vector_arity))));
 
+  // `exit_sb` is the source block of the exit instruction's segment, or null.
+  // Every call may throw, so the code after it is a throw-delineated segment of
+  // its own, and each segment this adds starts with a synthetic copy of
+  // `exit_sb`: the exit code runs as often as the exit.
   auto inject_onMethodExit = [&](cfg::Block* block,
                                  const cfg::InstructionIterator& before_it,
-                                 SingletonTempReg& invoke_result_tmp_reg) {
+                                 SingletonTempReg& invoke_result_tmp_reg,
+                                 SourceBlock* exit_sb) {
     // Standard layout:
     //
     // if (onMethodExit(0, ...)) {
@@ -705,6 +742,12 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
     //   onMethodExitUnchecked(2, ...)
     //   ...
     // }
+
+    auto copy_exit_sb = [exit_sb](cfg::Block* b, const IRList::iterator& it) {
+      if (exit_sb != nullptr) {
+        b->insert_before(it, source_blocks::clone_as_synthetic(exit_sb));
+      }
+    };
 
     size_t offset = method_offset;
     size_t v = num_vectors;
@@ -731,6 +774,7 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
     if (v == 0) {
       // No tail of unchecked calls, don't create control flow.
       block->insert_before(before_it, checked_invoke);
+      copy_exit_sb(block, before_it.unwrap());
       return block;
     }
 
@@ -741,11 +785,15 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
     head_block->push_back(checked_invoke);
     head_block->push_back((new IRInstruction(OPCODE_MOVE_RESULT))
                               ->set_dest(*invoke_result_tmp_reg));
+    copy_exit_sb(head_block, head_block->end());
+    copy_exit_sb(block, block->begin());
     auto* cmp_insn =
         (new IRInstruction(OPCODE_IF_NEZ))->set_src(0, *invoke_result_tmp_reg);
 
-    // Create a new block with the unchecked calls.
+    // Create a new block with the unchecked calls. `insert` copies its source
+    // block after each call.
     auto* unchecked_block = cfg.create_block();
+    copy_exit_sb(unchecked_block, unchecked_block->end());
     while (v != 0) {
       // Move forward the offset.
       offset += max_vector_arity;
@@ -841,7 +889,14 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
       return seed;
     }
   };
-  using DedupeMap = UnorderedMap<CatchCoverage, cfg::Block*, CatchCoverageHash>;
+  // An exit's instrumentation code and its source blocks, which also count
+  // every other exit that shares the code.
+  struct InstrumentedExit {
+    cfg::Block* block;
+    std::vector<SourceBlock*> source_blocks;
+  };
+  using DedupeMap =
+      UnorderedMap<CatchCoverage, InstrumentedExit, CatchCoverageHash>;
 
   enum RegType {
     kNone,
@@ -872,6 +927,14 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
     if (it == map.end()) {
       // Split before the last instruction.
       auto* new_pred = cfg.split_block_before(b, b->get_last_insn());
+      // The exit instruction's segment starts in `new_pred`.
+      auto* exit_sb = g_redex->disable_violation_fixes
+                          ? nullptr
+                          : get_last_segment_source_block(new_pred);
+      if (exit_sb != nullptr) {
+        b->insert_before(b->begin(),
+                         source_blocks::clone_as_synthetic(exit_sb));
+      }
 
       auto* last_insn = b->get_last_insn()->insn;
 
@@ -896,13 +959,18 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
         b = inject_onMethodExit(
             b,
             b->to_cfg_instruction_iterator(b->get_last_insn()),
-            invoke_result_tmp_reg);
+            invoke_result_tmp_reg,
+            exit_sb);
       }
 
       // And store in the cache.
-      map.emplace(std::move(cv), b);
+      map.emplace(std::move(cv),
+                  InstrumentedExit{b, gather_reachable_source_blocks(b)});
     } else {
       auto* last_insn = b->get_last_insn()->insn;
+      auto* exit_sb = g_redex->disable_violation_fixes
+                          ? nullptr
+                          : get_last_segment_source_block(b);
       std::optional<reg_t> ret_reg =
           reg_type == RegType::kNone ? std::nullopt
                                      : std::optional<reg_t>(last_insn->src(0));
@@ -913,7 +981,16 @@ std::tuple<size_t, std::vector<IRInstruction*>> insert_onMethodExit_calls(
         redex_assert(tmp_reg);
         pushback_move(b, *ret_reg, *tmp_reg);
       }
-      cfg.add_edge(b, it->second, cfg::EdgeType::EDGE_GOTO);
+      cfg.add_edge(b, it->second.block, cfg::EdgeType::EDGE_GOTO);
+      if (exit_sb != nullptr) {
+        for (auto* sb : it->second.source_blocks) {
+          if (g_redex->preserve_count_integrity) {
+            sb->add(*exit_sb);
+          } else {
+            sb->max(*exit_sb);
+          }
+        }
+      }
     }
   };
 

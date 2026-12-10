@@ -1425,14 +1425,16 @@ MethodInfo instrument_basic_blocks(
                           : 0);
       });
 
+  // The per-kind counts above are not disjoint: a rejected block can carry
+  // several kinds, like a catch block without source blocks
+  // (`Catch | NoSourceBlock`). So count rejected blocks from `rejected_blocks`,
+  // which has one entry per block. With too many blocks, no block's
+  // classification is kept, so `rejected_blocks` is empty and every non-entry
+  // block counts as too large.
   const size_t num_rejected_blocks =
-      info.num_empty_blocks + info.num_useless_blocks +
-      info.num_no_source_blocks + info.num_blocks_too_large +
-      (info.num_catches - info.num_instrumented_catches);
+      too_many_blocks ? info.num_blocks_too_large : info.rejected_blocks.size();
   always_assert(info.num_non_entry_blocks ==
                 info.num_instrumented_blocks + num_rejected_blocks);
-  always_assert(too_many_blocks ||
-                info.rejected_blocks.size() == num_rejected_blocks);
 
   TRACE(INSTRUMENT, DEBUG_CFG ? 0 : 10, "AFTER: %s, %s\n%s",
         show_deobfuscated(method).c_str(), SHOW(method), SHOW(cfg));

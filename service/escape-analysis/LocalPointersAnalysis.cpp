@@ -11,6 +11,7 @@
 #include <ostream>
 
 #include "Debug.h"
+#include "KotlinNullCheckMethods.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -492,7 +493,8 @@ EscapeCallGraphStrategy::EscapeCallGraphStrategy(
     uint32_t big_override_threshold,
     const std::function<bool(const DexMethod*)>& is_root)
     : call_graph::MultipleCalleeStrategy(
-          method_override_graph, scope, big_override_threshold) {
+          method_override_graph, scope, big_override_threshold),
+      m_external_summaries(get_external_summaries()) {
   // The methods of classes created at runtime still decide which calls get
   // edges; only the roots are chosen here. A method that no root reaches gets
   // no edges, and so no summary that uses its callees' summaries.
@@ -509,7 +511,25 @@ EscapeCallGraphStrategy::EscapeCallGraphStrategy(
 
 bool EscapeCallGraphStrategy::has_external_summary(
     const DexMethod* callee) const {
-  return callee == method::java_lang_Object_ctor();
+  return m_external_summaries.count(callee) != 0;
+}
+
+SummaryMap get_external_summaries() {
+  SummaryMap summaries;
+  summaries.emplace(method::java_lang_Object_ctor(), EscapeSummary{});
+  const auto null_assertions =
+      kotlin_nullcheck_wrapper::get_external_kotlin_null_assertions();
+  for (const auto* method : UnorderedIterable(null_assertions)) {
+    EscapeSummary summary;
+    const auto* args = method->get_proto()->get_args();
+    for (uint16_t idx = 1; idx < args->size(); ++idx) {
+      if (!type::is_primitive(args->at(idx))) {
+        summary.escaping_parameters.insert(idx);
+      }
+    }
+    summaries.emplace(method, std::move(summary));
+  }
+  return summaries;
 }
 
 call_graph::CallSites EscapeCallGraphStrategy::get_callsites(
@@ -595,7 +615,7 @@ AnalyzeScopeResult analyze_scope(
   if (summary_map_ptr == nullptr) {
     summary_map_ptr = &summary_map;
   }
-  summary_map_ptr->emplace(method::java_lang_Object_ctor(), EscapeSummary{});
+  insert_unordered_iterable(*summary_map_ptr, get_external_summaries());
 
   auto affected_methods = std::make_unique<ConcurrentSet<const DexMethod*>>();
   walk::parallel::code(scope, [&](const DexMethod* method, IRCode& code) {

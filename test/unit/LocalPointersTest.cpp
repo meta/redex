@@ -456,6 +456,46 @@ TEST_F(LocalPointersTest, comparisonEscapesUnlessAnOperandHoldsOnlyNull) {
   }
 }
 
+TEST_F(LocalPointersTest, externalKotlinNullAssertionKeepsItsFirstArgument) {
+  constexpr const char* CHECK =
+      "Lkotlin/jvm/internal/Intrinsics;.checkNotNullParameter:(Ljava/lang/"
+      "Object;Ljava/lang/String;)V";
+  ClassCreator ic(DexType::make_type("Lkotlin/jvm/internal/Intrinsics;"));
+  ic.set_super(type::java_lang_Object());
+  ic.set_external();
+  auto* check = dynamic_cast<DexMethod*>(DexMethod::make_method(CHECK));
+  check->set_access(ACC_PUBLIC | ACC_STATIC);
+  check->set_external();
+  ic.add_method(check);
+  ic.create();
+
+  ClassCreator fc(DexType::make_type("LFoo;"));
+  fc.set_super(type::java_lang_Object());
+  auto* foo = assembler::method_from_string(std::string(R"(
+    (method (public static) "LFoo;.foo:(Ljava/lang/Object;Ljava/lang/String;)V"
+      (
+        (load-param-object v0)
+        (load-param-object v1)
+        (invoke-static (v0 v1) ")") + CHECK +
+                                            R"(")
+        (return-void)
+      )
+    )
+  )");
+  fc.add_method(foo);
+  Scope scope{fc.create()};
+  foo->get_code()->build_cfg();
+
+  auto override_graph = method_override_graph::build_graph(scope);
+  call_graph::Graph call_graph(
+      ptrs::EscapeCallGraphStrategy(*override_graph, scope));
+  ptrs::SummaryMap summaries;
+  ptrs::analyze_scope(scope, call_graph, &summaries);
+  // The checked value stays; the message goes into the exception.
+  EXPECT_THAT(unordered_unsafe_unwrap(summaries.at(foo).escaping_parameters),
+              UnorderedElementsAre(1));
+}
+
 TEST_F(LocalPointersTest, collectExitingPointersWithThrow) {
   auto code = assembler::ircode_from_string(R"(
     (

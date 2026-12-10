@@ -253,6 +253,24 @@ inline UnorderedSet<DexMethodRef*> get_trusted_kotlin_null_assertions() {
   return trusted;
 }
 
+/**
+ * The trusted null assertions (see `get_trusted_kotlin_null_assertions`) that
+ * are external static methods, so their code is not in scope. Analyses
+ * model them by their contract: they test their first argument against null
+ * and throw if it is null.
+ */
+inline UnorderedSet<const DexMethod*> get_external_kotlin_null_assertions() {
+  UnorderedSet<const DexMethod*> methods;
+  const auto trusted = get_trusted_kotlin_null_assertions();
+  for (auto* ref : UnorderedIterable(trusted)) {
+    const auto* method = ref->as_def();
+    if (method != nullptr && method->is_external() && is_static(method)) {
+      methods.insert(method);
+    }
+  }
+  return methods;
+}
+
 inline NullErrSrc get_wrapper_code(IROpcode opcode) {
   switch (opcode) {
   case IOPCODE_LOAD_PARAM_OBJECT:

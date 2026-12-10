@@ -11,6 +11,7 @@
 #include "ConcurrentContainers.h"
 #include "Debug.h"
 #include "DexUtil.h"
+#include "KotlinNullCheckMethods.h"
 #include "Show.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -315,6 +316,15 @@ void analyze_scope(const init_classes::InitClassesWithSideEffects&
   // model this by treating the method as modifying its `this` parameter --
   // changing it from uninitialized to initialized.
   (*effect_summaries)[method::java_lang_Object_ctor()] = Summary({0});
+  // A Kotlin null assertion throws when its first argument is null. These are
+  // the methods that `local_pointers::get_external_summaries` summarizes by
+  // contract: ObjectSensitiveDce links calls to them, and would count one
+  // without a side-effect summary as having no effect.
+  const auto null_assertions =
+      kotlin_nullcheck_wrapper::get_external_kotlin_null_assertions();
+  for (const auto* method : UnorderedIterable(null_assertions)) {
+    (*effect_summaries)[method] = Summary(EFF_THROWS, {});
+  }
 
   auto affected_methods = std::make_unique<ConcurrentSet<const DexMethod*>>();
   walk::parallel::code(scope, [&](const DexMethod* method, IRCode&) {

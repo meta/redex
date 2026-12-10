@@ -450,3 +450,50 @@ TEST_F(FinalInlineTest, rConstInstanceFieldInlining) {
   )");
   EXPECT_CODE_EQ(reader->get_code(), expected.get());
 }
+
+// Java:
+//   class Foo implements Serializable {
+//     transient final int marker;
+//     Foo() { marker = 7; }
+//     static int read(ObjectInputStream in) throws Exception {
+//       return ((Foo) in.readObject()).marker;
+//     }
+//   }
+// Deserialization creates a `Foo` without running its constructor and leaves
+// the transient field `marker` 0, so the read must not become 7.
+TEST_F(FinalInlineTest, transientFieldReadAfterDeserializationKept) {
+  m_cc->add_interface(DexType::make_type("Ljava/io/Serializable;"));
+  m_cc->add_field(DexField::make_field("LFoo;.marker:I")
+                      ->make_concrete(ACC_FINAL | ACC_TRANSIENT));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 7)
+      (iput v1 v0 "LFoo;.marker:I")
+      (return-void)
+     )
+    )
+  )"));
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:(Ljava/io/ObjectInputStream;)I"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "Ljava/io/ObjectInputStream;.readObject:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (check-cast v0 "LFoo;")
+      (move-result-pseudo-object v0)
+      (iget v0 "LFoo;.marker:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  m_cc->add_method(read);
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({m_cc->create()}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}

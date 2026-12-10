@@ -422,7 +422,7 @@ void WholeProgramState::collect_instance_finals(
     }
   } else {
     for (auto* field : cls->get_ifields()) {
-      if ((eligible_ifields.count(field) != 0u) &&
+      if ((eligible_ifields.count(field) != 0u) && is_eligible_ifield(field) &&
           m_field_blocklist.count(field->get_class()) == 0) {
         m_known_fields.emplace(field);
       } else {

@@ -1592,6 +1592,32 @@ void insert_synthetic_source_blocks_in_method(
   auto new_sb = source_block_creator(block);
   auto it = block->get_first_non_param_loading_insn();
   block->insert_before(it, std::move(new_sb));
+
+  if (g_redex != nullptr && g_redex->disable_violation_fixes) {
+    return;
+  }
+  for (auto* b : cfg->blocks()) {
+    if (cfg->get_succ_edge_of_type(b, EDGE_THROW) != nullptr) {
+      // An instruction that may throw ends the block.
+      continue;
+    }
+    for (auto insn_it = b->begin(); insn_it != b->end(); ++insn_it) {
+      if (insn_it->type != MFLOW_OPCODE ||
+          !opcode::may_throw(insn_it->insn->opcode())) {
+        continue;
+      }
+      auto next = std::find_if(
+          std::next(insn_it), b->end(),
+          [](const MethodItemEntry& mie) { return mie.type == MFLOW_OPCODE; });
+      if (next == b->end()) {
+        break;
+      }
+      insn_it = impl::BlockAccessor::insert_source_block_after(
+          b,
+          opcode::is_move_result_any(next->insn->opcode()) ? next : insn_it,
+          source_block_creator(b));
+    }
+  }
 }
 
 bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b) {

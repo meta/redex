@@ -1982,6 +1982,40 @@ TEST_F(SourceBlocksTest, create_synth_sb_from_val_list) {
             R"(B0: LFoo;.bar:()V@4294967295(1:1|0:1|1:0.4))");
 }
 
+// The string load and the call may throw, so the code after each is a
+// throw-delineated segment of its own and gets a source block too.
+TEST_F(SourceBlocksTest, synthetic_source_blocks_cover_every_segment) {
+  auto run = [&]() {
+    auto* method = create_method("LSegments", R"(
+      (
+        (const-string "a")
+        (move-result-pseudo-object v0)
+        (invoke-static (v0) "LSegments;.use:(Ljava/lang/String;)V")
+        (return-void)
+      )
+    )");
+    method->get_code()->build_cfg();
+    SourceBlock sb(DexString::make_string("LSegments;.bar:()V"), 0,
+                   std::vector<SourceBlock::Val>{SourceBlock::Val(1, 1)});
+    source_blocks::insert_synthetic_source_blocks_in_method(
+        method, [&]() { return clone_as_synthetic(&sb, method); });
+    auto& cfg = method->get_code()->cfg();
+    size_t num_sbs = 0;
+    for (auto* b : cfg.blocks()) {
+      num_sbs += source_blocks::gather_source_blocks(b).size();
+    }
+    return std::make_pair(
+        num_sbs,
+        source_blocks::compute(
+            ViolationsHelper::Violation::kUncoveredThrowDelineatedBlocks, cfg));
+  };
+  EXPECT_EQ(run(), std::make_pair(size_t(3), size_t(0)));
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  EXPECT_EQ(run(), std::make_pair(size_t(1), size_t(2)));
+}
+
 TEST_F(SourceBlocksTest, metadata_indegrees_test) {
   auto* method = create_method();
   method->get_code()->build_cfg();

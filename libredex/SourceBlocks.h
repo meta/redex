@@ -925,6 +925,13 @@ SourceBlock* get_first_source_block_of_method(const DexMethod* m);
 SourceBlock* get_any_first_source_block_of_methods(
     const std::vector<const DexMethod*>& methods);
 
+// Gives a method without source blocks, such as one a pass creates, one from
+// `source_block_creator` at the start of each block and, as
+// `InsertSourceBlocksPass` does, after each instruction that may throw and is
+// followed by more code in its block (after its move-result, if it has one):
+// the code after such an instruction runs only when it does not throw, so it
+// is a throw-delineated segment of its own. With `disable_violation_fixes` set,
+// only the blocks' starts get one.
 void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator);

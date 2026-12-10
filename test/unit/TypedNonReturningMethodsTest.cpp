@@ -975,6 +975,7 @@ TEST_F(TypedNonReturningMethodsTest, split_off_typed_method_moves_the_body) {
     (load-param-object v0)
     (.src_block "Lorig/Failures;.origFail$stub:(Ljava/lang/String;)V" 4294967295 (0.5 1.0))
     (invoke-static (v0) "LFailures;.fail:(Ljava/lang/String;)Lcom/redex/UnreachableException;")
+    (.src_block "Lorig/Failures;.origFail$stub:(Ljava/lang/String;)V" 4294967295 (0.5 1.0))
     (return-void)
   ))"));
 }

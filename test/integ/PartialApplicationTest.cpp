@@ -259,6 +259,7 @@ TEST_F(PartialApplicationTest, generated_methods_sum_call_site_counts) {
      (const v6 6)
      (const v7 7)
      (invoke-static (v0 v1 v2 v3 v4 v5 v6 v7) "Lcom/facebook/redextest/PartialApplication$Callees;.foo:(IIIIIIII)V")
+     (.src_block "Lcom/facebook/redextest/PartialApplication$Callees;.foo$spa$0$3b9e1bb0b5617ee4$0:()V" 4294967295 (7.0 100.0))
      (return-void)
     )
 )");
@@ -276,12 +277,14 @@ TEST_F(PartialApplicationTest, generated_methods_sum_call_site_counts) {
      (const v2 1)
      (invoke-static (v2) "Ljava/lang/Integer;.valueOf:(I)Ljava/lang/Integer;")
      (move-result-object v3)
+     (.src_block "Lcom/facebook/redextest/PartialApplication$Callees;.bar$spa$0$8477e08f7d55cc6f$0:()V" 4294967295 (5.0 100.0))
      (const v4 0)
      (const v5 3)
      (const v6 4)
      (const v7 5)
      (const v8 6)
      (invoke-static (v0 v1 v3 v4 v5 v6 v7 v8) "Lcom/facebook/redextest/PartialApplication$Callees;.bar:(SCLjava/lang/Integer;Ljava/lang/String;IIII)I")
+     (.src_block "Lcom/facebook/redextest/PartialApplication$Callees;.bar$spa$0$8477e08f7d55cc6f$0:()V" 4294967295 (5.0 100.0))
      (return-void)
     )
 )");
@@ -306,6 +309,7 @@ TEST_F(PartialApplicationTest, generated_methods_sum_call_site_counts) {
      (const v5 6666)
      (invoke-virtual (v7 v8 v0 v1 v2 v3 v4 v5 v9) "Lcom/facebook/redextest/PartialApplication$MoreCallees;.baz:(IIIIIIII)I")
      (move-result v6)
+     (.src_block "Lcom/facebook/redextest/PartialApplication$MoreCallees;.baz$ipa$0$310a286dd75824f4$0:(II)I" 4294967295 (6.0 100.0))
      (return v6)
     )
 )");

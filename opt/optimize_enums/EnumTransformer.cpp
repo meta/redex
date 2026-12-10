@@ -841,7 +841,9 @@ class CodeTransformer final {
       SourceBlock* prev_sb = nullptr;
       for (auto it = block->begin(); it != block->end(); ++it) {
         if (it->type == MFLOW_SOURCE_BLOCK) {
-          prev_sb = it->src_block.get();
+          // As in `source_blocks::get_last_source_block_before`, the last
+          // source block of a chain governs the code after it.
+          prev_sb = it->src_block->get_last_in_chain();
         }
         if (it->type == MFLOW_OPCODE) {
           engine.analyze_instruction(it->insn, &env);

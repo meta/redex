@@ -615,6 +615,51 @@ std::string read_unsafe_enums(const ConfigFiles& conf) {
   return contents.str();
 }
 
+// With the `chain` style, the two consecutive source blocks before the
+// `name()` call form one chain, and its last one (count 3) governs the call,
+// as `source_blocks::get_last_source_block_before` reads it. The substitute
+// `redex$OE$name` takes that count, not the head's (11).
+TEST_F(OptimizeEnumsTest, substituteTakesLastSourceBlockOfChain) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* name_y = assembler::method_from_string(R"(
+    (method (public static) "LBar;.nameY:()Ljava/lang/String;"
+     (
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 0 (11 1))
+      (.src_block "LBar;.nameY:()Ljava/lang/String;" 1 (3 1))
+      (sget-object "LBar;.Y:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  name_y->get_code()->build_cfg();
+  auto* head = source_blocks::get_first_source_block(
+      name_y->get_code()->cfg().entry_block());
+  ASSERT_NE(head, nullptr);
+  ASSERT_NE(head->next, nullptr);
+  bar->add_method(name_y);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  auto* sb = source_blocks::get_first_source_block(name->get_code());
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  ASSERT_TRUE(sb->get_val(0).has_value());
+  EXPECT_EQ(*sb->get_val(0), 3.0f);
+}
+
 // An enum with an instance kept only in its values array is not boxed.
 TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {
   DexStoresVector stores({create_enum_store()});

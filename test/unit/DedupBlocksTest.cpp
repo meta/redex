@@ -7,6 +7,7 @@
 
 #include <array>
 #include <gtest/gtest.h>
+#include <map>
 #include <utility>
 
 #include "CppUtil.h"
@@ -2576,6 +2577,63 @@ TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
       }
     });
   }
+}
+
+// Instrument mode folds a duplicate that carries several source blocks: one
+// with a chained `next` (ids 10 -> 11) and one more after an instruction (id
+// 12). Each of them adds to the survivor's source block with the same id.
+TEST_F(DedupBlocksTest, DedupInstrumentModeSumsEachSourceBlockPairwise) {
+  g_redex->instrument_mode = true;
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  auto input_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :left)
+      (goto :right)
+      (:left)
+      (.src_block "LFoo;.bar:()V" 10 (1.0 1.0))
+      (.src_block "LFoo;.bar:()V" 11 (10.0 1.0))
+      (const v1 1)
+      (.src_block "LFoo;.bar:()V" 12 (100.0 1.0))
+      (goto :middle)
+      (:right)
+      (.src_block "LFoo;.bar:()V" 10 (2.0 1.0))
+      (.src_block "LFoo;.bar:()V" 11 (20.0 1.0))
+      (const v1 1)
+      (.src_block "LFoo;.bar:()V" 12 (200.0 1.0))
+      (:middle)
+      (return-void)
+    )
+  )");
+  auto* method =
+      get_fresh_method("DedupInstrumentModeSumsEachSourceBlockPairwise");
+  method->set_code(std::move(input_code));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto arms = v1_defining_blocks(cfg);
+  ASSERT_EQ(arms.size(), 2u);
+  for (auto* arm : arms) {
+    auto* first = source_blocks::get_first_source_block(arm);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(first->next, nullptr) << "ids 10 and 11 should share one entry";
+  }
+
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+
+  ASSERT_EQ(v1_defining_blocks(cfg).size(), 1u);
+  std::map<uint32_t, std::vector<float>> vals_by_id;
+  for (auto* b : cfg.blocks()) {
+    source_blocks::foreach_source_block(b, [&](SourceBlock* sb) {
+      vals_by_id[sb->id].push_back(sb->get_val(0).value_or(-1.0f));
+    });
+  }
+  const std::map<uint32_t, std::vector<float>> expected = {
+      {10, {3.0f}}, {11, {30.0f}}, {12, {300.0f}}};
+  EXPECT_EQ(vals_by_id, expected);
 }
 
 // Verify that normal dedup behavior (postfix deduplication) is not regressed

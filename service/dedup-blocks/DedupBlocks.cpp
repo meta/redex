@@ -545,12 +545,7 @@ class DedupBlocksImpl {
     return duplicates;
   }
 
-  // `src_block` is a reference because the caller has already filtered out
-  // canon blocks without one; passing it as a raw pointer forced the
-  // nullability analysis to re-prove that across the call boundary, which it
-  // cannot do.
-  static size_t remove_instructions(SourceBlock& src_block,
-                                    cfg::Block* block,
+  static size_t remove_instructions(cfg::Block* block,
                                     const cfg::ControlFlowGraph& cfg) {
     always_assert(block != nullptr);
     size_t cnt{0};
@@ -562,19 +557,10 @@ class DedupBlocksImpl {
 
       switch (cur_it->type) {
       // Remove.
-      case MFLOW_OPCODE: {
-        block->remove_mie(cur_it);
-        ++cnt;
-      } break;
-
-      case MFLOW_SOURCE_BLOCK: {
-        // This block is a duplicate being folded into the survivor `src_block`;
-        // both ran independently, so their counts accumulate (appear100 maxes).
-        src_block.add(*cur_it->src_block);
-        block->remove_mie(cur_it);
-        ++cnt;
-      } break;
-
+      case MFLOW_OPCODE:
+      // The caller has already added this block's counts to the survivor's
+      // source blocks.
+      case MFLOW_SOURCE_BLOCK:
       // Remarks are block-anchored metadata with no merge op; drop the
       // duplicate block's remarks (never blocks a legitimate merge).
       case MFLOW_REMARK: {
@@ -771,8 +757,7 @@ class DedupBlocksImpl {
       for (const BlockSet& group : order) {
         // canon is block with lowest id.
         cfg::Block* canon = *group.begin();
-        SourceBlock* src_block = source_blocks::get_first_source_block(canon);
-        if (src_block == nullptr) {
+        if (source_blocks::get_first_source_block(canon) == nullptr) {
           continue;
         }
 
@@ -813,9 +798,19 @@ class DedupBlocksImpl {
           // This will not deal correctly with exceptions.
           cfg.delete_edges(block->succs().begin(), block->succs().end());
 
+          // Both blocks ran independently, so each source block's counts are
+          // added to the survivor's source block at the same position (the
+          // appearance percentage `appear100` takes the max). Value numbering
+          // compares every source block's (method, id), chained ones included,
+          // so the two sequences always match.
+          always_assert_log(
+              source_blocks::add_source_blocks_pairwise(canon, block),
+              "B%zu and its duplicate B%zu carry different source blocks",
+              canon->id(), block->id());
+
           // Undercounts branch instructions.
           m_stats.insns_removed +=
-              static_cast<int>(remove_instructions(*src_block, block, cfg));
+              static_cast<int>(remove_instructions(block, cfg));
 
           cfg.add_edge(block, canon, cfg::EDGE_GOTO);
 

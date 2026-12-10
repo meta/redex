@@ -1007,6 +1007,27 @@ TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {
     )
   )"),
             0u);
+  // In a try region the call ends its block, so the `return-void` after it is
+  // in the next block, which has its own source block, and the end of the
+  // call's block has no code to cover. Neither does a move-result, which
+  // belongs to the instruction before it.
+  EXPECT_EQ(count(R"(
+    (
+      (.src_block "LThrowSegments;.bar:()V" 0 (1.0 1.0))
+      (.try_start a)
+      (invoke-static () "LThrowSegments;.baz:()V")
+      (.src_block "LThrowSegments;.bar:()V" 3 (1.0 1.0))
+      (const-class "LThrowSegments;")
+      (move-result-pseudo-object v0)
+      (.try_end a)
+      (.src_block "LThrowSegments;.bar:()V" 1 (1.0 1.0))
+      (return-void)
+      (.catch (a))
+      (.src_block "LThrowSegments;.bar:()V" 2 (1.0 1.0))
+      (return-void)
+    )
+  )"),
+            0u);
 }
 
 // Instrumented builds chain consecutive source blocks. The invoke may throw,

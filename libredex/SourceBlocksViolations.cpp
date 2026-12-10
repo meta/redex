@@ -422,22 +422,37 @@ size_t count_all_sbs(Block* b) {
       b, [&](auto* sb ATTRIBUTE_UNUSED) { ++ret; });
   return ret;
 }
+// Counts the throw-delineated segments of `b` without a source block. An
+// instruction that may throw, other than `throw`, ends a segment: the code
+// after it runs only when it does not throw, so it starts a segment that needs
+// a source block of its own. After the last such instruction, the segment
+// counts only when it has code, an instruction other than a move-result, which
+// belongs to the instruction before it. When nothing else follows in the block,
+// the code that runs next starts the successor block, which has a source block
+// of its own, and `InsertSourceBlocksPass` adds none there either.
 size_t count_throw_delineated_no_sbs(Block* b) {
   size_t num_violations = 0;
   bool had_sb = false;
+  bool has_code = false;
   for (auto it = b->begin(); it != b->end(); ++it) {
     if (it->type == MFLOW_SOURCE_BLOCK) {
       had_sb = true;
     }
-    if (it->type == MFLOW_OPCODE && opcode::can_throw(it->insn->opcode()) &&
-        it->insn->opcode() != OPCODE_THROW) {
+    if (it->type != MFLOW_OPCODE) {
+      continue;
+    }
+    auto op = it->insn->opcode();
+    if (opcode::can_throw(op) && op != OPCODE_THROW) {
       if (!had_sb) {
         num_violations++;
       }
       had_sb = false;
+      has_code = false;
+    } else if (!opcode::is_move_result_any(op)) {
+      has_code = true;
     }
   }
-  if (!had_sb && !b->empty()) {
+  if (!had_sb && has_code) {
     num_violations++;
   }
   return num_violations;
@@ -2306,6 +2321,9 @@ struct ViolationsHelper::ViolationsHelperImpl {
       struct UncoveredThrowDelineated
           : ViolationVisitorBase<UncoveredThrowDelineated> {
         bool had_sb{false};
+        // Whether the segment so far has code, as
+        // `count_throw_delineated_no_sbs` counts it.
+        bool has_code{false};
 
         using Base = ViolationVisitorBase<UncoveredThrowDelineated>;
 
@@ -2318,10 +2336,13 @@ struct ViolationsHelper::ViolationsHelperImpl {
                                           bool ignore_undefined)
             : Base(cfg, violating_blocks, ignore_undefined) {}
 
-        void on_start_block(std::ostream&, cfg::Block*) { had_sb = false; }
+        void on_start_block(std::ostream&, cfg::Block*) {
+          had_sb = false;
+          has_code = false;
+        }
 
-        void on_end_block(std::ostream& os, cfg::Block* b) {
-          if (!had_sb && !b->empty()) {
+        void on_end_block(std::ostream& os, cfg::Block*) {
+          if (!had_sb && has_code) {
             if (violating_blocks != nullptr) {
               auto& map = (*violating_blocks)[nullptr];
               map[Violation::kUncoveredThrowDelineatedBlocks].emplace_back(
@@ -2340,8 +2361,10 @@ struct ViolationsHelper::ViolationsHelperImpl {
             had_sb = true;
             return;
           }
-          if (mie.type == MFLOW_OPCODE &&
-              opcode::can_throw(mie.insn->opcode()) &&
+          if (mie.type != MFLOW_OPCODE) {
+            return;
+          }
+          if (opcode::can_throw(mie.insn->opcode()) &&
               mie.insn->opcode() != OPCODE_THROW) {
             if (!had_sb) {
               if (violating_blocks != nullptr) {
@@ -2352,6 +2375,9 @@ struct ViolationsHelper::ViolationsHelperImpl {
               os << "!!!UNCOVERED THROW DELINEATED BLOCK\n";
             }
             had_sb = false;
+            has_code = false;
+          } else if (!opcode::is_move_result_any(mie.insn->opcode())) {
+            has_code = true;
           }
         }
       };

@@ -22,9 +22,14 @@
 #include <iostream>
 #include <stdlib.h>
 
+#include <sparta/WeakTopologicalOrdering.h>
+
+#include "ConcurrentContainers.h"
 #include "CppUtil.h"
 #include "GlobalConfig.h"
+#include "IRInstruction.h"
 #include "Show.h"
+#include "Walkers.h"
 #include "WorkQueue.h"
 
 using namespace method_profiles;
@@ -773,6 +778,109 @@ size_t MethodProfiles::derive_stats(DexMethod* target,
     }
   }
   return res;
+}
+
+size_t MethodProfiles::derive_stats_from_callers(
+    const Scope& scope, const UnorderedSet<DexMethod*>& callees) {
+  // The traversal reserves nullptr for its synthetic root, not a callee.
+  always_assert(!callees.contains(nullptr));
+  if (scope.empty() || callees.empty() || !has_stats()) {
+    return 0;
+  }
+  ConcurrentMap<DexMethod*, std::vector<DexMethod*>> callers;
+  walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
+    if (!opcode::is_invoke_static(insn->opcode()) &&
+        !opcode::is_invoke_direct(insn->opcode())) {
+      return;
+    }
+    auto* callee = insn->get_method()->as_def();
+    if (callee != nullptr && callees.contains(callee)) {
+      callers.update(callee, [caller](auto*, auto& sources, bool) {
+        sources.push_back(caller);
+      });
+    }
+  });
+  if (callers.empty()) {
+    return 0;
+  }
+
+  // Duplicate call sites count towards stats, but are a single dependency.
+  const auto targets = unordered_to_ordered(callees, compare_dexmethods);
+  UnorderedMap<DexMethod*, std::vector<DexMethod*>> successors;
+  for (auto* target : targets) {
+    auto* sources = callers.get_unsafe(target);
+    if (sources == nullptr) {
+      continue;
+    }
+    for (auto* source : *sources) {
+      if (!callees.contains(source)) {
+        continue;
+      }
+      auto& edges = successors[source];
+      // All sites to this target are visited before advancing to the next.
+      if (edges.empty() || edges.back() != target) {
+        edges.push_back(target);
+      }
+    }
+  }
+  const std::vector<DexMethod*> empty;
+  sparta::WeakTopologicalOrdering<DexMethod*> order(
+      nullptr, [&](DexMethod* const& method) -> const std::vector<DexMethod*>& {
+        if (method == nullptr) {
+          return targets;
+        }
+        auto it = successors.find(method);
+        return it == successors.end() ? empty : it->second;
+      });
+
+  auto derive = [&](DexMethod* target) -> size_t {
+    const auto* sources = callers.get_unsafe(target);
+    if (sources == nullptr) {
+      return 0;
+    }
+    const auto added = derive_stats(target, *sources);
+    return added;
+  };
+  size_t added = 0;
+  for (const auto& component : order) {
+    auto* head = component.head_node();
+    if (head == nullptr) {
+      continue;
+    }
+    if (component.is_vertex()) {
+      const auto count = derive(head);
+      added += count;
+      continue;
+    }
+    std::vector<DexMethod*> members{head};
+    // Keep the traversal off the native stack for deeply nested cycles.
+    using Iterator = sparta::WtoComponent<DexMethod*>::iterator;
+    std::vector<std::pair<Iterator, Iterator>> pending{
+        {component.begin(), component.end()}};
+    while (!pending.empty()) {
+      auto& [next, end] = pending.back();
+      if (next == end) {
+        pending.pop_back();
+        continue;
+      }
+      const auto& inner = *next;
+      ++next;
+      members.push_back(inner.head_node());
+      if (inner.is_scc()) {
+        pending.emplace_back(inner.begin(), inner.end());
+      }
+    }
+    size_t round;
+    do {
+      round = 0;
+      for (auto* member : members) {
+        const auto count = derive(member);
+        round += count;
+      }
+      added += round;
+    } while (round != 0);
+  }
+  return added;
 }
 
 size_t MethodProfiles::substitute_stats(

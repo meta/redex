@@ -174,6 +174,20 @@ class MethodProfiles {
   size_t derive_stats(DexMethod* target,
                       const std::vector<DexMethod*>& sources);
 
+  // Fill missing rows in the main stats map for `callees` from their callers
+  // in `scope`, using the same merge as derive_stats. Keep any existing row
+  // for that interaction. A null callee fails an always-on assertion.
+  // Count each invoke-static or invoke-direct already bound to a selected
+  // definition. This API does not resolve method references or infer calls
+  // through overrides or implicit calls such as class initialization.
+  // Match measured rows first so a callee keeps its own and can use a caller's.
+  // Process callers before callees outside cycles. Within a cycle, try each
+  // method in deterministic graph order until no more rows are added. A row
+  // keeps the stats from its first successful visit, not an estimate of
+  // recursive calls. Return the number of rows added.
+  size_t derive_stats_from_callers(const Scope& scope,
+                                   const UnorderedSet<DexMethod*>& callees);
+
   // Replace `target`'s stats in every interaction with stats merged from
   // `sources` as derive_stats merges them, except that appear_percent is the
   // SUM of the sources' (not clamped, so it can exceed 100). An interaction in

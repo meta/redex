@@ -14,6 +14,7 @@
 #include "BaselineProfile.h"
 #include "Creators.h"
 #include "GlobalConfig.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 #include "TypeUtil.h"
 
@@ -24,6 +25,21 @@ class MethodProfilesTest : public RedexTest {
   DexMethod* make_method(const std::string& name) {
     return DexMethod::make_method("LProfiles;." + name + ":()V")
         ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  }
+
+  void set_body(DexMethod* method, const std::string& code) {
+    auto body = assembler::ircode_from_string(code);
+    method->set_code(std::move(body));
+    method->get_code()->build_cfg();
+  }
+
+  DexClass* make_class(std::initializer_list<DexMethod*> methods) {
+    ClassCreator creator(DexType::get_type("LProfiles;"));
+    creator.set_super(type::java_lang_Object());
+    for (auto* method : methods) {
+      creator.add_method(method);
+    }
+    return creator.create();
   }
 
   void expect_same_stats(const Stats& a, const Stats& b) {
@@ -153,4 +169,119 @@ TEST_F(MethodProfilesTest, preserves_missing_duplicate_and_existing_sources) {
   EXPECT_FALSE(profiles.get_method_stat(COLD_START, target));
   EXPECT_EQ(profiles.substitute_stats(target, {}), 0u);
   expect_same_stats(*profiles.get_method_stat(COLD_START, a), original);
+}
+
+TEST_F(MethodProfilesTest, derive_stats_rejects_null_callee) {
+  MethodProfiles profiles;
+  EXPECT_THROW(profiles.derive_stats_from_callers({}, {nullptr}),
+               RedexException);
+}
+
+TEST_F(MethodProfilesTest, derive_stats_from_direct_call_sites) {
+  auto* root = make_method("root");
+  auto* other = make_method("other");
+  auto* caller = make_method("zCaller");
+  auto* callee = make_method("aCallee");
+  auto* unselected = make_method("unselected");
+  auto* uncalled = make_method("uncalled");
+  set_body(root, R"(((invoke-static () "LProfiles;.zCaller:()V")
+                      (return-void)))");
+  set_body(other, R"(((invoke-static () "LProfiles;.aCallee:()V")
+                       (invoke-static () "LProfiles;.aCallee:()V")
+                       (return-void)))");
+  set_body(caller, R"(((invoke-static () "LProfiles;.aCallee:()V")
+                        (invoke-static () "LProfiles;.unselected:()V")
+                        (return-void)))");
+  for (auto* leaf : {callee, unselected, uncalled}) {
+    set_body(leaf, "((return-void))");
+  }
+  auto* cls = make_class({root, other, caller, callee, unselected, uncalled});
+  const Scope scope{cls};
+  const Stats measured{50.0, 3.0, 15.0, 24};
+  auto profiles =
+      MethodProfiles::initialize(COLD_START, {{root, {80.0, 10.0, 40.0, 25}},
+                                              {other, {100.0, 7.0, 30.0, 21}}});
+  // A measured row for aCallee must win over the inferred one.
+  auto measured_profiles = MethodProfiles::initialize(
+      COLD_START, {{root, {80.0, 10.0, 40.0, 25}}, {callee, measured}});
+  const UnorderedSet<DexMethod*> targets{callee, uncalled, caller};
+  const auto added = profiles.derive_stats_from_callers(scope, targets);
+  EXPECT_EQ(added, 2u);
+  const auto caller_stats = profiles.get_method_stat(COLD_START, caller);
+  const auto callee_stats = profiles.get_method_stat(COLD_START, callee);
+  ASSERT_TRUE(caller_stats && callee_stats);
+  expect_same_stats(*caller_stats, Stats{80.0, 10.0, 40.0, 25});
+  expect_same_stats(*callee_stats, Stats{100.0, 24.0, 30.0, 21});
+  EXPECT_FALSE(profiles.get_method_stat(COLD_START, uncalled));
+  EXPECT_FALSE(profiles.get_method_stat(COLD_START, unselected));
+  const auto added_again = profiles.derive_stats_from_callers(scope, targets);
+  EXPECT_EQ(added_again, 0u);
+
+  const auto with_measured =
+      measured_profiles.derive_stats_from_callers(scope, targets);
+  EXPECT_EQ(with_measured, 1u);
+  const auto retained = measured_profiles.get_method_stat(COLD_START, callee);
+  ASSERT_TRUE(retained);
+  expect_same_stats(*retained, measured);
+}
+
+TEST_F(MethodProfilesTest, derive_stats_through_recursive_callers) {
+  auto* root = make_method("root");
+  auto* first = make_method("aFirst");
+  auto* second = make_method("bSecond");
+  auto* leaf = make_method("leaf");
+  auto* unprofiled = make_method("unprofiled");
+  set_body(root, R"(((invoke-static () "LProfiles;.bSecond:()V")
+                      (return-void)))");
+  set_body(first, R"(((invoke-static () "LProfiles;.bSecond:()V")
+                       (invoke-static () "LProfiles;.leaf:()V")
+                       (return-void)))");
+  set_body(second, R"(((invoke-static () "LProfiles;.aFirst:()V")
+                        (return-void)))");
+  set_body(leaf, "((return-void))");
+  set_body(unprofiled,
+           R"(((invoke-static () "LProfiles;.unprofiled:()V") (return-void)))");
+  auto* cls = make_class({root, first, second, leaf, unprofiled});
+  const Scope scope{cls};
+  const Stats seed{80.0, 10.0, 30.0, 21};
+  auto profiles = MethodProfiles::initialize(COLD_START, {{root, seed}});
+  const auto added = profiles.derive_stats_from_callers(
+      scope, {leaf, second, first, unprofiled});
+  EXPECT_EQ(added, 3u);
+  for (auto* method : {first, second, leaf}) {
+    const auto stats = profiles.get_method_stat(COLD_START, method);
+    ASSERT_TRUE(stats);
+    expect_same_stats(*stats, seed);
+  }
+  EXPECT_FALSE(profiles.get_method_stat(COLD_START, unprofiled));
+}
+
+TEST_F(MethodProfilesTest, infer_direct_but_not_virtual_calls) {
+  auto* caller_ref = DexMethod::make_method("LProfiles;.caller:()V");
+  auto* caller = caller_ref->make_concrete(ACC_PUBLIC, true);
+  auto* direct_ref = DexMethod::make_method("LProfiles;.direct:()V");
+  auto* direct = direct_ref->make_concrete(ACC_PRIVATE, false);
+  auto* virtual_ref = DexMethod::make_method("LProfiles;.virtualCall:()V");
+  auto* virtual_method = virtual_ref->make_concrete(ACC_PUBLIC, true);
+  // Exercise linear IR as well as CFGs (the other tests use CFGs).
+  auto body = assembler::ircode_from_string(R"((
+    (load-param-object v0)
+    (invoke-direct (v0) "LProfiles;.direct:()V")
+    (invoke-virtual (v0) "LProfiles;.virtualCall:()V")
+    (return-void)
+  ))");
+  caller->set_code(std::move(body));
+  set_body(direct, "((load-param-object v0) (return-void))");
+  set_body(virtual_method, "((load-param-object v0) (return-void))");
+  auto* cls = make_class({caller, direct, virtual_method});
+  const Scope scope{cls};
+  const Stats seed{85.0, 7.0, 30.0, 21};
+  auto profiles = MethodProfiles::initialize(COLD_START, {{caller, seed}});
+  const auto added =
+      profiles.derive_stats_from_callers(scope, {direct, virtual_method});
+  EXPECT_EQ(added, 1u);
+  const auto inferred = profiles.get_method_stat(COLD_START, direct);
+  ASSERT_TRUE(inferred);
+  expect_same_stats(*inferred, seed);
+  EXPECT_FALSE(profiles.get_method_stat(COLD_START, virtual_method));
 }

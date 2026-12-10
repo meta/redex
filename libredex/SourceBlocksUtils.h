@@ -69,10 +69,19 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
     const DexMethod* ref,
     const std::vector<SourceBlock*>& many);
 
+// Adds `call_site`, the source block of a call of a method created for call
+// sites, to `into`, a source block of that method: per interaction, the count
+// adds up, and the appear100 is the largest among the calls that ran there. The
+// method runs only when one of its calls does, so a call that never ran is no
+// evidence that it appeared, however often the call's caller appears.
+void add_call_site_source_block(SourceBlock& into,
+                                const SourceBlock& call_site);
+
 // Gives `method`, a method created to serve several call sites, synthetic
-// source blocks whose counts are the sum of the given call sites' source
-// blocks: it runs once for each time one of those sites runs. Does nothing when
-// `call_site_source_blocks` is empty.
+// source blocks that add up the given call sites' source blocks with
+// `add_call_site_source_block`: it runs once for each time one of those sites
+// runs. With `disable_violation_fixes`, the appear100 is the largest among all
+// of the calls. Does nothing when `call_site_source_blocks` is empty.
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks);

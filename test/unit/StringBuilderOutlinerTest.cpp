@@ -294,7 +294,9 @@ TEST_F(StringBuilderOutlinerTest, RepeatedSitesSumCountsAndMaxAppearances) {
     EXPECT_EQ(sources.size(), 3u);
   }
   outliner->set_hot_method_from_callsite();
-  expect_helper_profile({{7, 80}, {7, 50}});
+  // `b`'s site never ran in the first interaction, so its caller's 80 there
+  // does not count
+  expect_helper_profile({{7, 60}, {7, 50}});
 }
 
 TEST_F(StringBuilderOutlinerTest, NearestSourceBlockSurvivesCallerChanges) {

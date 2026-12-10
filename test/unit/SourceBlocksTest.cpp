@@ -2229,6 +2229,43 @@ TEST_F(SourceBlocksTest, insert_source_blocks_summing_call_sites) {
   EXPECT_FLOAT_EQ(*sb->get_val(0), 30.0f);
   EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
 }
+
+// A call that never ran does not make the method created for it appear, even
+// in a caller that appears in most runs.
+TEST_F(SourceBlocksTest,
+       summing_call_sites_takes_appear100_only_from_calls_that_ran) {
+  const auto* s = DexString::make_string("x");
+  // Never ran in either interaction, in a caller that appears in most runs
+  SourceBlock cold(s, 7,
+                   std::vector<SourceBlock::Val>{SourceBlock::Val(0, 90),
+                                                 SourceBlock::Val(0, 50)});
+  // Ran twice in the first interaction only
+  SourceBlock hot(s, 8,
+                  std::vector<SourceBlock::Val>{SourceBlock::Val(2, 30),
+                                                SourceBlock::Val(0, 20)});
+  auto insert = [&]() {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method,
+                                                           {&cold, &hot});
+    return source_blocks::get_first_source_block_of_method(method);
+  };
+
+  auto* sb = insert();
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(*sb->get_val(0), 2.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 30.0f);
+  EXPECT_FLOAT_EQ(*sb->get_val(1), 0.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(1), 0.0f);
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  sb = insert();
+  ASSERT_NE(sb, nullptr);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(1), 50.0f);
+}
 TEST_F(SourceBlocksTest, violation_name_round_trip) {
   for (size_t i = 0;
        i != static_cast<size_t>(ViolationsHelper::Violation::ViolationSize);

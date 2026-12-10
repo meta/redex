@@ -20,6 +20,7 @@
 #include "IRAssembler.h"
 #include "RedexContext.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "SourceBlocks.h"
 
 using ::testing::AnyNumber;
@@ -168,6 +169,75 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
   )",
                                    /* counts */ true);
   EXPECT_EQ(counts.at(2), 8.0f);
+}
+
+// With count-preserving source blocks, forwarding a branch past a block takes
+// from that block only the executions the moved edge brought. The entry block
+// `:head` also runs once per call, which no edge carries: of its 5
+// executions, 2 are calls and 3 come back over the loop's back edge from
+// `:latch`. Forwarding that back edge past `:head` (it re-sets `v0`, so the
+// `if-nez` in `:loop` is decided) must leave the 2 calls on `:head`.
+//
+// This is what d8, keeping local variables, makes of
+//
+//   static void bar() {
+//     while (true) {
+//       boolean started = false;
+//       while (!started) {
+//         a();
+//         started = true;
+//       }
+//       if (b()) {
+//         return;
+//       }
+//       c();
+//     }
+//   }
+//
+// minus the leading `nop` that Redex drops on load.
+TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore_count_integrity{
+      []() { g_redex->preserve_count_integrity = false; }};
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (:head)
+     (.src_block "LFoo;.bar:()V" 0 (5 100))
+     (const v0 0)
+     (:loop)
+     (.src_block "LFoo;.bar:()V" 1 (10 100))
+     (if-nez v0 :tail)
+     (.src_block "LFoo;.bar:()V" 2 (5 100))
+     (invoke-static () "LFoo;.a:()V")
+     (const v0 1)
+     (goto :loop)
+     (:tail)
+     (.src_block "LFoo;.bar:()V" 3 (5 100))
+     (invoke-static () "LFoo;.b:()Z")
+     (move-result v0)
+     (if-eqz v0 :latch)
+     (.src_block "LFoo;.bar:()V" 4 (2 100))
+     (return-void)
+     (:latch)
+     (.src_block "LFoo;.bar:()V" 5 (3 100))
+     (invoke-static () "LFoo;.c:()V")
+     (goto :head)
+    )
+  )");
+
+  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
+                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  const auto& cfg = code->cfg();
+  ASSERT_TRUE(cfg.entry_block()->preds().empty()) << SHOW(cfg);
+  const auto* head = source_blocks::get_first_source_block(cfg.entry_block());
+  ASSERT_NE(head, nullptr);
+  EXPECT_EQ(head->id, 0);
+  auto value = head->get_at(0);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 2) << SHOW(cfg);
 }
 
 // A method handle call has no callee to resolve. The analyzers that model

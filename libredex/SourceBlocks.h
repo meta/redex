@@ -852,7 +852,9 @@ namespace apportion {
 
 // Per-interaction sum of the LAST SourceBlock val over every predecessor of
 // `b` -- the last one, because that is a predecessor's outflow, which is what
-// its successors receive.
+// its successors receive. For the entry block, the total also covers the calls
+// of the method, which reach it over no edge: it is at least the entry block's
+// own count.
 //
 // A predecessor with no SourceBlock contributes nothing, so it also does not
 // widen the denominator: the shares below describe the inflow we have evidence

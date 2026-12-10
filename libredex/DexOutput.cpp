@@ -2789,9 +2789,6 @@ void write_invoke_mapping(const std::string& filename, DexClasses* classes) {
     return;
   }
 
-  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
-  Json::FastWriter writer; // minimal formatting and no intermittent new-lines
-
   auto* position_manager = g_redex->get_position_pattern_switch_manager();
   auto is_outlined_position = [&](DexPosition* pos) {
     return position_manager->is_pattern_position(pos) ||
@@ -2815,43 +2812,56 @@ void write_invoke_mapping(const std::string& filename, DexClasses* classes) {
     return src_block_entry;
   };
 
+  // Rendered in parallel, then written in walk order so the file does not
+  // depend on scheduling. Only methods with a virtual or interface call get a
+  // line.
+  std::vector<DexMethod*> callers;
   walk::methods(*classes, [&](DexMethod* m) {
     auto* dex_code = m->get_dex_code();
-    if (dex_code == nullptr) {
-      return;
+    if (dex_code != nullptr && !dex_code->get_invoke_ids().empty()) {
+      callers.push_back(m);
     }
-    auto& invoke_ids = dex_code->get_invoke_ids();
-    if (invoke_ids.empty()) {
-      return;
-    }
-    Json::Value method_entry;
-    method_entry["caller"] = show(m);
-    Json::Value invoke_array{Json::ValueType::arrayValue};
-    for (auto&& [addr, id] : invoke_ids) {
-      Json::Value invoke_entry;
-      invoke_entry["offset"] = addr;
-      invoke_entry["kind"] = id.invoke_interface ? "interface" : "virtual";
-      invoke_entry["callee"] = show(id.method);
-      if (id.position && !is_outlined_position(id.position.get())) {
-        invoke_entry["position"] = position_to_json(id.position.get());
-      }
-      if (id.src_block) {
-        if (id.src_block->next == nullptr) {
-          invoke_entry["src_block"] = src_block_to_json(id.src_block.get());
-        } else {
-          Json::Value src_block_array{Json::ValueType::arrayValue};
-          for (const auto* cur = id.src_block.get(); cur != nullptr;
-               cur = cur->next.get()) {
-            src_block_array.append(src_block_to_json(cur));
-          }
-          invoke_entry["src_block"] = std::move(src_block_array);
-        }
-      }
-      invoke_array.append(std::move(invoke_entry));
-    }
-    method_entry["invokes"] = std::move(invoke_array);
-    ofs << writer.write(method_entry); // the writer ends with a new-line
   });
+  auto lines = workqueue_map<std::string>(
+      callers.size(), [&](size_t index, std::string& line) {
+        auto* m = callers[index];
+        TraceContext context(m);
+        const auto& invoke_ids = m->get_dex_code()->get_invoke_ids();
+        Json::Value method_entry;
+        method_entry["caller"] = show(m);
+        Json::Value invoke_array{Json::ValueType::arrayValue};
+        for (auto&& [addr, id] : invoke_ids) {
+          Json::Value invoke_entry;
+          invoke_entry["offset"] = addr;
+          invoke_entry["kind"] = id.invoke_interface ? "interface" : "virtual";
+          invoke_entry["callee"] = show(id.method);
+          if (id.position && !is_outlined_position(id.position.get())) {
+            invoke_entry["position"] = position_to_json(id.position.get());
+          }
+          if (id.src_block) {
+            if (id.src_block->next == nullptr) {
+              invoke_entry["src_block"] = src_block_to_json(id.src_block.get());
+            } else {
+              Json::Value src_block_array{Json::ValueType::arrayValue};
+              for (const auto* cur = id.src_block.get(); cur != nullptr;
+                   cur = cur->next.get()) {
+                src_block_array.append(src_block_to_json(cur));
+              }
+              invoke_entry["src_block"] = std::move(src_block_array);
+            }
+          }
+          invoke_array.append(std::move(invoke_entry));
+        }
+        method_entry["invokes"] = std::move(invoke_array);
+        // Minimal formatting and no new-lines but the one ending the line.
+        Json::FastWriter writer;
+        line = writer.write(method_entry);
+      });
+
+  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
+  for (const auto& line : lines) {
+    ofs << line;
+  }
 }
 
 void write_pg_mapping(const std::string& filename, DexClasses* classes) {

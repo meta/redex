@@ -22,7 +22,9 @@
 #include "RedexOptions.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -32,6 +34,7 @@
 #include <json/value.h>
 #include <map>
 #include <optional>
+#include <sstream>
 
 class IODIMetadataTest : public RedexTest {};
 
@@ -156,6 +159,141 @@ TEST_F(MethodSymbolOrderTest, EmitsRecordsInDexMethodIndexOrder) {
   EXPECT_EQ(indices, expected_indices);
   EXPECT_EQ(names, expected_names);
 }
+
+class InvokeMapTest : public RedexTest {
+ protected:
+  // Lowers and writes every dex of `stores[0]`, in order, and returns the bytes
+  // of the invoke map they append to.
+  static std::string write_invoke_map(DexStoresVector& stores) {
+    instruction_lowering::normalize_cfg(stores);
+    instruction_lowering::run(stores);
+    auto temp = redex::make_tmp_dir("invoke-map-%%%%-%%%%");
+    redex::create_directories(temp.path + "/meta");
+    ConfigFiles config(Json::Value(Json::objectValue), temp.path);
+    std::unique_ptr<PositionMapper> mapper(
+        PositionMapper::make(temp.path + "/positions"));
+    auto& dexen = stores[0].get_dexen();
+    for (size_t dex = 0; dex < dexen.size(); ++dex) {
+      auto& classes = dexen[dex];
+      const auto dex_path =
+          temp.path + "/classes" + std::to_string(dex) + ".dex";
+      DexOutput output(
+          dex_path.c_str(), &classes, std::make_shared<GatheredTypes>(&classes),
+          true, 0, &stores[0].get_name(), dex, DebugInfoKind::PerMethodDebug,
+          nullptr, config, mapper.get(), nullptr, nullptr);
+      output.prepare(SortMode::DEFAULT, {SortMode::DEFAULT}, config,
+                     "dex\n035");
+      output.write();
+    }
+    std::ifstream input(config.metafile("redex-invoke-map.jsonl"),
+                        std::ios::binary);
+    std::ostringstream bytes;
+    bytes << input.rdbuf();
+    return bytes.str();
+  }
+};
+
+// A line names the caller and lists each of its virtual or interface calls in
+// code order, with the call's offset in code units and its callee; the JSON
+// writer orders an object's keys by name.
+TEST_F(InvokeMapTest, WritesEveryCallOfACaller) {
+  ClassCreator creator(DexType::make_type("LInvokeMapC;"));
+  creator.set_super(type::java_lang_Object());
+  for (const auto* callee : {"a", "b"}) {
+    auto* method =
+        DexMethod::make_method(std::string("LInvokeMapC;.") + callee + ":()V")
+            ->make_concrete(ACC_PUBLIC, true);
+    method->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (return-void))"));
+    creator.add_method(method);
+  }
+  auto* caller = DexMethod::make_method("LInvokeMapC;.c:()V")
+                     ->make_concrete(ACC_PUBLIC, true);
+  caller->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LInvokeMapC;.a:()V")
+      (invoke-virtual (v0) "LInvokeMapC;.b:()V")
+      (return-void)
+    )
+  )"));
+  creator.add_method(caller);
+  auto* cls = creator.create();
+  DexStore store("classes");
+  store.add_classes({cls});
+  DexStoresVector stores;
+  stores.push_back(std::move(store));
+
+  // Each `invoke-virtual {v0}` takes three code units.
+  const std::string expected =
+      R"({"caller":"LInvokeMapC;.c:()V","invokes":[)"
+      R"({"callee":"LInvokeMapC;.a:()V","kind":"virtual","offset":0},)"
+      R"({"callee":"LInvokeMapC;.b:()V","kind":"virtual","offset":3}]})"
+      "\n";
+  EXPECT_EQ(write_invoke_map(stores), expected);
+}
+
+// The invoke map has one line per method with a virtual or interface call, in
+// walk order, and each dex's lines are appended after the previous dex's. The
+// walk visits direct methods before virtual ones, so the direct method `z`
+// comes before the virtual methods `m*`, although its method index is higher.
+TEST_F(InvokeMapTest, WritesOneLinePerCallerInWalkOrderAcrossDexes) {
+  auto make_class = [](const std::string& name) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    auto* direct = DexMethod::make_method(name + ".z:(" + name + ")V")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+    direct->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (invoke-virtual (v0) \"" + name +
+        ".m0:()V\") (return-void))"));
+    creator.add_method(direct);
+    for (int i = 0; i < 12; ++i) {
+      auto* method =
+          DexMethod::make_method(name + ".m" + std::to_string(i) + ":()V")
+              ->make_concrete(ACC_PUBLIC, true);
+      // Every third method has no call, so it gets no line.
+      method->set_code(assembler::ircode_from_string(
+          i % 3 == 1 ? "((load-param-object v0) (return-void))"
+                     : "((load-param-object v0) "
+                       "(invoke-virtual (v0) \"" +
+                           name +
+                           ".m0:()V\") "
+                           "(return-void))"));
+      creator.add_method(method);
+    }
+    return creator.create();
+  };
+  auto* class_a = make_class("LInvokeMapA;");
+  auto* class_b = make_class("LInvokeMapB;");
+  DexStore store("classes");
+  store.add_classes({class_a});
+  store.add_classes({class_b});
+  DexStoresVector stores;
+  stores.push_back(std::move(store));
+  std::vector<std::string> expected_callers;
+  for (auto& classes : stores[0].get_dexen()) {
+    walk::methods(classes, [&](DexMethod* m) {
+      const auto name = m->get_name()->str_copy();
+      if (name == "z" || std::stoi(name.substr(1)) % 3 != 1) {
+        expected_callers.push_back(show(m));
+      }
+    });
+  }
+  ASSERT_EQ(expected_callers.size(), 18u);
+  ASSERT_EQ(expected_callers[0], "LInvokeMapA;.z:(LInvokeMapA;)V");
+
+  std::vector<std::string> callers;
+  std::istringstream lines(write_invoke_map(stores));
+  std::string line;
+  while (std::getline(lines, line)) {
+    Json::Value entry;
+    ASSERT_TRUE(Json::Reader().parse(line, entry)) << line;
+    callers.push_back(entry["caller"].asString());
+    EXPECT_EQ(entry["invokes"].size(), 1u) << line;
+  }
+  EXPECT_EQ(callers, expected_callers);
+}
+
 class DexIoTest : public RedexTest {
  public:
   DexClasses classes;

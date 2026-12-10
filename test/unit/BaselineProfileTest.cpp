@@ -568,12 +568,19 @@ TEST_F(BaselineProfileTest, default_accessor_matches_plural_with_many_configs) {
         for (size_t i = 0; i < 22; ++i) {
           configs.emplace("other" + std::to_string(i), config);
         }
+        // One config with its own threshold, to tell the profiles apart.
+        configs.at("other1").interaction_configs["ColdStart"].threshold = 60;
         auto [expected, final_profiles] = bp::get_baseline_profiles(
             scope(), configs, profiles, coldstart_classes, 10);
         auto actual = bp::get_default_baseline_profile(
             scope(), configs, profiles, coldstart_classes, 10);
         expect_same_profile(actual, expected);
         EXPECT_EQ(final_profiles.size(), use_final ? 23 : 22);
+        if (use_final) {
+          expect_same_profile(
+              final_profiles.at(bp::DEFAULT_BASELINE_PROFILE_CONFIG_NAME),
+              expected);
+        }
         EXPECT_TRUE(actual.methods.at(forced_hot).hot);
         EXPECT_TRUE(actual.methods.at(forced_startup).startup);
         EXPECT_EQ(actual.methods.count(huge), 0);
@@ -583,6 +590,13 @@ TEST_F(BaselineProfileTest, default_accessor_matches_plural_with_many_configs) {
         if (std::string(interaction_id) == "ColdStart") {
           EXPECT_EQ(actual.methods.count(below_threshold), 0);
           EXPECT_EQ(actual.classes.count(type_class(profiled->get_class())), 1);
+          EXPECT_EQ(final_profiles.at("other0").methods.count(below_threshold),
+                    1);
+          EXPECT_EQ(final_profiles.at("other1").methods.count(below_threshold),
+                    0);
+          // Selected by the profile, not only added as a startup class,
+          // which would not set the startup flag.
+          EXPECT_TRUE(final_profiles.at("other1").methods.at(profiled).startup);
         }
       }
     }

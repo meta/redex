@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <fstream>
 #include <tuple>
+#include <vector>
 
 #include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
@@ -24,6 +25,7 @@
 #include "Show.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
+#include "WorkQueue.h"
 
 namespace baseline_profiles {
 
@@ -345,6 +347,99 @@ void add_startup_class_methods(const std::vector<std::string>& interdexorder,
   }
 }
 
+// Selects the methods and classes of one config's profile, before the startup
+// classes are added, from the method profiles of its interactions and of the
+// manual interactions. It only reads its arguments, so several configs can be
+// selected at once. Every method candidate is a method of a class in scope, so
+// it is a definition.
+BaselineProfile select_config_profile(
+    const std::string& config_name,
+    const BaselineProfileConfig& config,
+    const method_profiles::MethodProfiles& method_profiles,
+    const InsertOnlyConcurrentSet<const DexMethodRef*>& method_candidates,
+    const UnorderedSet<DexClass*>& class_candidates) {
+  static const std::array<std::string, 3> manual_interaction_ids = {
+      "manual_startup", "manual_post_startup", "manual_hot"};
+  UnorderedSet<const DexType*> classes;
+  UnorderedSet<const DexMethod*> startup_methods;
+  UnorderedSet<const DexMethod*> post_startup_methods;
+  UnorderedSet<const DexMethod*> hot_methods;
+  for (auto&& [interaction_id, interaction_config] :
+       UnorderedIterable(config.interaction_configs)) {
+    const auto& method_stats = method_profiles.method_stats_for_baseline_config(
+        interaction_id, config_name);
+    for (auto&& [method_ref, stat] : UnorderedIterable(method_stats)) {
+      if (method_candidates.count(method_ref) == 0u) {
+        continue;
+      }
+      const auto* method = method_ref->as_def();
+      if (stat.appear_percent <
+              static_cast<double>(interaction_config.threshold) ||
+          stat.call_count <
+              static_cast<double>(interaction_config.call_threshold)) {
+        continue;
+      }
+
+      if (interaction_config.startup) {
+        startup_methods.insert(method);
+        hot_methods.insert(method);
+      }
+      if (interaction_config.post_startup) {
+        post_startup_methods.insert(method);
+        hot_methods.insert(method);
+      }
+      if (interaction_config.classes) {
+        classes.insert(method->get_class());
+      }
+    }
+  }
+  for (const auto& interaction_id : manual_interaction_ids) {
+    const auto& method_stats = method_profiles.method_stats_for_baseline_config(
+        interaction_id, config_name);
+    for (auto&& [method_ref, stat] : UnorderedIterable(method_stats)) {
+      if (method_candidates.count(method_ref) == 0u) {
+        continue;
+      }
+      const auto* method = method_ref->as_def();
+      if (interaction_id == "manual_startup") {
+        startup_methods.insert(method);
+      }
+      if (interaction_id == "manual_post_startup") {
+        post_startup_methods.insert(method);
+      }
+      if (interaction_id == "manual_hot") {
+        hot_methods.insert(method);
+      }
+    }
+  }
+  // methods = startup_methods | post_startup_methods | hot_methods
+  UnorderedSet<const DexMethod*> methods;
+  insert_unordered_iterable(methods, startup_methods);
+  insert_unordered_iterable(methods, post_startup_methods);
+  insert_unordered_iterable(methods, hot_methods);
+
+  BaselineProfile res;
+  for (const auto* method : UnorderedIterable(methods)) {
+    auto& flags = res.methods[method];
+    if (startup_methods.count(method) != 0u) {
+      flags.startup = true;
+    }
+    if (post_startup_methods.count(method) != 0u) {
+      flags.post_startup = true;
+    }
+    if (hot_methods.count(method) != 0u) {
+      flags.hot = true;
+    }
+  }
+  for (const auto* type : UnorderedIterable(classes)) {
+    auto* cls = type_class(type);
+    if (class_candidates.count(cls) != 0u) {
+      res.classes.insert(cls);
+    }
+  }
+  return res;
+}
+
 } // namespace
 
 BaselineProfile get_default_baseline_profile(
@@ -390,7 +485,10 @@ get_baseline_profiles(
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
     uint32_t huge_method_max,
-    UnorderedSet<const DexMethodRef*>* method_refs_without_def,
+    // Every method candidate is a method of a class in scope, so it is a
+    // definition: no profiled method ref without one is selected, and this
+    // set receives nothing.
+    UnorderedSet<const DexMethodRef*>* /* method_refs_without_def */,
     bool apply_forced_flags) {
   InsertOnlyConcurrentSet<const DexMethodRef*> method_candidates;
   UnorderedSet<DexClass*> class_candidates;
@@ -398,117 +496,46 @@ get_baseline_profiles(
   walk::parallel::code(scope, [&](DexMethod* method, const IRCode&) {
     method_candidates.insert(method);
   });
-  UnorderedMap<std::string, BaselineProfile> baseline_profiles;
-  BaselineProfile manual_baseline_profile;
-  for (const auto& [config_name, config] : UnorderedIterable(configs)) {
+
+  // Each config's profile reads only state that nothing writes while the
+  // configs run, so the configs run in parallel. Adding the startup classes
+  // stays serial below: two configs can include the same method, and sizing a
+  // method for that can simplify its CFG (`dex2oat_code_units`).
+  std::vector<const BaselineProfileConfigMap::value_type*> selected_configs;
+  for (const auto& entry : UnorderedIterable(configs)) {
+    const auto& [config_name, config] = entry;
     // If we're not using this as the final pass of baseline profiles, just
     // continue on all configs that aren't the default
     if (!config.options.use_final_redex_generated_profile &&
         config_name != DEFAULT_BASELINE_PROFILE_CONFIG_NAME) {
       continue;
     }
-    UnorderedSet<const DexType*> classes;
-    UnorderedSet<const DexMethod*> startup_methods;
-    UnorderedSet<const DexMethod*> post_startup_methods;
-    UnorderedSet<const DexMethod*> hot_methods;
-    for (auto&& [interaction_id, interaction_config] :
-         UnorderedIterable(config.interaction_configs)) {
-      const auto& method_stats =
-          method_profiles.method_stats_for_baseline_config(interaction_id,
-                                                           config_name);
-      for (auto&& [method_ref, stat] : UnorderedIterable(method_stats)) {
-        if (method_candidates.count(method_ref) == 0u) {
-          continue;
-        }
-        const auto* method = method_ref->as_def();
-        if (method == nullptr) {
-          if (method_refs_without_def != nullptr) {
-            method_refs_without_def->insert(method_ref);
-          }
-          continue;
-        }
+    selected_configs.push_back(&entry);
+  }
+  auto profiles = workqueue_map<BaselineProfile>(
+      selected_configs.size(), [&](size_t index, BaselineProfile& profile) {
+        const auto& [config_name, config] = *selected_configs[index];
+        profile = select_config_profile(config_name, config, method_profiles,
+                                        method_candidates, class_candidates);
+      });
 
-        if (stat.appear_percent <
-                static_cast<double>(interaction_config.threshold) ||
-            stat.call_count <
-                static_cast<double>(interaction_config.call_threshold)) {
-          continue;
-        }
-
-        if (interaction_config.startup) {
-          startup_methods.insert(method);
-          hot_methods.insert(method);
-        }
-        if (interaction_config.post_startup) {
-          post_startup_methods.insert(method);
-          hot_methods.insert(method);
-        }
-        if (interaction_config.classes) {
-          classes.insert(method->get_class());
-        }
-      }
-    }
-    static const std::array<std::string, 3> manual_interaction_ids = {
-        "manual_startup", "manual_post_startup", "manual_hot"};
-    for (const auto& interaction_id : manual_interaction_ids) {
-      const auto& method_stats =
-          method_profiles.method_stats_for_baseline_config(interaction_id,
-                                                           config_name);
-      for (auto&& [method_ref, stat] : UnorderedIterable(method_stats)) {
-        if (method_candidates.count(method_ref) == 0u) {
-          continue;
-        }
-        const auto* method = method_ref->as_def();
-        if (method == nullptr) {
-          if (method_refs_without_def != nullptr) {
-            method_refs_without_def->insert(method_ref);
-          }
-          continue;
-        }
-        if (interaction_id == "manual_startup") {
-          startup_methods.insert(method);
-        }
-        if (interaction_id == "manual_post_startup") {
-          post_startup_methods.insert(method);
-        }
-        if (interaction_id == "manual_hot") {
-          hot_methods.insert(method);
-        }
-      }
-    }
-    // methods = startup_methods | post_startup_methods | hot_methods
-    UnorderedSet<const DexMethod*> methods;
-    insert_unordered_iterable(methods, startup_methods);
-    insert_unordered_iterable(methods, post_startup_methods);
-    insert_unordered_iterable(methods, hot_methods);
-
-    baseline_profiles::BaselineProfile res;
-    for (const auto* method : UnorderedIterable(methods)) {
-      auto& flags = res.methods[method];
-      if (startup_methods.count(method) != 0u) {
-        flags.startup = true;
-      }
-      if (post_startup_methods.count(method) != 0u) {
-        flags.post_startup = true;
-      }
-      if (hot_methods.count(method) != 0u) {
-        flags.hot = true;
-      }
-    }
-    for (const auto* type : UnorderedIterable(classes)) {
-      auto* cls = type_class(type);
-      if (class_candidates.count(cls) != 0u) {
-        res.classes.insert(type_class(type));
-      }
-    }
-    if (config_name != DEFAULT_BASELINE_PROFILE_CONFIG_NAME ||
-        config.options.use_final_redex_generated_profile) {
+  UnorderedMap<std::string, BaselineProfile> baseline_profiles;
+  BaselineProfile manual_baseline_profile;
+  for (size_t index = 0; index < selected_configs.size(); ++index) {
+    const auto& [config_name, config] = *selected_configs[index];
+    auto& res = profiles[index];
+    const bool is_default = config_name == DEFAULT_BASELINE_PROFILE_CONFIG_NAME;
+    if (!is_default || config.options.use_final_redex_generated_profile) {
       if (config.options.include_all_startup_classes) {
         add_startup_class_methods(coldstart_classes, huge_method_max, &res);
       }
-      baseline_profiles[config_name] = res;
+      if (is_default) {
+        baseline_profiles[config_name] = res;
+      } else {
+        baseline_profiles[config_name] = std::move(res);
+      }
     }
-    if (config_name == DEFAULT_BASELINE_PROFILE_CONFIG_NAME) {
+    if (is_default) {
       manual_baseline_profile = std::move(res);
     }
   }

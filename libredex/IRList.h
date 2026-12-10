@@ -444,6 +444,16 @@ struct SourceBlock {
   // sites); use `max` when reconciling two observations of the SAME point.
   void add(const SourceBlock& other);
 
+  // Adds all of `others` at once: per interaction, `val` becomes the sum of
+  // this block's and their known values (none if all are none), added in
+  // ascending order in double precision and rounded to float once, and
+  // `appear100` their max. So in an interaction that all of them have, the
+  // result depends only on the values, not on the order of `others` or on
+  // which copy is `this`; successive calls of `add` round every partial sum
+  // instead (2^24 + 1 rounds back to 2^24). An interaction at or past one of
+  // `others`' `vals_size` gets nothing from it.
+  void add(const std::vector<const SourceBlock*>& others);
+
   bool normalize(size_t* elided_vals, size_t* unelided_vals);
 
  private:

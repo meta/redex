@@ -2637,6 +2637,122 @@ TEST_F(DedupBlocksTest, DedupInstrumentModeSumsEachSourceBlockPairwise) {
   EXPECT_EQ(vals_by_id, expected);
 }
 
+// Folding three identical arms with counts 2^24, 1 and 1 gives one sum of all
+// three, 2^24 + 2, whichever arm survives. Adding one copy at a time in 32-bit
+// floats would give 2^24 when the arm with 2^24 survives, since 2^24 + 1
+// rounds back to 2^24, but 2^24 + 2 when an arm with 1 does.
+TEST_F(DedupBlocksTest, DedupFoldsAllCopiesInOneSum) {
+  constexpr float kBig = 16777216.0f; // 2^24
+  size_t run = 0;
+  for (bool instrument : {false, true}) {
+    g_redex->instrument_mode = instrument;
+    ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+    for (const auto& counts : {std::array<float, 3>{kBig, 1.0f, 1.0f},
+                               std::array<float, 3>{1.0f, 1.0f, kBig}}) {
+      auto input_code = assembler::ircode_from_string(R"(
+        (
+          (const v0 0)
+          (switch v0 (:b :c))
+          (.src_block "LFoo;.bar:()V" 1 (0.0 1.0))
+          (const v1 1)
+          (goto :end)
+          (:b 1)
+          (.src_block "LFoo;.bar:()V" 1 (0.0 1.0))
+          (const v1 1)
+          (goto :end)
+          (:c 2)
+          (.src_block "LFoo;.bar:()V" 1 (0.0 1.0))
+          (const v1 1)
+          (:end)
+          (return-void)
+        )
+      )");
+      auto* method = get_fresh_method("DedupFoldsAllCopiesInOneSum" +
+                                      std::to_string(run++));
+      method->set_code(std::move(input_code));
+      auto* code = method->get_code();
+      code->build_cfg();
+      auto& cfg = code->cfg();
+
+      auto arms = v1_defining_blocks(cfg);
+      ASSERT_EQ(arms.size(), 3u);
+      std::sort(arms.begin(), arms.end(),
+                [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+      for (size_t i = 0; i < arms.size(); i++) {
+        auto* sb = source_blocks::get_first_source_block(arms[i]);
+        ASSERT_NE(sb, nullptr);
+        sb->set_at(0, SourceBlock::Val(counts[i], 1.0f));
+      }
+
+      dedup_blocks_impl::Config config;
+      dedup_blocks_impl::DedupBlocks impl(&config, method);
+      impl.run();
+
+      auto survivors = v1_defining_blocks(cfg);
+      ASSERT_EQ(survivors.size(), 1u);
+      auto* sb = source_blocks::get_first_source_block(survivors[0]);
+      ASSERT_NE(sb, nullptr);
+      EXPECT_EQ(sb->get_val(0).value_or(-1.0f), kBig + 2.0f)
+          << "instrument mode " << instrument << ", counts " << counts[0]
+          << ", " << counts[1] << ", " << counts[2];
+      code->clear_cfg();
+    }
+  }
+}
+
+// When a duplicate carries a different number of source blocks than the
+// survivor, its first source block folds into the survivor's first one and the
+// first of its last entry (here 8, at the head of the chain 8 -> 3) into each
+// of the others: the sums are 10 + 20 and 1 + 8, and with
+// `disable_violation_fixes` the maxes 20 and 8.
+TEST_F(DedupBlocksTest, DedupFoldsMismatchedSourceBlocksByEntry) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  size_t run = 0;
+  for (bool disable_fixes : {false, true}) {
+    g_redex->disable_violation_fixes = disable_fixes;
+    ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+    auto input_code = assembler::ircode_from_string(R"(
+      (
+        (const v0 0)
+        (if-eqz v0 :left)
+        (goto :right)
+        (:left)
+        (.src_block "LFoo;.bar:()V" 1 (10.0 1.0))
+        (const v1 1)
+        (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+        (goto :middle)
+        (:right)
+        (.src_block "LFoo;.bar:()V" 3 (20.0 1.0))
+        (const v1 1)
+        (.src_block "LFoo;.bar:()V" 4 (8.0 1.0))
+        (.src_block "LFoo;.bar:()V" 5 (3.0 1.0))
+        (:middle)
+        (return-void)
+      )
+    )");
+    auto* method = get_fresh_method("DedupFoldsMismatchedSourceBlocksByEntry" +
+                                    std::to_string(run++));
+    method->set_code(std::move(input_code));
+    auto* code = method->get_code();
+    code->build_cfg();
+    auto& cfg = code->cfg();
+
+    dedup_blocks_impl::Config config;
+    dedup_blocks_impl::DedupBlocks impl(&config, method);
+    impl.run();
+
+    auto survivors = v1_defining_blocks(cfg);
+    ASSERT_EQ(survivors.size(), 1u);
+    std::vector<float> vals;
+    source_blocks::foreach_source_block(survivors[0], [&](SourceBlock* sb) {
+      vals.push_back(sb->get_val(0).value_or(-1.0f));
+    });
+    EXPECT_EQ(vals, disable_fixes ? std::vector<float>({20.0f, 8.0f})
+                                  : std::vector<float>({30.0f, 9.0f}));
+    code->clear_cfg();
+  }
+}
+
 // Verify that normal dedup behavior (postfix deduplication) is not regressed
 // by the source block coverage fix.
 TEST_F(DedupBlocksTest, splitPostfixNormalBehaviorPreserved) {

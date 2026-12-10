@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -201,6 +203,34 @@ TEST_F(LiftVirtualMethodsTest, merges_profiles) {
   ASSERT_TRUE(lifted_stats);
   EXPECT_EQ(lifted_stats->appear_percent, 50);
   EXPECT_EQ(lifted_stats->call_count, 7);
+}
+
+// TBase's lifted method takes the counts of TA, TB, TM1 and TM2 in one sum:
+// 2^24 + 1 + 1 + 2 is 2^24 + 4, whichever copy is kept, where adding them one
+// copy at a time in 32-bit floats rounds each 1 away when 2^24 comes first.
+TEST_F(LiftVirtualMethodsTest, merges_profiles_of_all_copies_in_one_sum) {
+  prepare();
+  constexpr float kBig = 16777216.0f; // 2^24
+  for (const auto& [cls, val] : std::vector<std::pair<const char*, float>>{
+           {"Lcom/facebook/redextest/TA;", kBig},
+           {"Lcom/facebook/redextest/TB;", 1},
+           {"Lcom/facebook/redextest/TM1;", 1},
+           {"Lcom/facebook/redextest/TM2;", 2}}) {
+    auto* m = get_m(cls);
+    auto* entry = m->get_code()->cfg().entry_block();
+    entry->insert_before(
+        entry->begin(),
+        std::make_unique<SourceBlock>(
+            DexString::make_string(show(m)), 0,
+            std::vector<SourceBlock::Val>{SourceBlock::Val(val, 100)}));
+  }
+
+  run_lift();
+
+  auto* lifted = get_m("Lcom/facebook/redextest/TBase;");
+  const auto* sb = source_blocks::get_first_source_block_of_method(lifted);
+  ASSERT_NE(sb, nullptr);
+  EXPECT_EQ(sb->get_val(0), kBig + 4);
 }
 
 TEST_F(LiftVirtualMethodsTest, limits_inheritors) {

@@ -3203,7 +3203,7 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
   other->build_cfg();
   auto* block = into->cfg().entry_block();
 
-  EXPECT_TRUE(add_source_blocks_pairwise(block, from->cfg().entry_block()));
+  EXPECT_TRUE(add_source_blocks_pairwise(block, {from->cfg().entry_block()}));
   auto sbs = gather_source_blocks(block);
   ASSERT_EQ(sbs.size(), 2);
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
@@ -3214,8 +3214,52 @@ TEST_F(SourceBlocksTest, add_source_blocks_pairwise) {
   EXPECT_TRUE(have_same_source_block_counts(block, from->cfg().entry_block()));
   EXPECT_FALSE(
       have_same_source_block_counts(block, other->cfg().entry_block()));
-  EXPECT_FALSE(add_source_blocks_pairwise(block, other->cfg().entry_block()));
+  EXPECT_FALSE(add_source_blocks_pairwise(
+      block, {from->cfg().entry_block(), other->cfg().entry_block()}));
   EXPECT_FLOAT_EQ(sbs[0]->get_val(0).value(), 4);
+  EXPECT_FLOAT_EQ(sbs[1]->get_val(0).value(), 6);
+}
+
+// Adding several source blocks at once sums each interaction's known values in
+// one rounding, so the survivor and the order of the others do not matter:
+// 2^24 + 1 + 1 is 2^24 + 2, where adding 1 to 2^24 twice gives 2^24.
+TEST_F(SourceBlocksTest, add_of_several_does_not_depend_on_order) {
+  constexpr float kBig = 16777216.0f; // 2^24
+  const auto* name = DexString::make_string("LFoo;.bar:()V");
+  auto make = [&](const std::vector<SourceBlock::Val>& vals) {
+    return SourceBlock(name, 0, vals);
+  };
+  const auto none = SourceBlock::Val::none();
+  // Interaction 0 adds up 2^24, 1 and 1; interaction 1 has an unknown value,
+  // which adds nothing; interaction 2 is unknown everywhere and stays so.
+  std::vector<SourceBlock> blocks;
+  blocks.push_back(make({SourceBlock::Val(kBig, 10), none, none}));
+  blocks.push_back(
+      make({SourceBlock::Val(1, 30), SourceBlock::Val(2, 5), none}));
+  blocks.push_back(
+      make({SourceBlock::Val(1, 20), SourceBlock::Val(3, 7), none}));
+  for (size_t survivor = 0; survivor < blocks.size(); survivor++) {
+    SourceBlock into(blocks[survivor]);
+    std::vector<const SourceBlock*> others;
+    for (size_t i = 0; i < blocks.size(); i++) {
+      if (i != survivor) {
+        others.push_back(&blocks[i]);
+      }
+    }
+    into.add(others);
+    EXPECT_EQ(into.get_val(0).value(), kBig + 2) << "survivor " << survivor;
+    EXPECT_EQ(into.get_appear100(0).value(), 30) << "survivor " << survivor;
+    EXPECT_EQ(into.get_val(1).value(), 5) << "survivor " << survivor;
+    EXPECT_EQ(into.get_appear100(1).value(), 7) << "survivor " << survivor;
+    EXPECT_FALSE(into.get_val(2)) << "survivor " << survivor;
+  }
+
+  // An interaction past a block's `vals_size` gets nothing from it.
+  SourceBlock into = make({SourceBlock::Val(1, 1), SourceBlock::Val(1, 1)});
+  SourceBlock shorter = make({SourceBlock::Val(2, 2)});
+  into.add(std::vector<const SourceBlock*>{&shorter});
+  EXPECT_EQ(into.get_val(0).value(), 3);
+  EXPECT_EQ(into.get_val(1).value(), 1);
 }
 
 namespace {

@@ -762,6 +762,17 @@ class DedupBlocksImpl {
           continue;
         }
 
+        // All blocks ran independently, so each source block's counts are
+        // added to the survivor's source block at the same position, all
+        // copies at once (the appearance percentage `appear100` takes the
+        // max). Value numbering compares every source block's (method, id),
+        // chained ones included, so the sequences always match.
+        std::vector<const cfg::Block*> duplicates(std::next(group.begin()),
+                                                  group.end());
+        always_assert_log(
+            source_blocks::add_source_blocks_pairwise(canon, duplicates),
+            "B%zu and a duplicate carry different source blocks", canon->id());
+
         for (cfg::Block* block : group) {
           if (block == canon) {
             continue;
@@ -799,16 +810,6 @@ class DedupBlocksImpl {
           // This will not deal correctly with exceptions.
           cfg.delete_edges(block->succs().begin(), block->succs().end());
 
-          // Both blocks ran independently, so each source block's counts are
-          // added to the survivor's source block at the same position (the
-          // appearance percentage `appear100` takes the max). Value numbering
-          // compares every source block's (method, id), chained ones included,
-          // so the two sequences always match.
-          always_assert_log(
-              source_blocks::add_source_blocks_pairwise(canon, block),
-              "B%zu and its duplicate B%zu carry different source blocks",
-              canon->id(), block->id());
-
           // Undercounts branch instructions.
           m_stats.insns_removed +=
               static_cast<int>(remove_instructions(block, cfg));
@@ -829,6 +830,9 @@ class DedupBlocksImpl {
         std::vector<SourceBlock*> canon_source_blocks =
             source_blocks::gather_source_blocks(canon);
         auto num_canon_sb = canon_source_blocks.size();
+        // For each of canon's source blocks, the duplicates' source blocks
+        // that fold into it.
+        std::vector<std::vector<const SourceBlock*>> folded(num_canon_sb);
 
         for (cfg::Block* block : group) {
           // canon's own counts are already the starting values in
@@ -844,39 +848,40 @@ class DedupBlocksImpl {
           blocks_to_replace.emplace_back(block, canon);
           ++cnt;
 
-          // Each duplicate block ran independently; folding it into canon means
-          // canon is now reached by the union of predecessors, so the counts
-          // accumulate (SUM). `add` also maxes `appear100` (a probability,
-          // never summed).
-          if (g_redex->disable_violation_fixes
-                  ? source_blocks::max_source_blocks_pairwise(canon, block)
-                  : source_blocks::add_source_blocks_pairwise(canon, block)) {
-            continue;
-          }
-          auto num_sb = source_blocks::gather_source_blocks(block).size();
-          if (num_sb >= 1 && num_canon_sb >= 1) {
+          auto block_source_blocks = source_blocks::gather_source_blocks(block);
+          if (block_source_blocks.size() == num_canon_sb) {
+            for (size_t i = 0; i < num_canon_sb; i++) {
+              folded[i].push_back(block_source_blocks[i]);
+            }
+          } else if (!block_source_blocks.empty() && num_canon_sb >= 1) {
             // Rare defensive fallback for a structural mismatch: identical
             // blocks normally carry the same NUMBER of source blocks (identical
             // instruction sequences get identical SB structure), so the paired
             // branch above is the norm. Here the two counts differ, so we can't
-            // pair 1:1 -- add the duplicate's first SB to canon's first, then
-            // broadcast its last SB across canon's remaining tail (approximate,
+            // pair 1:1 -- fold the duplicate's first SB into canon's first, and
+            // its last SB into each of canon's remaining ones (approximate,
             // inherited from the prior `max` code).
-            auto combine = [](SourceBlock* into, const SourceBlock& from) {
-              if (g_redex->disable_violation_fixes) {
-                into->max(from);
-              } else {
-                into->add(from);
-              }
-            };
-            combine(source_blocks::get_first_source_block(canon),
-                    *source_blocks::get_first_source_block(block));
-            auto last_source_block =
-                *source_blocks::get_last_source_block(block);
-            for (size_t source_blk_idx = 1; source_blk_idx < num_canon_sb;
-                 source_blk_idx++) {
-              combine(canon_source_blocks[source_blk_idx], last_source_block);
+            folded[0].push_back(source_blocks::get_first_source_block(block));
+            const auto* last_source_block =
+                source_blocks::get_last_source_block(block);
+            for (size_t i = 1; i < num_canon_sb; i++) {
+              folded[i].push_back(last_source_block);
             }
+          }
+        }
+
+        // Each duplicate block ran independently; folding it into canon means
+        // canon is now reached by the union of predecessors, so the counts
+        // accumulate (SUM), all copies at once so that the rounded sum does not
+        // depend on which block survives. `add` also maxes `appear100` (a
+        // probability, never summed).
+        for (size_t i = 0; i < num_canon_sb; i++) {
+          if (g_redex->disable_violation_fixes) {
+            for (const auto* sb : folded[i]) {
+              canon_source_blocks[i]->max(*sb);
+            }
+          } else {
+            canon_source_blocks[i]->add(folded[i]);
           }
         }
       }

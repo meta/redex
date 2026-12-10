@@ -399,14 +399,19 @@ Stats lift(const DexStoresVector& stores,
     stats.new_vtable_slots += effect.inheritors.size();
     // The lifted method runs whenever one of the copies ran.
     std::vector<DexMethod*> sources{representative};
-    for (auto& copy : effect.copies) {
-      for (auto* block : representative->get_code()->cfg().blocks()) {
+    for (auto* block : representative->get_code()->cfg().blocks()) {
+      std::vector<const cfg::Block*> copy_blocks;
+      for (auto& copy : effect.copies) {
         auto it = copy.blocks.find(block);
-        // `source_blocks_line_up` checked the counts.
-        always_assert(
-            it == copy.blocks.end() ||
-            source_blocks::add_source_blocks_pairwise(block, it->second));
+        if (it != copy.blocks.end()) {
+          copy_blocks.push_back(it->second);
+        }
       }
+      // `source_blocks_line_up` checked the counts.
+      always_assert(
+          source_blocks::add_source_blocks_pairwise(block, copy_blocks));
+    }
+    for (auto& copy : effect.copies) {
       sources.push_back(copy.method);
     }
     method_profiles.substitute_stats(representative, sources);

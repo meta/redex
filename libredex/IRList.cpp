@@ -7,7 +7,9 @@
 
 #include "IRList.h"
 
+#include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <sstream>
 #include <vector>
 
@@ -1295,6 +1297,33 @@ void SourceBlock::add(const SourceBlock& other) {
   };
   for (size_t i = 0; i != len; ++i) {
     apply_at(i, [&](auto& val) { add_val(val, other.get_at(i)); });
+  }
+}
+
+void SourceBlock::add(const std::vector<const SourceBlock*>& others) {
+  std::vector<float> vals;
+  for (size_t i = 0; i != vals_size; ++i) {
+    vals.clear();
+    std::optional<float> appear100;
+    auto take = [&](const Val& val) {
+      if (val) {
+        vals.push_back(val->val);
+        appear100 =
+            appear100 ? std::max(*appear100, val->appear100) : val->appear100;
+      }
+    };
+    take(get_at(i));
+    for (const auto* other : others) {
+      if (i < other->vals_size) {
+        take(other->get_at(i));
+      }
+    }
+    if (vals.empty()) {
+      continue;
+    }
+    std::sort(vals.begin(), vals.end());
+    const double sum = std::accumulate(vals.begin(), vals.end(), 0.0);
+    set_at(i, Val(static_cast<float>(sum), *appear100));
   }
 }
 

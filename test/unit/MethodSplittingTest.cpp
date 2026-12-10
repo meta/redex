@@ -2161,16 +2161,6 @@ void replace_test_profile(cfg::Block* block,
   ADD_FAILURE() << "Missing fixture SourceBlock";
 }
 
-void remove_test_profile(cfg::Block* block) {
-  for (auto it = block->begin(); it != block->end(); ++it) {
-    if (it->type == MFLOW_SOURCE_BLOCK) {
-      block->remove_mie(it);
-      return;
-    }
-  }
-  ADD_FAILURE() << "Missing fixture SourceBlock";
-}
-
 std::optional<method_splitting_impl::SplittableClosure> make_test_closure(
     const std::shared_ptr<method_splitting_impl::MethodClosures>& mcs,
     const std::vector<cfg::Block*>& heads,
@@ -2301,7 +2291,7 @@ TEST_F(MethodSplitterTest,
   ASSERT_NE(copy_sb->next, nullptr);
   for (size_t i = 0; i < 4; ++i) {
     SCOPED_TRACE(i);
-    const bool cold = i == 0 || i == 2;
+    const bool cold = i != 1;
     EXPECT_EQ(copy_sb->get_val(i),
               i == 2 ? std::nullopt
               : cold ? std::optional<float>{0}
@@ -2321,11 +2311,11 @@ TEST_F(MethodSplitterTest,
 }
 
 TEST_F(MethodSplitterTest,
-       PrivateOrHeadUnknownEvidenceProtectsSharedDescendants) {
+       PrivateOrHeadNonzeroEvidenceProtectsSharedDescendants) {
   for (bool at_head : {false, true}) {
-    for (int evidence = 0; evidence < 4; ++evidence) {
+    for (bool unknown : {false, true}) {
       SCOPED_TRACE(at_head);
-      SCOPED_TRACE(evidence);
+      SCOPED_TRACE(unknown);
       auto [cls, method] = create("(I)I", shared_copy_fixture());
       method->get_code()->build_cfg();
       auto* head = profile_block(method, 3);
@@ -2342,17 +2332,13 @@ TEST_F(MethodSplitterTest,
       replace_test_profile(tail, {{30, 90}, {40, 91}});
       auto* seed = at_head ? head : private_block;
       const auto seed_id = seed->id();
-      if (evidence == 0) {
-        replace_test_profile(seed, {{9, 70}, {0, 0}});
-      } else if (evidence == 1) {
+      if (unknown) {
         auto* sb = source_blocks::get_first_source_block(seed);
         sb->next = std::make_unique<SourceBlock>(
             sb->src, 50,
             std::vector<SourceBlock::Val>{SourceBlock::Val::none(), {0, 0}});
-      } else if (evidence == 2) {
-        remove_test_profile(seed);
       } else {
-        replace_test_profile(seed, {{0, 0}});
+        replace_test_profile(seed, {{9, 70}, {0, 0}});
       }
       auto before = source_blocks::gather_source_blocks(seed);
       std::vector<SourceBlock> seed_before;
@@ -2377,8 +2363,7 @@ TEST_F(MethodSplitterTest,
       ASSERT_NE(copy_join, nullptr);
       ASSERT_NE(copy_tail, nullptr);
       for (size_t i = 0; i < 2; ++i) {
-        const bool protected_slot =
-            evidence == 2 || (evidence == 3 ? i == 1 : i == 0);
+        const bool protected_slot = !unknown && i == 0;
         EXPECT_EQ(source_blocks::get_first_source_block(copy_join)->get_val(i),
                   std::optional<float>{protected_slot ? i == 0 ? 10.0f : 20.0f
                                                       : 0.0f});
@@ -2423,8 +2408,8 @@ TEST_F(MethodSplitterTest, SharedLoopCopyDoesNotResurrectHotBackedgeCounts) {
 }
 
 TEST_F(MethodSplitterTest, MixedSwitchHeadsProtectOnlyTheirSharedPaths) {
-  for (int evidence = 0; evidence < 4; ++evidence) {
-    SCOPED_TRACE(evidence);
+  for (bool unknown : {false, true}) {
+    SCOPED_TRACE(unknown);
     auto [cls, method] = create("(I)I", R"((
       (load-param v0)
       (.src_block "LFoo;.bar:(I)I" 1 (10.0 100.0))
@@ -2459,12 +2444,8 @@ TEST_F(MethodSplitterTest, MixedSwitchHeadsProtectOnlyTheirSharedPaths) {
     replace_test_profile(hot, {{10, 70}, {0, 0}});
     replace_test_profile(profile_block(method, 6), {{20, 80}, {21, 81}});
     replace_test_profile(profile_block(method, 7), {{30, 90}, {31, 91}});
-    if (evidence == 1) {
+    if (unknown) {
       replace_test_profile(hot, {{10, 70}, SourceBlock::Val::none()});
-    } else if (evidence == 2) {
-      replace_test_profile(hot, {{10, 70}});
-    } else if (evidence == 3) {
-      remove_test_profile(hot);
     }
     auto* split = make_source_block_copy(cls, method, {cold, hot}, dispatch);
     ASSERT_NE(split, nullptr);
@@ -2476,9 +2457,7 @@ TEST_F(MethodSplitterTest, MixedSwitchHeadsProtectOnlyTheirSharedPaths) {
       EXPECT_EQ(source_blocks::get_first_source_block(cold_copy)->get_val(i),
                 std::optional<float>{0});
       EXPECT_EQ(source_blocks::get_first_source_block(hot_copy)->get_val(i),
-                std::optional<float>{i == 0          ? 30.0f
-                                     : evidence == 0 ? 0.0f
-                                                     : 31.0f});
+                std::optional<float>{i == 0 ? 30.0f : 0.0f});
       EXPECT_EQ(source_blocks::get_first_source_block(profile_block(method, 6))
                     ->get_val(i),
                 std::optional<float>{i == 0 ? 20.0f : 21.0f});

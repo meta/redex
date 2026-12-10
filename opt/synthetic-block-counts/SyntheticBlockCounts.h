@@ -224,12 +224,13 @@ class SyntheticBlockCountsPass : public Pass {
     size_t irreducible{0}; // restored from the discarded solve out-param
     size_t relevance_set_size{0}; // summed over interactions
     size_t shape_cache_entries{0}; // peak covered-shape cache size
-    size_t sweeps_total{0}; // PASS B sweeps summed over interactions
-    uint32_t sweeps_max{0}; // max sweeps any single interaction needed
-    size_t interactions_hit_cap{0}; // interactions that exhausted max_sweeps
-    size_t methods_unconverged{0}; // methods still moving on the final sweep,
-                                   // summed over non-converged interactions
-    double final_rel_max{0.0}; // worst final-sweep relative change, any slot
+    // PASS B: SCCs with a cycle among the methods PASS B solves (more than
+    // one method, or a recursive call), summed over interactions; the largest
+    // one; and the most linear solves any SCC took, a method off every cycle
+    // included.
+    size_t cyclic_components{0};
+    size_t component_size_max{0};
+    size_t component_rounds_max{0};
     // distinct forward-filled methods with >=1 block written (deduped over
     // interaction slots), and the biggest few by dex size -- the latter emitted
     // as name-carrying metrics (key = rank + method name, value = dex size).
@@ -283,14 +284,11 @@ class SyntheticBlockCountsPass : public Pass {
 
   // Inter-method engine knobs.
   bool m_intermethod{false};
-  uint32_t m_intermethod_max_sweeps{32};
   // Widening-to-hi safety net multiplier: every forward-filled scale is capped
   // at `factor * max(usable call_count)` per interaction, so a recursion/SCC
   // cycle is provably bounded by a data-derived ceiling (then tightened by the
   // step-4 backward callee bound).
   float m_intermethod_max_scale_factor{10.0f};
-  // Relative convergence tolerance for the Gauss-Seidel solve.
-  float m_intermethod_converge_eps{1e-4f};
 
   // Per-method bitmask of the interaction slots the producer actually wrote, so
   // the callsite clamp only caps producer-synthesized counts and never lowers

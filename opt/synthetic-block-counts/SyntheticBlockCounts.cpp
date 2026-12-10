@@ -155,18 +155,27 @@
 //    callers C of scale(C) * k(C->M): if C runs scale(C) times and the call
 //    site to M runs k times per entry to C, then M is invoked scale(C)*k times
 //    from C.
-//    Solved by repeated sweeps in caller-before-callee order (a bounded
-//    relaxation): the acyclic majority settles in one sweep; recursion cycles
-//    re-iterate until the per-sweep change falls below
-//    `intermethod_converge_eps` or a fixed sweep cap.
+//    With the bound hi(M) of step 4 this is the system
+//      scale(M) = min(hi(M), sum over callers C of scale(C) * k(C->M)),
+//    and the engine takes its least solution. It solves one strongly
+//    connected component of the call graph at a time, callers' components
+//    first, so each component's inflow from outside is final: a method off
+//    every cycle gets the sum of its inflow, capped by hi, in one step; a
+//    recursion cycle's equations are solved together (`solve_component`),
+//    with no iteration count or tolerance. Without its bounds, a cycle that
+//    passes on less than all it receives (gain below 1) would get the sum of
+//    its geometric series, the bounds then capping it; with gain 1 or more
+//    (each entry recurses once or more, as the shapes estimate it) and any
+//    inflow, that sum is infinite, so the bounds decide: some members end at
+//    their own bounds, and the rest solve their equations below theirs. A
+//    cycle that no inflow reaches stays at 0.
 //    This is call-graph propagation of synthetic entry counts in the spirit of
-//    LLVM's `SyntheticCountsUtils`, solved as standard worklist dataflow
-//    iteration (Kildall, "A Unified Approach to Global Program Optimization,"
-//    POPL 1973): caller-before-callee order settles the acyclic majority in one
-//    sweep, and dirty propagation confines later sweeps to the recursive
-//    frontier. It differs in that measured methods are immutable pins, each
-//    call edge is weighted by the caller's unit-entry shape k(C->M), and an
-//    exact profiled callee imposes a backward upper bound (step 4).
+//    LLVM's `SyntheticCountsUtils`, which also visits the call graph's SCCs
+//    in topological order. It differs in that measured methods are immutable
+//    pins, each call edge is weighted by the caller's unit-entry shape
+//    k(C->M), an exact profiled callee imposes a backward upper bound (step
+//    4), and the flow inside a component is the system's solution rather
+//    than one pass over its edges.
 // 4. UPPER BOUND. An exact (single-target) call C->T to a PROFILED callee T can
 //    fire at most call_count(T) times, so scale(C) <= call_count(T)/k(C->T).
 //    Each scale is clamped to the smallest such bound; where no exact profiled
@@ -996,10 +1005,6 @@ void SyntheticBlockCountsPass::bind_config() {
        "pinned to their own call_count and unprofiled methods are heated by "
        "forward propagation of caller invoke-block frequencies over the call "
        "graph. When false, the per-method solve runs unchanged.");
-  bind("intermethod_max_sweeps",
-       m_intermethod_max_sweeps,
-       m_intermethod_max_sweeps,
-       "Max forward relaxation sweeps for the inter-method solve.");
   bind("intermethod_max_scale_factor",
        m_intermethod_max_scale_factor,
        m_intermethod_max_scale_factor,
@@ -1007,11 +1012,6 @@ void SyntheticBlockCountsPass::bind_config() {
        "per-interaction ceiling is factor * max(usable call_count), bounding "
        "recursion/SCC cycles (then tightened by the step-4 backward callee "
        "bound).");
-  bind("intermethod_converge_eps",
-       m_intermethod_converge_eps,
-       m_intermethod_converge_eps,
-       "Relative convergence tolerance for the inter-method Gauss-Seidel "
-       "solve.");
 
   // Validate config values HERE, never in the bind_config() body above:
   // bind_config() is also run for config reflection (doc generation), where the
@@ -1623,17 +1623,12 @@ void SyntheticBlockCountsPass::run_intermethod(
   mgr.set_metric("intermethod_zero_outflow_sinks",
                  (int64_t)st.zero_outflow_sinks);
   mgr.set_metric("intermethod_irreducible", (int64_t)st.irreducible);
-  mgr.set_metric("intermethod_sweeps_total", (int64_t)st.sweeps_total);
-  mgr.set_metric("intermethod_sweeps_max", (int64_t)st.sweeps_max);
-  mgr.set_metric("intermethod_interactions_hit_cap",
-                 (int64_t)st.interactions_hit_cap);
-  mgr.set_metric("intermethod_methods_unconverged",
-                 (int64_t)st.methods_unconverged);
-  // Worst final-sweep relative change, in parts-per-million (converge_eps is
-  // 1e-4 == 100 ppm): ~100 means barely-unconverged drift, a large value means
-  // a cycle is genuinely oscillating.
-  mgr.set_metric("intermethod_final_rel_max_ppm",
-                 (int64_t)(st.final_rel_max * 1e6));
+  mgr.set_metric("intermethod_cyclic_components",
+                 (int64_t)st.cyclic_components);
+  mgr.set_metric("intermethod_component_size_max",
+                 (int64_t)st.component_size_max);
+  mgr.set_metric("intermethod_component_rounds_max",
+                 (int64_t)st.component_rounds_max);
   mgr.set_metric("intermethod_p1_ms", (int64_t)st.p1_ms);
   mgr.set_metric("intermethod_phase_b_ms", (int64_t)st.phase_b_ms);
   mgr.set_metric("intermethod_phase_c_ms", (int64_t)st.phase_c_ms);
@@ -1649,38 +1644,6 @@ void SyntheticBlockCountsPass::run_intermethod(
                        "." + show_deobfuscated(m),
                    (int64_t)sz);
   }
-}
-
-// Deterministic solve order: call-graph BFS (callers before callees) so the
-// acyclic majority settles in ~one sweep. `visit_by_levels` is non-recursive
-// (stack-safe at whole-app scale, unlike a recursive WTO build) and
-// deterministic (FIFO queue over already-sorted callees()). Methods with a
-// built CFG but unreachable from the call-graph entry are appended in stable id
-// order. `id_of` maps method -> dense id; `nm` is the id count.
-static std::vector<size_t> compute_sweep_order(
-    const call_graph::Graph& cg,
-    const UnorderedMap<const DexMethod*, size_t>& id_of,
-    size_t nm) {
-  std::vector<size_t> sweep_order;
-  sweep_order.reserve(nm);
-  std::vector<bool> in_order(nm, false); // scratch: dedups the level walk
-  cg.visit_by_levels([&](const call_graph::Node* n) {
-    const DexMethod* cm = n->method();
-    if (cm == nullptr) {
-      return; // ghost entry/exit
-    }
-    auto it = id_of.find(cm);
-    if (it != id_of.end() && !in_order[it->second]) {
-      in_order[it->second] = true;
-      sweep_order.push_back(it->second);
-    }
-  });
-  for (size_t idx = 0; idx < nm; ++idx) {
-    if (!in_order[idx]) {
-      sweep_order.push_back(idx);
-    }
-  }
-  return sweep_order;
 }
 
 // Dense, deterministic method ids over all methods with a built CFG, ordered by
@@ -1709,7 +1672,7 @@ static void build_method_ids(const Scope& scope,
 // listed targets count, as before that rule), the call reaches none of the
 // graph's dynamic methods.
 // Call-graph-structural (interaction-independent), so it is resolved once and
-// reused across interactions and sweeps.
+// reused across interactions.
 static UnorderedMap<const IRInstruction*, size_t> compute_invoke_target_counts(
     const call_graph::Graph& cg) {
   UnorderedMap<const IRInstruction*, size_t> ntargets_by_insn;
@@ -1825,6 +1788,178 @@ rank_top_forward_mutated(
   return forward_mutated;
 }
 
+// The strongly connected components of the graph over the method ids that
+// `solved` marks, in topological order: a component comes after every
+// component that has an edge into it. `solved_callees(idx)` lists the solved
+// methods idx has an edge to, other than idx itself. As in
+// `reflow_block_freq`, the top-level components of Sparta's
+// `WeakTopologicalOrdering` are the components, in topological order; a
+// virtual root (id `solved.size()`) reaches every solved method in id order,
+// which makes the order deterministic.
+static std::vector<std::vector<size_t>> solved_components_in_topological_order(
+    const std::vector<bool>& solved,
+    const std::function<std::vector<size_t>(size_t)>& solved_callees) {
+  const size_t root = solved.size();
+  sparta::WeakTopologicalOrdering<size_t> wto(root, [&](size_t idx) {
+    if (idx != root) {
+      return solved_callees(idx);
+    }
+    std::vector<size_t> all;
+    for (size_t m = 0; m < solved.size(); ++m) {
+      if (solved[m]) {
+        all.push_back(m);
+      }
+    }
+    return all;
+  });
+  std::vector<std::vector<size_t>> components;
+  for (const auto& comp : wto) {
+    if (comp.head_node() == root) {
+      continue;
+    }
+    // An explicit stack rather than recursion: a bidirectional call chain
+    // a <-> b <-> c ... nests one WTO component per method.
+    std::vector<size_t> members;
+    std::vector<const sparta::WtoComponent<size_t>*> pending{&comp};
+    while (!pending.empty()) {
+      const auto* c = pending.back();
+      pending.pop_back();
+      members.push_back(c->head_node());
+      if (c->is_scc()) {
+        for (const auto& inner : *c) {
+          pending.push_back(&inner);
+        }
+      }
+    }
+    std::sort(members.begin(), members.end());
+    components.push_back(std::move(members));
+  }
+  return components;
+}
+
+// The least solution x of x = min(hi, inflow + gain x) over the n members of
+// one component, where gain[j * n + l] >= 0 is the weight of the edge from
+// member l into member j and every hi[j] > 0. Requires positive inflow into
+// some member: the component is strongly connected through positive edges,
+// so that inflow reaches every member, and the system then has exactly one
+// solution (where a solution x is below another x', the members where
+// x / x' is smallest pass on only that same ratio of their inflow, so it
+// must come back around the cycle to a member with no inflow from outside,
+// which the inflow reaching every member rules out). So it is computed from
+// above, in at most n rounds:
+//   1. Start with every member at its bound (x = hi).
+//   2. Release each bounded member whose raw value (inflow + gain x) is
+//      below its bound. If none, x is the solution.
+//   3. Solve the released members' equations x_F = inflow_F + gain x (the
+//      others held at their bounds) as one linear system, and go to 2.
+// In exact arithmetic each round only lowers x, a released member never
+// needs its bound again, and I - gain_FF is a nonsingular M-matrix, so
+// elimination needs no pivoting and every pivot is positive. Policy
+// iteration of this kind is Howard's ("Dynamic Programming and Markov
+// Processes," 1960). That holds in exact arithmetic; in doubles, a member's
+// raw value is compared with its bound as `inflow + sum over other members
+// < (1 - self gain) * bound`, which avoids the cancellation of comparing
+// `inflow + self gain * bound` with the bound when the inflow is tiny next
+// to it (`1 - self gain` is exact for a self gain between 1/2 and 1), and a
+// round whose system rounding makes singular (a pivot that is not positive)
+// releases nothing, so rounding leaves members at their bounds rather than
+// dividing by such a pivot. `clipped[j]` says whether member j
+// ends at hi[j] with a raw value above it; `rounds` counts the linear solves.
+static std::vector<double> solve_component(const std::vector<double>& gain,
+                                           const std::vector<double>& inflow,
+                                           const std::vector<double>& hi,
+                                           std::vector<bool>& clipped,
+                                           size_t& rounds) {
+  const size_t n = hi.size();
+  std::vector<double> x = hi;
+  std::vector<bool> at_bound(n, true);
+  // inflow[j] + gain from the other members - (1 - self gain) * x[j]: the
+  // amount by which member j's raw value exceeds x[j].
+  auto excess = [&](size_t j) {
+    double others = inflow[j];
+    for (size_t l = 0; l < n; ++l) {
+      if (l != j) {
+        others += gain[j * n + l] * x[l];
+      }
+    }
+    return others - (1.0 - gain[j * n + j]) * x[j];
+  };
+  for (;;) {
+    std::vector<size_t> released;
+    for (size_t j = 0; j < n; ++j) {
+      if (at_bound[j] && excess(j) < 0.0) {
+        released.push_back(j);
+      }
+    }
+    if (released.empty()) {
+      break;
+    }
+    for (size_t j : released) {
+      at_bound[j] = false;
+    }
+    std::vector<size_t> unbounded;
+    for (size_t j = 0; j < n; ++j) {
+      if (!at_bound[j]) {
+        unbounded.push_back(j);
+      }
+    }
+    // (I - gain_FF) x_F = inflow_F + gain_FC hi_C, by Gaussian elimination.
+    const size_t f = unbounded.size();
+    std::vector<double> a(f * f, 0.0);
+    std::vector<double> b(f, 0.0);
+    for (size_t p = 0; p < f; ++p) {
+      const size_t j = unbounded[p];
+      b[p] = inflow[j];
+      for (size_t l = 0; l < n; ++l) {
+        if (at_bound[l]) {
+          b[p] += gain[j * n + l] * hi[l];
+        }
+      }
+      for (size_t q = 0; q < f; ++q) {
+        a[p * f + q] = (p == q ? 1.0 : 0.0) - gain[j * n + unbounded[q]];
+      }
+    }
+    bool singular = false;
+    for (size_t k = 0; k < f && !singular; ++k) {
+      const double pivot = a[k * f + k];
+      if (!(pivot > 0.0)) {
+        singular = true;
+        break;
+      }
+      for (size_t p = k + 1; p < f; ++p) {
+        const double m = a[p * f + k] / pivot;
+        for (size_t q = k; q < f; ++q) {
+          a[p * f + q] -= m * a[k * f + q];
+        }
+        b[p] -= m * b[k];
+      }
+    }
+    if (singular) {
+      for (size_t j : released) {
+        at_bound[j] = true;
+      }
+      break;
+    }
+    for (size_t k = f; k-- > 0;) {
+      double s = b[k];
+      for (size_t q = k + 1; q < f; ++q) {
+        s -= a[k * f + q] * b[q];
+      }
+      b[k] = s / a[k * f + k];
+    }
+    // Rounding aside, each round only lowers x, so x_F stays within hi_F.
+    for (size_t p = 0; p < f; ++p) {
+      x[unbounded[p]] = std::min(b[p], hi[unbounded[p]]);
+    }
+    rounds++;
+  }
+  clipped.assign(n, false);
+  for (size_t j = 0; j < n; ++j) {
+    clipped[j] = at_bound[j] && excess(j) > 0.0;
+  }
+  return x;
+}
+
 // Pins + RelevanceSet for one interaction. A method WITH a usable profiled
 // call_count is PINNED: seeded to its own count and treated as a pure source.
 // RelevanceSet = pinned UNION their forward-callee closure over the call graph
@@ -1895,13 +2030,10 @@ SyntheticBlockCountsPass::run_intermethod_core(
   build_method_ids(scope, methods, id_of);
   const size_t nm = methods.size();
 
-  const std::vector<size_t> sweep_order = compute_sweep_order(cg, id_of, nm);
-
   const float hcf = m_handler_cold_factor, lic = m_loop_iteration_cap,
               dbp = m_default_backedge_prob;
   const float epsilon = m_epsilon;
   const double max_scale_factor = m_intermethod_max_scale_factor;
-  const double converge_eps = m_intermethod_converge_eps;
 
   std::atomic<size_t> pairs_pinned{0}, pairs_forward_filled{0},
       pairs_skipped{0}, blocks_written{0}, pairs_hit_ceiling{0},
@@ -1922,10 +2054,8 @@ SyntheticBlockCountsPass::run_intermethod_core(
   std::atomic<size_t> im_shape_solves{0}, im_shape_cache_misses{0},
       im_zero_outflow{0}, im_irreducible{0};
   size_t im_relevance_set_size = 0, im_shape_cache_entries = 0,
-         im_sweeps_total = 0, im_interactions_hit_cap = 0,
-         im_methods_unconverged = 0;
-  uint32_t im_sweeps_max = 0;
-  double im_final_rel_max = 0.0; // worst final-sweep relative change, any slot
+         im_cyclic_components = 0, im_component_size_max = 0,
+         im_component_rounds_max = 0;
   double p1_ms = 0.0, phaseB_ms = 0.0, phaseC_ms = 0.0;
   using clk = std::chrono::steady_clock;
   auto ms_since = [](clk::time_point t0) {
@@ -1947,7 +2077,7 @@ SyntheticBlockCountsPass::run_intermethod_core(
 
   // Interaction-outer loop. PASS 0a (shape) and PASS C (write) are parallel
   // over methods; PASS B (cross-method scale propagation) is a single
-  // sequential call-graph sweep. Each interaction touches only its own
+  // sequential call-graph solve. Each interaction touches only its own
   // SourceBlock slot, so the interactions are independent.
   for (size_t i = 0; i < inv_slot.size(); ++i) {
     const std::string& interaction = inv_slot[i];
@@ -2049,132 +2179,115 @@ SyntheticBlockCountsPass::run_intermethod_core(
         std::max(im_shape_cache_entries, shape_cache.size());
 
     // Backward upper bound (Phase 1.5) -- see compute_hi_scale. Timed together
-    // with the forward sweep below as phase B.
+    // with the forward fill below as phase B.
     auto t_b = clk::now();
     const std::vector<double> hi_scale =
         compute_hi_scale(methods, pinned, relevant, cg, profiles, interaction,
                          ntargets_by_insn, k_by_insn, max_scale);
 
-    // Worklist over the BFS `sweep_order`. Sweep 0 seeds every relevant
-    // non-pinned method, so the acyclic majority settles in that one caller-
-    // before-callee pass; afterwards a method is re-evaluated only when one of
-    // its callers actually moved (by more than converge_eps), which it signals
-    // by marking its callees dirty for the next sweep. Same fixpoint as a full
-    // Gauss-Seidel sweep, but sweeps past the first touch only the shrinking
-    // non-converged frontier (recursion cycles) instead of all ~N methods --
-    // this is what keeps the inter-method solve off an O(sweeps · N) floor.
-    uint32_t sweeps_used = 0;
-    bool converged = false;
-    double last_max_rel = 0.0;
-    size_t last_changed = 0;
-    // Worklist over the same BFS `sweep_order`. Sweep 0 seeds every relevant
-    // non-pinned method, so the acyclic majority settles in that one caller-
-    // before-callee pass; afterwards a method is re-evaluated only when one of
-    // its callers actually moved (by more than converge_eps), which it signals
-    // by marking its callees dirty for the next sweep. Same fixpoint as a full
-    // Gauss-Seidel sweep, but sweeps past the first touch only the shrinking
-    // non-converged frontier (recursion cycles) instead of all ~N methods --
-    // this is what keeps the inter-method solve off an O(sweeps · N) floor.
-    std::vector<bool> dirty(nm, false);
-    std::vector<bool> next_dirty(nm, false);
+    // Forward fill: the least solution of
+    //   scale(M) = min(hi_scale(M), sum over callers C of scale(C) * share)
+    // over the non-pinned relevant methods (ALGORITHM step 3), one call-graph
+    // SCC at a time in topological order, so every caller outside a component
+    // is final before the component is solved. A method with hi_scale 0 is
+    // decided upfront (its scale is 0) and cuts the cycles through it.
+    std::vector<bool> solved(nm, false);
     for (size_t idx = 0; idx < nm; ++idx) {
-      dirty[idx] = !pinned[idx] && relevant[idx];
+      solved[idx] = !pinned[idx] && relevant[idx] && hi_scale[idx] > 0.0 &&
+                    cg.has_node(methods[idx]);
     }
-    for (uint32_t sweep = 0; sweep < m_intermethod_max_sweeps; ++sweep) {
-      sweeps_used = sweep + 1;
-      double max_rel = 0.0;
-      size_t changed = 0; // methods still moving by more than converge_eps
-      std::fill(next_dirty.begin(), next_dirty.end(), false);
-      for (size_t oi = 0; oi < sweep_order.size(); ++oi) {
-        const size_t idx = sweep_order[oi];
-        if (pinned[idx] || !relevant[idx] || !dirty[idx]) {
-          continue; // pinned read-only; non-relevant stay 0; clean == settled
-        }
-        DexMethod* m = methods[idx];
-        if (!cg.has_node(m)) {
-          continue;
-        }
-        double s = 0.0;
-        // NOTE: this cross-method sum is deterministic only because callers()
-        // is a stable, compare_dexmethods-ordered vector (CallGraph invariant).
-        for (const auto* e : cg.node(m)->callers()) {
-          const DexMethod* c = e->caller()->method();
-          auto* insn = e->invoke_insn();
-          if (c == nullptr || insn == nullptr) {
-            continue; // ghost entry edge
-          }
-          auto cit = id_of.find(c);
-          if (cit == id_of.end()) {
-            continue;
-          }
-          const double* kp = k_by_insn.get(insn);
-          const double k = (kp != nullptr) ? *kp : 0.0;
-          // True-virtual split: divide the caller's contribution uniformly
-          // among the invoke's possible targets (structural prior), the
-          // methods the graph does not list counting as one. Invokes the
-          // solver treats as exact (see `compute_invoke_target_counts`) have
-          // N==1.
-          auto ntit = ntargets_by_insn.find(insn);
-          const size_t ntargets =
-              ntit != ntargets_by_insn.end() ? ntit->second : 0;
-          const double share = ntargets > 0 ? k / (double)ntargets : 0.0;
-          s += scale[cit->second] * share;
-        }
-        // Fold the sound backward upper bound into the iteration (box clamp).
-        const double raw = s;
-        s = std::min(s, hi_scale[idx]);
-        // Flag ONLY the overall-ceiling case (hi_scale untightened by any exact
-        // callee bound): there the true fixpoint exceeded the ceiling and the
-        // magnitude is fabricated. A reduction to a *backward* bound
-        // (hi_scale < max_scale) is a SOUND cap, not fabricated -- don't flag
-        // it.
-        if (s < raw && hi_scale[idx] >= max_scale) {
-          hit_ceiling[idx] = true;
-        }
-        const double prev = scale[idx];
-        if (s != prev) {
-          const double denom =
-              std::max((double)epsilon, std::max(std::abs(prev), std::abs(s)));
-          const double rel = std::abs(s - prev) / denom;
-          if (rel > converge_eps) {
-            changed++;
-            // This method moved: its callees' inflow changed, so they must be
-            // re-evaluated next sweep. (Callees earlier than `idx` in the BFS
-            // order -- i.e. cycle back-edges -- are precisely why we iterate.)
-            for (const auto* e : cg.node(m)->callees()) {
-              const DexMethod* t = e->callee()->method();
-              if (t == nullptr) {
-                continue;
-              }
-              auto tit = id_of.find(t);
-              if (tit != id_of.end()) {
-                next_dirty[tit->second] = true;
-              }
+    // The inflow share of the edge `e` into its callee: the caller's per-entry
+    // invoke count, split across the invoke's possible targets (step 5).
+    auto share_of = [&](const call_graph::Edge* e) {
+      const double* kp = k_by_insn.get(e->invoke_insn());
+      const double k = (kp != nullptr) ? *kp : 0.0;
+      auto ntit = ntargets_by_insn.find(e->invoke_insn());
+      const size_t ntargets = ntit != ntargets_by_insn.end() ? ntit->second : 0;
+      return ntargets > 0 ? k / (double)ntargets : 0.0;
+    };
+    // The call-graph caller of `e` as a method id, if it is one of ours.
+    auto caller_id = [&](const call_graph::Edge* e) -> std::optional<size_t> {
+      const DexMethod* c = e->caller()->method();
+      if (c == nullptr || e->invoke_insn() == nullptr) {
+        return std::nullopt; // ghost entry edge
+      }
+      auto cit = id_of.find(c);
+      if (cit == id_of.end()) {
+        return std::nullopt;
+      }
+      return cit->second;
+    };
+    const auto components =
+        solved_components_in_topological_order(solved, [&](size_t idx) {
+          std::vector<size_t> out;
+          for (const auto* e : cg.node(methods[idx])->callees()) {
+            const DexMethod* t = e->callee()->method();
+            if (t == nullptr || share_of(e) <= 0.0) {
+              continue;
+            }
+            auto tit = id_of.find(t);
+            if (tit != id_of.end() && tit->second != idx &&
+                solved[tit->second]) {
+              out.push_back(tit->second);
             }
           }
-          max_rel = std::max(max_rel, rel);
-          scale[idx] = s;
+          return out;
+        });
+    std::vector<size_t> local_of(nm, 0);
+    std::vector<int64_t> component_of(nm, -1);
+    for (size_t ci = 0; ci < components.size(); ++ci) {
+      const auto& members = components[ci];
+      const size_t n = members.size();
+      for (size_t j = 0; j < n; ++j) {
+        local_of[members[j]] = j;
+        component_of[members[j]] = (int64_t)ci;
+      }
+      // NOTE: these cross-method sums are deterministic only because callers()
+      // is a stable, compare_dexmethods-ordered vector (CallGraph invariant).
+      std::vector<double> inflow(n, 0.0);
+      std::vector<double> gain(n * n, 0.0);
+      std::vector<double> hi(n);
+      bool cyclic = false;
+      for (size_t j = 0; j < n; ++j) {
+        hi[j] = hi_scale[members[j]];
+        for (const auto* e : cg.node(methods[members[j]])->callers()) {
+          auto c = caller_id(e);
+          const double share = share_of(e);
+          if (!c || share <= 0.0) {
+            continue;
+          }
+          if (component_of[*c] == (int64_t)ci) {
+            gain[j * n + local_of[*c]] += share;
+            cyclic = true;
+          } else {
+            inflow[j] += scale[*c] * share;
+          }
         }
       }
-      last_max_rel = max_rel;
-      last_changed = changed;
-      if (changed == 0) {
-        // No method moved by more than converge_eps: fixpoint reached (this is
-        // exactly the old `max_rel <= converge_eps` stop).
-        converged = true;
-        break;
+      if (cyclic) {
+        im_cyclic_components++;
+        im_component_size_max = std::max(im_component_size_max, n);
       }
-      dirty.swap(next_dirty);
-    }
-    im_sweeps_total += sweeps_used;
-    im_sweeps_max = std::max(im_sweeps_max, sweeps_used);
-    // Convergence diagnostics: the worst final-sweep relative change across all
-    // interactions, and how many methods were still moving when the sweep cap
-    // was hit (breadth of non-convergence -- a few cycles vs broad drift).
-    im_final_rel_max = std::max(im_final_rel_max, last_max_rel);
-    if (!converged) {
-      im_interactions_hit_cap++;
-      im_methods_unconverged += last_changed;
+      // Without positive inflow the least solution is 0, which `scale` holds.
+      if (std::none_of(inflow.begin(), inflow.end(),
+                       [](double r) { return r > 0.0; })) {
+        continue;
+      }
+      std::vector<bool> clipped;
+      size_t rounds = 0;
+      const auto x = solve_component(gain, inflow, hi, clipped, rounds);
+      im_component_rounds_max = std::max(im_component_rounds_max, rounds);
+      for (size_t j = 0; j < n; ++j) {
+        const size_t idx = members[j];
+        scale[idx] = x[j];
+        // Flag ONLY the overall-ceiling case (hi_scale untightened by any exact
+        // callee bound): there the model's own solution exceeds the ceiling
+        // and the magnitude is fabricated. A method held at a *backward* bound
+        // (hi_scale < max_scale) has a SOUND cap, not a fabricated one.
+        if (clipped[j] && hi_scale[idx] >= max_scale) {
+          hit_ceiling[idx] = true;
+        }
+      }
     }
     for (size_t idx = 0; idx < nm; ++idx) {
       if (hit_ceiling[idx]) {
@@ -2281,12 +2394,10 @@ SyntheticBlockCountsPass::run_intermethod_core(
   st.irreducible = im_irreducible.load();
   st.relevance_set_size = im_relevance_set_size;
   st.shape_cache_entries = im_shape_cache_entries;
-  st.sweeps_total = im_sweeps_total;
-  st.sweeps_max = im_sweeps_max;
-  st.interactions_hit_cap = im_interactions_hit_cap;
+  st.cyclic_components = im_cyclic_components;
+  st.component_size_max = im_component_size_max;
+  st.component_rounds_max = im_component_rounds_max;
   st.forward_blocks_written = forward_blocks_written.load();
-  st.methods_unconverged = im_methods_unconverged;
-  st.final_rel_max = im_final_rel_max;
   st.p1_ms = p1_ms;
   st.phase_b_ms = phaseB_ms;
   st.phase_c_ms = phaseC_ms;

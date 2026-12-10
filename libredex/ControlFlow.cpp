@@ -3222,6 +3222,22 @@ void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
     if (it->type != MFLOW_OPCODE || !opcode::may_throw(it->insn->opcode())) {
       continue;
     }
+    if (auto prev = std::find_if(IRList::reverse_iterator(it), b->rend(),
+                                 is_source_block_or_segment_end);
+        prev == b->rend() || prev->type != MFLOW_SOURCE_BLOCK) {
+      // The instruction ends a segment without a source block. When the
+      // segment it was inserted into has its source block after the inserted
+      // code, the code up to the instruction takes a copy of it.
+      auto later = std::find_if(last, b->end(), [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_SOURCE_BLOCK ||
+               (mie.type == MFLOW_OPCODE &&
+                opcode::may_throw(mie.insn->opcode()));
+      });
+      if (later != b->end() && later->type == MFLOW_SOURCE_BLOCK) {
+        b->m_entries.insert_before(
+            it, source_blocks::clone_as_synthetic(later->src_block.get()));
+      }
+    }
     auto* insn = it->insn;
     // The segment after the instruction starts after its move-result.
     auto next_insn =

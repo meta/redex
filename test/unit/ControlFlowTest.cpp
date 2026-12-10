@@ -2147,6 +2147,40 @@ TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_source_block) {
 
 // A source block before an earlier throwing instruction belongs to another
 // segment, so there is none to copy.
+// The block's only source block comes after the insertion point, so it covers
+// the code before the inserted instruction too, which a copy of it now starts.
+TEST_F(ControlFlowTest,
+       insertion_without_throw_edges_copies_later_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v1 1)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_before(
+      find_first(cfg, OPCODE_CONST),
+      std::vector<IRInstruction*>{
+          make_array_length(0), make_move_result_pseudo(cfg.allocate_temp())});
+  code->clear_cfg();
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:([I)V" 4294967295 (0.5 1.0))
+      (array-length v0)
+      (move-result-pseudo v2)
+      (const v1 1)
+      (.src_block "LFoo;.bar:([I)V" 1 (0.5 1.0))
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
 TEST_F(ControlFlowTest, insertion_without_throw_edges_copies_no_other_segment) {
   auto code = assembler::ircode_from_string(R"(
     (

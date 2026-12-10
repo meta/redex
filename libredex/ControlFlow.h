@@ -865,7 +865,10 @@ class ControlFlowGraph {
   //    `InsertSourceBlocksPass` gives the code after a throwing instruction
   //    one, unless the instruction's segment has none, the instruction is the
   //    last one inserted and may still get a move-result, or
-  //    `disable_violation_fixes` is set.
+  //    `disable_violation_fixes` is set. The instruction's own segment, when
+  //    it has no source block, gets a synthetic copy of the source block of
+  //    the segment the instructions were inserted into, if that one follows
+  //    them.
   //
   // insert insns before position
   // return a boolean:
@@ -1211,9 +1214,9 @@ class ControlFlowGraph {
  private:
   friend class Block;
 
-  // Gives the segments that start after the may-throw instructions `insert`
-  // put between `first` and `last` into `b`, a block without throw edges, the
-  // source blocks the comment on the insertion methods describes.
+  // Gives the segments that end at or start after the may-throw instructions
+  // `insert` put between `first` and `last` into `b`, a block without throw
+  // edges, the source blocks the comment on the insertion methods describes.
   void copy_source_blocks_after_inserted_throws(Block* b,
                                                 const IRList::iterator& first,
                                                 const IRList::iterator& last,

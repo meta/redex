@@ -893,6 +893,13 @@ void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator);
 
+// Like the overload above, but the creator gets the block that the source
+// block goes into, so each block can get its own values.
+void insert_synthetic_source_blocks_in_method(
+    DexMethod* method,
+    const std::function<std::unique_ptr<SourceBlock>(cfg::Block*)>&
+        source_block_creator);
+
 void adjust_block_hits_with_appear100_threshold(
     ControlFlowGraph* cfg, int32_t block_appear100_threshold);
 

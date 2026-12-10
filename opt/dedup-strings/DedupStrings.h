@@ -8,6 +8,8 @@
 #pragma once
 
 #include "BaselineProfile.h"
+#include "ConcurrentContainers.h"
+#include "IRList.h"
 #include "Pass.h"
 #include "PassManager.h"
 
@@ -91,11 +93,19 @@ class DedupStrings {
       UnorderedMap<const DexMethod*, size_t>& methods_to_dex,
       UnorderedSet<const DexMethod*>& perf_sensitive_methods,
       const std::vector<UnorderedSet<const DexString*>>& non_load_strings);
-  void rewrite_const_string_instructions(
+  // For each rewritten method, the strings of its rewritten loads, each with
+  // a copy of the source block that governs the load, in code order.
+  using LoadSourceBlocks =
+      ConcurrentMap<const DexMethod*,
+                    std::vector<std::pair<const DexString*, SourceBlock>>>;
+  LoadSourceBlocks rewrite_const_string_instructions(
       const Scope& scope,
       const UnorderedMap<const DexMethod*, size_t>& methods_to_dex,
       const UnorderedSet<const DexMethod*>& perf_sensitive_methods,
       const UnorderedMap<const DexString*, DedupStringInfo>& strings_to_dedup);
+  static void insert_lookup_source_blocks(
+      const UnorderedMap<const DexString*, DedupStringInfo>& strings_to_dedup,
+      LoadSourceBlocks& load_source_blocks);
 
   mutable Stats m_stats;
   size_t m_max_factory_methods;

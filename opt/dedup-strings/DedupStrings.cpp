@@ -23,6 +23,7 @@
 #include "RedexContext.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "SourceBlocksUtils.h"
 #include "Trace.h"
 #include "Walkers.h"
 #include "locator.h"
@@ -127,8 +128,9 @@ void DedupStrings::run(DexStoresVector& stores) {
                                perf_sensitive_methods, non_load_strings);
 
   // Rewrite const-string instructions
-  rewrite_const_string_instructions(scope, methods_to_dex,
-                                    perf_sensitive_methods, strings_to_dedup);
+  auto load_source_blocks = rewrite_const_string_instructions(
+      scope, methods_to_dex, perf_sensitive_methods, strings_to_dedup);
+  insert_lookup_source_blocks(strings_to_dedup, load_source_blocks);
 }
 
 UnorderedSet<const DexMethod*> DedupStrings::get_perf_sensitive_methods(
@@ -597,17 +599,18 @@ DedupStrings::get_strings_to_dedup(
   return strings_to_dedup;
 }
 
-void DedupStrings::rewrite_const_string_instructions(
+DedupStrings::LoadSourceBlocks DedupStrings::rewrite_const_string_instructions(
     const Scope& scope,
     const UnorderedMap<const DexMethod*, size_t>& methods_to_dex,
     const UnorderedSet<const DexMethod*>& perf_sensitive_methods,
     const UnorderedMap<const DexString*, DedupStrings::DedupStringInfo>&
         strings_to_dedup) {
 
+  LoadSourceBlocks load_source_blocks;
   walk::parallel::code(
       scope,
-      [this, &methods_to_dex, &strings_to_dedup,
-       &perf_sensitive_methods](DexMethod* method, IRCode& code) {
+      [this, &methods_to_dex, &strings_to_dedup, &perf_sensitive_methods,
+       &load_source_blocks](DexMethod* method, IRCode& code) {
         const auto perf_sensitive_method =
             perf_sensitive_methods.count(method) != 0;
         const auto dexnr = methods_to_dex.at(method);
@@ -628,6 +631,7 @@ void DedupStrings::rewrite_const_string_instructions(
         auto& cfg = code.cfg();
         std::vector<std::pair<cfg::InstructionIterator, const DedupStringInfo*>>
             const_strings;
+        std::vector<std::pair<const DexString*, SourceBlock>> sbs;
         const auto check_for_hot_blocks =
             m_perf_mode == DedupStringsPerfMode::
                                EXCLUDE_HOT_BLOCKS_IN_HOT_METHODS_OR_CLASSES &&
@@ -658,11 +662,19 @@ void DedupStrings::rewrite_const_string_instructions(
 
             const_strings.emplace_back(block->to_cfg_instruction_iterator(it),
                                        &info);
+            auto* sb =
+                source_blocks::get_last_source_block_before(block, it.unwrap());
+            if (sb != nullptr) {
+              sbs.emplace_back(insn->get_string(), *sb);
+            }
           }
         }
 
         if (const_strings.empty()) {
           return;
+        }
+        if (!sbs.empty()) {
+          load_source_blocks.emplace(method, std::move(sbs));
         }
 
         // Second, we actually rewrite them.
@@ -712,6 +724,53 @@ void DedupStrings::rewrite_const_string_instructions(
         }
         cfg_mut.flush();
       });
+  return load_source_blocks;
+}
+
+void DedupStrings::insert_lookup_source_blocks(
+    const UnorderedMap<const DexString*, DedupStringInfo>& strings_to_dedup,
+    LoadSourceBlocks& load_source_blocks) {
+  // With `disable_violation_fixes`, lookup methods get no source blocks, as
+  // before.
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
+  // A lookup method runs once per execution of the loads it replaced: each
+  // case block as often as the loads of its string, the dispatch and return
+  // blocks as often as all of them. Visiting the loads in a fixed order keeps
+  // the float sums deterministic.
+  UnorderedMap<const DexString*, std::vector<SourceBlock*>> sbs_by_string;
+  UnorderedMap<DexMethod*, std::vector<SourceBlock*>> sbs_by_lookup;
+  auto rewritten =
+      unordered_to_ordered_keys(load_source_blocks, compare_dexmethods);
+  for (const auto* method : rewritten) {
+    for (auto& [str, sb] : load_source_blocks.at_unsafe(method)) {
+      sbs_by_string[str].push_back(&sb);
+      sbs_by_lookup[strings_to_dedup.at(str).const_string_method].push_back(
+          &sb);
+    }
+  }
+
+  for (auto& p : UnorderedIterable(sbs_by_lookup)) {
+    auto* const lookup = p.first;
+    const auto& all_sbs = p.second;
+    source_blocks::insert_synthetic_source_blocks_in_method(
+        lookup, [&](cfg::Block* block) {
+          for (const auto& mie : InstructionIterable(block)) {
+            if (mie.insn->opcode() == OPCODE_CONST_STRING) {
+              // A string whose replaced loads all lack a source block gets
+              // no value.
+              auto it = sbs_by_string.find(mie.insn->get_string());
+              return source_blocks::clone_as_synthetic_summing(
+                  all_sbs.front(), lookup,
+                  it == sbs_by_string.end() ? std::vector<SourceBlock*>()
+                                            : it->second);
+            }
+          }
+          return source_blocks::clone_as_synthetic_summing(all_sbs.front(),
+                                                           lookup, all_sbs);
+        });
+  }
 }
 
 void DedupStringsPass::bind_config() {

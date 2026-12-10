@@ -404,10 +404,10 @@ cp::WholeProgramState analyze_and_simplify_inits(
     return env.get_field_environment();
   };
   for (const auto& level : group_by_init_deps(scope, possible_cycles)) {
-    std::vector<std::optional<FieldEnvironment>> field_envs(level.size());
-    workqueue_run_for<size_t>(0, level.size(), [&](size_t i) {
-      field_envs[i] = analyze_and_simplify_init(level[i]);
-    });
+    auto field_envs = workqueue_map<std::optional<FieldEnvironment>>(
+        level.size(), [&](size_t i, std::optional<FieldEnvironment>& env) {
+          env = analyze_and_simplify_init(level[i]);
+        });
     // Recording after the whole level keeps `wps` unchanged while it is read.
     for (size_t i = 0; i < level.size(); ++i) {
       if (field_envs[i]) {

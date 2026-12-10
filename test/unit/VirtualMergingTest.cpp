@@ -1102,6 +1102,8 @@ class VirtualMergingProfilesTest
     // As VirtualMergingPass does: it inlines at the top level, outside any
     // try region.
     inliner_config.respect_sketchy_methods = false;
+    // As the apps' configs do.
+    inliner_config.throws_inline = true;
     VirtualMerging vm{stores, conf, inliner_config, 100};
     vm.run(method_profiles::MethodProfiles{},
            VirtualMerging::Strategy::kLexicographical, strategy);
@@ -1167,6 +1169,68 @@ class VirtualMergingProfilesTest
       }
     }
     EXPECT_EQ(1, arms);
+  }
+
+  // Merges `LReturnHostSub;.foo`, with the given body, into
+  // `LReturnHost;.foo`, which returns 0, and returns the source block of the
+  // return that VirtualMerging adds after the inlined override: the only
+  // return block of the host whose source block is synthetic.
+  const SourceBlock* merge_and_get_synthesized_return_sb(
+      const std::string& sub_foo_body) {
+    auto* host_type = DexType::make_type("LReturnHost;");
+    ClassCreator host_creator(host_type);
+    host_creator.set_super(type::java_lang_Object());
+    auto* host_foo = assembler::method_from_string(R"(
+      (method (public) "LReturnHost;.foo:()I"
+        (
+          (load-param-object v1)
+          (.src_block "LReturnHost;.foo:()I" 0 (0 0) (0 0) ())
+          (const v0 0)
+          (return v0)
+        )
+      ))");
+    host_foo->get_code()->build_cfg();
+    host_creator.add_method(host_foo);
+    auto* host = host_creator.create();
+
+    // As in an app, `IllegalStateException` comes from the SDK.
+    ClassCreator ise_creator(
+        DexType::make_type("Ljava/lang/IllegalStateException;"));
+    ise_creator.set_super(DexType::make_type("Ljava/lang/RuntimeException;"));
+    ise_creator.set_access(ACC_PUBLIC);
+    ise_creator.set_external();
+    auto* ise_init = dynamic_cast<DexMethod*>(
+        DexMethod::make_method("Ljava/lang/IllegalStateException;.<init>:()V"));
+    ise_init->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+    ise_init->set_virtual(false);
+    ise_init->set_external();
+    ise_creator.add_method(ise_init);
+    ise_creator.create();
+
+    ClassCreator sub_creator(DexType::make_type("LReturnHostSub;"));
+    sub_creator.set_super(host_type);
+    sub_creator.add_field(DexField::make_field("LReturnHostSub;.flag:Z")
+                              ->make_concrete(ACC_PUBLIC));
+    auto* sub_foo = assembler::method_from_string(
+        R"((method (public) "LReturnHostSub;.foo:()I" )" + sub_foo_body + ")");
+    sub_foo->get_code()->build_cfg();
+    sub_creator.add_method(sub_foo);
+    auto* sub = sub_creator.create();
+    stores[0].get_dexen() = {{host, sub}};
+    merge();
+
+    EXPECT_TRUE(sub->get_vmethods().empty());
+    const auto& cfg = host_foo->get_code()->cfg();
+    const SourceBlock* result = nullptr;
+    for (auto* block : cfg.return_blocks()) {
+      const auto* sb = source_blocks::get_first_source_block(block);
+      if (sb != nullptr && sb->id == SourceBlock::kSyntheticId) {
+        EXPECT_EQ(nullptr, result) << show(cfg);
+        result = sb;
+      }
+    }
+    EXPECT_NE(nullptr, result) << show(cfg);
+    return result;
   }
 };
 
@@ -1285,6 +1349,127 @@ TEST_P(VirtualMergingProfilesTest, MissingEntryKeepsExistingFallback) {
   expect_arm_values(cfg, get_type(1),
                     std::vector<SourceBlock::Val>(3, SourceBlock::Val(1, 0)));
   expect_arm_values(cfg, get_type(2), cold_values);
+}
+
+// The return added after the inlined override runs once for each normal
+// return of the override, not once per call: calls that end in a throw never
+// reach it. The override is
+//   int foo() { if (flag) throw new IllegalStateException(); return 1; }
+// Interaction 0 returns on some calls and throws on others, interaction 1
+// always throws, and interaction 2 has no profile.
+TEST_P(VirtualMergingProfilesTest, SynthesizedReturnTakesTheOverridesReturns) {
+  bool count_integrity = std::get<0>(GetParam());
+  auto val = [&](float count, float appear100) {
+    return std::to_string(count_integrity ? count : 1) + " " +
+           std::to_string(appear100);
+  };
+  const auto* sb = merge_and_get_synthesized_return_sb(
+      R"((
+        (load-param-object v2)
+        (.src_block "LReturnHostSub;.foo:()I" 0 ()" +
+      val(10, 50) + ") (" + val(10, 100) + R"() ())
+        (iget-boolean v2 "LReturnHostSub;.flag:Z")
+        (move-result-pseudo v0)
+        (if-eqz v0 :ret)
+        (.src_block "LReturnHostSub;.foo:()I" 1 ()" +
+      val(7, 30) + ") (" + val(10, 100) + R"() ())
+        (new-instance "Ljava/lang/IllegalStateException;")
+        (move-result-pseudo-object v1)
+        (invoke-direct (v1) "Ljava/lang/IllegalStateException;.<init>:()V")
+        (throw v1)
+        (:ret)
+        (.src_block "LReturnHostSub;.foo:()I" 2 ()" +
+      val(3, 40) + R"() (0 0) ())
+        (const v0 1)
+        (return v0)
+      ))");
+  ASSERT_NE(nullptr, sb);
+  ASSERT_EQ(3u, sb->vals_size);
+  EXPECT_EQ(SourceBlock::Val(count_integrity ? 3 : 1, 40), sb->get_at(0))
+      << sb->show();
+  EXPECT_EQ(SourceBlock::Val(0, 0), sb->get_at(1)) << sb->show();
+  EXPECT_EQ(SourceBlock::Val::none(), sb->get_at(2)) << sb->show();
+}
+
+// Each normal return of the override reaches the return added after it, so
+// that return combines the override's return blocks: counts add up, coverage
+// takes the largest, and appear100 takes the largest. The override is
+//   int foo() { if (flag) return 1; return 2; }
+TEST_P(VirtualMergingProfilesTest,
+       SynthesizedReturnCombinesTheOverridesReturns) {
+  bool count_integrity = std::get<0>(GetParam());
+  auto val = [&](float count, float appear100) {
+    return std::to_string(count_integrity ? count : 1) + " " +
+           std::to_string(appear100);
+  };
+  const auto* sb = merge_and_get_synthesized_return_sb(
+      R"((
+        (load-param-object v2)
+        (.src_block "LReturnHostSub;.foo:()I" 0 ()" +
+      val(10, 100) + R"() (0 0) ())
+        (iget-boolean v2 "LReturnHostSub;.flag:Z")
+        (move-result-pseudo v0)
+        (if-eqz v0 :second)
+        (.src_block "LReturnHostSub;.foo:()I" 1 ()" +
+      val(3, 40) + R"() (0 0) ())
+        (const v0 1)
+        (return v0)
+        (:second)
+        (.src_block "LReturnHostSub;.foo:()I" 2 ()" +
+      val(7, 60) + R"() (0 0) ())
+        (const v0 2)
+        (return v0)
+      ))");
+  ASSERT_NE(nullptr, sb);
+  ASSERT_EQ(3u, sb->vals_size);
+  EXPECT_EQ(SourceBlock::Val(count_integrity ? 10 : 1, 60), sb->get_at(0))
+      << sb->show();
+  EXPECT_EQ(SourceBlock::Val(0, 0), sb->get_at(1)) << sb->show();
+  EXPECT_EQ(SourceBlock::Val::none(), sb->get_at(2)) << sb->show();
+}
+
+// An override that always throws, like
+//   int foo() { throw new IllegalStateException(); }
+// never reaches the return added after it.
+TEST_P(VirtualMergingProfilesTest,
+       SynthesizedReturnOfThrowingOverrideNeverRuns) {
+  bool count_integrity = std::get<0>(GetParam());
+  const std::string val = std::to_string(count_integrity ? 10 : 1) + " 100";
+  const auto* sb = merge_and_get_synthesized_return_sb(
+      R"((
+        (load-param-object v2)
+        (.src_block "LReturnHostSub;.foo:()I" 0 ()" +
+      val + ") (" + val + R"() ())
+        (new-instance "Ljava/lang/IllegalStateException;")
+        (move-result-pseudo-object v1)
+        (invoke-direct (v1) "Ljava/lang/IllegalStateException;.<init>:()V")
+        (throw v1)
+      ))");
+  ASSERT_NE(nullptr, sb);
+  ASSERT_EQ(3u, sb->vals_size);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(SourceBlock::Val(0, 0), sb->get_at(i)) << sb->show();
+  }
+}
+
+// With `disable_violation_fixes` set, the return copies the override's entry
+// values.
+TEST_P(VirtualMergingProfilesTest, SynthesizedReturnWithDisableViolationFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  const auto* sb = merge_and_get_synthesized_return_sb(R"((
+    (load-param-object v2)
+    (.src_block "LReturnHostSub;.foo:()I" 0 (1 100) (1 100) ())
+    (new-instance "Ljava/lang/IllegalStateException;")
+    (move-result-pseudo-object v1)
+    (invoke-direct (v1) "Ljava/lang/IllegalStateException;.<init>:()V")
+    (throw v1)
+  ))");
+  ASSERT_NE(nullptr, sb);
+  ASSERT_EQ(3u, sb->vals_size);
+  EXPECT_EQ(SourceBlock::Val(1, 100), sb->get_at(0)) << sb->show();
+  EXPECT_EQ(SourceBlock::Val(1, 100), sb->get_at(1)) << sb->show();
+  EXPECT_EQ(SourceBlock::Val::none(), sb->get_at(2)) << sb->show();
 }
 
 INSTANTIATE_TEST_SUITE_P(

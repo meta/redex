@@ -1136,20 +1136,54 @@ struct SBHelper {
     return ScopedSplitHelper(block, it, overriding, this);
   }
 
+  // The return added after the inlined overriding method runs once for each
+  // normal return of that method, not once per call: a call that ends in a
+  // throw never reaches it. So its source block combines the last source
+  // block of each of the overriding method's return blocks, as at any join:
+  // per interaction, counts add up under `preserve_count_integrity`, and
+  // otherwise the largest value wins; appear100 always takes the largest. A
+  // return block without a source block adds nothing. When the overriding
+  // method has no return block, nothing reaches the added return, so the
+  // added return's source block is 0 in every interaction.
+  // `disable_violation_fixes` turns this off to measure what it is worth:
+  // the added return's source block is then a copy of the overriding
+  // method's first source block.
   void add_return_sb(
       DexMethod* overriding,
       const std::function<void(std::unique_ptr<SourceBlock>)>& push_sb) {
-    if (create_source_blocks) {
-      // Let's assume there's always normal return.
-      auto* o_sb =
-          source_blocks::get_first_source_block(overriding->get_code());
-      if (o_sb != nullptr) {
-        auto new_sb = std::make_unique<SourceBlock>(*o_sb);
-        new_sb->src = overriding->get_deobfuscated_name_or_null();
-        new_sb->id = SourceBlock::kSyntheticId;
-        push_sb(std::move(new_sb));
+    if (!create_source_blocks) {
+      return;
+    }
+    auto& cfg = overriding->get_code()->cfg();
+    auto* o_sb = source_blocks::get_first_source_block(&cfg);
+    if (o_sb == nullptr) {
+      return;
+    }
+    if (g_redex->disable_violation_fixes) {
+      auto new_sb = std::make_unique<SourceBlock>(*o_sb);
+      new_sb->src = overriding->get_deobfuscated_name_or_null();
+      new_sb->id = SourceBlock::kSyntheticId;
+      push_sb(std::move(new_sb));
+      return;
+    }
+    const auto return_blocks = cfg.return_blocks();
+    if (return_blocks.empty()) {
+      push_sb(source_blocks::clone_as_synthetic(o_sb, overriding,
+                                                SourceBlock::Val(0, 0)));
+      return;
+    }
+    std::vector<SourceBlock*> return_sbs;
+    for (auto* block : return_blocks) {
+      auto* sb = source_blocks::get_last_source_block(block);
+      if (sb != nullptr) {
+        return_sbs.push_back(sb);
       }
     }
+    push_sb(
+        g_redex->preserve_count_integrity
+            ? source_blocks::clone_as_synthetic_summing(o_sb, overriding,
+                                                        return_sbs)
+            : source_blocks::clone_as_synthetic(o_sb, overriding, return_sbs));
   }
 };
 

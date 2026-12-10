@@ -5,17 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+#include <map>
 #include <memory>
 
 #include <gtest/gtest.h>
 
 #include "HotColdMethodSpecializingPass.h"
 
+#include "ControlFlow.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 
 class HotColdMethodSpecializingTest : public RedexTest {
  public:
@@ -339,4 +343,187 @@ TEST_F(HotColdMethodSpecializingTest, InvokePolymorphicInHotPrefixIsImpure) {
   auto res =
       test("(Ljava/lang/invoke/MethodHandle;I)I", before, defaultConfig(), "");
   ASSERT_TRUE(res);
+}
+
+namespace {
+
+// The largest value each source block id carries in any interaction, over
+// every copy of it in `cfg`.
+void collect_max_values(const cfg::ControlFlowGraph& cfg,
+                        std::map<uint32_t, float>* max_values) {
+  for (const auto* block : cfg.blocks()) {
+    source_blocks::foreach_source_block(block, [&](const auto* sb) {
+      auto val = source_blocks::max_val_over_interactions(sb).value_or(0);
+      auto [it, inserted] = max_values->emplace(sb->id, val);
+      if (!inserted) {
+        it->second = std::max(it->second, val);
+      }
+    });
+  }
+}
+
+// Specializes `method` and checks that each source block that ran in any
+// interaction keeps a positive value in at least one remaining copy, in the
+// hot method or the cold copy.
+::testing::AssertionResult keeps_executed_blocks_hot(
+    DexMethod* method, const HotColdMethodSpecializingPass::Config& config) {
+  method->get_code()->build_cfg();
+  std::map<uint32_t, float> before;
+  collect_max_values(method->get_code()->cfg(), &before);
+  DexMethod* cold_copy{nullptr};
+  HotColdMethodSpecializingPass::analyze_and_specialize(
+      config, /* iteration */ 42, method, &cold_copy);
+  std::map<uint32_t, float> after;
+  collect_max_values(method->get_code()->cfg(), &after);
+  if (cold_copy != nullptr) {
+    collect_max_values(cold_copy->get_code()->cfg(), &after);
+  }
+  for (auto [id, val] : before) {
+    auto it = after.find(id);
+    if (val > 0 && it != after.end() && it->second == 0) {
+      return ::testing::AssertionFailure()
+             << "source block " << id << " ran (" << val
+             << ") but reads 0 after specialization; cold copy: "
+             << (cold_copy != nullptr ? show(cold_copy->get_code()->cfg())
+                                      : std::string("none"));
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+} // namespace
+
+TEST_F(HotColdMethodSpecializingTest, HotLoopThatNeverReturnsKeepsItsProfile) {
+  // Block 3 is a hot loop that never returns (a worker's run loop). It cannot
+  // reach a return, but it runs.
+  const auto* code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)V" 1 (1.0 1.0))
+      (if-eqz v0 :loop)
+      (.src_block "LFoo;.bar:(I)V" 2 (0.5 0.5))
+      (return-void)
+    (:loop)
+      (.src_block "LFoo;.bar:(I)V" 3 (0.5 0.5))
+      (invoke-static () "LFoo;.work:()V")
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (goto :loop)
+    ))";
+  auto [cls, method] = create("(I)V", code);
+  ASSERT_TRUE(keeps_executed_blocks_hot(method, defaultConfig()));
+}
+
+TEST_F(HotColdMethodSpecializingTest, HotThrowPathKeepsItsProfile) {
+  // Block 3 throws, and runs: exceptions as control flow.
+  const auto* code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)I" 1 (1.0 1.0))
+      (if-eqz v0 :throw)
+      (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
+      (return v0)
+    (:throw)
+      (.src_block "LFoo;.bar:(I)I" 3 (0.5 0.5))
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (new-instance "Ljava/lang/RuntimeException;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "Ljava/lang/RuntimeException;.<init>:()V")
+      (throw v1)
+    ))";
+  auto [cls, method] = create("(I)I", code);
+  ASSERT_TRUE(keeps_executed_blocks_hot(method, defaultConfig()));
+}
+
+TEST_F(HotColdMethodSpecializingTest,
+       HotPureLoopThatNeverReturnsStaysInTheHotPrefix) {
+  // Block 3 is a pure loop that ran and never returns; its exit, block 4,
+  // never ran and throws. The split happens at block 4, behind the loop.
+  const auto* code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)I" 1 (1.0 1.0))
+      (if-eqz v0 :spin)
+      (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
+      (return v0)
+    (:spin)
+      (.src_block "LFoo;.bar:(I)I" 3 (0.5 0.5))
+      (add-int/lit v0 v0 -1)
+      (if-nez v0 :spin)
+      (.src_block "LFoo;.bar:(I)I" 4 (0 0))
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (new-instance "Ljava/lang/RuntimeException;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "Ljava/lang/RuntimeException;.<init>:()V")
+      (throw v1)
+    ))";
+  auto [cls, method] = create("(I)I", code);
+  method->get_code()->build_cfg();
+  DexMethod* cold_copy{nullptr};
+  HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+  ASSERT_NE(cold_copy, nullptr);
+  std::map<uint32_t, float> hot_values;
+  collect_max_values(method->get_code()->cfg(), &hot_values);
+  auto it = hot_values.find(3);
+  ASSERT_NE(it, hot_values.end()) << "the loop left the hot method";
+  EXPECT_EQ(it->second, 0.5f);
+  EXPECT_EQ(hot_values.count(4), 0u);
+}
+
+TEST_F(HotColdMethodSpecializingTest, ColdThrowPathIsSplitOff) {
+  // The same method as `HotThrowPathKeepsItsProfile`, but the profile shows
+  // that block 3 never ran: its throw path goes to the cold copy.
+  const auto* code = R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)I" 1 (1.0 1.0))
+      (if-eqz v0 :throw)
+      (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
+      (return v0)
+    (:throw)
+      (.src_block "LFoo;.bar:(I)I" 3 (0 0))
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (add-int v0 v0 v0)
+      (new-instance "Ljava/lang/RuntimeException;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1) "Ljava/lang/RuntimeException;.<init>:()V")
+      (throw v1)
+    ))";
+  auto [cls, method] = create("(I)I", code);
+  method->get_code()->build_cfg();
+  DexMethod* cold_copy{nullptr};
+  HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+  ASSERT_NE(cold_copy, nullptr);
 }

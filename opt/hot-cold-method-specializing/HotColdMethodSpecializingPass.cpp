@@ -114,9 +114,14 @@ UnorderedSet<cfg::Block*> propose_cold_frontier(
     if (!visited_blocks.emplace(block).second) {
       continue;
     }
-    if ((normal_blocks.count(block) == 0u) ||
-        !source_blocks::maybe_hot(block)) {
-      // We ignore blocks that are cold or will eventually throw exception.
+    // A block is cold when its first source block records 0 in every
+    // interaction. A block that cannot reach a return is also cold, unless
+    // its first source block records a positive value in some interaction:
+    // splitting at a block that ran (a worker loop, an exception used for
+    // control flow) would move code that ran into the cold copy, which the
+    // baseline profile normally omits and whose source blocks read 0.
+    if (!source_blocks::maybe_hot(block) ||
+        ((normal_blocks.count(block) == 0u) && !source_blocks::is_hot(block))) {
       cold_frontier.insert(block);
       continue;
     }

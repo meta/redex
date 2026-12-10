@@ -108,6 +108,18 @@ TEST_F(MethodUtilTest, can_change_signature) {
   auto* no_optimizations = make("LA;.noOpt:()V", ACC_PUBLIC | ACC_STATIC);
   no_optimizations->rstate.set_no_optimizations();
   EXPECT_FALSE(method::can_change_signature(no_optimizations));
+
+  // The runtime implements the methods of an annotation interface itself.
+  auto* value = DexMethod::make_method("LTag;.value:()I")
+                    ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                    /* is_virtual */ true);
+  ClassCreator tag_creator(DexType::make_type("LTag;"));
+  tag_creator.set_super(type::java_lang_Object());
+  tag_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT |
+                         ACC_ANNOTATION);
+  tag_creator.add_method(value);
+  tag_creator.create();
+  EXPECT_FALSE(method::can_change_signature(value));
 }
 
 // A static initializer that makes a method handle call or a call through a call

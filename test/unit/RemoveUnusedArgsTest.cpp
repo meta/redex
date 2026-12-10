@@ -546,6 +546,37 @@ TEST_F(RemoveUnusedArgsTest, unknownTargetCallKeepsResultOfPossibleTarget) {
   EXPECT_NE(get->as_def(), nullptr);
 }
 
+// @interface Tag { boolean isCxxModule(); }
+// static void use(Tag tag) { tag.isCxxModule(); }
+// The runtime creates the instances of `Tag` and answers only the element names
+// that the dex annotation data holds, so `Tag.isCxxModule()` keeps its name and
+// its result, though no call uses the result.
+TEST_F(RemoveUnusedArgsTest, unusedResultOfAnnotationMethodStays) {
+  ClassCreator tag_creator(DexType::make_type("LTag;"));
+  tag_creator.set_super(type::java_lang_Object());
+  tag_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT |
+                         ACC_ANNOTATION);
+  tag_creator.add_method(DexMethod::make_method("LTag;.isCxxModule:()Z")
+                             ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                             /* is_virtual */ true));
+  auto* tag = tag_creator.create();
+  auto* user = make_class("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:(LTag;)V"
+     (
+      (load-param-object v0)
+      (invoke-interface (v0) "LTag;.isCxxModule:()Z")
+      (return-void)
+     )
+    )
+  )"});
+
+  run_remove_unused_args({tag, user});
+
+  auto* is_cxx_module = DexMethod::get_method("LTag;.isCxxModule:()Z");
+  ASSERT_NE(is_cxx_module, nullptr);
+  EXPECT_NE(is_cxx_module->as_def(), nullptr);
+}
+
 // `-keep,allowobfuscation` lets `Kept.handle` be renamed but keeps it, so
 // reflection may still find it without its name, by its parameter types (for
 // example `getDeclaredMethods()` filtered on `getParameterTypes()`), and call

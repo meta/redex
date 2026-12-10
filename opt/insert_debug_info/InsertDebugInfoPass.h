@@ -18,8 +18,8 @@ class InsertDebugInfoPass : public Pass {
            "its first instructions have a source location. It copies the "
            "method's lowest-line position, preferring positions that name "
            "the method itself, and skips the method if those positions come "
-           "from different files; a method with no positions and no debug "
-           "info gets a synthetic position at line 0 of `UnknownSource`.";
+           "from different files; a method with no positions gets a "
+           "synthetic position at line 0 of `UnknownSource`.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

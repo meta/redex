@@ -31,6 +31,7 @@
 #include "DexLimits.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -3205,4 +3206,54 @@ TEST_F(MethodSplitterTest, DexOutOfMethodRefsIsNotRevisited) {
         split_one_dex(classes, config, reserved_mrefs, /* reserved_trefs */ 0);
     EXPECT_EQ(res.stats.iterations, room == 1 ? 1u : 2u) << room;
   }
+}
+
+// A block that only returns is copied into a predecessor that goes only to
+// it, and the copy runs as often as that predecessor exits: as often as its
+// last source block says, the last of a chain. The source blocks chained in
+// the copy describe one point, so every one of them takes that count, not
+// only the first.
+TEST_F(MethodSplitterTest, ReturnCopyGivesEveryChainedSourceBlockItsCount) {
+  auto copied_chain = [&](bool disable_violation_fixes) {
+    auto [cls, m] = create("(I)I", R"(
+      (
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)I" 1 (10.0 100.0))
+        (if-eqz v0 :return)
+        (.src_block "LFoo;.bar:(I)I" 2 (4.0 100.0))
+        (add-int v0 v0 v0)
+        (goto :return)
+      (:return)
+        (.src_block "LFoo;.bar:(I)I" 3 (10.0 100.0))
+        (return v0)
+      ))");
+    m->get_code()->build_cfg();
+    auto chain = [](cfg::Block* b, uint32_t id, float val) {
+      source_blocks::get_last_source_block(b)->next =
+          std::make_unique<SourceBlock>(
+              DexString::make_string("LFoo;.baz:()V"), id,
+              std::vector<SourceBlock::Val>{SourceBlock::Val(val, 100.0)});
+    };
+    auto* pred = profile_block(m, 2);
+    auto* ret = profile_block(m, 3);
+    EXPECT_NE(pred, nullptr);
+    EXPECT_NE(ret, nullptr);
+    if (pred == nullptr || ret == nullptr) {
+      return std::vector<float>{};
+    }
+    chain(pred, 6, 3.0);
+    chain(ret, 7, 10.0);
+    g_redex->disable_violation_fixes = disable_violation_fixes;
+    method_splitting_impl::normalize_cfg_for_splitting(m);
+    g_redex->disable_violation_fixes = false;
+    std::vector<float> vals;
+    for (auto* sb = source_blocks::get_last_source_block(pred); sb != nullptr;
+         sb = sb->next.get()) {
+      vals.push_back(sb->get_val(0).value_or(-1));
+    }
+    m->get_code()->clear_cfg();
+    return vals;
+  };
+  EXPECT_EQ(copied_chain(false), (std::vector<float>{3.0f, 3.0f}));
+  EXPECT_EQ(copied_chain(true), (std::vector<float>{4.0f, 10.0f}));
 }

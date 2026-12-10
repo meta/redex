@@ -264,11 +264,16 @@ namespace {
 // Successor lists indexed by node.
 using IntGraph = std::vector<std::vector<uint32_t>>;
 
-std::string wto_to_string(const IntGraph& graph, uint32_t root) {
-  WeakTopologicalOrdering<uint32_t> wto(
-      root, [&graph](uint32_t n) -> const std::vector<uint32_t>& {
-        return graph[n];
-      });
+// With `dense`, the ordering is built with the constructor for dense node ids.
+std::string wto_to_string(const IntGraph& graph,
+                          uint32_t root,
+                          bool dense = false) {
+  auto successors = [&graph](uint32_t n) -> const std::vector<uint32_t>& {
+    return graph[n];
+  };
+  auto wto = dense ? WeakTopologicalOrdering<uint32_t>(root, successors,
+                                                       dense_node_ids)
+                   : WeakTopologicalOrdering<uint32_t>(root, successors);
   std::ostringstream s;
   s << wto;
   return s.str();
@@ -302,9 +307,13 @@ TEST(WeakTopologicalOrderingTest, LongChainOnSmallStack) {
 
   std::string chain_wto;
   std::string loop_wto;
+  std::string dense_chain_wto;
+  std::string dense_loop_wto;
   run_on_small_stack([&] {
     chain_wto = wto_to_string(chain, 0);
     loop_wto = wto_to_string(loop, 0);
+    dense_chain_wto = wto_to_string(chain, 0, /* dense */ true);
+    dense_loop_wto = wto_to_string(loop, 0, /* dense */ true);
   });
 
   std::string expected_chain;
@@ -313,6 +322,8 @@ TEST(WeakTopologicalOrderingTest, LongChainOnSmallStack) {
   }
   EXPECT_EQ(expected_chain, chain_wto);
   EXPECT_EQ("(" + expected_chain + ")", loop_wto);
+  EXPECT_EQ(expected_chain, dense_chain_wto);
+  EXPECT_EQ("(" + expected_chain + ")", dense_loop_wto);
 }
 
 namespace {
@@ -402,8 +413,12 @@ void expect_wto_matches_reference(const IntGraph& graph, uint32_t root) {
       description << n << " -> " << succ << "\n";
     }
   }
-  EXPECT_EQ(RecursiveWto(graph).build(root), wto_to_string(graph, root))
+  std::string reference = RecursiveWto(graph).build(root);
+  EXPECT_EQ(reference, wto_to_string(graph, root))
       << "root " << root << " of graph:\n"
+      << description.str();
+  EXPECT_EQ(reference, wto_to_string(graph, root, /* dense */ true))
+      << "with dense node ids, root " << root << " of graph:\n"
       << description.str();
 }
 
@@ -483,4 +498,62 @@ TEST(WeakTopologicalOrderingTest, StructuredGraphsMatchReference) {
     }
     expect_wto_matches_reference(graph, 0);
   }
+}
+
+// A node id too large to index the vector is rejected instead of wrapping.
+TEST(WeakTopologicalOrderingTest, DenseDfnMapRejectsTooLargeIds) {
+  wto_impl::DenseDfnMap<size_t> dfn;
+  EXPECT_THROW(dfn.set(std::numeric_limits<size_t>::max(), 1),
+               undefined_operation);
+  EXPECT_EQ(dfn.get(std::numeric_limits<size_t>::max()), 0u);
+  // Clearing the number of a node without one stores nothing.
+  dfn.set(std::numeric_limits<size_t>::max(), 0);
+  EXPECT_EQ(dfn.get(std::numeric_limits<size_t>::max()), 0u);
+}
+
+namespace {
+
+enum class Block : uint16_t {};
+
+std::ostream& operator<<(std::ostream& o, Block b) {
+  return o << static_cast<size_t>(b);
+}
+
+// A hash that must not be used: the constructor for dense node ids does not
+// hash nodes.
+struct UnusableHash {
+  size_t operator()(uint32_t) const = delete;
+};
+
+} // namespace
+
+// The constructor for dense node ids also takes enums of unsigned integers,
+// and orders like the two-argument (hashed) constructor.
+TEST(WeakTopologicalOrderingTest, DenseNodeIdsAcceptEnums) {
+  const std::vector<std::vector<Block>> graph = {
+      {Block{1}}, {Block{2}, Block{3}}, {Block{1}}, {}};
+  auto successors = [&graph](Block b) -> const std::vector<Block>& {
+    return graph[static_cast<size_t>(b)];
+  };
+  std::ostringstream dense;
+  dense << WeakTopologicalOrdering<Block>(Block{0}, successors, dense_node_ids);
+  std::ostringstream hashed;
+  hashed << WeakTopologicalOrdering<Block>(Block{0}, successors);
+  EXPECT_EQ(dense.str(), "0 (1 2) 3");
+  EXPECT_EQ(hashed.str(), dense.str());
+}
+
+// The constructor for dense node ids compiles and runs with a hash that
+// cannot be called.
+TEST(WeakTopologicalOrderingTest, DenseNodeIdsDoNotHash) {
+  const std::vector<std::vector<uint32_t>> graph = {{1}, {0}};
+  WeakTopologicalOrdering<uint32_t, UnusableHash> wto(
+      0,
+      [&graph](uint32_t n) -> const std::vector<uint32_t>& { return graph[n]; },
+      dense_node_ids);
+  std::ostringstream s;
+  for (const auto& component : wto) {
+    s << component.head_node() << (component.is_scc() ? "*" : "");
+  }
+  EXPECT_EQ(s.str(), "0*");
 }

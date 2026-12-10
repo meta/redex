@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <future>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <ostream>
 #include <stack>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,13 +29,97 @@ namespace sparta {
 template <typename NodeId>
 class WtoComponent;
 
+namespace wto_impl {
+
+/*
+ * Keeps the depth-first numbers of the nodes of a graph during the
+ * construction of a weak topological ordering, in a hash map. This works for
+ * any node type NodeHash can hash and is the default.
+ */
+template <typename NodeId, typename NodeHash>
+class HashDfnMap final {
+ public:
+  uint32_t get(const NodeId& node) const {
+    auto it = m_dfn.find(node);
+    return it == m_dfn.end() ? 0 : it->second;
+  }
+
+  void set(const NodeId& node, uint32_t number) {
+    if (number == 0) {
+      m_dfn.erase(node);
+    } else {
+      m_dfn[node] = number;
+    }
+  }
+
+ private:
+  std::unordered_map<NodeId, uint32_t, NodeHash> m_dfn;
+};
+
+// Whether T is an unsigned integer type, or an enum with one as its
+// underlying type.
+template <typename T, bool = std::is_enum_v<T>>
+struct IsUnsignedIndex : std::is_unsigned<T> {};
+
+template <typename T>
+struct IsUnsignedIndex<T, true> : std::is_unsigned<std::underlying_type_t<T>> {
+};
+
+/*
+ * Keeps the depth-first numbers of the nodes in a vector indexed by node, for
+ * graphs whose nodes are small, dense, unsigned integers or enums of them. This
+ * avoids a hash-map operation for each edge the construction follows.
+ */
+template <typename NodeId>
+class DenseDfnMap final {
+  // Ids are used as size_t indices: a negative id would wrap, and an id wider
+  // than size_t would be truncated.
+  static_assert(IsUnsignedIndex<NodeId>::value &&
+                    sizeof(NodeId) <= sizeof(size_t),
+                "DenseDfnMap needs node ids that are unsigned integers, or "
+                "enums of them, no wider than size_t");
+
+ public:
+  uint32_t get(const NodeId& node) const {
+    auto index = static_cast<size_t>(node);
+    return index < m_dfn.size() ? m_dfn[index] : 0;
+  }
+
+  void set(const NodeId& node, uint32_t number) {
+    auto index = static_cast<size_t>(node);
+    if (index >= m_dfn.size()) {
+      if (number == 0) {
+        return; // Already reads as 0.
+      }
+      // An index this large cannot be stored, and index + 1 could wrap.
+      SPARTA_RUNTIME_CHECK(index < m_dfn.max_size(), undefined_operation());
+      m_dfn.resize(index + 1, 0);
+    }
+    m_dfn[index] = number;
+  }
+
+ private:
+  std::vector<uint32_t> m_dfn;
+};
+
+} // namespace wto_impl
+
 template <typename NodeId, typename NodeHash>
 class WeakTopologicalOrdering;
+
+/*
+ * Selects the WeakTopologicalOrdering constructor for graphs whose nodes are
+ * small, dense, unsigned integers or enums of them.
+ */
+struct DenseNodeIds {
+  explicit DenseNodeIds() = default;
+};
+inline constexpr DenseNodeIds dense_node_ids{};
 
 namespace wto_impl {
 
 // Forward declaration
-template <typename NodeId, typename NodeHash, typename SuccFn>
+template <typename NodeId, typename SuccFn, typename DfnMap>
 class WtoBuilder;
 
 /*
@@ -183,7 +269,8 @@ class WtoComponent final {
  *
  * - NodeId is the identifier of a node in the graph. Nodes should be comparable
  *   using `operator==()`.
- * - NodeHash is a functional structure providing a hash function on nodes.
+ * - NodeHash is a functional structure providing a hash function on nodes,
+ *   used by the two-argument (hashed) constructor.
  *
  * Please note that node identifiers are copied around at various steps of the
  * algorithm, in particular wherever the `m_successors` function is invoked. For
@@ -201,21 +288,20 @@ class WeakTopologicalOrdering final {
    */
   template <typename SuccFn>
   WeakTopologicalOrdering(const NodeId& root, SuccFn successors) {
-    if (successors(root).empty()) {
-      // If the CFG consists of a single node with no control-flow edges, we
-      // don't need to run the general algorithm. This avoids building all the
-      // auxiliary data structures required by Bourdoncle's algorithm.
-      // This optimization benefits the simple parallel fixpoint iterator, which
-      // computes a WTO for each toplevel component of the CFG, most of them
-      // single nodes in practice.
-      m_components.emplace_back(root, WtoComponent<NodeId>::Kind::Vertex,
-                                /* position */ 0,
-                                /* next_component_position */ -1);
-      return;
-    }
-    wto_impl::WtoBuilder<NodeId, NodeHash, SuccFn> builder(successors,
-                                                           &m_components);
-    builder.build(root);
+    build<wto_impl::HashDfnMap<NodeId, NodeHash>>(root, successors);
+  }
+
+  /*
+   * The same ordering, for a graph whose nodes are small, dense, unsigned
+   * integers (or enums of them): the construction keeps the depth-first
+   * numbers in a vector indexed by node instead of a hash map, and does not
+   * use NodeHash. The vector grows to the largest node id reached.
+   */
+  template <typename SuccFn>
+  WeakTopologicalOrdering(const NodeId& root,
+                          SuccFn successors,
+                          DenseNodeIds /* tag */) {
+    build<wto_impl::DenseDfnMap<NodeId>>(root, successors);
   }
 
   iterator begin() const {
@@ -246,6 +332,25 @@ class WeakTopologicalOrdering final {
   }
 
  private:
+  template <typename DfnMap, typename SuccFn>
+  void build(const NodeId& root, SuccFn& successors) {
+    if (successors(root).empty()) {
+      // If the CFG consists of a single node with no control-flow edges, we
+      // don't need to run the general algorithm. This avoids building all the
+      // auxiliary data structures required by Bourdoncle's algorithm.
+      // This optimization benefits the simple parallel fixpoint iterator, which
+      // computes a WTO for each toplevel component of the CFG, most of them
+      // single nodes in practice.
+      m_components.emplace_back(root, WtoComponent<NodeId>::Kind::Vertex,
+                                /* position */ 0,
+                                /* next_component_position */ -1);
+      return;
+    }
+    wto_impl::WtoBuilder<NodeId, SuccFn, DfnMap> builder(std::move(successors),
+                                                         &m_components);
+    builder.build(root);
+  }
+
   // We store all the components of a WTO inside a vector. This is more
   // efficient than allocating each component individually on the heap.
   // It's also more cache-friendly when repeatedly traversing the WTO during
@@ -262,7 +367,7 @@ namespace wto_impl {
  * of frames instead, so that a long chain of nodes cannot overflow the native
  * stack, and resumes them in the same order as the recursive procedures.
  */
-template <typename NodeId, typename NodeHash, typename SuccFn>
+template <typename NodeId, typename SuccFn, typename DfnMap>
 class WtoBuilder final {
  public:
   WtoBuilder(SuccFn successors, std::vector<WtoComponent<NodeId>>* wto_space)
@@ -406,20 +511,10 @@ class WtoBuilder final {
     *frame.partition = m_free_position++;
   }
 
-  uint32_t get_dfn(const NodeId& node) {
-    auto it = m_dfn.find(node);
-    if (it != m_dfn.end()) {
-      return it->second;
-    }
-    return 0;
-  }
+  uint32_t get_dfn(const NodeId& node) const { return m_dfn.get(node); }
 
   uint32_t set_dfn(const NodeId& node, uint32_t number) {
-    if (number == 0) {
-      m_dfn.erase(node);
-    } else {
-      m_dfn[node] = number;
-    }
+    m_dfn.set(node, number);
     return number;
   }
 
@@ -428,7 +523,7 @@ class WtoBuilder final {
   // The next available position at the end of the vector of components.
   int32_t m_free_position;
   // These are auxiliary data structures used by Bourdoncle's algorithm.
-  std::unordered_map<NodeId, uint32_t, NodeHash> m_dfn;
+  DfnMap m_dfn;
   std::stack<NodeId> m_stack;
   uint32_t m_num;
   // The calls in progress, innermost last. A deque never moves its elements.

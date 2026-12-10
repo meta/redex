@@ -2852,6 +2852,69 @@ TEST_F(SourceBlocksTest, in_chain_violations_compare_like_chain_and_dom) {
             0);
 }
 
+// A static method without parameters whose code starts with a loop: the loop
+// header is the entry block, and the latch's back edge is its only edge in.
+// The method's start enters it too, which no edge records. Values are count
+// and appear100.
+static std::string loop_at_entry(const std::string& entry_vals,
+                                 const std::string& latch_vals) {
+  return R"(
+    (
+      (:head)
+      (.src_block "LFoo;.bar:()V" 0 ()" +
+         entry_vals + R"())
+      (invoke-static () "LFoo;.a:()Z")
+      (move-result v0)
+      (if-nez v0 :exit)
+
+      (.src_block "LFoo;.bar:()V" 1 ()" +
+         latch_vals + R"())
+      (invoke-static () "LFoo;.b:()Z")
+      (move-result v0)
+      (if-nez v0 :head)
+
+      (:exit)
+      (.src_block "LFoo;.bar:()V" 2 (1.0 1.0))
+      (return-void)
+    )
+  )";
+}
+
+// The method ran once and `a()` returned true, so the latch never ran. The
+// entry block's count comes from the method's start, not from the latch.
+TEST_F(SourceBlocksTest, hot_no_hot_pred_skips_entry_block_with_back_edge) {
+  auto* method = create_method("LLoopAtEntryPred");
+  method->set_code(
+      assembler::ircode_from_string(loop_at_entry("1.0 1.0", "0.0 1.0")));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  ASSERT_EQ(1u, cfg.entry_block()->preds().size());
+
+  EXPECT_EQ(0u, compute(ViolationsHelper::Violation::kHotNoHotPred, cfg));
+}
+
+// The method appeared in the profile, but its entry block has count 0. The
+// per-block coverage counter finds the entry block by identity, as the
+// per-method count does, though the back edge gives it a predecessor.
+TEST_F(SourceBlocksTest,
+       hot_method_cold_entry_finds_entry_block_with_back_edge) {
+  auto* method = create_method("LLoopAtEntryCold");
+  method->set_code(
+      assembler::ircode_from_string(loop_at_entry("0.0 1.0", "0.0 1.0")));
+  auto* code = method->get_code();
+  code->build_cfg();
+  ASSERT_EQ(1u, code->cfg().entry_block()->preds().size());
+  auto stores = make_stores(type_class(method->get_class()));
+
+  RecordingSink sink;
+  track_source_block_coverage(sink, stores);
+
+  EXPECT_EQ(sink.get("~flow~violation~seen~method~cold~entry"), 1);
+  EXPECT_EQ(1u, compute(ViolationsHelper::Violation::kHotMethodColdEntry,
+                        code->cfg()));
+}
+
 TEST_F(SourceBlocksTest, parse_source_block_descriptor_round_trips_show) {
   SourceBlock sb(DexString::make_string("LFoo;.bar:()V"), 3,
                  {SourceBlock::Val(1.0f, 2.0f)});

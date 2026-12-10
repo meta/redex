@@ -224,9 +224,10 @@ bool is_less_than_for_any_value(
 // the same way `is_less_than_for_any_value` does (an undefined val on either
 // side suppresses the compare), so the counted violations cannot drift from the
 // ones `log_cfg_violations` prints.
-// A block whose SINGLE predecessor is its immediate dominator sits on a
+// A block whose SINGLE way in is an edge from its immediate dominator sits on a
 // straight-line edge: it has no back edge of its own, and every execution
-// reaches it directly from the dominator, so `count(block) <= count(dom)` must
+// reaches it directly from the dominator (the entry block never qualifies: the
+// method's start enters it too), so `count(block) <= count(dom)` must
 // hold. Amplification above the dominator requires some other predecessor, so
 // keeping the magnitude compare in this narrow case costs no loop
 // false-positives while retaining signal `dom_cold_block_hot` alone drops -- a
@@ -243,8 +244,8 @@ bool sole_inflow_is_dom(const cfg::Block* block, const cfg::Block* dom) {
   if (block == nullptr || dom == nullptr) {
     return false;
   }
-  const auto& preds = block->preds();
-  return preds.size() == 1 && preds.front()->src() == dom;
+  return block->is_uniquely_reached_via_pred() &&
+         block->preds().front()->src() == dom;
 }
 
 bool dom_cold_block_hot(
@@ -508,7 +509,9 @@ ViolationsAndPotentialViolations hot_no_hot_pred(Block* block,
     return {0, 0};
   }
 
-  if (block->preds().empty()) {
+  // The method's start also enters the entry block, and no edge in `preds()`
+  // records that, so its predecessors do not bound its count.
+  if (block->preds().empty() || block == block->cfg().entry_block()) {
     return {0, 0};
   }
 
@@ -709,7 +712,9 @@ ViolationsAndPotentialViolations hot_method_cold_entry_violations_tmpl(
     Block* block, const Fn& fn) {
   size_t sum{0};
   size_t possible_violations{0};
-  if (block->preds().empty()) {
+  // A loop header can be the entry block, so the entry block may have
+  // predecessors.
+  if (block == block->cfg().entry_block()) {
     auto* sb = get_first_source_block(block);
     if (sb != nullptr) {
       sb->foreach_val([&sum, &possible_violations](const auto& val) {
@@ -2151,7 +2156,7 @@ struct ViolationsHelper::ViolationsHelperImpl {
 
         void start_block(std::ostream& os, cfg::Block* b) {
           Base::start_block(os, b);
-          is_entry_block = b->preds().empty();
+          is_entry_block = b == b->cfg().entry_block();
           first_in_block = true;
         }
 

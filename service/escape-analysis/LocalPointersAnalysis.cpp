@@ -353,6 +353,10 @@ void default_instruction_handler(const IRInstruction* insn,
     env->set_pointers(RESULT_REGISTER, env->get_pointers(insn->src(0)));
   } else if (opcode::is_move_result_any(op)) {
     env->set_pointers(insn->dest(), env->get_pointers(RESULT_REGISTER));
+  } else if (op == IOPCODE_UNREACHABLE) {
+    // This instruction never runs (it follows a call that never returns), so
+    // its result, which a following `throw` uses, holds no object.
+    env->set_pointers(insn->dest(), PointerSet());
   } else if (insn->has_dest()) {
     escape_dest(insn, insn->dest(), env);
   } else if (insn->has_move_result_any()) {

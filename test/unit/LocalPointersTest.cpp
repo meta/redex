@@ -486,6 +486,68 @@ TEST_F(LocalPointersTest, collectExitingPointersWithThrow) {
               UnorderedElementsAre(0));
 }
 
+// static void check(Object o) {
+//   if (o == null) { Intrinsics.throwParameterIsNullNPE("o"); }  // inlined
+// }
+// Redex follows a call that never returns with `unreachable` and a `throw` of
+// its value, which throws nothing, so `o` does not escape.
+TEST_F(LocalPointersTest, throwAfterUnreachableThrowsNoParameter) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (if-nez v0 :ok)
+     (const-string "o")
+     (move-result-pseudo-object v1)
+     (invoke-static (v1) "LIntrinsics;.throwParameterIsNullNPE:(Ljava/lang/String;)V")
+     (unreachable v2)
+     (throw v2)
+     (:ok)
+     (return-void)
+    )
+  )");
+
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.calculate_exit_block();
+  auto invoke_to_summary_map = mark_all_invokes_as_non_escaping(*code);
+  ptrs::FixpointIterator fp_iter(cfg, invoke_to_summary_map);
+  fp_iter.run(ptrs::Environment());
+
+  auto summary = ptrs::get_escape_summary(fp_iter, *code,
+                                          /* result_may_be_pointer */ false);
+  EXPECT_THAT(unordered_unsafe_unwrap(summary.escaping_parameters),
+              UnorderedElementsAre());
+}
+
+// The result of an `unreachable` instruction, like null, reveals nothing about
+// a parameter's identity, so comparing the parameter with it lets nothing
+// escape even when comparisons count as escapes.
+TEST_F(LocalPointersTest, comparisonWithUnreachableValueIsLikeNull) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (invoke-static () "LFoo;.fail:()V")
+     (unreachable v1)
+     (if-eq v0 v1 :same)
+     (:same)
+     (return-void)
+    )
+  )");
+
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.calculate_exit_block();
+  auto invoke_to_summary_map = mark_all_invokes_as_non_escaping(*code);
+  ptrs::FixpointIterator fp_iter(cfg, invoke_to_summary_map,
+                                 &ALL_TYPE_AND_IDENTITY_USES);
+  fp_iter.run(ptrs::Environment());
+
+  auto summary = ptrs::get_escape_summary(fp_iter, *code,
+                                          /* result_may_be_pointer */ false);
+  EXPECT_THAT(unordered_unsafe_unwrap(summary.escaping_parameters),
+              UnorderedElementsAre());
+}
+
 /*
  * Given the following code snippet:
  *

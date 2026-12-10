@@ -7,9 +7,11 @@
 
 #include <gtest/gtest.h>
 
+#include "CppUtil.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IROpcode.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "ReduceGotos.h"
 #include "Show.h"
@@ -561,6 +563,8 @@ TEST_F(ReduceGotosTest, no_join_throw) {
   test(code_str, expected_str, 0, 0, 0);
 }
 
+// The return block's only remaining predecessor never ran, in no trace, so
+// neither did the return block.
 TEST_F(ReduceGotosTest, replace_return_src_blk) {
   const auto& code_str = R"(
     (
@@ -589,7 +593,7 @@ TEST_F(ReduceGotosTest, replace_return_src_blk) {
       (.src_block "LFoo;.bar:()V" 1 (0 0))
       (const v2 0)
       (move v1 v2)
-      (.src_block "LFoo;.bar:()V" 3 (0 1))
+      (.src_block "LFoo;.bar:()V" 3 (0 0))
       (return v2)
 
       (:true)
@@ -833,4 +837,182 @@ TEST_F(ReduceGotosTest, clone_return_block_splits_src_block_counts) {
   EXPECT_TRUE(found_split_clone)
       << "expected a clone carrying 40 * 30/40 == 30:\n"
       << show(cfg);
+}
+
+namespace {
+
+// A hot predecessor in a try region, which gets its own copy of the return
+// block, and a cold predecessor that falls through to the original return
+// block (source block 4). Returns the code after ReduceGotos.
+std::unique_ptr<IRCode> reduce_gotos_with_hot_try_and_cold_fallthrough() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:()V" 0 (1 1))
+      (const v2 0)
+      (if-eqz v0 :hot)
+
+      (.src_block "LFoo;.bar:()V" 1 (0 0))
+      (const v2 1)
+      (goto :end)
+
+      (:hot)
+      (.src_block "LFoo;.bar:()V" 3 (1 1))
+      (.try_start a)
+      (invoke-static () "LFoo;.mayThrow:()V")
+      (goto :end)
+      (.try_end a)
+
+      (.catch (a))
+      (.src_block "LFoo;.bar:()V" 5 (0 0))
+      (return v2)
+
+      (:end)
+      (.src_block "LFoo;.bar:()V" 4 (1 1))
+      (return v2)
+    )
+  )");
+  code->build_cfg();
+  auto stats = ReduceGotosPass::process_code(code.get());
+  EXPECT_EQ(stats.replaced_gotos_with_returns, 1u);
+  return code;
+}
+
+} // namespace
+
+// In coverage mode, the original return block's profile must be updated once
+// its hot goto predecessor has moved to a clone, even when no predecessor got
+// an appended return. The original is left reachable only from the cold
+// predecessor that falls through to it. A block whose only predecessor never
+// ran did not run either.
+TEST_F(ReduceGotosTest, clone_return_block_caps_original_in_coverage_mode) {
+  auto code = reduce_gotos_with_hot_try_and_cold_fallthrough();
+  auto& cfg = code->cfg();
+  bool found_original = false;
+  bool found_clone = false;
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb == nullptr) {
+      continue;
+    }
+    auto val = sb->get_val(0);
+    ASSERT_TRUE(val.has_value()) << show(cfg);
+    if (sb->id == SourceBlock::kSyntheticId) {
+      EXPECT_EQ(*val, 1.0f) << show(cfg);
+      found_clone = true;
+    } else if (sb->id == 4) {
+      EXPECT_EQ(*val, 0.0f)
+          << "original return block reached only from a cold block stayed "
+             "hot:\n"
+          << show(cfg);
+      EXPECT_EQ(sb->get_appear100(0), std::optional<float>(0.0f)) << show(cfg);
+      found_original = true;
+    }
+  }
+  EXPECT_TRUE(found_clone) << show(cfg);
+  EXPECT_TRUE(found_original) << show(cfg);
+}
+
+// With `disable_violation_fixes` set, the original return block keeps its
+// values, as before.
+TEST_F(ReduceGotosTest, clone_return_block_keeps_original_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto code = reduce_gotos_with_hot_try_and_cold_fallthrough();
+  auto& cfg = code->cfg();
+  bool found_original = false;
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb != nullptr && sb->id == 4) {
+      EXPECT_EQ(sb->get_val(0), std::optional<float>(1.0f)) << show(cfg);
+      EXPECT_EQ(sb->get_appear100(0), std::optional<float>(1.0f)) << show(cfg);
+      found_original = true;
+    }
+  }
+  EXPECT_TRUE(found_original) << show(cfg);
+}
+
+namespace {
+
+// The hot predecessor in a try region gets its own copy of the return block.
+// The original keeps two predecessors with the given profiles, one branching
+// to it and one falling through, and their immediate dominator, the switch,
+// ran. Returns the original's source block after ReduceGotos.
+SourceBlock::Val original_after_cloning_for_hot_pred(const std::string& c1,
+                                                     const std::string& c2,
+                                                     const std::string& hot) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (.src_block "LFoo;.bar:(II)I" 0 (1 100))
+      (const v2 0)
+      (switch v0 (:c1 :c2 :hot))
+      (.src_block "LFoo;.bar:(II)I" 1 (0 0))
+      (return v2)
+
+      (:c1 0)
+      (.src_block "LFoo;.bar:(II)I" 2 )" + c1 +
+                                            R"()
+      (if-eqz v1 :end)
+      (.src_block "LFoo;.bar:(II)I" 3 (0 0))
+      (invoke-static () "LFoo;.c1:()V")
+      (return v2)
+
+      (:c2 1)
+      (.src_block "LFoo;.bar:(II)I" 4 )" + c2 +
+                                            R"()
+      (invoke-static () "LFoo;.c2:()V")
+      (goto :end)
+
+      (:hot 2)
+      (.src_block "LFoo;.bar:(II)I" 6 )" + hot +
+                                            R"()
+      (.try_start a)
+      (invoke-static () "LFoo;.mayThrow:()V")
+      (goto :end)
+      (.try_end a)
+
+      (.catch (a))
+      (.src_block "LFoo;.bar:(II)I" 7 (0 0))
+      (return v2)
+
+      (:end)
+      (.src_block "LFoo;.bar:(II)I" 8 (1 100))
+      (return v2)
+    )
+  )");
+  code->build_cfg();
+  ReduceGotosPass::process_code(code.get());
+
+  auto& cfg = code->cfg();
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb != nullptr && sb->id == 8) {
+      always_assert_log(b->preds().size() == 2, "%s", SHOW(cfg));
+      return sb->get_at(0);
+    }
+  }
+  not_reached();
+}
+
+} // namespace
+
+// Both remaining predecessors never ran, so neither did the original, although
+// the switch that dominates it ran.
+TEST_F(ReduceGotosTest, clone_return_block_bounded_by_remaining_cold_preds) {
+  auto value = original_after_cloning_for_hot_pred("(0 0)", "(0 0)", "(1 100)");
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 0);
+  EXPECT_EQ(value->appear100, 0);
+}
+
+// The remaining predecessors ran in 40% and in 30% of the traces, which may be
+// disjoint, so the original can still appear in 70% of them.
+TEST_F(ReduceGotosTest, clone_return_block_bounded_by_sum_of_remaining_preds) {
+  auto value =
+      original_after_cloning_for_hot_pred("(1 40)", "(1 30)", "(1 30)");
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 1);
+  EXPECT_EQ(value->appear100, 70);
 }

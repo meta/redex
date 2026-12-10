@@ -36,7 +36,6 @@
 #include "Debug.h"
 #include "DexClass.h"
 #include "DexUtil.h"
-#include "Dominators.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "IROpcode.h"
@@ -330,6 +329,7 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
     }
 
     std::vector<std::pair<cfg::Block*, IRInstruction*>> insns_to_add;
+    bool moved_any_goto = false;
 
     // Count-preserving redistribution of `b`'s execution mass.
     //
@@ -475,6 +475,7 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
       }
 
       replaced_gotos++;
+      moved_any_goto = true;
     }
 
     for (const auto& pair : insns_to_add) {
@@ -485,34 +486,30 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
       src->push_back(cloned_insn);
     }
 
-    // After removing edges by adding return instructions to predecessors,
-    // we need to normalize the source blocks in the destination block `b`.
-    // The profiling data in `b` was valid when `b` had more predecessors,
-    // but becomes inconsistent after predecessor paths are eliminated.
-    // Only normalize if `b` still has predecessors (is still reachable).
-    // Scale `b` down by exactly the inflow that left it. Every SourceBlock in
-    // the block is scaled, chain included: they annotate the same program
-    // point, so they all describe the same reduced execution count.
+    // After moving goto edges away from `b` (to copies or appended returns),
+    // `b` runs only when one of its remaining predecessors hands control to
+    // it, so its source blocks must not claim more. Only normalize if `b` still
+    // has predecessors (is still reachable).
     //
-    // This supersedes the idom-normalize below rather than stacking with it:
-    // `normalize(idom_sb, sb, ...)` has factor `caller_val / callee_val`, so it
-    // sets `b`'s val equal to its dominator's -- the `count(b) ==
-    // count(idom(b))` assumption that is false for loop headers.
-    if (n_slots > 0 && !b->preds().empty()) {
+    // With counts, scale `b` down by exactly the inflow that left it. Every
+    // SourceBlock in the block is scaled, chain included: they annotate the
+    // same program point, so they all describe the same reduced execution
+    // count.
+    //
+    // Without counts, bound `b` by its remaining predecessors, as
+    // TailDuplication does (`scale_source_blocks`). Its immediate dominator
+    // bounds it too, but loosely: every path into `b` passes the dominator,
+    // which stays hot after every hot path into `b` has moved to a copy. And
+    // `normalize(idom_sb, sb, ...)` assigns the dominator's value to a positive
+    // value of `b` rather than capping it, which can raise it. With
+    // `disable_violation_fixes` set, `b` keeps its values, as before.
+    if (!moved_any_goto || b->preds().empty()) {
+      continue;
+    }
+    if (n_slots > 0) {
       source_blocks::apportion::shrink_by_departed(b, leaving_share);
-    } else if (!insns_to_add.empty() && !b->preds().empty() &&
-               !g_redex->disable_violation_fixes) {
-      auto doms = dominators::SimpleFastDominators<cfg::GraphInterface>(cfg);
-      auto* idom = doms.get_idom(b);
-      if (idom != nullptr) {
-        auto* idom_sb = source_blocks::get_last_source_block(idom);
-        if (idom_sb != nullptr) {
-          source_blocks::foreach_source_block(b, [&](auto* sb) {
-            source_blocks::normalize::normalize(
-                idom_sb, sb, std::min(idom_sb->vals_size, sb->vals_size));
-          });
-        }
-      }
+    } else if (!g_redex->disable_violation_fixes && b_sb != nullptr) {
+      source_blocks::scale_source_blocks(b);
     }
   }
 

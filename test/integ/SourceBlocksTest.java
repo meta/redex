@@ -136,6 +136,22 @@ public class SourceBlocksTest {
     }
   }
 
+  static class InheritedBase {
+    public void inherited() {}
+  }
+
+  static class InheritedSub extends InheritedBase {}
+
+  static class InheritedCaller {
+    public static void callInherited(InheritedSub s) {
+      s.inherited();
+    }
+  }
+
+  abstract static class AbstractHolder {
+    public abstract void lostBody();
+  }
+
     static class IDomBlockCounting {
 
     public void idom(int x) {

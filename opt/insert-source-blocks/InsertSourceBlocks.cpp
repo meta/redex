@@ -310,7 +310,9 @@ struct ProfileFile {
 
   using StringPos = std::pair<size_t, size_t>;
 
-  using MethodMeta = UnorderedMap<const DexMethodRef*, StringPos>;
+  // Rows other than access-method rows (those are in `access_methods`),
+  // keyed by the method definition with code each one names.
+  using MethodMeta = UnorderedMap<const DexMethod*, StringPos>;
   MethodMeta method_meta;
 
   using UnresolvedMethods = UnorderedSet<std::string_view>;
@@ -418,8 +420,15 @@ struct ProfileFile {
                 std::string(access_val->first).c_str());
         }
 
+        // Count a row as resolved only if it names a method definition with
+        // code. Rows are looked up by the method being instrumented, and only
+        // a method with code is instrumented, so no other row is ever used:
+        // not one that names an abstract, native or external method, and not
+        // one that names a pure ref, as a call `s.m()` on a `Sub` that
+        // inherits `m` names `Sub.m`, which no class defines.
         auto* mref = DexMethod::get_method</*kCheckFormat=*/true>(method_view);
-        if (mref == nullptr) {
+        const DexMethod* method = mref == nullptr ? nullptr : mref->as_def();
+        if (method == nullptr || method->get_code() == nullptr) {
           TRACE(METH_PROF,
                 6,
                 "failed to resolve %s",
@@ -429,7 +438,7 @@ struct ProfileFile {
         }
         TRACE(METH_PROF, 7, "Found normal method %s.",
               std::string(method_view).c_str());
-        meta.emplace(mref, string_pos);
+        meta.emplace(method, string_pos);
       }();
     }
 

@@ -1634,6 +1634,64 @@ TEST_F(SourceBlocksTest, test_methods_without_intermethod_violations) {
   ASSERT_EQ(metric.at("method~violation~hot~callee~cold~callers"), 0);
 }
 
+// A profile row other than an access-method row is resolved only by a method
+// definition with code, since only such a method is instrumented. The row for
+// `InheritedSub.inherited` stands for one from an older build in which
+// `InheritedSub` overrode `inherited`. Here only `InheritedBase` defines it,
+// and the call in `callInherited` still names `InheritedSub.inherited`, which
+// Redex sees as a pure ref. The row for `AbstractHolder.lostBody` stands
+// for one from an older build that gave it a body; here it is abstract. No
+// method can take either row's values, so the pass reports both rows as
+// unresolved, like the row for `gone`, which nothing references.
+TEST_F(SourceBlocksTest, profile_row_naming_no_method_with_code_is_unresolved) {
+  constexpr std::string_view kInherited =
+      "Lcom/facebook/redextest/SourceBlocksTest$InheritedSub;.inherited:()V";
+  constexpr std::string_view kGone =
+      "Lcom/facebook/redextest/SourceBlocksTest$InheritedSub;.gone:()V";
+  constexpr std::string_view kAbstract =
+      "Lcom/facebook/redextest/SourceBlocksTest$AbstractHolder;.lostBody:()V";
+  auto* inherited_ref = DexMethod::get_method(kInherited);
+  ASSERT_NE(inherited_ref, nullptr);
+  ASSERT_FALSE(inherited_ref->is_def());
+  ASSERT_EQ(DexMethod::get_method(kGone), nullptr);
+  auto* abstract_ref = DexMethod::get_method(kAbstract);
+  ASSERT_NE(abstract_ref, nullptr);
+  ASSERT_TRUE(abstract_ref->is_def());
+  ASSERT_EQ(abstract_ref->as_def()->get_code(), nullptr);
+
+  auto profile_path = get_configfiles_out_dir() + "/pure_ref_profile.csv";
+  {
+    std::ofstream out(profile_path);
+    out << "interaction,appear#\n"
+        << "ColdStart,4\n"
+        << "name,profiled_srcblks_exprs\n"
+        << kInherited << ",(0.5:0.6)\n"
+        << kGone << ",(0.5:0.6)\n"
+        << kAbstract << ",(0.5:0.6)\n";
+  }
+
+  InsertSourceBlocksPass isbp{};
+  run_passes({&isbp}, nullptr, Json::nullValue, [&](const auto&) {
+    enable_pass(isbp);
+    set_profile(isbp, std::string(profile_path));
+  });
+
+  const auto& metrics = pass_manager->get_pass_info().at(0).metrics;
+  EXPECT_EQ(metrics.at("avg_unresolved_methods_100"), 300);
+
+  std::ifstream ifs(get_configfiles_out_dir() +
+                    "/meta/redex-isb-unresolved-methods.txt");
+  std::vector<std::string> unresolved;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    unresolved.push_back(line);
+  }
+  EXPECT_EQ(
+      unresolved,
+      std::vector<std::string>({std::string(kAbstract), std::string(kGone),
+                                std::string(kInherited)}));
+}
+
 namespace {
 namespace access_methods {
 

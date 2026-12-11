@@ -32,17 +32,6 @@ class HotColdMethodSpecializingPass : public Pass {
     uint64_t original_code_units{0};
     uint64_t hot_code_units{0};
     uint64_t cold_code_units{0};
-    bool empty() const {
-      return methods_with_efficient_cold_frontier +
-                     methods_with_inefficient_cold_frontier ==
-                 0 &&
-             unspecializable_cold_code == 0 &&
-             methods_with_unknown_supertypes == 0 &&
-             proposed_cold_frontier_blocks + pruned_cold_frontier_blocks +
-                     selected_cold_frontier_blocks ==
-                 0 &&
-             original_code_units == 0;
-    }
     Stats& operator+=(const Stats& other) {
       methods_with_efficient_cold_frontier +=
           other.methods_with_efficient_cold_frontier;

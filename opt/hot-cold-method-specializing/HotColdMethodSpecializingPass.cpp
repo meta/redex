@@ -673,59 +673,51 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
   shrinker::Shrinker shrinker(stores, scope, init_classes_with_side_effects,
                               conf, shrinker_config, min_sdk);
 
-  Stats stats;
-  std::mutex stats_mutex;
-  InsertOnlyConcurrentMap<DexClass*, std::vector<DexMethod*>>
+  ConcurrentMap<DexClass*, std::vector<DexMethod*>>
       specialized_methods_by_class;
-  walk::parallel::classes(scope, [&](DexClass* cls) {
+  auto is_candidate = [&](DexMethod* method) {
+    auto* cls = type_class(method->get_class());
     for (auto& str : m_config.blocklist) {
       if (cls->get_deobfuscated_name_or_empty().starts_with(str)) {
-        return;
+        return false;
       }
     }
-
-    std::vector<DexMethod*> specialized_methods;
-    for (auto* method : cls->get_all_methods()) {
-      if (!method::is_optimizable(method) || method::is_any_init(method) ||
-          method->rstate.should_not_outline()) {
-        continue;
-      }
-      if (method->is_virtual() && (non_true_virtuals.count(method) == 0u)) {
-        continue;
-      }
-
-      DexMethod* cold_copy{nullptr};
-      auto local_stats = analyze_and_specialize(m_config, m_iteration, naming,
-                                                method, &cold_copy, &shrinker);
-      if (local_stats.empty()) {
-        continue;
-      }
-
-      {
-        std::lock_guard<std::mutex> m_lock(stats_mutex);
-        stats += local_stats;
-      }
-
-      if (cold_copy == nullptr) {
-        continue;
-      }
-
-      TRACE(HCMS, 5, "=== %s (%u => %u + %u)\n--- hot:\n%s\n--- cold:\n%s",
-            SHOW(method), (unsigned)local_stats.original_code_units,
-            (unsigned)local_stats.hot_code_units,
-            (unsigned)local_stats.cold_code_units,
-            SHOW(method->get_code()->cfg()),
-            SHOW(cold_copy->get_code()->cfg()));
-
-      specialized_methods.push_back(cold_copy);
+    if (!method::is_optimizable(method) || method::is_any_init(method) ||
+        method->rstate.should_not_outline()) {
+      return false;
     }
+    return !method->is_virtual() || non_true_virtuals.count(method) != 0u;
+  };
+  // A few classes hold several of the most expensive methods, so each method
+  // is its own unit of work. The cold copies are added to their classes
+  // afterwards, which keeps every class's method list unchanged while the
+  // walk reads it.
+  const auto stats = walk::parallel::methods_individually<Stats>(
+      scope, is_candidate, [&](DexMethod* method) {
+        DexMethod* cold_copy{nullptr};
+        auto local_stats = analyze_and_specialize(
+            m_config, m_iteration, naming, method, &cold_copy, &shrinker);
+        if (cold_copy == nullptr) {
+          return local_stats;
+        }
 
-    if (!specialized_methods.empty()) {
-      specialized_methods_by_class.emplace(cls, std::move(specialized_methods));
-    }
-  });
+        TRACE(HCMS, 5, "=== %s (%u => %u + %u)\n--- hot:\n%s\n--- cold:\n%s",
+              SHOW(method), (unsigned)local_stats.original_code_units,
+              (unsigned)local_stats.hot_code_units,
+              (unsigned)local_stats.cold_code_units,
+              SHOW(method->get_code()->cfg()),
+              SHOW(cold_copy->get_code()->cfg()));
 
-  // Add specialized methods to their owning classes
+        specialized_methods_by_class.update(
+            type_class(method->get_class()),
+            [cold_copy](DexClass*, std::vector<DexMethod*>& methods, bool) {
+              methods.push_back(cold_copy);
+            });
+        return local_stats;
+      });
+
+  // Add specialized methods to their owning classes. `add_method` keeps a
+  // class's methods sorted, so the order of the cold copies does not matter.
   UnorderedBag<DexClass*> classes;
   for (auto& p : UnorderedIterable(specialized_methods_by_class)) {
     classes.insert(p.first);

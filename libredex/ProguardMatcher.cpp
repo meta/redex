@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <boost/regex.hpp>
 #include <fstream>
 #include <iostream>
@@ -300,16 +301,42 @@ void build_extends_or_implements_hierarchy(const Scope& scope,
 }
 
 /*
+ * Keep rules are applied in parallel, one rule per thread, and a rule that
+ * matches a class also writes the keep state of other classes: the fields and
+ * methods of the class's superclasses, and the classes that
+ * `includedescriptorclasses` names. `ReferencedState` packs its flags into
+ * bit-fields, so two threads that write flags of the same class or member at
+ * once can lose one of the writes. So every read or write of the keep state of
+ * a class or of one of its members happens under that class's lock, and a
+ * thread holds one such lock at a time.
+ */
+class ClassLocks {
+ public:
+  std::unique_lock<std::mutex> lock(const DexClass* cls) {
+    return std::unique_lock<std::mutex>(
+        m_locks[reinterpret_cast<uintptr_t>(cls) % LOCKS]);
+  }
+
+ private:
+  // Classes are aligned by 8. Shard size should be (co-)prime for good
+  // distribution.
+  static constexpr size_t LOCKS = 1039u;
+  std::array<std::mutex, LOCKS> m_locks;
+};
+
+/*
  * This class contains the logic for matching against a single keep rule.
  */
 class KeepRuleMatcher {
  public:
   KeepRuleMatcher(RuleType rule_type,
                   const KeepSpec& keep_rule,
-                  RegexMap& regex_map)
+                  RegexMap& regex_map,
+                  ClassLocks& class_locks)
       : m_rule_type(rule_type),
         m_keep_rule(keep_rule),
-        m_regex_map(regex_map) {}
+        m_regex_map(regex_map),
+        m_class_locks(class_locks) {}
 
   ~KeepRuleMatcher() {
     TRACE(PGR, 3, "%s matched %zu classes and %zu members",
@@ -345,6 +372,8 @@ class KeepRuleMatcher {
 
   template <class DexMember>
   void apply_rule(DexMember*);
+
+  void keep_descriptor_classes();
 
   void apply_field_keeps(const DexClass* cls);
 
@@ -399,6 +428,11 @@ class KeepRuleMatcher {
   RuleType m_rule_type;
   const KeepSpec& m_keep_rule;
   RegexMap& m_regex_map;
+  ClassLocks& m_class_locks;
+  // The classes that `includedescriptorclasses` names in the descriptors of
+  // the members this rule kept, which `keep_descriptor_classes` keeps once the
+  // lock of the members' class is released.
+  std::vector<DexClass*> m_descriptor_classes;
 
   std::mutex m_warn_mutex;
   UnorderedSet<std::string> m_already_warned;
@@ -757,11 +791,8 @@ bool KeepRuleMatcher::process_mark_conditionally(const DexClass* cls) {
 // bits to the class, members and appropriate classes and members
 // in the class hierarchy.
 //
-// Parallelization note: We parallelize process_keep, and this function will be
-// eventually executed concurrently. There are potential races in rstate:
-// (1) m_keep and (2) m_(un)set_allow(shrinking|obfuscation). These values are
-// always overwritten. These WAW (write-after-write) races are benign and do not
-// affect the results.
+// This function runs concurrently for different rules; see `ClassLocks` for
+// how it writes the keep state of each class it reaches.
 void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
   // First check to see if we need to mark conditionally to see if all
   // field and method rules match i.e. we have a -keepclasseswithmembers
@@ -780,6 +811,7 @@ void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
     maybe_warn(oss.str());
   }
   if (m_keep_rule.mark_classes || m_keep_rule.mark_conditionally) {
+    auto lock = m_class_locks.lock(cls);
     bool could_delete = can_delete(cls);
     apply_keep_modifiers(m_keep_rule, cls);
     impl::KeepState::set_has_keep(cls, &m_keep_rule);
@@ -799,15 +831,33 @@ void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
   // Walk up the hierarchy performing seed marking.
   DexClass* class_to_mark = cls;
   while (class_to_mark != nullptr && !class_to_mark->is_external()) {
-    // Mark unconditionally.
-    apply_field_keeps(class_to_mark);
-    apply_method_keeps(class_to_mark);
+    {
+      // Mark unconditionally.
+      auto lock = m_class_locks.lock(class_to_mark);
+      apply_field_keeps(class_to_mark);
+      apply_method_keeps(class_to_mark);
+    }
+    keep_descriptor_classes();
     auto* typ = class_to_mark->get_super_class();
     if (typ == nullptr) {
       break;
     }
     class_to_mark = type_class(typ);
   }
+}
+
+// Keeps the classes that `includedescriptorclasses` named in the descriptors of
+// the members this rule kept, each under its own lock.
+void KeepRuleMatcher::keep_descriptor_classes() {
+  for (auto* cls : m_descriptor_classes) {
+    auto lock = m_class_locks.lock(cls);
+    impl::KeepState::set_has_keep(cls, &m_keep_rule);
+    if (cls->rstate.report_whyareyoukeeping()) {
+      TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(cls),
+            show_keep(m_keep_rule).c_str());
+    }
+  }
+  m_descriptor_classes.clear();
 }
 
 // This function is also executed concurrently.
@@ -854,11 +904,7 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
       member->gather_types_shallow(types);
       for (const auto* type : types) {
         if (auto* cls = type_class(type::get_element_type_if_array(type))) {
-          impl::KeepState::set_has_keep(cls, &m_keep_rule);
-          if (cls->rstate.report_whyareyoukeeping()) {
-            TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(cls),
-                  show_keep(m_keep_rule).c_str());
-          }
+          m_descriptor_classes.push_back(cls);
         }
       }
     }
@@ -876,19 +922,25 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
 
 void KeepRuleMatcher::keep_processor(DexClass* cls) {
   switch (m_rule_type) {
-  case RuleType::WHY_ARE_YOU_KEEPING:
+  case RuleType::WHY_ARE_YOU_KEEPING: {
+    auto lock = m_class_locks.lock(cls);
     process_whyareyoukeeping(cls);
     break;
+  }
   case RuleType::KEEP:
   case RuleType::KEEP_NATIVE:
     mark_class_and_members_for_keep(cls);
     break;
-  case RuleType::ASSUME_NO_SIDE_EFFECTS:
+  case RuleType::ASSUME_NO_SIDE_EFFECTS: {
+    auto lock = m_class_locks.lock(cls);
     process_assumenosideeffects(cls);
     break;
-  case RuleType::ASSUME_VALUES:
+  }
+  case RuleType::ASSUME_VALUES: {
+    auto lock = m_class_locks.lock(cls);
     process_assumevalues(cls);
     break;
+  }
   }
 }
 
@@ -942,24 +994,16 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
                                    bool process_external) {
   Timer t("Process keep for " + to_string(rule_type));
 
-  // Classes are aligned by 8. Shard size should be (co-)prime for good
-  // distribution.
-  constexpr size_t LOCKS = 1039u;
-  std::array<std::mutex, LOCKS> locks;
-  auto get_lock = [&locks](const DexClass* cls) -> std::mutex& {
-    return locks[reinterpret_cast<uintptr_t>(cls) % LOCKS];
-  };
+  ClassLocks class_locks;
 
-  auto process_single_keep = [process_external,
-                              &get_lock](ClassMatcher& class_match,
-                                         KeepRuleMatcher& rule_matcher,
-                                         DexClass* cls) {
+  auto process_single_keep = [process_external](ClassMatcher& class_match,
+                                                KeepRuleMatcher& rule_matcher,
+                                                DexClass* cls) {
     // Skip external classes.
     if (cls == nullptr || (!process_external && cls->is_external())) {
       return;
     }
     if (class_match.match(cls)) {
-      std::unique_lock<std::mutex> lock(get_lock(cls));
       rule_matcher.keep_processor(cls);
     }
   };
@@ -968,7 +1012,7 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
   auto wq = workqueue_foreach<const KeepSpec*>([&](const KeepSpec* keep_rule) {
     RegexMap regex_map;
     ClassMatcher class_match(*keep_rule, &m_matching_strings_cache);
-    KeepRuleMatcher rule_matcher(rule_type, *keep_rule, regex_map);
+    KeepRuleMatcher rule_matcher(rule_type, *keep_rule, regex_map, class_locks);
 
     for (const auto& cls : m_classes) {
       process_single_keep(class_match, rule_matcher, cls);
@@ -997,7 +1041,8 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
       for (const auto& className : keep_rule.class_spec.classNames) {
         if (!classname_contains_wildcard(className.name)) {
           DexClass* cls = find_single_class(className.name);
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map);
+          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map,
+                                       class_locks);
           process_single_keep(class_match, rule_matcher, cls);
           classify_rules(rule_matcher, rule_type, &keep_rule);
         } else {
@@ -1014,7 +1059,8 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
           !classname_contains_wildcard(extendsClassName)) {
         DexClass* super = find_single_class(extendsClassName);
         if (super != nullptr) {
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map);
+          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map,
+                                       class_locks);
           auto children = get_all_children(m_hierarchy, super->get_type());
           process_single_keep(class_match, rule_matcher, super);
           for (auto const* type : children) {

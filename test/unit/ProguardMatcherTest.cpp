@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "Creators.h"
@@ -19,6 +20,7 @@
 #include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
+#include "Show.h"
 
 using namespace keep_rules;
 
@@ -275,4 +277,87 @@ TEST_F(ProguardMatcherTest, any_args_many_reference_params) {
 
   EXPECT_TRUE(config->rstate.assumenosideeffects());
   EXPECT_FALSE(other->rstate.assumenosideeffects());
+}
+
+// Keep rules with a wildcard class name are matched in parallel. A rule that
+// matches a class also applies its member specifications to the members of the
+// class's superclasses, so rules matching different subclasses write the keep
+// state of the same superclass members concurrently.
+TEST_F(ProguardMatcherTest, parallel_rules_keep_shared_superclass_members) {
+  constexpr size_t kMethods = 64;
+  constexpr size_t kSubclasses = 32;
+  const std::string base_name = "Lcom/redextest/Base;";
+
+  Scope scope;
+  ClassCreator base_creator(DexType::make_type(base_name));
+  base_creator.set_super(type::java_lang_Object());
+  std::vector<DexMethod*> base_methods;
+  for (size_t i = 0; i < kMethods; ++i) {
+    auto* method =
+        DexMethod::make_method(base_name + ".m" + std::to_string(i) + ":()V")
+            ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+    method->set_deobfuscated_name(show(method));
+    base_creator.add_method(method);
+    base_methods.push_back(method);
+  }
+  scope.push_back(base_creator.create());
+
+  std::ostringstream rules;
+  for (size_t i = 0; i < kSubclasses; ++i) {
+    auto sub = "Sub" + std::to_string(i) + "X";
+    scope.push_back(create_class("Lcom/redextest/" + sub + ";", base_name));
+    rules << (i % 2 == 0 ? "-keep" : "-keep,allowshrinking")
+          << " class com.redextest." << sub << "* { <methods>; }\n";
+  }
+
+  ProguardConfiguration config;
+  std::istringstream rules_stream(rules.str());
+  proguard_parser::parse(rules_stream, &config);
+  ASSERT_TRUE(config.ok);
+  process_proguard_rules(ProguardMap(), scope, {}, config,
+                         /* keep_all_annotation_classes */ false);
+
+  // A -keep rule without allowshrinking matches every Base method.
+  for (const auto* method : base_methods) {
+    EXPECT_FALSE(method->rstate.can_delete()) << show(method);
+  }
+}
+
+// A -keep,includedescriptorclasses rule keeps the classes in the descriptors of
+// the members it keeps. Rules matching different classes keep the same
+// descriptor class concurrently with a rule that matches it directly.
+TEST_F(ProguardMatcherTest, parallel_rules_keep_shared_descriptor_class) {
+  constexpr size_t kHolders = 32;
+  const std::string desc_name = "Lcom/redextest/Desc;";
+
+  Scope scope;
+  auto* desc = create_class(desc_name);
+  scope.push_back(desc);
+
+  std::ostringstream rules;
+  rules << "-keep class com.redextest.Desc* { *; }\n";
+  for (size_t i = 0; i < kHolders; ++i) {
+    auto holder = "Holder" + std::to_string(i) + "X";
+    auto holder_name = "Lcom/redextest/" + holder + ";";
+    ClassCreator holder_creator(DexType::make_type(holder_name));
+    holder_creator.set_super(type::java_lang_Object());
+    auto* use =
+        DexMethod::make_method(holder_name + ".use:(" + desc_name + ")V")
+            ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+    use->set_deobfuscated_name(show(use));
+    holder_creator.add_method(use);
+    scope.push_back(holder_creator.create());
+    rules << "-keep,includedescriptorclasses class com.redextest." << holder
+          << "* { <methods>; }\n";
+  }
+
+  ProguardConfiguration config;
+  std::istringstream rules_stream(rules.str());
+  proguard_parser::parse(rules_stream, &config);
+  ASSERT_TRUE(config.ok);
+  process_proguard_rules(ProguardMap(), scope, {}, config,
+                         /* keep_all_annotation_classes */ false);
+
+  EXPECT_FALSE(desc->rstate.can_delete());
+  EXPECT_FALSE(desc->rstate.can_rename());
 }

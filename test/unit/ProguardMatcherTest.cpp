@@ -361,3 +361,75 @@ TEST_F(ProguardMatcherTest, parallel_rules_keep_shared_descriptor_class) {
   EXPECT_FALSE(desc->rstate.can_delete());
   EXPECT_FALSE(desc->rstate.can_rename());
 }
+
+// `includedescriptorclasses` keeps the classes in a kept member's descriptor.
+// The member's own class is not part of its descriptor, and
+// `-keepclassmembers` keeps no class, so `A` stays removable and renamable.
+TEST_F(ProguardMatcherTest, includedescriptorclasses_method_keeps_no_owner) {
+  auto* arg_cls = create_class("LArg;");
+  auto* ret_cls = create_class("LRet;");
+  ClassCreator creator{DexType::make_type("LA;")};
+  creator.set_super(type::java_lang_Object());
+  auto* method = DexMethod::make_method("LA;.f:(LArg;)LRet;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  creator.add_method(method);
+  auto* a_cls = creator.create();
+
+  auto pg_config = process_and_get_proguard_config({{a_cls, arg_cls, ret_cls}},
+                                                   R"(
+    -keepclassmembers,includedescriptorclasses class A { Ret f(Arg); }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  EXPECT_TRUE(root(method));
+  EXPECT_TRUE(root(arg_cls));
+  EXPECT_TRUE(root(ret_cls));
+  EXPECT_TRUE(can_delete(a_cls));
+  EXPECT_TRUE(can_rename(a_cls));
+}
+
+TEST_F(ProguardMatcherTest, includedescriptorclasses_field_keeps_no_owner) {
+  auto* type_cls = create_class("LT;");
+  ClassCreator creator{DexType::make_type("LA;")};
+  creator.set_super(type::java_lang_Object());
+  auto* field = DexField::make_field("LA;.f:LT;")->make_concrete(ACC_PUBLIC);
+  creator.add_field(field);
+  auto* a_cls = creator.create();
+
+  auto pg_config = process_and_get_proguard_config({{a_cls, type_cls}}, R"(
+    -keepclassmembers,includedescriptorclasses class A { T f; }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  EXPECT_TRUE(root(field));
+  EXPECT_TRUE(root(type_cls));
+  EXPECT_TRUE(can_delete(a_cls));
+  EXPECT_TRUE(can_rename(a_cls));
+}
+
+// A keep rule also keeps the matching members a class inherits. Their
+// declaring superclass is not part of their descriptors, so the rule does not
+// keep `A`, although it keeps `B`.
+TEST_F(ProguardMatcherTest,
+       includedescriptorclasses_inherited_method_keeps_no_owner) {
+  auto* ret_cls = create_class("LRet;");
+  ClassCreator creator{DexType::make_type("LA;")};
+  creator.set_super(type::java_lang_Object());
+  auto* method = DexMethod::make_method("LA;.f:()LRet;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  creator.add_method(method);
+  auto* a_cls = creator.create();
+  auto* b_cls = create_class("LB;", "LA;");
+
+  auto pg_config = process_and_get_proguard_config({{a_cls, b_cls, ret_cls}},
+                                                   R"(
+    -keep,includedescriptorclasses class B { Ret f(); }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  EXPECT_TRUE(root(b_cls));
+  EXPECT_TRUE(root(method));
+  EXPECT_TRUE(root(ret_cls));
+  EXPECT_TRUE(can_delete(a_cls));
+  EXPECT_TRUE(can_rename(a_cls));
+}

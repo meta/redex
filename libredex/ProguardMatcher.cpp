@@ -885,6 +885,18 @@ void KeepRuleMatcher::process_assumevalues(DexClass* cls) {
   apply_method_keeps(cls);
 }
 
+// The types in a member's descriptor: a field's type, or a method's return and
+// parameter types. The member's own class is not part of its descriptor.
+void gather_descriptor_types(const DexField* field,
+                             std::vector<const DexType*>& types) {
+  types.push_back(field->get_type());
+}
+
+void gather_descriptor_types(const DexMethod* method,
+                             std::vector<const DexType*>& types) {
+  method->get_proto()->gather_types(types);
+}
+
 template <class DexMember>
 void KeepRuleMatcher::apply_rule(DexMember* member) {
   switch (m_rule_type) {
@@ -901,7 +913,7 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
     }
     if (impl::KeepState::includedescriptorclasses(member)) {
       std::vector<const DexType*> types;
-      member->gather_types_shallow(types);
+      gather_descriptor_types(member, types);
       for (const auto* type : types) {
         if (auto* cls = type_class(type::get_element_type_if_array(type))) {
           m_descriptor_classes.push_back(cls);

@@ -359,6 +359,12 @@ TEST_F(RenameClassesV2Test, majorVersionLetterIsUnknownBeforeEvalPass) {
   auto& pass = pass_with_package_letter("from_major_version");
   const RenameClassesPassV2::NameLayout layout{1, 0};
   EXPECT_THROW(pass.make_class_name(0, layout), RedexException);
+  EXPECT_THROW(pass.get_package_letter(), RedexException);
+}
+
+TEST_F(RenameClassesV2Test, pinnedPackageLetterIsKnownWhenConfigured) {
+  EXPECT_EQ(pass_with_package_letter("X").get_package_letter(), 'X');
+  EXPECT_EQ(pass_with_package_letter("W").get_package_letter(), 'W');
 }
 
 TEST_F(RenameClassesV2Test, rejectsOtherPackageLetters) {

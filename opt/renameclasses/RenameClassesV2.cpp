@@ -168,8 +168,15 @@ char get_package_letter_from_version_name(
 
 } // namespace
 
+char RenameClassesPassV2::get_package_letter() const {
+  always_assert_log(m_package_letter.has_value(),
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "gives a letter only in eval_pass");
+  return *m_package_letter;
+}
+
 // Returns the class descriptor that writes `value` with `digits` base-62
-// digits in the package `m_package_letter`, such as `LX/0a;`.
+// digits in the package `get_package_letter()`, such as `LX/0a;`.
 std::string RenameClassesPassV2::encode_class_name(uint32_t value,
                                                    size_t digits) const {
   const uint64_t names_of_width = pow_base(digits);
@@ -177,10 +184,8 @@ std::string RenameClassesPassV2::encode_class_name(uint32_t value,
   std::array<char, Locator::encoded_global_class_index_max> array;
   char* descriptor = array.data();
   always_assert(value != Locator::invalid_global_class_index);
-  always_assert_log(m_package_letter.has_value(),
-                    "RenameClassesPassV2.package_letter from_major_version "
-                    "gives a letter only in eval_pass");
-  Locator::encodeGlobalClassIndex(value, digits, *m_package_letter, descriptor);
+  Locator::encodeGlobalClassIndex(value, digits, get_package_letter(),
+                                  descriptor);
   always_assert_log(facebook::Locator::decodeRenamedClassIndex(descriptor) ==
                         value,
                     "global class index didn't roundtrip; %s generated from "

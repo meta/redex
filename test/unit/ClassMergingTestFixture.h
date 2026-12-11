@@ -117,6 +117,9 @@ class ClassMergingTest : public RedexTest {
     json["android_sdk_api_21_file"] = api_file;
     json["ClassMergingPass"]["preserve_unanimous_field_types"] =
         preserve_unanimous_field_types;
+    for (const auto& key : m_pass_config.getMemberNames()) {
+      json["ClassMergingPass"][key] = m_pass_config[key];
+    }
     for (const auto& model : models) {
       json["ClassMergingPass"]["models"].append(model);
     }
@@ -153,6 +156,8 @@ class ClassMergingTest : public RedexTest {
   Scope m_scope;
   DexClass* m_base{nullptr};
   std::vector<DexMethod*> m_hot_methods;
+  // More ClassMergingPass options for `run_merging`.
+  Json::Value m_pass_config{Json::objectValue};
   // The dex version `run_merging` runs with.
   int32_t m_input_dex_version{dex_version::kBaseline};
   // Framework classes `run_merging` lists in the SDK API file besides Object.

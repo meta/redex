@@ -63,6 +63,14 @@ class RenameClassesPassV2 : public Pass {
  public:
   RenameClassesPassV2() : Pass("RenameClassesPassV2") {}
 
+  std::string get_config_doc() override {
+    return "Gives eligible app classes short names such as `X.A1c` and "
+           "updates type references, generic signatures, and supported "
+           "layout XML references. Use keep rules for classes that code "
+           "looks up by name. Run `MakePublicPass` afterward so moving "
+           "classes to a new package does not break package-private access.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
@@ -76,18 +84,57 @@ class RenameClassesPassV2 : public Pass {
   }
 
   void bind_config() override {
-    bind("rename_annotations", false, m_rename_annotations);
-    bind("force_rename_hierarchies", {}, m_force_rename_hierarchies);
-    bind("allow_layout_rename_packages", {}, m_allow_layout_rename_packages);
-    bind("dont_rename_hierarchies", {}, m_dont_rename_hierarchies);
-    bind("dont_rename_annotated", {}, m_dont_rename_annotated);
-    bind("dont_rename_specific", {}, m_dont_rename_specific);
-    bind("dont_rename_packages", {}, m_dont_rename_packages);
+    bind("rename_annotations", false, m_rename_annotations,
+         "Lets the pass shorten annotation type names, not just ordinary "
+         "class names. Leave it off for annotation types looked up by "
+         "name, and do not include those types in "
+         "`force_rename_hierarchies`.");
+    bind("force_rename_hierarchies", {}, m_force_rename_hierarchies,
+         "Renames the listed types and all their subclasses and "
+         "implementors even when a keep rule or any other exclusion would "
+         "protect them; only classes present in the input are matched. "
+         "Class-name string literals in bytecode are updated for these "
+         "classes, but names that come from outside the code are not. "
+         "Entries starting with `#` are ignored.");
+    bind("allow_layout_rename_packages", {}, m_allow_layout_rename_packages,
+         "Lets Redex rename classes referenced by layout XML and update "
+         "those references. Give slash-separated package prefixes such as "
+         "`com/example/`, without a leading `L`; the trailing slash avoids "
+         "matching similarly named packages.");
+    bind("dont_rename_hierarchies", {}, m_dont_rename_hierarchies,
+         "List DEX descriptors to keep the names of those types and their "
+         "subclasses or implementors unless force-renamed. Entries "
+         "starting with `#` are ignored.");
+    bind("dont_rename_annotated", {}, m_dont_rename_annotated,
+         "List annotation type descriptors such as "
+         "`Lcom/example/KeepName;` to keep the names of classes directly "
+         "marked with them in the input. Annotations on members do not "
+         "count, and `force_rename_hierarchies` takes precedence.");
+    bind("dont_rename_specific", {}, m_dont_rename_specific,
+         "Use full descriptors such as `Lcom/example/Foo;` to keep "
+         "specific names without excluding subclasses from renaming.");
+    bind("dont_rename_packages", {}, m_dont_rename_packages,
+         "Exclude classes from ordinary renaming with package prefixes "
+         "such as `com/example/api/`, without a leading `L`. Matching is "
+         "literal: `com/example/a` also matches `com/example/abc/`.");
     bind("dont_rename_types_with_reflection", {},
-         m_dont_rename_types_with_reflection);
-    bind("package_prefix", "", m_package_prefix);
+         m_dont_rename_types_with_reflection,
+         "List original descriptors of app classes or interfaces whose "
+         "methods use the class name of the code that calls them. When "
+         "code calls a method defined on a listed type, Redex keeps the "
+         "calling class's name; calls to library methods such as "
+         "`Class.forName` do not count.");
+    bind("package_prefix", "", m_package_prefix,
+         "Inserted after the `L` of every new class name, so names become "
+         "`L<prefix>X/<n>;` instead of `LX/<n>;`; give an internal package "
+         "path ending in `/` (for example `com/example/sdk/`), since it is "
+         "inserted as is. Useful to keep the renamed classes of a library "
+         "apart from those of an app that embeds it.");
     bind("avoid_type_lookup_table_collisions", false,
-         m_avoid_type_lookup_table_collisions);
+         m_avoid_type_lookup_table_collisions,
+         "In the main app's dex files, skips generated names that would "
+         "collide in Android's class lookup table. This can reduce lookup "
+         "probing but may make the generated names longer.");
     trait(Traits::Pass::unique, true);
   }
 

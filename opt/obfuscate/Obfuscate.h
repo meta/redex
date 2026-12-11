@@ -13,6 +13,20 @@ class ObfuscatePass : public Pass {
  public:
   ObfuscatePass() : Pass("ObfuscatePass") {}
 
+  std::string get_config_doc() override {
+    return "Renames fields and methods (classes are renamed by "
+           "`RenameClassesPassV2`) to short generated identifiers of three "
+           "or more characters, avoiding names that would collide with "
+           "members that keep their names, and giving a virtual method and "
+           "all its overrides the same new name. Members kept by a `-keep` "
+           "rule without `allowobfuscation`, constructors and static "
+           "initializers, members of library classes, and virtual methods "
+           "that override or implement library methods keep their names. "
+           "References are retargeted to the renamed definitions, which can "
+           "make a class public when such a reference comes from another "
+           "package.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;

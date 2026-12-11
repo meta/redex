@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Debug.h"
 #include "DexAsm.h"
 #include "IRAssembler.h"
@@ -2251,6 +2252,57 @@ TEST_F(ControlFlowTest,
     )
   )");
   EXPECT_CODE_EQ(expected.get(), code.get());
+}
+
+// Code that may not throw, inserted after a throwing instruction at the end of
+// its block, starts a segment of its own, which takes a copy of the throwing
+// instruction's source block.
+TEST_F(ControlFlowTest,
+       insertion_without_throw_edges_covers_code_after_a_throw) {
+  auto run = [&]() {
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (load-param-object v1)
+        (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+        (const v0 1)
+        (iput v0 v1 "LFoo;.f:I")
+        (return-void)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    auto* move = new IRInstruction(OPCODE_MOVE);
+    move->set_dest(cfg.allocate_temp())->set_src(0, 0);
+    cfg.insert_after(find_first(cfg, OPCODE_IPUT), move);
+    code->clear_cfg();
+    return assembler::to_s_expr(code.get());
+  };
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (const v0 1)
+      (iput v0 v1 "LFoo;.f:I")
+      (.src_block "LFoo;.bar:()V" 4294967295 (0.5 1.0))
+      (move v2 v0)
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(assembler::to_s_expr(expected.get()), run());
+
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto unchanged = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
+      (const v0 1)
+      (iput v0 v1 "LFoo;.f:I")
+      (move v2 v0)
+      (return-void)
+    )
+  )");
+  EXPECT_EQ(assembler::to_s_expr(unchanged.get()), run());
 }
 
 // An invoke inserted last may still get its move-result in a later insert, and

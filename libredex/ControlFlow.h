@@ -882,7 +882,10 @@ class ControlFlowGraph {
   //    own, completes the instruction before it, which gets the copy then.
   //    The instruction's own segment, when it has no source block, gets a
   //    synthetic copy of the source block of the segment the instructions were
-  //    inserted into, if that one follows them.
+  //    inserted into, if that one follows them. Inserted code that may not
+  //    throw, in a segment without a source block that starts after an
+  //    instruction that may throw, makes that segment start with a synthetic
+  //    copy of the source block of the instruction's own segment the same way.
   //
   // insert insns before position
   // return a boolean:
@@ -1235,6 +1238,14 @@ class ControlFlowGraph {
                                                 const IRList::iterator& first,
                                                 const IRList::iterator& last,
                                                 const IRInstruction* replaced);
+
+  // Gives the segment that code `insert` put between `first` and `last` into
+  // `b` lands in, when none of that code may throw, the source block the
+  // comment on the insertion methods describes.
+  void copy_source_block_before_inserted_code(Block* b,
+                                              const IRList::iterator& first,
+                                              const IRList::iterator& last,
+                                              const IRInstruction* replaced);
 
   using BranchToTargets =
       UnorderedMap<MethodItemEntry*,

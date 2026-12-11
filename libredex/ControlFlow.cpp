@@ -3306,6 +3306,66 @@ void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
                                      prev->src_block->get_last_in_chain()));
     }
   }
+  copy_source_block_before_inserted_code(b, first, last, replaced);
+}
+
+void ControlFlowGraph::copy_source_block_before_inserted_code(
+    Block* b,
+    const IRList::iterator& first,
+    const IRList::iterator& last,
+    const IRInstruction* replaced) {
+  auto is_segment_end = [replaced](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE && mie.insn != replaced &&
+           opcode::may_throw(mie.insn->opcode());
+  };
+  auto is_source_block_or_segment_end = [&](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_SOURCE_BLOCK || is_segment_end(mie);
+  };
+  auto is_opcode = [](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE;
+  };
+  // Only code that may not throw and is not a move-result: the loop above
+  // covers what follows an inserted instruction that may throw.
+  bool has_code = false;
+  for (auto it = first; it != last; ++it) {
+    if (it->type != MFLOW_OPCODE) {
+      continue;
+    }
+    if (opcode::may_throw(it->insn->opcode())) {
+      return;
+    }
+    has_code = has_code || !opcode::is_move_result_any(it->insn->opcode());
+  }
+  if (!has_code) {
+    return;
+  }
+  // The inserted code lands in a segment that starts after an instruction that
+  // may throw, `segment_end`, and has no source block.
+  auto before = std::find_if(IRList::reverse_iterator(first), b->rend(),
+                             is_source_block_or_segment_end);
+  if (before == b->rend() || before->type == MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  auto after = std::find_if(last, b->end(), is_source_block_or_segment_end);
+  if (after != b->end() && after->type == MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  auto segment_end = std::prev(before.base());
+  auto prev = std::find_if(IRList::reverse_iterator(segment_end), b->rend(),
+                           is_source_block_or_segment_end);
+  if (prev == b->rend() || prev->type != MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  // The segment starts after the instruction's move-result.
+  auto segment = std::next(segment_end);
+  auto next_insn = std::find_if(segment, b->end(), is_opcode);
+  if (next_insn != b->end() &&
+      opcode::is_move_result_any(next_insn->insn->opcode())) {
+    segment = std::next(next_insn);
+  }
+  b->m_entries.insert_before(
+      segment,
+      source_blocks::clone_as_synthetic(prev->src_block->get_last_in_chain()));
 }
 
 void ControlFlowGraph::insert_after_param_loads(

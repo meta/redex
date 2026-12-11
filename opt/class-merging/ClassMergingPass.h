@@ -13,6 +13,8 @@
 
 namespace class_merging {
 
+// Relies on L06: getClass() on an instance of a class
+// merged by a configured model returns the merger.
 class ClassMergingPass : public Pass {
  public:
   ClassMergingPass() : Pass("ClassMergingPass") {}

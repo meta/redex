@@ -417,6 +417,8 @@ public class ClassMergingAdvancedTest {
     assertThat(d.magic2()).isEqualTo(245);
   }
 
+  // Exercises L06: string rewriting replaces both the name
+  // looked up and the expected name with the merger's name.
   @Test
   public void testConstStringTypeReferenceReplacement()
       throws ClassNotFoundException {

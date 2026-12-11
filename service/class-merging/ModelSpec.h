@@ -40,6 +40,7 @@ enum TypeLikeStringConfig {
   // shape class. The assumption is that the reflections against the type like
   // strings still work after merging. This usually means type tags exist in the
   // targeted input. Merging only changes class names not instantiation pattern.
+  // Relies on L06: Class.forName of a rewritten string loads the merger.
   REPLACE = 0,
   // Do not merge classes potentially reflected using the type like string. It's
   // more conservative. We do not have the full knowledge about the reflection

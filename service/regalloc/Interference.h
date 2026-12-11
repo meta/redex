@@ -79,15 +79,6 @@ inline reg_pair_t build_containment_edge(reg_t u, reg_t v) {
   return (hi << (sizeof(reg_t) * 8)) | lo;
 }
 
-inline reg_pair_t build_edge(reg_t u, reg_t v) {
-  reg_pair_t hi = static_cast<reg_pair_t>(u);
-  reg_pair_t lo = static_cast<reg_pair_t>(v);
-  if (u > v) {
-    std::swap(hi, lo);
-  }
-  return (hi << (sizeof(reg_t) * 8)) | lo;
-}
-
 /*
  * The interference edges between registers, as a lower-triangular bit matrix:
  * register r's row has one bit per register numbered below r, and grows only
@@ -248,11 +239,11 @@ class Graph {
   UnorderedMap<reg_t, Node>& nodes() { return m_nodes; }
 
   bool is_adjacent(reg_t u, reg_t v) const {
-    return m_adj_matrix.find(impl::build_edge(u, v)) != m_adj_matrix.end();
+    return m_adj_matrix.contains(u, v);
   }
 
   bool is_coalesceable(reg_t u, reg_t v) const {
-    return !is_adjacent(u, v) || !m_adj_matrix.at(impl::build_edge(u, v));
+    return m_adj_matrix.is_coalesceable(u, v);
   }
 
   bool has_containment_edge(reg_t u, reg_t v) const {
@@ -275,6 +266,9 @@ class Graph {
   uint32_t edge_weight(const Node&, const Node&) const;
 
   Graph() = default;
+  // Only the first add of an edge appends each node to the other's neighbors
+  // and adds the edge's weights; adding it again, in either direction, can only
+  // make it non-coalesceable. An edge from a node to itself is ignored.
   void add_edge(reg_t, reg_t, bool can_coalesce = false);
   void add_coalesceable_edge(reg_t u, reg_t v) { add_edge(u, v, true); }
   void add_containment_edge(reg_t u, reg_t v) {
@@ -286,7 +280,11 @@ class Graph {
 
  private:
   UnorderedMap<reg_t, Node> m_nodes;
-  UnorderedMap<reg_pair_t, bool> m_adj_matrix;
+  // The coalesceable marks come only from the edges between an instruction's
+  // dest and its wide srcs, or are copied by `combine` from the merged
+  // register's edges to the register it keeps. A row of marks still takes
+  // memory up to that row's highest-numbered marked neighbor.
+  impl::AdjacencyMatrix m_adj_matrix;
   UnorderedSet<reg_pair_t> m_containment_graph;
 
   friend class impl::GraphBuilder;

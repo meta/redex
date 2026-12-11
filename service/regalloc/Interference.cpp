@@ -69,14 +69,6 @@ void Graph::add_edge(reg_t u, reg_t v, bool can_coalesce) {
   if (u == v) {
     return;
   }
-  if (!is_adjacent(u, v)) {
-    auto& u_node = m_nodes.at(u);
-    auto& v_node = m_nodes.at(v);
-    u_node.m_adjacent.push_back(v);
-    v_node.m_adjacent.push_back(u);
-    u_node.m_weight += edge_weight(u_node, v_node);
-    v_node.m_weight += edge_weight(v_node, u_node);
-  }
   // If we have one instruction that creates a coalesceable edge between two
   // nodes s0 and s1, and another that creates a non-coalesceable edge, those
   // edges combined must be non-coalesceable. For example, if we have
@@ -86,8 +78,15 @@ void Graph::add_edge(reg_t u, reg_t v, bool can_coalesce) {
   //
   // then the final state of the edge between s0 and s1 must be
   // non-coalesceable.
-  m_adj_matrix[build_edge(u, v)] =
-      m_adj_matrix[build_edge(u, v)] || !can_coalesce;
+  const bool added = m_adj_matrix.add(u, v, can_coalesce);
+  if (added) {
+    auto& u_node = m_nodes.at(u);
+    auto& v_node = m_nodes.at(v);
+    u_node.m_adjacent.push_back(v);
+    v_node.m_adjacent.push_back(u);
+    u_node.m_weight += edge_weight(u_node, v_node);
+    v_node.m_weight += edge_weight(v_node, u_node);
+  }
 }
 
 uint32_t Node::colorable_limit() const {

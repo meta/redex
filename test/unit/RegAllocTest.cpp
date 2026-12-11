@@ -656,6 +656,31 @@ TEST_F(RegAllocTest, AdjacencyMatrixMatchesAMapOfPairs) {
   }
 }
 
+// The graph lists each node's neighbors in the order their edges were first
+// added, and adding an edge again, reversed and non-coalesceable, changes
+// neither that order nor the weights, only whether the edge is coalesceable.
+TEST_F(RegAllocTest, GraphKeepsNeighborOrderAndWeightsOnRepeatedEdges) {
+  using namespace interference::impl;
+  auto ig = GraphBuilder::create_empty();
+  for (reg_t r = 0; r < 5; ++r) {
+    GraphBuilder::make_node(&ig, r, RegisterType::NORMAL, /* max_vreg */ 15);
+  }
+  ig.add_edge(2, 4, /* can_coalesce */ true);
+  ig.add_edge(2, 0, /* can_coalesce */ true);
+  ig.add_edge(3, 2, /* can_coalesce */ true);
+  // Each edge between two narrow nodes weighs 1.
+  EXPECT_EQ(ig.get_node(2).weight(), 3u);
+  EXPECT_EQ(ig.get_node(4).weight(), 1u);
+  ig.add_edge(4, 2, /* can_coalesce */ false);
+  EXPECT_EQ(ig.get_node(2).adjacent(), (std::vector<reg_t>{4, 0, 3}));
+  EXPECT_EQ(ig.get_node(4).adjacent(), (std::vector<reg_t>{2}));
+  EXPECT_EQ(ig.get_node(2).weight(), 3u);
+  EXPECT_EQ(ig.get_node(4).weight(), 1u);
+  EXPECT_TRUE(ig.is_adjacent(4, 2));
+  EXPECT_FALSE(ig.is_coalesceable(2, 4));
+  EXPECT_TRUE(ig.is_coalesceable(2, 0));
+}
+
 TEST_F(RegAllocTest, NoOverlapWideSrcs) {
   auto* method = assembler::method_from_string(R"(
     (method (public static) "LFoo;.bar:()Z"

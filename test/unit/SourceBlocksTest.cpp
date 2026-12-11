@@ -2509,9 +2509,8 @@ TEST_F(SourceBlocksTest, violation_name_to_enum_rejects_unknown_names) {
   EXPECT_EQ(violation_name_to_enum(""), std::nullopt);
 }
 
-// Reporting no top-N list at all is a reasonable thing to configure. Before
-// `top_n` became configurable it was the literal 10, so the ranking code never
-// saw an empty list; now `top_n: 0` reaches `back()` on one.
+// Reporting no top-N list at all is a reasonable thing to configure:
+// violations still count, but no method appears in `top_changes`.
 TEST_F(SourceBlocksTest, violations_helper_tolerates_zero_top_n) {
   constexpr const char* kCode = R"(
     (
@@ -2544,8 +2543,7 @@ TEST_F(SourceBlocksTest, violations_helper_tolerates_zero_top_n) {
       0u);
   code->clear_cfg();
 
-  // The regressed method has nowhere to be ranked. Without the guard this
-  // dereferences back() on an empty vector, whose data() is null.
+  // The regressed method has nowhere to be ranked.
   vh.process(nullptr);
 }
 namespace {
@@ -2627,6 +2625,76 @@ TEST_F(SourceBlocksTest, violations_helper_reports_to_metrics_sink) {
   auto name = show(method);
   EXPECT_EQ(sink.get("top_changes.0.delta." + name), expected_violations);
   EXPECT_TRUE(sink.get("top_changes.0.size." + name).has_value());
+}
+
+// `top_changes` lists the `top_n` most regressed methods in `MethodDelta`'s
+// order, whatever order the parallel workers deliver them in. Four methods of
+// one size gain 1, 2, 3 and 4 violations; with `top_n` 3 the report is the
+// gain-4, gain-3 and gain-2 methods, in that order. The order the workers hand
+// methods over can vary from run to run, so the check repeats.
+TEST_F(SourceBlocksTest, violations_helper_ranks_top_changes_in_one_order) {
+  constexpr size_t kMethods = 4;
+  constexpr size_t kTopN = 3;
+  for (size_t round = 0; round != 20; ++round) {
+    // `methods[gain - 1]` gains `gain` uncovered blocks.
+    std::vector<DexMethod*> methods;
+    ::Scope scope;
+    for (size_t gain = 1; gain <= kMethods; ++gain) {
+      auto* method = create_method("LTopChanges", kBranchWithSourceBlocks);
+      ASSERT_NE(method, nullptr);
+      methods.push_back(method);
+      // @lint-ignore NULLSAFECLANG (guarded by ASSERT_NE above)
+      scope.push_back(type_class(method->get_class()));
+    }
+
+    ViolationsHelper::Params params;
+    params.kinds = {ViolationsHelper::Violation::kUncoveredSourceBlocks};
+    params.top_n = kTopN;
+    ViolationsHelper vh(params, scope);
+
+    for (size_t gain = 1; gain <= kMethods; ++gain) {
+      auto* code = methods[gain - 1]->get_code();
+      ASSERT_NE(code, nullptr);
+      // @lint-ignore NULLSAFECLANG (guarded by ASSERT_NE above)
+      code->build_cfg();
+      size_t removed = 0;
+      for (auto* b : code->cfg().blocks()) {
+        if (removed == gain) {
+          break;
+        }
+        for (auto it = b->begin(); it != b->end(); ++it) {
+          if (it->type == MFLOW_SOURCE_BLOCK) {
+            b->remove_mie(it);
+            ++removed;
+            break;
+          }
+        }
+      }
+      ASSERT_EQ(compute(ViolationsHelper::Violation::kUncoveredSourceBlocks,
+                        code->cfg()),
+                gain);
+      code->clear_cfg();
+    }
+
+    RecordingSink sink;
+    vh.process(&sink);
+
+    for (size_t i = 0; i != kTopN; ++i) {
+      auto* expected = methods[kMethods - 1 - i];
+      EXPECT_EQ(sink.get("top_changes." + std::to_string(i) + ".delta." +
+                         show(expected)),
+                static_cast<int64_t>(kMethods - i))
+          << "round " << round << ", rank " << i;
+    }
+    size_t reported = 0;
+    for (const auto& [key, value] : sink.metrics) {
+      if (key.starts_with("top_changes.") &&
+          key.find(".delta.") != std::string::npos) {
+        ++reported;
+      }
+    }
+    EXPECT_EQ(reported, kTopN) << "round " << round;
+  }
 }
 
 TEST_F(SourceBlocksTest, violations_helper_reports_nothing_without_a_sink) {

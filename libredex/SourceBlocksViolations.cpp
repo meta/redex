@@ -7,6 +7,7 @@
 
 #include "SourceBlocksViolations.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <charconv>
@@ -1232,6 +1233,10 @@ struct ViolationsHelper::ViolationsHelperImpl {
         : method(p1), violations_delta(p2), method_size(p3) {}
 
     // Comparison operator for sorting by proportional violations (descending)
+    //
+    // Ties in proportion are broken by the larger delta, then the smaller
+    // size, then `compare_dexmethods`, so two different methods never compare
+    // equal: the order is total.
     bool operator<(const MethodDelta& other) const {
       double this_proportional_violations =
           (double)violations_delta / (double)method_size;
@@ -1581,25 +1586,30 @@ struct ViolationsHelper::ViolationsHelperImpl {
               change_sums[i].fetch_add(m_delta);
 
               if (top_n == 0) {
-                // No ranking asked for; the totals above are the whole
-                // report. Bailing here also keeps the comparison below
-                // off an empty list.
+                // No ranking asked for: violations still count, but no
+                // method goes into `top_changes`.
                 continue;
               }
 
               if (!method_size) {
                 method_size = code->sum_opcode_sizes();
               }
+              MethodDelta m_t{m, m_delta, *method_size};
               auto& top = top_changes[i];
+              // `top` holds up to `top_n` of the most regressed methods seen
+              // so far, worst first. A method that ranks within the first
+              // `top_n` goes in at its rank, and the entry pushed past
+              // `top_n` drops out. `MethodDelta`'s order is total, so the
+              // result does not depend on the order in which the workers
+              // deliver methods.
               std::unique_lock<std::mutex> ulock{lock};
-              if (top.size() < top_n) {
-                top.emplace_back(m, m_delta, *method_size);
+              auto pos = std::lower_bound(top.begin(), top.end(), m_t);
+              if (pos == top.end() && top.size() == top_n) {
                 continue;
               }
-              MethodDelta m_t{m, m_delta, *method_size};
-              if (m_t < top.back()) {
-                top.back() = m_t;
-                std::sort(top.begin(), top.end());
+              top.insert(pos, m_t);
+              if (top.size() > top_n) {
+                top.pop_back();
               }
             }
 

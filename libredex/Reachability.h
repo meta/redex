@@ -339,6 +339,7 @@ struct ConditionallyMarked {
 
   // If the class is not abstract and has a constructor, or has a derived class
   // that does.
+  // Relies on L10: no class missing from the input can be such a derived class.
   MarkedItems if_class_instantiable;
 
   // For each class, the methods whose walk stepped over an instruction naming

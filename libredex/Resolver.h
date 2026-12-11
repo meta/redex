@@ -616,7 +616,8 @@ DexMethod* resolve_invoke_method(const IRInstruction* insn,
  * resolve and the class `ref` names is not internal (no definition, or
  * external), so its target is above that class, and external classes cannot
  * extend internal ones. A virtual call may still dispatch to an internal
- * override.
+ * override. Relies on L10: a class without a definition
+ * extends no internal class.
  */
 bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
 
@@ -627,10 +628,11 @@ bool is_external_call(const DexMethodRef* ref, const DexMethod* resolved);
  * unknown (`resolved` is nullptr), every virtual method in the scope with the
  * call's name and proto that the call may run: a type without a definition may
  * make any of them the target, or let the call dispatch to one in a subclass. A
- * type missing from the input is not a subtype of a program type, so the call
- * runs on an instance of a known subtype of the class the reference names, or,
- * when that class is not part of the program, possibly of a class with a
- * supertype without a definition, which may itself be a subtype of that class.
+ * type without a definition is not a subtype of a program type, relying on L10,
+ * so the call runs on an instance of a known subtype of the class the
+ * reference names, or, when that class is not part of the program, possibly
+ * of a class with a supertype without a definition, which may itself be a
+ * subtype of the named class.
  * Only methods that such a class declares or inherits are visited. For a Super
  * search they are a superset: they include overrides below the named class,
  * which an invoke-super never runs. MethodOverrideGraph does not list these

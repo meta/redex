@@ -97,6 +97,9 @@ bool implements_all_intf_methods(const DexClass* impl_cls,
   return true;
 }
 
+// Relies on L10: no type missing from the input implements an interface of the
+// app, so the classes of the app that list such an interface, or one of its
+// subinterfaces, among their interfaces are all its direct implementations.
 void collect_single_impl(const TypeToTypes& intfs_to_classes,
                          TypeMap& single_impl) {
   for (const auto& intf_it : UnorderedIterable(intfs_to_classes)) {

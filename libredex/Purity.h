@@ -124,6 +124,7 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
  * the app's native methods, to calls that may dispatch to the app's methods, or
  * to calls that invoke a method handle. A class missing from the input counts
  * as a class that is not part of the app.
+ * Relies on L10: such a class inherits no method of the app.
  *
  * The checks below are conservative: a call whose targets are all methods of
  * classes that are not part of the app may still count as running app code.
@@ -143,8 +144,9 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
  * - the receiver's type is an interface or a class that is not part of the
  *   app, and a class of the app with a supertype missing from the input
  *   declares a non-abstract virtual method with the callee's name and proto:
- *   the missing supertype can hide that override from the graph (liberty
- *   "Types missing from the input"); or
+ *   the missing supertype can hide that override from the graph, since L10
+ *   lets a type missing from the input extend or implement types that are not
+ *   part of the app; or
  * - `method_override_graph` links a non-abstract override of the callee in a
  *   class of the app that the receiver may be.
  * `method_override_graph` must cover the whole app: built from fewer classes,

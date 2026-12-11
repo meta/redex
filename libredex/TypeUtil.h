@@ -134,6 +134,7 @@ char type_shorty(const DexType* type);
  *
  * A return value of false indicates uncastability if `base_type` is
  * app-internal.
+ * Relies on L10: no type missing from the input is a subtype of an app type.
  */
 bool check_cast(const DexType* type, const DexType* base_type);
 

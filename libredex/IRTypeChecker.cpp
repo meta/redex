@@ -153,10 +153,10 @@ bool check_cast_helper(const DexType* from, const DexType* to) {
   if (!has_stable_supertypes(from_cls) || !has_stable_supertypes(to_cls)) {
     return true;
   }
-  // A class above `from` may be missing from the input. Redex assumes that such
-  // a class is a subtype of no class or interface of the app
-  // (website/docs/fb/faq/specbreaker.md, "Types missing from the input"), so
-  // it can be a subtype of `to` only if `to` is external and not final.
+  // A class above `from` may be missing from the input.
+  // Relies on L10: such a class is a subtype of no class or
+  // interface of the app, so it can be a subtype of `to` only if `to` is
+  // external and not final.
   // (`to_cls` is not null here: a missing class returned true above.)
   return type::is_instance_of_if_known(from, to).value_or(
       to_cls->is_external() && !is_final(to_cls));
@@ -913,9 +913,9 @@ bool visit_supertypes(const DexClass* cls, const Visit& visit) {
 // see completely, `type` itself included, could still have it above `type`.
 // Unlike type::is_instance_of_if_known, it does not trust the supertypes that
 // library definitions list (see has_stable_supertypes). Like
-// check_cast_helper, it assumes that a type missing from the input has no app
-// interface above it, and an external class never has one, so for an app
-// `intf` the answer is never unknown.
+// check_cast_helper, it relies on L10: a type missing from the input has no
+// app interface above it. An external class never has one either, so for an
+// app `intf` the answer is never unknown.
 std::optional<bool> is_superinterface(const DexType* type,
                                       const DexType* intf) {
   const auto* intf_cls = type_class(intf);

@@ -61,6 +61,7 @@ class VirtualScope {
   // A single method introducing its signature with no overrides --
   // devirtualizable: the scope has one member, is rooted at an internal class,
   // implements no interface and is not escaped.
+  // Relies on L10: no missing type overrides it.
   bool is_effectively_final() const { return m_non_virtual; }
 
   // True if any member method may escape -- its class (or an ancestor /

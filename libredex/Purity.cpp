@@ -428,12 +428,11 @@ bool CallsRunningNoAppCode::contains(IROpcode op,
   // (JVMS 6.5). Here `callee` is a method of a class, not of an interface, so
   // method selection finds a class's override or `callee` before any default
   // method (JVMS 5.4.6). The override graph follows the known superclass links,
-  // and no type missing from the input extends a class of the app (liberty
-  // "Types missing from the input"). For a receiver typed as an interface or a
-  // class that is not part of the app, the check above covers the overrides
-  // that a missing link hides from the graph. Redex assumes that an override
-  // in a class that is not part of the app runs no app code, relying on
-  // L02.
+  // and, relying on L10, no type missing from the input extends a class of the
+  // app. For a receiver typed as an interface or a class that is not part of
+  // the app, the check above covers the overrides that a missing link hides
+  // from the graph. Redex assumes that an override in a class that is not part
+  // of the app runs no app code, relying on L02.
   return method_override_graph::all_overriding_methods(
       m_method_override_graph, callee,
       [](const DexMethod* overriding) {

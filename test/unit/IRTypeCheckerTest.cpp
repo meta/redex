@@ -3398,7 +3398,7 @@ TEST_F(IRTypeCheckerInvokeSuperTest,
 
 // `C`'s superclass `Missing` is missing from the input, so it is assumed not to
 // implement the app interface `I`, and the call throws
-// IncompatibleClassChangeError.
+// IncompatibleClassChangeError. Exercises L10.
 TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfUndefinedSupertype) {
   make_interface("LI;", {}, Declares::kDefaultM);
   auto* run = make_caller("LC;", "LMissing;", {}, "LI;.m:()V");
@@ -3424,7 +3424,7 @@ TEST_F(IRTypeCheckerInvokeSuperTest, appInterfaceOfExternalSuperclass) {
 }
 
 // A caller class missing from the input is assumed not to implement the app
-// interface `I`.
+// interface `I`. Exercises L10.
 TEST_F(IRTypeCheckerInvokeSuperTest, appDefaultMethodFromUndefinedCallerClass) {
   make_interface("LI;", {}, Declares::kDefaultM);
   auto* run = assembler::method_from_string(R"(

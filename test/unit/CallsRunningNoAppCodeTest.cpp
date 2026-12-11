@@ -316,7 +316,7 @@ TEST_F(CallsRunningNoAppCodeTest,
 
 // A `Writer` may be a `Log`, whose superclass `BufferedWriter` is missing
 // from the input, so the override graph cannot link `Log.flush` to
-// `Writer.flush` (liberty "Types missing from the input").
+// `Writer.flush`; L10 lets a class missing from the input extend `Writer`.
 TEST_F(CallsRunningNoAppCodeTest,
        virtualCallMayRunMethodOfClassWithMissingSupertype) {
   EXPECT_FALSE(runs_no_app_code(OPCODE_INVOKE_VIRTUAL,

@@ -1256,7 +1256,7 @@ TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetInSubclass) {
 
 // `Other.m()` has the name and proto of `b.m()`, but a `Base` is never an
 // `Other`: `Base` is a class of the program, and a type missing from the input
-// is not its subtype.
+// is not its subtype. Exercises L10.
 TEST_F(ResolverTest, PossibleCallTargetsOfUnknownTargetSkipUnrelatedClasses) {
   create_object_class();
   auto* base =
@@ -1333,6 +1333,7 @@ DexMethod* add_get_id(DexClass* cls) {
 // `icon.getId()` on a `Missing icon` runs `C.getId()` for a `C`, but never
 // `Unrelated.getId()`: a type missing from the input is not a subtype of
 // `Unrelated`, and `Unrelated` is not a subtype of `Missing`.
+// Exercises L10.
 TEST_F(ResolverTest, PossibleCallTargetsOfCallThroughMissingClass) {
   create_object_class();
   auto* c = make_class_with_intfs("LC;", DexType::make_type("LMissing;"), {});

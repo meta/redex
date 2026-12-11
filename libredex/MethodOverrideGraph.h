@@ -28,6 +28,7 @@ using ClassHierarchy =
  * This module builds a DAG that enables us to quickly answer the following
  * question: Given a method reference, what is the set of methods that it could
  * possibly resolve to at runtime?
+ * Relies on L10: no type missing from the input overrides a method of the app.
  */
 namespace method_override_graph {
 

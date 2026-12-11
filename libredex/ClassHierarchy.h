@@ -25,6 +25,9 @@ using ClassHierarchy = UnorderedMap<const DexType*, TypeSet>;
  * no children) and the direct superclass of each. A superclass outside the
  * scope, such as java.lang.Object, is a key holding only its children in the
  * scope; its own superclass is not followed.
+ * Relies on L10: no type missing from the input extends a class of the app,
+ * so from a scope that holds every class of the app, the map lists every
+ * direct subclass of each class of the app.
  */
 ClassHierarchy build_internal_type_hierarchy(const Scope& scope);
 
@@ -33,6 +36,9 @@ ClassHierarchy build_internal_type_hierarchy(const Scope& scope);
  * The walk stops once a DexClass is not found.
  * If all the code is known all classes will root to java.lang.Object.
  * If not some hierarchies will be "unknown" (not completed)
+ * Relies on L10: no type missing from the input extends a class of the app,
+ * so from a scope that holds every class of the app, the map lists every
+ * direct subclass of each class of the app.
  */
 ClassHierarchy build_type_hierarchy(const Scope& scope);
 
@@ -63,7 +69,10 @@ using InterfaceMap = UnorderedMap<const DexType*, TypeSet>;
  * If an interface does not have a DexClass and that interface implements
  * other interfaces that relationship is lost (unknown) so this builds a map
  * that is correct for all interfaces that have a DexClass and stops at that
- * interface otherwise.
+ * interface otherwise. Relies on L10: no type missing from the input
+ * implements an interface of the app, so from the hierarchy of every class of
+ * the app, the map lists every class that implements each interface of the
+ * app; it can miss implementors of an interface that is not part of the app.
  */
 InterfaceMap build_interface_map(const ClassHierarchy& hierarchy);
 
@@ -102,6 +111,9 @@ ClassHierarchy build_interface_children(const Scope& scope);
 
 /**
  * The subtypes of every class and interface in a scope.
+ * Relies on L10: no type missing from the input is a subtype of a class or
+ * interface of the app, so from a scope that holds every class of the app,
+ * these maps lead to every subtype of each class and interface of the app.
  */
 struct SubtypeMaps {
   // Each class to its direct subclasses, from build_type_hierarchy.

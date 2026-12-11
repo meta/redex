@@ -298,6 +298,8 @@ void BuilderTransform::replace_fields(const InstantiationToUsage& usage,
   }
 
   // All rewrite inputs have been checked before changing the method.
+  // Relies on L01: the builder is no longer allocated, so a finalizer it
+  // defines or inherits never runs.
   for (auto* insn : instantiations) {
     // Replace builder instance creation with Object creation.
     // Retain an object value for NULL comparisons and Object.<init>().

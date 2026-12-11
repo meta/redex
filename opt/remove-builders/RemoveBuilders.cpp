@@ -238,6 +238,8 @@ void RemoveBuildersPass::run_pass(DexStoresVector& stores,
 
   auto* obj_type = type::java_lang_Object();
   auto scope = build_class_scope(stores);
+  // Relies on L01: a removed builder allocation runs no finalizer; builders
+  // that override finalize() are not excluded.
   for (DexClass* cls : scope) {
     if (is_annotation(cls) || is_interface(cls) ||
         cls->get_super_class() != obj_type) {

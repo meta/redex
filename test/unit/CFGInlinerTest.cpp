@@ -1054,18 +1054,25 @@ TEST_F(CFGInlinerTest, try_catch_split_callee_blocks_keep_source_blocks) {
     }
   }
   ASSERT_TRUE(callee_val.has_value()) << show(caller);
+  size_t original = 0;
   size_t synthetic = 0;
   for (auto* block : caller.blocks()) {
     auto* sb = source_blocks::get_first_source_block(block);
     ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
                            << show(caller);
-    if (sb->src != callee_src || sb->id != SourceBlock::kSyntheticId) {
+    if (sb->src != callee_src) {
       continue;
     }
-    ++synthetic;
     EXPECT_EQ(sb->get_at(0), *callee_val) << show(caller);
+    if (sb->id == SourceBlock::kSyntheticId) {
+      ++synthetic;
+    } else {
+      ++original;
+    }
   }
-  // The `sget`, the call and the return each start a new block.
+  // The `init-class` prologue gets a copy ahead of it and the `sget` keeps the
+  // original; the call and the return each start a new block with a copy.
+  EXPECT_EQ(original, 1u) << show(caller);
   EXPECT_EQ(synthetic, 3u) << show(caller);
 }
 
@@ -1457,4 +1464,103 @@ TEST_F(CFGInlinerTest,
     EXPECT_TRUE(calls_use) << "B" << block->id() << ":\n" << show(caller);
   }
   EXPECT_EQ(without, 1u) << show(caller);
+}
+
+// The prologue the inliner adds to a callee -- a receiver cast or a class
+// initialization -- can throw. When the call site is in a try region, the
+// inliner splits the callee after every throwing instruction, so a copy of the
+// callee's entry source block must precede the prologue to cover it, while the
+// original stays with the callee's code. The prologue runs at the call, before
+// the callee's first statement, so it keeps the call site's position.
+void test_prologue_covered_in_try(DexType* needs_receiver_cast,
+                                  DexType* needs_init_class,
+                                  IROpcode prologue_op) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LCaller;.m:(LCls;)V" 0 (4 1))
+      (.try_start outer)
+      (.src_block "LCaller;.m:(LCls;)V" 1 (4 1))
+      (.pos:dbg_call "LCaller;.m:(LCls;)V" Caller.java 10)
+      (invoke-static (v0) "LCls;.f:(LCls;)V")
+      (.try_end outer)
+      (.src_block "LCaller;.m:(LCls;)V" 2 (4 1))
+      (return-void)
+      (.catch (outer) "LOuterExcept;")
+      (.src_block "LCaller;.m:(LCls;)V" 3 (0 0))
+      (return-void)
+    )
+  )");
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.pos:dbg_f "LCls;.f:(LCls;)V" Cls.java 20)
+      (.src_block "LCls;.f:(LCls;)V" 0 (4 1))
+      (invoke-static (v0) "LCls;.use:(LCls;)V")
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  callee_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  for (auto* block : caller.blocks()) {
+    ASSERT_NE(source_blocks::get_first_source_block(block), nullptr)
+        << show(caller);
+  }
+
+  cfg::CFGInliner::inline_cfg(&caller, get_invoke(&caller), needs_receiver_cast,
+                              needs_init_class, callee_code->cfg(),
+                              caller.get_registers_size());
+
+  auto ii = cfg::InstructionIterable(caller);
+  auto it = std::find_if(ii.begin(), ii.end(), [&](const auto& mie) {
+    return mie.insn->opcode() == prologue_op;
+  });
+  ASSERT_FALSE(it.is_end()) << show(caller);
+  ASSERT_NE(caller.get_succ_edge_of_type(it.block(), cfg::EDGE_THROW), nullptr)
+      << show(caller);
+  auto* sb =
+      source_blocks::get_last_source_block_before(it.block(), it.unwrap());
+  ASSERT_NE(sb, nullptr) << show(caller);
+  EXPECT_EQ(sb->src, DexString::make_string("LCls;.f:(LCls;)V"))
+      << show(caller);
+  EXPECT_EQ(sb->id, SourceBlock::kSyntheticId) << show(caller);
+  EXPECT_EQ(sb->get_at(0), SourceBlock::Val(4, 1)) << show(caller);
+  auto use = std::find_if(ii.begin(), ii.end(), [&](const auto& mie) {
+    return mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+           mie.insn->get_method() ==
+               DexMethod::make_method("LCls;.use:(LCls;)V");
+  });
+  ASSERT_FALSE(use.is_end()) << show(caller);
+  auto* use_sb =
+      source_blocks::get_last_source_block_before(use.block(), use.unwrap());
+  ASSERT_NE(use_sb, nullptr) << show(caller);
+  EXPECT_EQ(use_sb->src, DexString::make_string("LCls;.f:(LCls;)V"))
+      << show(caller);
+  EXPECT_EQ(use_sb->id, 0u) << show(caller);
+  auto* pos = caller.get_dbg_pos(it);
+  ASSERT_NE(pos, nullptr) << show(caller);
+  EXPECT_EQ(pos->method, DexString::make_string("LCaller;.m:(LCls;)V"))
+      << show(caller);
+  // Every block with code has a source block; the one the callee's removed
+  // `return-void` leaves empty does not need one.
+  for (auto* block : caller.blocks()) {
+    if (block->get_first_insn() == block->end()) {
+      continue;
+    }
+    EXPECT_NE(source_blocks::get_first_source_block(block), nullptr)
+        << "B" << block->id() << " has no source block:\n"
+        << show(caller);
+  }
+}
+
+TEST_F(CFGInlinerTest, init_class_covered_by_entry_source_block_in_try) {
+  test_prologue_covered_in_try(/* needs_receiver_cast */ nullptr,
+                               DexType::make_type("LCls;"), IOPCODE_INIT_CLASS);
+}
+
+TEST_F(CFGInlinerTest, receiver_cast_covered_by_entry_source_block_in_try) {
+  test_prologue_covered_in_try(DexType::make_type("LCls;"),
+                               /* needs_init_class */ nullptr,
+                               OPCODE_CHECK_CAST);
 }

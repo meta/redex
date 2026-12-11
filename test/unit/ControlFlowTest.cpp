@@ -4336,6 +4336,200 @@ TEST_F(ControlFlowTest, insert_after_param_loads) {
     )
   )");
   EXPECT_CODE_EQ(without_params.get(), expected_without_params.get());
+
+  // The inserted code precedes the position of the first statement, to which
+  // it does not belong, and follows a synthetic copy of the source block that
+  // covers the first instruction, which stays in place.
+  auto with_source_block = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  with_source_block->build_cfg();
+  auto& with_source_block_cfg = with_source_block->cfg();
+  with_source_block_cfg.insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  with_source_block->clear_cfg();
+  auto expected_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (4 1))
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(with_source_block.get(), expected_with_source_block.get());
+
+  auto no_params_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  no_params_with_source_block->build_cfg();
+  no_params_with_source_block->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  no_params_with_source_block->clear_cfg();
+  auto expected_no_params_with_source_block = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.baz:()V" 4294967295 (4 1))
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(no_params_with_source_block.get(),
+                 expected_no_params_with_source_block.get());
+}
+
+// Inserting nothing changes nothing.
+TEST_F(ControlFlowTest, insert_after_param_loads_nothing) {
+  const char* body = R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )";
+  auto code = assembler::ircode_from_string(body);
+  code->build_cfg();
+  code->cfg().insert_after_param_loads({});
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(body);
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}
+
+// When the method's first instruction is in a try region, the inserted
+// `init-class` ends the entry block, and the rest of the method keeps its own
+// entry source block, not a second copy in front of it.
+TEST_F(ControlFlowTest,
+       insert_after_param_loads_in_try_keeps_entry_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.try_start a)
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (invoke-static () "LFoo;.qux:()V")
+      (.try_end a)
+      (return-void)
+      (.catch (a) "LBar;")
+      (.src_block "LFoo;.baz:()V" 1 (0 0))
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.insert_after_param_loads({(new IRInstruction(IOPCODE_INIT_CLASS))
+                                    ->set_type(DexType::make_type("LFoo;"))});
+
+  size_t synthetic = 0;
+  const SourceBlock* covering_call = nullptr;
+  for (auto* block : cfg.blocks()) {
+    const SourceBlock* last = nullptr;
+    for (auto& mie : *block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        last = mie.src_block.get();
+        synthetic += last->id == SourceBlock::kSyntheticId ? 1 : 0;
+      } else if (mie.type == MFLOW_OPCODE &&
+                 mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+        covering_call = last;
+      }
+    }
+  }
+  EXPECT_EQ(synthetic, 1u) << show(cfg);
+  ASSERT_NE(covering_call, nullptr) << show(cfg);
+  EXPECT_EQ(covering_call->id, 0u) << show(cfg);
+}
+
+// A source block ahead of the load-param instructions already covers the
+// inserted code, so it gets no copy in front of it; the code after the
+// `init-class`, a segment of its own, gets the usual copy after it.
+TEST_F(ControlFlowTest, insert_after_param_loads_source_block_before_params) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (load-param v0)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  code->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (load-param v0)
+      (init-class "LFoo;")
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}
+
+// With `disable_violation_fixes`, the inserted code gets no copy of the entry
+// source block, and without parameters it goes after the first statement's
+// position and source block, as before.
+TEST_F(ControlFlowTest, insert_after_param_loads_without_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto with_params = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  with_params->build_cfg();
+  with_params->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  with_params->clear_cfg();
+  auto expected_with_params = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (init-class "LFoo;")
+      (.pos:dbg_0 "LFoo;.bar:(I)I" Foo.java 10)
+      (.src_block "LFoo;.bar:(I)I" 0 (4 1))
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(with_params.get(), expected_with_params.get());
+
+  auto no_params = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (return-void)
+    )
+  )");
+  no_params->build_cfg();
+  no_params->cfg().insert_after_param_loads(
+      {(new IRInstruction(IOPCODE_INIT_CLASS))
+           ->set_type(DexType::make_type("LFoo;"))});
+  no_params->clear_cfg();
+  auto expected_no_params = assembler::ircode_from_string(R"(
+    (
+      (.pos:dbg_0 "LFoo;.baz:()V" Foo.java 20)
+      (.src_block "LFoo;.baz:()V" 0 (4 1))
+      (init-class "LFoo;")
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(no_params.get(), expected_no_params.get());
 }
 
 namespace {

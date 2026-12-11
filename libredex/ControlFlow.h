@@ -931,7 +931,17 @@ class ControlFlowGraph {
     return insert(position, begin, end, /* before */ false);
   }
 
-  // insert insns into the entry block, after its load-param instructions
+  // Insert insns at the start of the method: into the entry block, right after
+  // its load-param instructions, ahead of the debug position of its first
+  // statement. insns run as often as the method's first instruction, so a
+  // synthetic copy of the entry block's source block that covers that
+  // instruction, if the entry block has one, goes ahead of them, unless a
+  // source block ahead of the load-param instructions already covers them. They
+  // keep a source block when a later split after one of them that can throw
+  // separates them from the rest of the method, and the original stays with the
+  // code it describes. With `disable_violation_fixes`, insns go right after the
+  // load-param instructions, or, without any, before the block's first
+  // instruction, with no copy of the source block, as before.
   void insert_after_param_loads(const std::vector<IRInstruction*>& insns);
 
   // insert insns before the first instruction of block b, so after any
@@ -1271,6 +1281,15 @@ class ControlFlowGraph {
                                               const IRList::iterator& first,
                                               const IRList::iterator& last,
                                               const IRInstruction* replaced);
+
+  // Insert before `pos`, which may be any entry of block `b`, not only an
+  // instruction, or its end. `replaced` is as for `insert`.
+  template <class ForwardIt>
+  bool insert_before_entry(Block* b,
+                           IRList::iterator pos,
+                           const ForwardIt& begin_index,
+                           const ForwardIt& end_index,
+                           const IRInstruction* replaced = nullptr);
 
   using BranchToTargets =
       UnorderedMap<MethodItemEntry*,
@@ -1797,8 +1816,17 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
   if (position.unwrap() == b->end()) {
     always_assert_log(before, "can't insert after the end");
   }
-  IRList::iterator pos =
-      before ? position.unwrap() : std::next(position.unwrap());
+  return insert_before_entry(
+      b, before ? position.unwrap() : std::next(position.unwrap()), begin_index,
+      end_index, replaced);
+}
+
+template <class ForwardIt>
+bool ControlFlowGraph::insert_before_entry(Block* b,
+                                           IRList::iterator pos,
+                                           const ForwardIt& begin_index,
+                                           const ForwardIt& end_index,
+                                           const IRInstruction* replaced) {
   // Without throw edges the block never splits, so the inserted code ends up
   // right after the entry before `pos`.
   const bool no_throw_edges = get_succ_edge_of_type(b, EDGE_THROW) == nullptr;
@@ -1807,7 +1835,6 @@ bool ControlFlowGraph::insert(const InstructionIterator& position,
     before_inserted = std::prev(pos);
   }
   bool ended_block = false;
-
   // We might need to propagate source blocks if we create a block.
   // Only a split needs the latest source block before `pos` in the current
   // block, so it is found just before the first split rather than on every

@@ -3381,14 +3381,39 @@ void ControlFlowGraph::copy_source_block_before_inserted_code(
 
 void ControlFlowGraph::insert_after_param_loads(
     const std::vector<IRInstruction*>& insns) {
+  if (insns.empty()) {
+    return;
+  }
   auto* block = entry_block();
   auto last_param_loading_it = block->get_last_param_loading_insn();
-  if (last_param_loading_it == block->end()) {
-    block->push_front(insns);
-  } else {
-    insert_after(block->to_cfg_instruction_iterator(last_param_loading_it),
-                 insns);
+  if (g_redex->disable_violation_fixes) {
+    // As before: no copy of the entry source block, and without parameters,
+    // the code goes after the first statement's position and source block.
+    if (last_param_loading_it == block->end()) {
+      block->push_front(insns);
+    } else {
+      insert_after(block->to_cfg_instruction_iterator(last_param_loading_it),
+                   insns);
+    }
+    return;
   }
+  const auto pos = last_param_loading_it == block->end()
+                       ? block->begin()
+                       : std::next(last_param_loading_it);
+  std::vector<InsertVariant> entries;
+  entries.reserve(insns.size() + 1);
+  // A source block ahead of the parameter loads already covers the inserted
+  // code; otherwise the copy comes from the one that covers the first
+  // instruction.
+  if (source_blocks::get_last_source_block_before(block, pos) == nullptr) {
+    auto* sb = source_blocks::get_last_source_block_before(
+        block, block->get_first_non_param_loading_insn());
+    if (sb != nullptr) {
+      entries.emplace_back(source_blocks::clone_as_synthetic(sb));
+    }
+  }
+  entries.insert(entries.end(), insns.begin(), insns.end());
+  insert_before_entry(block, pos, entries.begin(), entries.end());
 }
 
 bool ControlFlowGraph::push_front(Block* b,

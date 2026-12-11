@@ -237,11 +237,12 @@ DexClass* make_class(std::string_view name,
 // Adds `classes` to the root store and runs ResolveRefsPass with min SDK 21.
 // Pass `validate_invoke_super = false` for input with an invoke-super that
 // names an interface method of the program (`I.super.m()`), which the type
-// checker otherwise rejects.
+// checker otherwise rejects. `pass_config` configures the pass.
 void run_resolve_refs(RedexIntegrationTest& test,
                       std::vector<DexStore>& stores,
                       const std::vector<DexClass*>& classes,
-                      bool validate_invoke_super = true) {
+                      bool validate_invoke_super = true,
+                      const Json::Value& pass_config = Json::objectValue) {
   for (auto* cls : classes) {
     for (auto* m : cls->get_all_methods()) {
       if (m->get_code() != nullptr) {
@@ -261,6 +262,7 @@ void run_resolve_refs(RedexIntegrationTest& test,
   redex_assert(val_cstr != nullptr);
   root["android_sdk_api_21_file"] = val_cstr;
   root["ir_type_checker"]["validate_invoke_super"] = validate_invoke_super;
+  root["ResolveRefsPass"] = pass_config;
   test.run_passes(passes, nullptr, root, options);
 }
 
@@ -848,4 +850,214 @@ TEST_F(ResolveRefsTest,
   ASSERT_NE(insn, nullptr);
   EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_VIRTUAL);
   EXPECT_EQ(insn->get_method(), sub_m);
+}
+
+namespace {
+
+constexpr auto kPackagePrivate = static_cast<DexAccessFlags>(0);
+
+// Calls `hit()` on the `Widened` in v0.
+constexpr std::string_view kCallHit = R"(
+  ((load-param-object v0)
+   (invoke-virtual (v0) "LWidened;.hit:()V")
+   (return-void))
+)";
+
+// Runs ResolveRefsPass on a package-private class `Widened` whose methods
+// `a()` and `b()` call its public `hit()`, and on 16 caller classes that call
+// `hit()` too; returns `Widened`. With so many callers, several workers
+// resolve calls into `Widened` at the same time, some on methods of
+// `Widened` itself:
+//   class Widened {
+//     public void hit() {}
+//     void a() { hit(); }
+//     void b() { hit(); }
+//   }
+//   public class WidenedCaller0 {
+//     static void call(Widened w) { w.hit(); }
+//   }
+DexClass* resolve_refs_with_callers_of_widened(RedexIntegrationTest& test,
+                                               std::vector<DexStore>& stores,
+                                               bool specialize_return_type) {
+  auto* widened =
+      make_class("LWidened;", "Ljava/lang/Object;", kPackagePrivate, {},
+                 {make_init("LWidened;", "Ljava/lang/Object;"),
+                  make_method("LWidened;.hit:()V", ACC_PUBLIC, kReturnVoid),
+                  make_method("LWidened;.a:()V", kPackagePrivate, kCallHit),
+                  make_method("LWidened;.b:()V", kPackagePrivate, kCallHit)});
+  std::vector<DexClass*> classes = {widened};
+  for (size_t i = 0; i < 16; i++) {
+    std::string name = "LWidenedCaller" + std::to_string(i) + ";";
+    classes.push_back(
+        make_class(name, "Ljava/lang/Object;", ACC_PUBLIC, {},
+                   {make_method(name + ".call:(LWidened;)V",
+                                ACC_PUBLIC | ACC_STATIC, kCallHit)}));
+  }
+  Json::Value pass_config;
+  pass_config["specialize_return_type"] = specialize_return_type;
+  run_resolve_refs(test, stores, classes, /* validate_invoke_super */ true,
+                   pass_config);
+  return widened;
+}
+
+} // namespace
+
+// A call into a class that is not public makes the class public, whether or
+// not the pass specializes return types, which decides whether it makes a
+// second pass over the code.
+TEST_F(ResolveRefsTest,
+       test_parallel_callers_make_their_receivers_class_public) {
+  auto* widened = resolve_refs_with_callers_of_widened(
+      *this, stores, /* specialize_return_type */ false);
+  EXPECT_TRUE(is_public(widened));
+}
+
+TEST_F(ResolveRefsTest,
+       test_parallel_callers_make_their_receivers_class_public_specializing) {
+  auto* widened = resolve_refs_with_callers_of_widened(
+      *this, stores, /* specialize_return_type */ true);
+  EXPECT_TRUE(is_public(widened));
+}
+
+// A call that only return type specialization lets the second pass over the
+// code refine makes the class of its new target public too:
+//   public interface Hittable { void hit(); }
+//   class Hit implements Hittable { public void hit() {} }
+//   public class User {
+//     private static Hittable make() { return new Hit(); }
+//     static void p() { make().hit(); }
+//     static void q() { make().hit(); }
+//   }
+// Once `make()` returns `Hit`, both calls become `Hit.hit()`.
+TEST_F(ResolveRefsTest,
+       test_call_refined_after_return_type_specialization_makes_class_public) {
+  auto* hit =
+      make_class("LHit;", "Ljava/lang/Object;", kPackagePrivate, {"LHittable;"},
+                 {make_init("LHit;", "Ljava/lang/Object;"),
+                  make_method("LHit;.hit:()V", ACC_PUBLIC, kReturnVoid)});
+  constexpr std::string_view kCallMadeHit = R"(
+    ((invoke-static () "LUser;.make:()LHittable;")
+     (move-result-object v0)
+     (invoke-interface (v0) "LHittable;.hit:()V")
+     (return-void))
+  )";
+  auto* p = make_method("LUser;.p:()V", ACC_STATIC, kCallMadeHit);
+  auto* q = make_method("LUser;.q:()V", ACC_STATIC, kCallMadeHit);
+  std::vector<DexClass*> classes = {
+      make_class(
+          "LHittable;", "Ljava/lang/Object;", kInterface, {},
+          {make_method("LHittable;.hit:()V", ACC_PUBLIC | ACC_ABSTRACT)}),
+      hit,
+      make_class(
+          "LUser;", "Ljava/lang/Object;", ACC_PUBLIC, {},
+          {make_method("LUser;.make:()LHittable;", ACC_PRIVATE | ACC_STATIC, R"(
+                    ((new-instance "LHit;")
+                     (move-result-pseudo-object v0)
+                     (invoke-direct (v0) "LHit;.<init>:()V")
+                     (return-object v0))
+                  )"),
+           p, q})};
+  Json::Value pass_config;
+  pass_config["specialize_return_type"] = true;
+  run_resolve_refs(*this, stores, classes, /* validate_invoke_super */ true,
+                   pass_config);
+
+  for (auto* caller : {p, q}) {
+    auto* insn = find_invoke(caller, "hit");
+    ASSERT_NE(insn, nullptr);
+    EXPECT_EQ(insn->opcode(), OPCODE_INVOKE_VIRTUAL);
+    EXPECT_EQ(insn->get_method(), DexMethod::get_method("LHit;.hit:()V"));
+  }
+  EXPECT_TRUE(is_public(hit));
+}
+
+namespace {
+
+// The first instruction of `method` that accesses a field named `name`.
+IRInstruction* find_field_access(DexMethod* method, std::string_view name) {
+  cfg::ScopedCFG cfg(method->get_code());
+  for (auto it = cfg::ConstInstructionIterator(*cfg, true); !it.is_end();
+       ++it) {
+    if (it->insn->has_field() &&
+        it->insn->get_field()->get_name()->str() == name) {
+      return it->insn;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+// References through a public subclass to members that a class which is not
+// public declares, as javac emits them when the subclass inherits those
+// members, come to name the members, and their class becomes public. The method
+// and the fields have different owners, so that resolving the method and
+// resolving the fields must each make their own owner public:
+//   class MethodOwner {
+//     public static void ping() {}
+//   }
+//   public class MethodSub extends MethodOwner {}
+//   class FieldOwner {
+//     public static int count;
+//     public int value;
+//   }
+//   public class FieldSub extends FieldOwner {}
+//   public class User {
+//     static int use(FieldSub s) {
+//       MethodSub.ping();
+//       return FieldSub.count + s.value;
+//     }
+//   }
+TEST_F(ResolveRefsTest, test_refs_through_public_subclass_make_owner_public) {
+  auto* ping = make_method("LMethodOwner;.ping:()V", ACC_PUBLIC | ACC_STATIC,
+                           "((return-void))");
+  auto* method_owner =
+      make_class("LMethodOwner;", "Ljava/lang/Object;", kPackagePrivate, {},
+                 {make_init("LMethodOwner;", "Ljava/lang/Object;"), ping});
+  auto* method_sub = make_class("LMethodSub;", "LMethodOwner;", ACC_PUBLIC, {},
+                                {make_init("LMethodSub;", "LMethodOwner;")});
+
+  auto* count_ref = DexField::make_field("LFieldOwner;.count:I");
+  auto* count = count_ref->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  auto* value_ref = DexField::make_field("LFieldOwner;.value:I");
+  auto* value = value_ref->make_concrete(ACC_PUBLIC);
+  auto* field_owner_type = DexType::make_type("LFieldOwner;");
+  ClassCreator field_owner_creator(field_owner_type);
+  field_owner_creator.set_super(type::java_lang_Object());
+  field_owner_creator.set_access(kPackagePrivate);
+  field_owner_creator.add_field(count);
+  field_owner_creator.add_field(value);
+  field_owner_creator.add_method(
+      make_init("LFieldOwner;", "Ljava/lang/Object;"));
+  auto* field_owner = field_owner_creator.create();
+  auto* field_sub = make_class("LFieldSub;", "LFieldOwner;", ACC_PUBLIC, {},
+                               {make_init("LFieldSub;", "LFieldOwner;")});
+
+  constexpr std::string_view kUse = R"(
+    ((load-param-object v0)
+     (invoke-static () "LMethodSub;.ping:()V")
+     (sget "LFieldSub;.count:I")
+     (move-result-pseudo v1)
+     (iget v0 "LFieldSub;.value:I")
+     (move-result-pseudo v2)
+     (add-int v1 v1 v2)
+     (return v1))
+  )";
+  auto* use = make_method("LUser;.use:(LFieldSub;)I", ACC_STATIC, kUse);
+  auto* user =
+      make_class("LUser;", "Ljava/lang/Object;", ACC_PUBLIC, {}, {use});
+  run_resolve_refs(*this, stores,
+                   {method_owner, method_sub, field_owner, field_sub, user});
+
+  auto* call = find_invoke(use, "ping");
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->get_method(), ping);
+  auto* static_read = find_field_access(use, "count");
+  ASSERT_NE(static_read, nullptr);
+  EXPECT_EQ(static_read->get_field(), count);
+  auto* instance_read = find_field_access(use, "value");
+  ASSERT_NE(instance_read, nullptr);
+  EXPECT_EQ(instance_read->get_field(), value);
+  EXPECT_TRUE(is_public(method_owner));
+  EXPECT_TRUE(is_public(field_owner));
 }

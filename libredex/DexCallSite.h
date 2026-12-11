@@ -63,7 +63,7 @@ struct RedexContext;
  *
  * The methods and fields that its method handles name follow the policy on
  * DexMethodHandle, and the semantic liberties Redex takes with call sites are
- * those that website/docs/fb/faq/specbreaker.md ("Method handles") states.
+ * those that L11 states.
  */
 class DexCallSite {
   friend struct RedexContext;

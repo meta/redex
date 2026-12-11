@@ -313,6 +313,7 @@ class Analyzer final : public BaseEdgeAwareIRAnalyzer<CseEnvironment> {
     }
 
     // Prune those which are final fields that cannot get mutated in our context
+    // Relies on L11: put handles write no final field.
     unordered_erase_if(read_location_counts, [&](auto& p) {
       auto location = p.first;
       // If we are reading a final field...

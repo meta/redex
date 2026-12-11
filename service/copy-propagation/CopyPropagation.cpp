@@ -444,6 +444,7 @@ class AliasFixpointIterator final
         DexField* field = resolve_field(insn->get_field(), FieldSearch::Static);
         // non-final fields could have been written to since we last made an
         // alias. Exclude them.
+        // Relies on L11: no put handle writes a final field.
         if (field != nullptr && is_final(field->get_access())) {
           if (op != OPCODE_SGET_WIDE) {
             source.lower = Value::create_field(field);

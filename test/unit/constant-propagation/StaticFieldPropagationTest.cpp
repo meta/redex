@@ -199,6 +199,8 @@ TEST_F(StaticFieldTest, ClinitCallsPreserveOnlyInitializerConfinedFields) {
 
 // Like a kept field, a static field that a method handle names is not
 // clinit-only, even when only the <clinit> writes it.
+// Exercises L11: code in a class that is not part of the app may put a
+// non-final field that a method handle names, here only a get handle.
 TEST_F(StaticFieldTest, FieldsThatMethodHandlesNameAreNotClinitOnly) {
   auto* cls = assembler::class_from_string(R"(
     (class (public) "LFoo;"

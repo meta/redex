@@ -323,8 +323,8 @@ TEST_F(CallsRunningNoAppCodeTest,
                                 "Ljava/io/Writer;.flush:()V", m_flush));
 }
 
-// A call that invokes a method handle runs the handle's target (liberty
-// "Method handles"), even where nothing can override the callee: here
+// Exercises L11: a call that invokes a method handle runs
+// the handle's target, even where nothing can override the callee: here
 // `invokeWithArguments` is final, also when the call names a subclass of
 // `MethodHandle`, and `invokeExact` is signature-polymorphic.
 TEST_F(CallsRunningNoAppCodeTest, methodHandleInvocationMayRunAppCode) {

@@ -106,6 +106,9 @@ CseLocation get_read_location(const IRInstruction* insn);
  * notion of assumenosideeffects. The latter includes methods that may read
  * mutable state, as well as non-deterministic methods.
  *
+ * Relies on L11: a listed method that reads a final field sees
+ * the value its initializer stored.
+ *
  * TODO: Derive this list with static analysis rather than hard-coding
  * it.
  */
@@ -128,8 +131,10 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
  *
  * The checks below are conservative: a call whose targets are all methods of
  * classes that are not part of the app may still count as running app code.
- * A call of a native method of the app, or one that invokes a method handle
- * (liberty "Method handles"), counts as running app code. The targets of a
+ * A call of a native method of the app, or one that invokes a method handle,
+ * counts as running app code. Relies on L11: Redex assumes that no other
+ * library call runs app code, or gets or puts an app field, through a method
+ * handle that it is given. The targets of a
  * virtual or interface call are its callee and the callee's overrides in the
  * classes the receiver may be; the receiver's type is the class or interface
  * the call names. Unless the callee or its class is final, such a call counts

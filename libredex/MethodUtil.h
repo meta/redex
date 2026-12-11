@@ -142,6 +142,8 @@ bool may_run_runtime_implementation(IROpcode op,
  * of the signature-polymorphic `MethodHandle.invoke` and `invokeExact` are
  * invoke-polymorphic instructions.) An analysis that assumes a call of a
  * library method runs no app code cannot assume that for these calls.
+ * Relies on L11: Redex assumes that no other library call
+ * runs app code through a method handle that it is given.
  */
 bool runs_method_handle_target(const DexMethodRef* method);
 

@@ -7,6 +7,7 @@
 -keep class com.facebook.redex.test.instr.MethodHandleExecTest { *; }
 # Looked up by name through MethodHandles.Lookup, or named by the method
 # handles of MethodHandleExecIndy.
+# Accounts for L11: a lookup by name is reflection.
 -keepclassmembers class com.facebook.redex.test.instr.MethodHandleExecTarget {
   public static int add(int, int);
   public static long mix(long, double, int, java.lang.String, java.lang.Object);

@@ -87,11 +87,10 @@ class DexType;
  * dispatch to, and an empty result does not mean that the handle runs
  * nothing.
  *
- * Semantic liberties. website/docs/fb/faq/specbreaker.md ("Method
- * handles") is the source of truth for the semantic liberties Redex takes
- * with method handles and call sites, such as what it assumes about the code
- * that calls a handle: a pass may rely on a liberty only if that page states
- * it, and a new liberty is added there first.
+ * Semantic liberties. L11 is the source of truth for the semantic liberties
+ * Redex takes with method handles and call sites, such as what it assumes
+ * about the code that calls a handle: a pass may rely on a liberty only if
+ * L11 states it, and a new liberty is added there first.
  *
  * Members that handles name. Code that Redex cannot see may use a member
  * that a handle names, as through reflection. `method::MethodHandlePins`
@@ -103,6 +102,7 @@ class DexType;
  * the pinned classes. A change that a handle can follow, such as renaming a
  * member or replacing a type everywhere, is made in every holder of the
  * handle, through MethodHandleRewriter or by renaming the member in place.
+ * Relies on L11: what `revealDirect` reports may change.
  * For a const-method-handle or a bootstrap argument that names `Foo.bar` in
  *
  *   class Foo {
@@ -134,7 +134,8 @@ class DexType;
  * takes its handle from a register. When code creates that handle with a
  * lookup by name, such as `MethodHandles.Lookup.findVirtual`, no
  * DexMethodHandle names the member, so this policy does not cover it, and
- * keep rules must keep it, as for reflection.
+ * keep rules must keep it.
+ * Relies on L11: such a lookup is a reflective reference.
  */
 class DexMethodHandle {
   friend struct RedexContext;

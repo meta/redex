@@ -1945,14 +1945,6 @@ bool CommonSubexpressionElimination::patch(bool runtime_assertions) {
   }
   always_assert(temps.empty());
 
-  if (runtime_assertions) {
-    insert_runtime_assertions(to_check);
-  }
-
-  TRACE(CSE, 5, "[CSE] after:\n%s", SHOW(m_cfg));
-
-  m_stats.instructions_eliminated += m_forward.size();
-
   if (!m_unboxing.empty()) {
     // Inserting check-casts might split blocks and invalidate iterators, thus
     // we go through the CFGMutation helper class that properly deals with this
@@ -1981,6 +1973,17 @@ bool CommonSubexpressionElimination::patch(bool runtime_assertions) {
     }
     mutation.flush();
   }
+
+  // The unboxing rewrite above goes first: it uses iterators from the sweep,
+  // and the assertions split blocks, which moves instructions out of the
+  // blocks those iterators name.
+  if (runtime_assertions) {
+    insert_runtime_assertions(to_check);
+  }
+
+  TRACE(CSE, 5, "[CSE] after:\n%s", SHOW(m_cfg));
+
+  m_stats.instructions_eliminated += m_forward.size();
 
   return true;
 }

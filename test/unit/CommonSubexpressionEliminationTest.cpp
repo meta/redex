@@ -40,7 +40,8 @@ void test(const Scope& scope,
           DexType* declaring_type = nullptr,
           DexTypeList* args = DexTypeList::make_type_list({}),
           const UnorderedSet<const DexString*>& finalish_field_names = {},
-          const std::function<void(IRCode*)>& prepare = nullptr) {
+          const std::function<void(IRCode*)>& prepare = nullptr,
+          bool runtime_assertions = false) {
   [[maybe_unused]] auto* field_a =
       DexField::make_field("LFoo;.a:I")->make_concrete(ACC_PUBLIC);
 
@@ -83,7 +84,7 @@ void test(const Scope& scope,
   cse_impl::CommonSubexpressionElimination cse(&shared_state, code->cfg(),
                                                is_static, is_init_or_clinit,
                                                declaring_type, args);
-  cse.patch();
+  cse.patch(runtime_assertions);
   code->clear_cfg();
   walk::code(scope, [&](DexMethod*, IRCode& code) { code.clear_cfg(); });
   auto stats = cse.get_stats();
@@ -1612,6 +1613,55 @@ TEST_F(CommonSubexpressionEliminationTest, unwrap_without_any_forwarding) {
        /* is_init_or_clinit */ false,
        /* declaring_type */ nullptr,
        DexTypeList::make_type_list({type::_int()}));
+}
+
+// With runtime assertions, CSE checks the second `add-int`, which it forwards
+// through a move, by splitting its block and branching to a `throw` when the
+// values differ. The unboxing rewrite still guards the call to the
+// implementation with a check-cast.
+TEST_F(CommonSubexpressionEliminationTest, unwrap_with_runtime_assertions) {
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (add-int v1 v0 v0)
+      (add-int v2 v0 v0)
+      (invoke-static (v0) "Ljava/lang/Integer;.valueOf:(I)Ljava/lang/Integer;")
+      (move-result-object v3)
+      (invoke-virtual (v3) "Ljava/lang/Number;.intValue:()I")
+      (move-result v4)
+      (return v4)
+    )
+  )";
+
+  const auto* expected_str = R"(
+    (
+      (load-param v0)
+      (add-int v1 v0 v0)
+      (move v5 v1)
+      (add-int v2 v0 v0)
+      (if-ne v2 v5 :throw)
+      (move v2 v5)
+      (invoke-static (v0) "Ljava/lang/Integer;.valueOf:(I)Ljava/lang/Integer;")
+      (move-result-object v3)
+      (check-cast v3 "Ljava/lang/Integer;")
+      (move-result-pseudo-object v3)
+      (invoke-virtual (v3) "Ljava/lang/Integer;.intValue:()I")
+      (move-result v4)
+      (return v4)
+      (:throw)
+      (const v6 0)
+      (throw v6)
+    )
+  )";
+  test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str,
+       /* expected_instructions_eliminated */ 1,
+       /* is_static */ true,
+       /* is_init_or_clinit */ false,
+       /* declaring_type */ nullptr,
+       DexTypeList::make_type_list({type::_int()}),
+       /* finalish_field_names */ {},
+       /* prepare */ nullptr,
+       /* runtime_assertions */ true);
 }
 
 TEST_F(CommonSubexpressionEliminationTest, unwrap_and_wrap) {

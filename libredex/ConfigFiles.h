@@ -276,6 +276,11 @@ struct ConfigFiles {
 
   bool disable_violation_fixes() const;
   bool polymorphic_zero_constants() const;
+
+  // Whether `preserve_count_integrity` is set and `disable_violation_fixes` is
+  // not: `disable_violation_fixes` turns count-integrity handling off with the
+  // other source-block fixes it undoes, so that a build with it set handles
+  // counts as it did without them.
   bool preserve_count_integrity() const;
 
   // If true, classes.dex is treated like any other dex file in the root of

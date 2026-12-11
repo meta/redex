@@ -156,6 +156,25 @@ TEST_F(ConfigFilesTest, coldstart_methods_failed_load_remains_retryable) {
   expect_parallel_coldstart_methods(config, {"LExample;.a:()V"});
 }
 
+TEST_F(ConfigFilesTest,
+       disable_violation_fixes_clears_preserve_count_integrity) {
+  for (bool preserve : {false, true}) {
+    for (bool disable : {false, true}) {
+      SCOPED_TRACE(preserve);
+      SCOPED_TRACE(disable);
+      Json::Value json_cfg;
+      json_cfg["preserve_count_integrity"] = preserve;
+      json_cfg["disable_violation_fixes"] = disable;
+      ConfigFiles config(json_cfg);
+      EXPECT_EQ(config.disable_violation_fixes(), disable);
+      EXPECT_EQ(config.preserve_count_integrity(), preserve && !disable);
+    }
+  }
+  Json::Value json_cfg;
+  json_cfg["preserve_count_integrity"] = true;
+  EXPECT_TRUE(ConfigFiles(json_cfg).preserve_count_integrity());
+}
+
 TEST_F(ConfigFilesTest, parallel_dex_writing_is_opt_in) {
   Json::Value json_cfg;
   ConfigFiles defaults(json_cfg);

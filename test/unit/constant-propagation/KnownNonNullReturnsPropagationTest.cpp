@@ -125,3 +125,37 @@ TEST_F(KnownNonNullReturnsPropagationTest, NezPropagatesThroughMove) {
 
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
+
+// `Thread.currentThread()` can return null: ART returns null for it on a thread
+// that has no `java.lang.Thread` object, and class loaders that apps define
+// have run `findClass` on such threads, mostly on Android 7.0 and 7.1. So
+// constant propagation must keep the `if-eqz` that d8 compiles from the null
+// check in
+//
+//   Thread t = Thread.currentThread();
+//   if (t != null) {
+//     id |= t.getId() << 32;
+//   }
+TEST_F(KnownNonNullReturnsPropagationTest, CurrentThreadNullCheckKept) {
+  const auto* code_str = R"(
+    (
+      (load-param-wide v3)
+      (invoke-static () "Ljava/lang/Thread;.currentThread:()Ljava/lang/Thread;")
+      (move-result-object v0)
+      (if-eqz v0 :done)
+      (invoke-virtual (v0) "Ljava/lang/Thread;.getId:()J")
+      (move-result-wide v0)
+      (const v2 32)
+      (shl-long v0 v0 v2)
+      (or-long v3 v3 v0)
+      (:done)
+      (return-wide v3)
+    )
+  )";
+
+  auto code = assembler::ircode_from_string(code_str);
+  do_const_prop(code.get(), m_analyzer);
+
+  auto expected_code = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}

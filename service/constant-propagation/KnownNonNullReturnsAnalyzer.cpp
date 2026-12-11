@@ -27,6 +27,13 @@ const std::unordered_set<const DexMethodRef*>& known_non_null_return_methods() {
   // external methods whose subclasses are not all visible to Redex. For
   // app-internal methods, interprocedural constant propagation already analyzes
   // method bodies and can determine non-null returns without a hardcoded list.
+  //
+  // The static-or-final criterion above only rules out an override that
+  // returns null. An entry must also return non-null in the implementation
+  // that runs on the device (Android's own, for a framework method), on every
+  // supported Android version and on every thread that runs app code: being
+  // static or native shows nothing about that (see Thread.currentThread()
+  // below).
   static const auto* methods = []() {
     auto* s = new std::unordered_set<const DexMethodRef*>();
     for (const char* sig : {
@@ -51,8 +58,10 @@ const std::unordered_set<const DexMethodRef*>& known_non_null_return_methods() {
              "Ljava/lang/Class;.getName:()Ljava/lang/String;",
              "Ljava/lang/Class;.getSimpleName:()Ljava/lang/String;",
 
-             // Thread.currentThread: static native, always returns non-null.
-             "Ljava/lang/Thread;.currentThread:()Ljava/lang/Thread;",
+             // Do not list Thread.currentThread(): ART returns null for it on
+             // a thread that has no java.lang.Thread object, and class loaders
+             // that apps define have run findClass on such threads, mostly on
+             // Android 7.0 and 7.1.
 
              // Enum.name: final, set by the compiler, always non-null.
              "Ljava/lang/Enum;.name:()Ljava/lang/String;",

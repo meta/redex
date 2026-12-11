@@ -11,6 +11,7 @@
 #include "PassManager.h"
 
 // Relies on L14: the class comparisons become a call of a name lookup helper.
+// Relies on L19: adds string literals that encode the lookup table.
 class TransformConstClassBranchesPass : public Pass {
  public:
   TransformConstClassBranchesPass() : Pass("TransformConstClassBranchesPass") {}

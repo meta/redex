@@ -165,6 +165,8 @@ std::optional<TransformScore> StringTreeMapTransform::evaluate(
                         std::make_unique<TreeMapPlan>(std::move(*plan))};
 }
 
+// Relies on L19: can drop the case-label literals, and adds
+// the encoded payload literal.
 size_t StringTreeMapTransform::apply(const StringSwitchCandidate& candidate,
                                      const TransformPlan* plan_base) const {
   auto& cfg = candidate.ctx.cfg();

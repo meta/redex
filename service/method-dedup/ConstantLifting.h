@@ -20,6 +20,8 @@ class TypeTags;
 // gathered at the first `lift_constants_from` call that has methods to lift
 // from, and reused by the later calls.
 // Relies on L14: a call through a generated stub runs one frame deeper.
+// Relies on L19: a lifted string literal is loaded before the callee runs, at
+// the call site or in a generated stub.
 class ConstantLifting {
 
  public:

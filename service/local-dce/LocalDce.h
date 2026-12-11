@@ -130,7 +130,7 @@ class LocalDce {
   // `pure_methods`; with it, `dce()` replaces a dead `sget`, `new-instance`
   // or `invoke-static` by an `init-class` when `create_init_class_insn`
   // makes one, and removes it otherwise. Removing a dead allocation relies on
-  // L14.
+  // L14; removing an unused `const-string` relies on L19.
   bool is_required(const cfg::ControlFlowGraph& cfg,
                    cfg::Block* b,
                    IRInstruction* inst,

@@ -853,6 +853,7 @@ DexPattern move_object(Register dest, Register src) {
   return {{OPCODE_MOVE_OBJECT}, {src}, {dest}};
 };
 
+// Relies on L19: these patterns add, move or leave dead string literals.
 std::vector<Pattern> get_string_patterns() {
   return {
       // It coalesces init(void) and append(string) into init(string).
@@ -1604,6 +1605,7 @@ DexPattern const_class(Type type) {
 };
 
 // Relies on L14: drops the getSimpleName() call, which may allocate.
+// Relies on L19: adds the simple name as a literal.
 std::vector<Pattern> get_func_patterns() {
   return {
       {"Remove_LangClass_GetSimpleName",

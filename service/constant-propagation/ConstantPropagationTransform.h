@@ -280,6 +280,7 @@ class value_to_instruction_visitor final
     return {insn};
   }
 
+  // Relies on L19: adds a const-string for a known string.
   std::vector<IRInstruction*> operator()(const StringDomain& dom) const {
     auto cst = dom.get_constant();
     if (!cst) {

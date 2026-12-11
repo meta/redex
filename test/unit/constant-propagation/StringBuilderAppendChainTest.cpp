@@ -480,6 +480,7 @@ TEST_F(StringBuilderAppendChainTest, appendToEitherOfTwoBuildersNotReduced) {
 /*
  * Two adjacent constant-String appends in a mixed builder merge into one append
  * of the concatenation; the leading non-constant append is left in place.
+ * Exercises L19: the merge introduces the literal "ab".
  */
 TEST_F(StringBuilderAppendChainTest, twoAdjacentConstantAppendsMerge) {
   auto* method = assembler::method_from_string(R"(

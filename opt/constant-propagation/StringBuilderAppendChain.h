@@ -98,7 +98,8 @@ size_t reduce_two_append_concats(
  * A fresh register holds the concatenation, since an operand load may have
  * consumers elsewhere and so cannot be overwritten in place. The original
  * loads stay behind; where nothing else reads them, a later LocalDce run
- * removes them.
+ * removes them. Relies on L19: the merged append loads the concatenation as a
+ * new literal.
  *
  * Only appends threading a single builder register via the self-loop pattern
  * (R = R.append(...)) are merged, so dropping all but the first leaves that
@@ -203,6 +204,7 @@ size_t merge_adjacent_constant_appends(
  * `synchronized`. Content-wise the two are always equal.
  *
  * Relies on L14: drops the String that toString() allocated.
+ * Relies on L19: adds the content as a literal.
  *
  * Only a `toString()` whose result is captured by a `move-result-object` is
  * replaced; one whose result is discarded leaves the builder for a dead-code

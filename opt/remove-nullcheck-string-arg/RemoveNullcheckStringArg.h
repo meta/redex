@@ -37,6 +37,8 @@ class ControlFlowGraph;
  *   which passes "<SRC>" to the builtin, e.g. "INVOKE_RETURN". A value with
  *   several definitions uses the UNKNOWN wrapper.
  * A call whose wrapper already existed before the pass stays.
+ * Relies on L19: on its failure path, a wrapper loads a new literal:
+ * "param at index = " or the "<SRC>" name.
  *
  * For example, a check of parameter index 1 changes as follows; each method
  * descriptor string is wrapped after its `:` to fit, but has no line break:

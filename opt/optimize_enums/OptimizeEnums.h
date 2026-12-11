@@ -13,6 +13,8 @@ namespace optimize_enums {
 
 // Relies on L08: rewrites the uses of enums, even those kept only with
 // allowshrinking, so their classes and values() methods can go.
+// Relies on L19: helpers load enum names and constant string field values as
+// literals when called, not in <clinit>.
 class OptimizeEnumsPass : public Pass {
 
  public:

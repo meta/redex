@@ -8,7 +8,6 @@
 #include "DexLimitsChecker.h"
 
 #include <iterator>
-#include <optional>
 #include <sstream>
 
 #include "ConfigFiles.h"
@@ -20,6 +19,7 @@
 #include "PassManager.h"
 #include "Show.h"
 #include "Trace.h"
+#include "WorkQueue.h"
 
 namespace redex_properties {
 
@@ -50,35 +50,25 @@ std::vector<Value> unordered_to_vector(Collection& collection) {
   return result;
 }
 
-dex_data_map_t create_data(
-    DexStoresVector& stores,
+DexLimitsChecker::DexData to_dex_data(const DexStructure& dex_struct) {
+  return DexLimitsChecker::DexData{
+      extract(dex_struct.get_frefs()),
+      extract(dex_struct.get_mrefs()),
+      extract(dex_struct.get_trefs()),
+      dex_struct.get_pending_init_class_fields(),
+      dex_struct.get_pending_init_class_types(),
+  };
+}
+
+// The refs of all of `classes`, also of those that do not fit.
+DexLimitsChecker::DexData create_dex_data(
+    const DexClasses& classes,
     init_classes::InitClassesWithSideEffects* init_classes) {
-  dex_data_map_t tmp;
-
-  for (const auto& store : stores) {
-    std::vector<DexLimitsChecker::DexData> dexes_data;
-    dexes_data.reserve(store.num_dexes());
-
-    for (const auto& classes : store.get_dexen()) {
-      DexLimitsInfo dex_limits(init_classes);
-      for (const auto& cls : classes) {
-        dex_limits.update_refs_by_always_adding_class(cls);
-      }
-
-      const auto& dex_struct = dex_limits.get_dex();
-
-      dexes_data.emplace_back(DexLimitsChecker::DexData{
-          extract(dex_struct.get_frefs()),
-          extract(dex_struct.get_mrefs()),
-          extract(dex_struct.get_trefs()),
-          dex_struct.get_pending_init_class_fields(),
-          dex_struct.get_pending_init_class_types(),
-      });
-    }
-    tmp.emplace(store.get_name(), std::move(dexes_data));
+  DexLimitsInfo dex_limits(init_classes);
+  for (const auto& cls : classes) {
+    dex_limits.update_refs_by_always_adding_class(cls);
   }
-
-  return tmp;
+  return to_dex_data(dex_limits.get_dex());
 }
 
 struct IssueIndex {
@@ -265,7 +255,6 @@ void DexLimitsChecker::run_checker(DexStoresVector& stores,
     pass_name = info->name;
   }
 
-  std::ostringstream result;
   Scope scope = build_class_scope(stores);
   std::unique_ptr<init_classes::InitClassesWithSideEffects>
       init_classes_with_side_effects;
@@ -275,58 +264,80 @@ void DexLimitsChecker::run_checker(DexStoresVector& stores,
             scope, conf.create_init_class_insns());
   }
 
-  auto check_ref_num = [&init_classes_with_side_effects, &pass_name,
-                        &result](const DexClasses& classes,
-                                 const DexStore& store,
-                                 size_t dex_id) -> std::optional<IssueIndex> {
-    DexLimitsInfo dex_limits(init_classes_with_side_effects.get());
-    bool field_overflow{false};
-    bool method_overflow{false};
-    bool type_overflow{false};
-    for (const auto& cls : classes) {
-      if (!dex_limits.update_refs_by_adding_class(cls)) {
-        method_overflow |= dex_limits.is_method_overflow();
-        field_overflow |= dex_limits.is_field_overflow();
-        type_overflow |= dex_limits.is_type_overflow();
-      }
-    }
-    auto add_overflow_msg = [&](bool check, const char* type_str) {
-      if (check) {
-        result << pass_name << " adds too many " << type_str << " refs in dex "
-               << dex_name(store, dex_id) << "\n";
-      }
-    };
-    add_overflow_msg(field_overflow, "field");
-    add_overflow_msg(method_overflow, "method");
-    add_overflow_msg(type_overflow, "type");
-
-    if (field_overflow || method_overflow || type_overflow) {
-      TRACE(PM,
-            0,
-            "Recording overflow %d / %d / %d",
-            field_overflow,
-            method_overflow,
-            type_overflow);
-      return IssueIndex{&store, dex_id, field_overflow, method_overflow,
-                        type_overflow};
-    }
-
-    return std::nullopt;
-  };
-
-  std::vector<IssueIndex> issues;
+  // Each dex is checked on its own, so the dexes are checked in parallel.
+  // The check adds a dex's classes in order and records an overflow for every
+  // class that does not fit. When all of them fit, the refs it gathered are
+  // exactly the refs of all the dex's classes, so they also become the dex's
+  // `DexData`, which the next run's failure message diffs against. Only a dex
+  // with a class that did not fit is gathered a second time, by adding every
+  // class. The message and the issues keep store and dex order.
+  std::vector<const DexClasses*> dexes;
   for (const auto& store : stores) {
-    size_t dex_id = 0;
     for (const auto& classes : store.get_dexen()) {
-      auto maybe_issue = check_ref_num(classes, store, dex_id++);
-      if (maybe_issue) {
-        issues.emplace_back(*maybe_issue);
-      }
+      dexes.push_back(&classes);
     }
   }
 
+  struct DexCheckResult {
+    bool field_overflow{false};
+    bool method_overflow{false};
+    bool type_overflow{false};
+    DexData data;
+  };
+  std::vector<DexCheckResult> results(dexes.size());
+  workqueue_run_for<size_t>(0, dexes.size(), [&](size_t i) {
+    const auto& classes = *dexes[i];
+    auto& res = results[i];
+    DexLimitsInfo dex_limits(init_classes_with_side_effects.get());
+    bool all_fit = true;
+    for (const auto& cls : classes) {
+      if (!dex_limits.update_refs_by_adding_class(cls)) {
+        all_fit = false;
+        res.method_overflow |= dex_limits.is_method_overflow();
+        res.field_overflow |= dex_limits.is_field_overflow();
+        res.type_overflow |= dex_limits.is_type_overflow();
+      }
+    }
+    res.data = all_fit ? to_dex_data(dex_limits.get_dex())
+                       : create_dex_data(classes,
+                                         init_classes_with_side_effects.get());
+  });
+
+  std::ostringstream result;
+  std::vector<IssueIndex> issues;
+  dex_data_map_t new_data;
+  size_t i = 0;
+  for (const auto& store : stores) {
+    std::vector<DexData> dexes_data;
+    dexes_data.reserve(store.get_dexen().size());
+    for (size_t dex_id = 0; dex_id < store.get_dexen().size(); ++dex_id, ++i) {
+      auto& res = results[i];
+      auto add_overflow_msg = [&](bool check, const char* type_str) {
+        if (check) {
+          result << pass_name << " adds too many " << type_str
+                 << " refs in dex " << dex_name(store, dex_id) << "\n";
+        }
+      };
+      add_overflow_msg(res.field_overflow, "field");
+      add_overflow_msg(res.method_overflow, "method");
+      add_overflow_msg(res.type_overflow, "type");
+      if (res.field_overflow || res.method_overflow || res.type_overflow) {
+        TRACE(PM,
+              0,
+              "Recording overflow %d / %d / %d",
+              res.field_overflow,
+              res.method_overflow,
+              res.type_overflow);
+        issues.emplace_back(IssueIndex{&store, dex_id, res.field_overflow,
+                                       res.method_overflow, res.type_overflow});
+      }
+      dexes_data.emplace_back(std::move(res.data));
+    }
+    new_data.emplace(store.get_name(), std::move(dexes_data));
+  }
+
   auto old_data = std::move(m_data);
-  m_data = create_data(stores, init_classes_with_side_effects.get());
+  m_data = std::move(new_data);
   TRACE(PM, 0, "%s", result.str().c_str());
   always_assert_log(issues.empty(),
                     "%s\n%s",

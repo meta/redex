@@ -100,6 +100,7 @@ check_PROGRAMS = \
     dex_output_test \
     dex_store_test \
     dexvt_test \
+    dex_limits_checker_test \
     dex_structure_test \
     dex_type_environment_test \
     dex_util_test \
@@ -491,6 +492,8 @@ dex_mutate_test_SOURCES = DexMutateTest.cpp
 dex_output_test_SOURCES = DexOutputTest.cpp
 
 dex_store_test_SOURCES = DexStoreTest.cpp
+
+dex_limits_checker_test_SOURCES = DexLimitsCheckerTest.cpp
 
 dex_structure_test_SOURCES = DexStructureTest.cpp
 

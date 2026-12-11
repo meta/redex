@@ -9,6 +9,8 @@
 #include "DexClass.h"
 #include "RedexTest.h"
 
+// Exercises L23: a returned value whose inferred type does not fit the method's
+// return type gets a conversion.
 class IntTypePatcherTest : public RedexTest {};
 
 TEST_F(IntTypePatcherTest, test_int_bool) {

@@ -1921,6 +1921,7 @@ TEST_F(OutlinerTypeAnalysisTest, get_type_demand_primitive_narrow) {
 // only reaches narrow puts is demanded as `int`. Taking the slot type as the
 // demand would type an outlined parameter `boolean` (say) while the caller
 // passes an `int`, which ART rejects for an invocation argument.
+// Exercises L23.
 TEST_F(OutlinerTypeAnalysisTest, get_type_demand_narrow_puts_demand_int) {
   auto* foo_method = assembler::method_from_string(R"(
       (method (public static) "LFoo;.foo:(I[C[I[Z[B[SLFoo;)V" (

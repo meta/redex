@@ -1240,6 +1240,7 @@ const DexType* OutlinerTypeAnalysis::get_result_type_helper(
 // assignable to the parameter type. Taking the slot type as the demand would
 // therefore turn a value that only ever reaches such a put into an outlined
 // parameter narrower than what the caller holds.
+// Keeps L23: outlined parameters hold every value passed.
 static const DexType* primitive_put_value_demand(const DexType* slot_type) {
   return type::is_integral(slot_type) ? type::_int() : slot_type;
 }

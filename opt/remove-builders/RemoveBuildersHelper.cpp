@@ -901,6 +901,8 @@ bool update_buildee_constructor(DexMethod* method, DexClass* builder) {
       //    iget v_field_2, v_builder
       //    ....
       //    invoke_direct {v_class, v_field_1, v_field_2, ...}`
+      // Keeps L23: each argument is read with an iget of its field, so it fits
+      // the parameter, which has the field's type.
       uint32_t index = 1;
       for (DexField* field : fields) {
         auto* new_insn =

@@ -45,6 +45,8 @@ using ReachingDefsEnvironments =
 // A constant is kept as the set of integral types that hold it, because that
 // is all ART's merge looks at. To the merge, 65 and 74 are the same constant:
 // each merges with a `byte` into a `byte` and with a `char` into a `char`.
+// Keeps L23: the outliner gives a parameter or return value a narrow type only
+// if that type holds every value that can reach it.
 class IntegralType {
  public:
   // The type of a value of the integral type `t`.

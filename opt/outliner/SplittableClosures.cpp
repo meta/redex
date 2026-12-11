@@ -1224,6 +1224,7 @@ struct Reentry {
 // (`art::accepts_argument`). A parameter that is not integral holds no
 // stored type, as when a zero the region writes also reaches a reference
 // parameter.
+// Keeps L23: each type returned holds every value the split stores into `reg`.
 std::vector<const DexType*> integral_write_back_type(
     OutlinerTypeAnalysis& ota,
     // The blocks that move into the split: the region's, or every case's.

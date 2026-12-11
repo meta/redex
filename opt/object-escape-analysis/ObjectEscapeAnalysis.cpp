@@ -1043,6 +1043,8 @@ class RootMethodReducer {
                      ? cfg.allocate_wide_temp()
                      : cfg.allocate_temp();
       insn->set_src(param_index++, reg);
+      // Keeps L23: each argument is read with an iget of its field, so it fits
+      // the new parameter, which has the field's type.
       auto iget_opcode = opcode::iget_opcode_for_field(field);
       instructions_to_insert.push_back((new IRInstruction(iget_opcode))
                                            ->set_src(0, obj_reg)

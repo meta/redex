@@ -14,6 +14,8 @@
 
 // Relies on L20: a returned narrow parameter or call result needs no conversion
 // when its declared type fits the method's return type.
+// Keeps L23: converts a returned value whose inferred type does not fit the
+// method's narrow return type.
 class IntTypePatcherPass : public Pass {
  public:
   IntTypePatcherPass() : Pass("IntTypePatcherPass") {}

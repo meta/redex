@@ -300,6 +300,7 @@ void patch_iput(const cfg::InstructionIterator& it) {
   }
 };
 
+// Keeps L23: re-adds the conversion a narrow read of a widened field needs.
 void patch_iget(cfg::ControlFlowGraph& cfg,
                 const cfg::InstructionIterator& it,
                 DexType* original_field_type,

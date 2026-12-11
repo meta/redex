@@ -60,6 +60,17 @@ class ArtTypeLookupTable {
   boost::dynamic_bitset<> m_buckets;
 };
 
+// Renamed class names have the form "L<package_prefix>X/<digits>;", where
+// <digits> is the base-62 global class index of liblocator (locator.h).
+//
+// The pass reserves every top-level package whose name is a letter from 'S' to
+// 'Z' (Locator::isRenamedPackageLetter), subpackages included, for its own
+// names, so that runtime code and tools can recognize a generated descriptor
+// (Locator::decodeRenamedClassIndex) without knowing which letter the build
+// used. So the pass fails, before it renames anything, when a class of the
+// input, renamable or not, or a type the input references (in code, fields,
+// methods or annotations) lives in such a package. Class names that appear
+// only in generic signature strings are not checked.
 class RenameClassesPassV2 : public Pass {
  public:
   RenameClassesPassV2() : Pass("RenameClassesPassV2") {}

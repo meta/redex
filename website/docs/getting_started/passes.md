@@ -498,6 +498,13 @@ of loading.
 it rename anything in blocklist either by direct class name or as part of
 an excluded package.
 
+The pass reserves every one-letter top-level package from `S` to `Z`,
+subpackages included, for its own names, so that tools can recognize a renamed
+name without knowing which letter the build used. So the pass fails when a
+class of the app, renamable or not, or a type the app references is in such a
+package. Class names that appear only in generic signature strings are not
+checked.
+
 `RenameClassesPassV2` relies on the [app's config file](config.md), excluding
 of the class or hierarchy, or use of reflection.
 

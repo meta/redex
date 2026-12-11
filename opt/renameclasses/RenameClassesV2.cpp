@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ClassUtil.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "Debug.h"
 #include "DexClass.h"
@@ -1080,6 +1081,48 @@ std::vector<std::pair<DexType*, const DexString*>> get_array_type_renames(
   return renames;
 }
 
+// Whether `type`, or its element type if it is an array, is in a package whose
+// top-level name is one letter from 'S' to 'Z' ("LT/Foo;", "LT/sub/Foo;"). The
+// element type itself may not exist: code can reference `[LFoo;` without ever
+// referencing `LFoo;`.
+bool is_in_renamed_package(const DexType* type) {
+  auto name = type->str().substr(type::get_array_level(type));
+  return name.size() > 3 && name[0] == 'L' &&
+         Locator::isRenamedPackageLetter(name[1]) && name[2] == '/';
+}
+
+// Fails the build if the input has a type for which is_in_renamed_package
+// holds: a class of the scope, whether or not the pass would rename it, or a
+// type the scope references. Types are those the code, fields, methods and
+// annotations reference; class names inside generic signature strings are not
+// checked.
+void check_renamed_packages_are_free(const Scope& scope) {
+  InsertOnlyConcurrentSet<const DexType*> conflicts;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    std::vector<const DexType*> types;
+    cls->gather_types(types);
+    for (const auto* type : types) {
+      if (is_in_renamed_package(type)) {
+        conflicts.insert(type);
+      }
+    }
+  });
+  if (conflicts.empty()) {
+    return;
+  }
+  auto ordered = unordered_to_ordered(conflicts, compare_dextypes);
+  std::string names;
+  for (const auto* type : ordered) {
+    names += "\n  ";
+    names += type->str();
+  }
+  always_assert_type_log(false, RedexError::REJECTED_CODING_PATTERN,
+                         "RenameClassesPassV2: one-letter packages from S to "
+                         "Z hold only the names this pass gives, but the input "
+                         "has these types:%s",
+                         names.c_str());
+}
+
 } // namespace
 
 void RenameClassesPassV2::rename_classes(
@@ -1205,6 +1248,7 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   auto renamable_classes = get_renamable_classes(scope, conf, mgr);
   auto unrenamable_classes =
       get_unrenamable_classes(scope, renamable_classes, mgr);
+  check_renamed_packages_are_free(scope);
 
   auto avoid_type_lookup_table_collisions =
       m_avoid_type_lookup_table_collisions;

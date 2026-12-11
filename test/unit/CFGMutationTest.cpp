@@ -507,4 +507,137 @@ TEST_F(CFGMutationTest, InsertAfterVariant) {
       ))");
 }
 
+// The changes of a block apply in instruction order, whatever order they were
+// added in. A change's effect can depend on the changes applied before it:
+// when `ControlFlowGraph::insert` adds an instruction that may throw to a block
+// without throw edges, the code after it can get a copy of the last source
+// block before it, but not when another instruction that may throw comes
+// between them.
+// Each untouched `aput-object` stops that search, so each `check-cast` after
+// the first gets a copy only from the replacement before it.
+TEST_F(CFGMutationTest, ReplacesInInstructionOrder) {
+  DexType* const Object = DexType::make_type("Ljava/lang/Object;");
+
+  for (bool reverse : {false, true}) {
+    EXPECT_MUTATION(
+        [Object, reverse](ControlFlowGraph& cfg) {
+          std::vector<InstructionIterator> aputs;
+          auto ii = cfg::InstructionIterable(cfg);
+          for (auto it = ii.begin(); it != ii.end(); ++it) {
+            if (it->insn->opcode() == OPCODE_APUT_OBJECT) {
+              aputs.push_back(it);
+            }
+          }
+          ASSERT_EQ(aputs.size(), 6);
+
+          CFGMutation m(cfg);
+          for (size_t i = 0; i < aputs.size(); ++i) {
+            size_t index = reverse ? aputs.size() - 1 - i : i;
+            m.replace(aputs[index],
+                      {dasm(OPCODE_CHECK_CAST, Object, {1_v}),
+                       dasm(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT,
+                            {{VREG, static_cast<int64_t>(10 + index)}})});
+          }
+          m.flush();
+        },
+        /* ACTUAL */ R"((
+          (load-param-object v0)
+          (load-param-object v1)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 1 (0.5 1.0))
+          (const v2 0)
+          (aput-object v1 v0 v2)
+          (const v2 1)
+          (aput-object v1 v0 v2)
+          (const v2 2)
+          (aput-object v1 v0 v2)
+          (const v2 3)
+          (aput-object v1 v0 v2)
+          (const v2 4)
+          (aput-object v1 v0 v2)
+          (const v2 5)
+          (aput-object v1 v0 v2)
+          (return-void)
+        ))",
+        /* EXPECTED */ R"((
+          (load-param-object v0)
+          (load-param-object v1)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 1 (0.5 1.0))
+          (const v2 0)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v10)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (const v2 1)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v11)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (const v2 2)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v12)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (const v2 3)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v13)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (const v2 4)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v14)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (const v2 5)
+          (check-cast v1 "Ljava/lang/Object;")
+          (move-result-pseudo-object v15)
+          (.src_block "LFoo;.bar:([Ljava/lang/Object;Ljava/lang/Object;)V" 4294967295 (0.5 1.0))
+          (return-void)
+        ))");
+  }
+}
+
+// Inserting both before and after an instruction replaces it with a copy.
+// When the instruction may throw and its block has throw edges, the copy ends
+// the block and splits it, and the other changes of the block still apply.
+TEST_F(CFGMutationTest, InsertsAroundInstructionThatEndsBlock) {
+  for (bool reverse : {false, true}) {
+    EXPECT_MUTATION(
+        [reverse](ControlFlowGraph& cfg) {
+          auto first = nth_insn(cfg, 2);
+          auto aput = nth_insn(cfg, 3);
+          ASSERT_EQ(aput->insn->opcode(), OPCODE_APUT_OBJECT);
+          CFGMutation m(cfg);
+          if (reverse) {
+            m.insert_before(first, {dasm(OPCODE_CONST, {3_v, 3_L})});
+          }
+          m.insert_before(aput, {dasm(OPCODE_CONST, {4_v, 4_L})});
+          m.insert_after(aput, {dasm(OPCODE_CONST, {5_v, 5_L})});
+          if (!reverse) {
+            m.insert_before(first, {dasm(OPCODE_CONST, {3_v, 3_L})});
+          }
+          m.flush();
+        },
+        /* ACTUAL */ R"((
+          (load-param-object v0)
+          (load-param-object v1)
+          (.try_start a)
+          (const v2 0)
+          (aput-object v1 v0 v2)
+          (.try_end a)
+          (return-void)
+          (.catch (a))
+          (return-void)
+        ))",
+        /* EXPECTED */ R"((
+          (load-param-object v0)
+          (load-param-object v1)
+          (.try_start a)
+          (const v3 3)
+          (const v2 0)
+          (const v4 4)
+          (aput-object v1 v0 v2)
+          (const v5 5)
+          (return-void)
+          (.try_end a)
+          (.catch (a))
+          (return-void)
+        ))");
+  }
+}
+
 } // namespace

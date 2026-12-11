@@ -404,6 +404,10 @@ void AnnoKill::count_annotation(const DexAnnotation* da,
   }
 }
 
+// Relies on L09: removes the system annotations that kill_annos or
+// force_kill_annos list and, with kill_bad_signatures, each Signature that
+// names a class that cannot be resolved or was removed. Code references and
+// the keep options take precedence.
 void AnnoKill::cleanup_aset(
     DexAnnotationSet* aset,
     const AnnoKill::AnnoSet& referenced_annos,

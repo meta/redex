@@ -99,6 +99,8 @@ void setup_method(DexMethod* orig_method, DexMethod* new_method) {
  * excepting EnclosingClass, InnerClass (since that would make little sense to
  * haul over and could lead to surprise class loading attempts for dangling
  * outer class).
+ * Relies on L09: the class may get the interface's other system annotations,
+ * such as Signature or MemberClasses.
  */
 void combine_class_annotations(DexClass* cls, DexClass* intf_cls) {
   auto* interface_annos = intf_cls->get_anno_set();
@@ -596,9 +598,11 @@ void OptimizationImpl::rewrite_interface_methods(const DexType* intf,
  */
 void OptimizationImpl::rewrite_annotations(Scope& scope,
                                            const SingleImplConfig& config) {
-  // TODO: this is a hack to fix a problem with enclosing annotations; there are
-  // more dalvik annotations that may need fixups if SystemAnnoKillPass is not
-  // configured to run afterwards.
+  // Depending on the config, rewrites EnclosingMethod, EnclosingClass or
+  // both; with EnclosingClass, place_nested_impls also drops InnerClass from
+  // an implementation that becomes top-level.
+  // Relies on L09: other system annotations may stay inconsistent unless
+  // SystemAnnoKillPass strips them later.
   using RewriteFn =
       std::function<void(const DexClass*, DexAnnotation*, DexEncodedValue*)>;
   UnorderedMap<DexType*, RewriteFn> types_to_rewrite;

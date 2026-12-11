@@ -606,6 +606,8 @@ void ModelMethodMerger::merge_virtual_methods(
     dispatch_methods.emplace_back(target_cls, dispatch.main_dispatch);
     for (const auto& m : meth_lst) {
       old_to_new_callee[m] = dispatch.main_dispatch;
+      // Relies on L09: the dispatch method may carry system annotations of
+      // just one of the merged methods, such as its Throws or Signature.
       dispatch.main_dispatch->combine_annotations_with(m);
       dispatch.main_dispatch->rstate.join_with(m->rstate);
     }

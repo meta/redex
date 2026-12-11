@@ -1208,6 +1208,8 @@ void VerticalMergingPass::move_methods(DexClass* from_cls,
             // reference state into merger class's method because we are
             // basically merging two methods.
             auto* target_method_def = target_method_ref->as_def();
+            // Relies on L09: the surviving method may carry
+            // the removed method's system annotations, such as Throws.
             target_method_def->combine_annotations_with(method);
             target_method_def->rstate.join_with(method->rstate);
             (*methodref_update_map)[method] = target_method_ref;
@@ -1258,7 +1260,8 @@ void VerticalMergingPass::merge_classes(const Scope& scope,
     }
     update_map[mergeable->get_type()] = merger->get_type();
     // Combine mergeable classes annotation and reference state with those
-    // of merger classes.
+    // of merger classes. Relies on L09: the merger may gain system annotations
+    // that describe the mergeable class rather than itself.
     merger->combine_annotations_with(mergeable);
     merger->rstate.join_with(mergeable->rstate);
   }

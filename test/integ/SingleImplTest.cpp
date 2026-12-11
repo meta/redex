@@ -247,6 +247,7 @@ std::vector<std::string> annotation_names(const DexClass* cls) {
 // Java: `interface Intf { class Impl implements Intf { ... } }`. `Impl` takes
 // the place of the top-level `Intf`, so it becomes a top-level class instead
 // of enclosing itself.
+// Exercises L09: Impl loses its nesting annotations.
 TEST_F(SingleImplTest, ImplDeclaredInTopLevelInterfaceBecomesTopLevel) {
   auto* intf = type_class(DexType::get_type("Lcom/facebook/redextest/Intf;"));
   auto* impl = type_class(DexType::get_type("Lcom/facebook/redextest/Impl;"));

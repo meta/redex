@@ -1286,7 +1286,8 @@ void RenameClassesPassV2::rename_classes(
 
   /* Now we need to re-write the Signature annotations.  They use
    * Strings rather than Type's, so they have to be explicitly
-   * handled.
+   * handled. Relies on L09: the simple name in an InnerClass annotation is a
+   * string too, but it keeps the old name.
    */
   rewrite_dalvik_annotation_signature(scope, name_mapping);
 

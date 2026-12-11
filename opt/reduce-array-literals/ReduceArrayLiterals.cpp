@@ -697,6 +697,8 @@ size_t ReduceArrayLiterals::patch_new_array_chunk(
 
   // replace aput instructions with moves or check-cast instructions to
   // temporary regs used by filled-new-array instruction (see above)
+  // Relies on L05: a value of the wrong type throws ClassCastException instead
+  // of ArrayStoreException.
 
   // most check-cast instructions will get eliminated again by the
   // remove-reundant-check-casts pass

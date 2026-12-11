@@ -304,6 +304,7 @@ TEST_F(CheckCastAnalysisTest, weaken_disabled) {
   method->get_code()->clear_cfg();
 }
 
+// Exercises L05: returning Object needs no cast to Bar, even if it could fail.
 TEST_F(CheckCastAnalysisTest, weaken_replace) {
   auto* method = assembler::method_from_string(R"(
     (method (public) "LFoo;.bar:(Ljava/lang/Object;)Ljava/lang/Object;"
@@ -333,6 +334,7 @@ TEST_F(CheckCastAnalysisTest, weaken_replace) {
   method->get_code()->clear_cfg();
 }
 
+// Exercises L05: the return type needs only B, so a B that is not a C can pass.
 TEST_F(CheckCastAnalysisTest, weaken) {
   auto* a_type = DexType::make_type("LA;");
   auto* b_type = DexType::make_type("LB;");

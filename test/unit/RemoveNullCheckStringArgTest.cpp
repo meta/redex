@@ -234,6 +234,7 @@ TEST_F(RemoveNullcheckStringArgTest, simpleStatic) {
   EXPECT_CODE_EQ(expected_code.get(), actual_code.get());
 }
 
+// Exercises L05: the parameter's only use, its null check, is removed.
 TEST_F(RemoveNullcheckStringArgTest, removeAssertPositive) {
   const auto* str = R"(
     (

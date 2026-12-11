@@ -32,6 +32,9 @@
  *     if their return values are unused.
  *   - Methods containing only #1 and #2 can be elided if their arguments are
  *     all non-escaping and unused, and if their return values are unused.
+ *
+ * Relies on L05: only an explicit `throw` counts as throwing (EFF_THROWS); a
+ * possible implicit unchecked exception does not.
  */
 
 using param_idx_t = uint16_t;

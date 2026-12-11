@@ -30,9 +30,8 @@ class ControlFlowGraph;
  *   reaches the checked value. It calls $WrCheckParameter_V1_3 (or _V1_4)
  *   with the parameter's index; the wrapper passes
  *   "param at index = <index>" to the builtin. A check that is the
- *   parameter's only use, `this` included, is removed: Redex may remove code
- *   whose only effect is an unchecked exception
- *   (website/docs/fb/faq/specbreaker.md). Any other check on `this` stays.
+ *   parameter's only use, `this` included, is removed. Relies on L05: its only
+ *   effect is a possible unchecked exception. Any other check on `this` stays.
  * - An expression check calls one wrapper per kind of source of the checked
  *   value (`NullErrSrc`), $WrCheckExpression_V1_3_<SRC> (or _V1_4_<SRC>),
  *   which passes "<SRC>" to the builtin, e.g. "INVOKE_RETURN". A value with

@@ -483,6 +483,8 @@ CheckCastReplacements CheckCastAnalysis::collect_redundant_checks_replacement()
              get_chains().reaches_merge(insn, type::get_array_level(type) - 1);
     };
     const auto* check_type = insn->get_type();
+    // Relies on L05: unless a handler that covers this cast can catch
+    // ClassCastException, the cast need only satisfy its uses.
     if (!can_catch_class_cast_exception(block) && !can_lose_bound(check_type)) {
       check_type = weaken_to_demand(insn, check_type,
                                     /* weaken_to_not_interfacy */ false);

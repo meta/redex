@@ -11,6 +11,8 @@
  * with a more efficient execution. Uses static analysis techniques to
  * understand data flow into the Android SDK methods, and analyzes UI data
  * structures to find the resource values that are constant.
+ * Relies on L05: a replaced or removed call no longer throws
+ * NullPointerException on a null Resources receiver.
  */
 
 #pragma once

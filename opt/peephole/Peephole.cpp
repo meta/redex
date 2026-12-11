@@ -957,6 +957,7 @@ std::vector<Pattern> get_string_patterns() {
 
       // It removes an append call with an empty string.
       // StringBuilder.append("") = nothing
+      // Relies on L05: a null receiver no longer throws NullPointerException.
       {"Remove_AppendEmptyString",
        {const_string(String::empty),
         move_result_pseudo_object(Register::B),

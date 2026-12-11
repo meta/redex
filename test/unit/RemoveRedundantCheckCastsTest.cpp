@@ -163,6 +163,7 @@ TEST_F(RemoveRedundantCheckCastsTest, simplestCase) {
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
 }
 
+// Exercises L05: the unused cast to D is removed even though it could fail.
 TEST_F(RemoveRedundantCheckCastsTest, weaken_remove) {
   using namespace dex_asm;
   DexMethod* method = create_empty_method("weaken_remove");
@@ -193,6 +194,7 @@ TEST_F(RemoveRedundantCheckCastsTest, weaken_remove) {
   EXPECT_CODE_EQ(expected_code.get(), method->get_code());
 }
 
+// Exercises L05: the field needs only BB, so the cast to CC is weakened to BB.
 TEST_F(RemoveRedundantCheckCastsTest, weaken) {
   auto* a_type = DexType::make_type("LAA;");
   auto* b_type = DexType::make_type("LBB;");

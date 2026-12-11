@@ -355,9 +355,9 @@ TEST_F(ObjectEscapeAnalysisTest, optionalReduceTo42CheckCast) {
   ASSERT_EQ(actual.str(), assembler::to_s_expr(expected.get()).str());
 }
 
-// This test case documents how we suppress NPEs. This is a tolerated artefact
-// of the transformation, not something we have to do.
-// Exercises L03.
+// Exercises L03, L05: on the null path, inlining getX() drops the call's null
+// check, and its field read becomes a register move that cannot throw, so the
+// method returns 0. This is tolerated, not something we have to do.
 TEST_F(ObjectEscapeAnalysisTest, optionalReduceTo42SuppressNPE) {
   run();
 

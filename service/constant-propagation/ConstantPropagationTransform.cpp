@@ -151,6 +151,8 @@ bool Transform::replace_with_const(const ConstantEnvironment& env,
 /*
  * Materializing a constant into the dest of a move-result(-pseudo) replaces --
  * and therefore deletes -- the primary instruction.
+ * Relies on L05: this may drop the primary's unchecked exception, such as an
+ * iget's NullPointerException on null; a check-cast that may fail is kept.
  */
 bool Transform::replace_primary_with_const(
     const ConstantValue& value,
@@ -446,6 +448,8 @@ bool Transform::eliminate_redundant_put(
       TRACE(FINALINLINE, 2, "%s has %s", SHOW(field), SHOW(existing_val));
       // This field must already hold this value. We don't need to write to it
       // again.
+      // Relies on L05: removing an iput on a null receiver drops its
+      // NullPointerException.
       m_mutation->remove(cfg_it);
       ++m_stats.redundant_puts_removed;
       return true;

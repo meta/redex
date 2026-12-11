@@ -122,8 +122,8 @@ class LocalDce {
 
   // Beyond side effects and live results: an instruction whose result is
   // unused is dead even if it may throw (an `iget` on null, a failing
-  // `check-cast`), a liberty in website/docs/fb/faq/specbreaker.md. An `sget`
-  // of a field marked `rstate.init_class()` is always required. Without
+  // `check-cast`), as L05 allows. An `sget` of a field marked
+  // `rstate.init_class()` is always required. Without
   // InitClassesWithSideEffects, `new-instance` and `sget` are always
   // required too, and so is `invoke-static` unless
   // `ignore_pure_method_init_classes` is set and its method reference is in

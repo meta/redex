@@ -31,6 +31,9 @@
  *
  * Relies on L03: a value that is either a tracked allocation or null counts as
  * the allocation, so calls on it can be inlined without a receiver null check.
+ * Relies on L05: its field reads and writes become register moves and its
+ * monitor instructions are removed, so on the null path they no longer throw
+ * NullPointerException.
  *
  * The pass computes...
  * - method summaries, indicating whether a method allocates and returns an

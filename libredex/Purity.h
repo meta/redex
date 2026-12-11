@@ -99,6 +99,7 @@ CseLocation get_read_location(const IRInstruction* insn);
  *   listed, since an enum, or one of its constants, may override it.
  *
  * If their outputs are not used, pure method invocations can be removed by DCE.
+ * Relies on L05: such a removal drops their unchecked exceptions.
  * Redundant invocations with same incoming arguments can be eliminated by CSE.
  *
  * Note that this notion of pure methods is different from ProGuard's
@@ -238,6 +239,8 @@ size_t compute_conditionally_pure_methods(
 
 // Compute all methods with no side effects, i.e. methods which do not mutate
 // state and only call other methods which do not have side effects.
+// Relies on L05: such a method may still throw an unchecked exception, yet a
+// caller may remove a call of it whose result is unused.
 // The return value indicates how many iterations the fixed-point computation
 // required.
 size_t compute_no_side_effects_methods(

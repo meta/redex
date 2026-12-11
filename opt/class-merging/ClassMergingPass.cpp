@@ -137,6 +137,10 @@ void ClassMergingPass::bind_config() {
   bool update_method_profiles_stats;
   bind("update_method_profiles_stats", true, update_method_profiles_stats,
        "Whether to update method profiles stats for merged methods.");
+  bool hot_cold_grouping;
+  bind("hot_cold_grouping", false, hot_cold_grouping,
+       "Default, for models that do not set their own, for whether to split "
+       "each merging group into hot and cold mergeables.");
 
   // load model specifications
   std::vector<Json::Value> models;
@@ -151,7 +155,8 @@ void ClassMergingPass::bind_config() {
                        interdex_grouping_inferring_mode =
                            std::move(interdex_grouping_inferring_mode),
                        process_method_meta, skip_anonymous_classes,
-                       use_stable_shape_names, update_method_profiles_stats] {
+                       use_stable_shape_names, update_method_profiles_stats,
+                       hot_cold_grouping] {
     if (max_num_dispatch_target > 0) {
       m_max_num_dispatch_target =
           std::optional<size_t>(static_cast<size_t>(max_num_dispatch_target));
@@ -226,7 +231,8 @@ void ClassMergingPass::bind_config() {
                         "Cannot group %s when type tag is not needed.",
                         model.name.c_str());
 
-      model_spec.get("hot_cold_grouping", false, model.hot_cold_grouping);
+      model_spec.get("hot_cold_grouping", hot_cold_grouping,
+                     model.hot_cold_grouping);
 
       std::string interdex_grouping_inferring_mode_local;
       model_spec.get("interdex_grouping_inferring_mode",

@@ -107,6 +107,26 @@ class ClassMergingHotColdGroupingTest : public RedexTest {
     return is_hot_mergeable(cls, vscopes, hot_methods);
   }
 
+  // A ClassMergingPass model of four subclasses of a base class in a package,
+  // as merging creates its classes there: A and B with a hot constructor.
+  Json::Value pass_model_with_mergeables() {
+    m_base = make_class("Lcom/redex/test/Base;", type::java_lang_Object());
+    add_ctor(m_base);
+    add_virtual(m_base, "run");
+    make_mergeable("Lcom/redex/test/A;", true);
+    make_mergeable("Lcom/redex/test/B;", true);
+    make_mergeable("Lcom/redex/test/C;");
+    make_mergeable("Lcom/redex/test/D;");
+    Json::Value model;
+    model["enabled"] = true;
+    model["name"] = "HotCold";
+    model["class_name_prefix"] = "HotCold";
+    model["roots"].append(m_base->get_type()->str_copy());
+    model["interdex_grouping"] = "disabled";
+    model["include_primary_dex"] = true;
+    return model;
+  }
+
   // Builds the model for all subclasses of Base, with `m_hot_methods` hot in
   // the method profiles, and returns the sorted mergeables of each merger.
   std::vector<std::vector<std::string>> merger_groups(
@@ -217,6 +237,9 @@ class ClassMergingHotColdGroupingTest : public RedexTest {
     for (const auto& model : models) {
       json["ClassMergingPass"]["models"].append(model);
     }
+    for (const auto& key : m_pass_config.getMemberNames()) {
+      json["ClassMergingPass"][key] = m_pass_config[key];
+    }
     ConfigFiles conf(json);
     conf.parse_global_config();
     method_profiles::Stats hot_stats;
@@ -252,6 +275,8 @@ class ClassMergingHotColdGroupingTest : public RedexTest {
   Scope m_scope;
   DexClass* m_base{nullptr};
   std::vector<DexMethod*> m_hot_methods;
+  // More ClassMergingPass options for `run_merging`.
+  Json::Value m_pass_config{Json::objectValue};
 };
 
 class ClassMergingFieldMetricsTest : public ClassMergingHotColdGroupingTest {
@@ -374,6 +399,30 @@ TEST_F(ClassMergingHotColdGroupingTest, EnabledSplitsHotAndCold) {
   EXPECT_EQ(stats.m_cold_mergeables, 2u);
   EXPECT_EQ(stats.m_hot_cold_split_groups, 1u);
   EXPECT_EQ(stats.m_hot_cold_dropped, 0u);
+}
+
+// ClassMergingPass's `hot_cold_grouping` is the default for models that do not
+// set their own.
+TEST_F(ClassMergingHotColdGroupingTest, PassOptionIsTheModelDefault) {
+  auto model = pass_model_with_mergeables();
+  m_pass_config["hot_cold_grouping"] = true;
+
+  auto metrics = run_merging({model});
+
+  EXPECT_EQ(metrics.at("HotCold_hot_mergeables"), 2);
+  EXPECT_EQ(metrics.at("HotCold_cold_mergeables"), 2);
+  EXPECT_EQ(metrics.at("HotCold_hot_cold_split_groups"), 1);
+}
+
+TEST_F(ClassMergingHotColdGroupingTest, ModelOptionOverridesThePassOption) {
+  auto model = pass_model_with_mergeables();
+  model["hot_cold_grouping"] = false;
+  m_pass_config["hot_cold_grouping"] = true;
+
+  auto metrics = run_merging({model});
+
+  EXPECT_EQ(metrics.count("HotCold_hot_mergeables"), 0u);
+  EXPECT_EQ(metrics.at("HotCold_class_merged"), 4);
 }
 
 TEST_F(ClassMergingHotColdGroupingTest, UndersizedPartStaysUnmerged) {

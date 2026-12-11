@@ -506,3 +506,11 @@ fun testParamWithConflictingTypedefs(str: String) {
   takesKtStringDef(str)
   takesTestStringDef(str)
 }
+
+fun callSamWithConstant(sam: SAMInterface) {
+  sam.setString(TestStringDef.ONE)
+}
+
+fun callSamWithInvalidString(sam: SAMInterface) {
+  sam.setString("five")
+}

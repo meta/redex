@@ -1727,6 +1727,39 @@ TEST_F(TypedefAnnoCheckerTest, TestSAM) {
   EXPECT_TRUE(checker.complete());
 }
 
+// fun callSamWithConstant(sam: SAMInterface) { sam.setString(TestStringDef.ONE)
+// } A call through a fun interface is held to the typedef its method declares.
+TEST_F(TypedefAnnoCheckerTest, TestSAMInterfaceCallWithConstant) {
+  auto scope = build_class_scope(stores);
+  build_cfg(scope);
+  auto* method = DexMethod::get_method(
+                     "Lcom/facebook/redextest/"
+                     "TypedefAnnoCheckerTestKt;.callSamWithConstant:(Lcom/"
+                     "facebook/redextest/SAMInterface;)V")
+                     ->as_def();
+  auto method_override_graph = mog::build_graph(scope);
+
+  auto checker = run_checker(scope, method, *method_override_graph);
+  EXPECT_TRUE(checker.complete()) << checker.error();
+}
+
+// fun callSamWithInvalidString(sam: SAMInterface) { sam.setString("five") }
+TEST_F(TypedefAnnoCheckerTest, TestSAMInterfaceCallWithInvalidString) {
+  auto scope = build_class_scope(stores);
+  build_cfg(scope);
+  auto* method = DexMethod::get_method(
+                     "Lcom/facebook/redextest/"
+                     "TypedefAnnoCheckerTestKt;.callSamWithInvalidString:(Lcom/"
+                     "facebook/redextest/SAMInterface;)V")
+                     ->as_def();
+  auto method_override_graph = mog::build_graph(scope);
+
+  auto checker = run_checker(scope, method, *method_override_graph);
+  EXPECT_FALSE(checker.complete());
+  EXPECT_NE(checker.error().find("SAMInterface;.setString"), std::string::npos)
+      << checker.error();
+}
+
 TEST_F(TypedefAnnoCheckerTest, TestLambdaCallLocalVarInt) {
   auto scope = build_class_scope(stores);
   build_cfg(scope);

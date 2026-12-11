@@ -32,9 +32,10 @@ void RegAllocPass::run_pass(DexStoresVector& stores,
       mgr.get_redex_options().no_overwrite_this();
 
   auto scope = build_class_scope(stores);
-  auto stats = walk::parallel::methods<Stats>(scope, [&](DexMethod* m) {
-    return graph_coloring::allocate(allocator_config, m);
-  });
+  auto stats =
+      walk::parallel::methods_individually<Stats>(scope, [&](DexMethod* m) {
+        return graph_coloring::allocate(allocator_config, m);
+      });
 
   TRACE(REG, 1, "Total reiteration count: %zu", stats.reiteration_count);
   TRACE(REG, 1, "Total Params spilled early: %zu", stats.params_spill_early);

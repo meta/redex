@@ -8,6 +8,7 @@
 #pragma once
 
 #include <boost/dynamic_bitset.hpp>
+#include <optional>
 
 #include "Pass.h"
 
@@ -186,7 +187,7 @@ class RenameClassesPassV2 : public Pass {
       const DexStoresVector& stores,
       size_t digits,
       const UnorderedSet<DexClass*>& unrenamable_classes);
-  void evolve_name_mapping(size_t digits,
+  bool evolve_name_mapping(size_t digits,
                            const DexClasses& dex,
                            const UnorderedSet<DexClass*>& unrenamable_classes,
                            rewriter::TypeStringMap* name_mapping,
@@ -202,7 +203,6 @@ class RenameClassesPassV2 : public Pass {
       size_t digits,
       const DexClasses& dex,
       const UnorderedSet<DexClass*>& unrenamable_classes,
-      uint64_t index_end,
       rewriter::TypeStringMap* name_mapping,
       uint32_t* next_index,
       std::set<uint32_t>* skipped_indices,
@@ -214,7 +214,9 @@ class RenameClassesPassV2 : public Pass {
   void rename_classes_in_layouts(const rewriter::TypeStringMap& name_mapping,
                                  PassManager& mgr);
 
-  std::string prepend_package_prefix(const char* descriptor);
+  std::string prepend_package_prefix(const char* descriptor) const;
+  std::optional<std::string> make_class_name(uint32_t index,
+                                             size_t digits) const;
 
   uint32_t m_base_strings_size = 0;
   uint32_t m_ren_strings_size = 0;

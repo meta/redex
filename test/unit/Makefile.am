@@ -197,6 +197,7 @@ check_PROGRAMS = \
     remove_uninstantiables_test \
     remove_unused_args_test \
     removed_reachability_graph_test \
+    rename_classes_v2_test \
     renamer_test \
     resolver_test \
     resolve_proguard_value_test \
@@ -696,6 +697,8 @@ remove_unused_args_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 removed_reachability_graph_test_SOURCES = RemovedReachabilityGraphTest.cpp
 removed_reachability_graph_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
 
 renamer_test_SOURCES = RenamerTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 

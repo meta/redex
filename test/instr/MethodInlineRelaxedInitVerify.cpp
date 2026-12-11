@@ -126,6 +126,8 @@ TEST_F(PostVerify, NoInlineWithFinalize) {
 /*
  * Check that testWithNormalField inline WithNormalField's ctor
  * but don't add write barrier
+ *
+ * Exercises L15.
  */
 
 TEST_F(PreVerify, InlineWithoutBarrier) {

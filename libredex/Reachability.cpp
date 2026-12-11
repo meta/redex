@@ -1354,6 +1354,8 @@ void TransitiveClosureMarkerWorker::gather_and_push(
     push_class_if_instantiable(meth, stepped_over_cls);
   }
   dynamically_referenced(refs.classes_dynamically_referenced);
+  // Accounts for L15: a new-instance makes its type instantiable even when a
+  // superclass constructor initializes the object.
   directly_instantiable(refs.new_instances);
   if (refs.method_references_gatherer_dependency_if_instance_method_callable) {
     push_if_instance_method_callable(mrefs_gatherer);

@@ -1732,6 +1732,7 @@ TEST_F(IRTypeCheckerTest, invokeInitOfSuperTypeAfterNewInstanceDefault) {
   EXPECT_FALSE(checker.good()) << checker.what(); // should fail
 }
 
+// Exercises L15.
 TEST_F(IRTypeCheckerTest, invokeInitOfSuperTypeAfterNewInstanceRelaxed) {
   auto* const type_super = DexType::make_type("LSuper;");
   auto* const type_sub = DexType::make_type("LSub;");

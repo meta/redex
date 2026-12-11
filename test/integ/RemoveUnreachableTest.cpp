@@ -472,6 +472,7 @@ TEST_F(RemoveUnreachableTest, RelaxedInit) {
   // Regression test that makes sure that we identify that types are
   // instantiable when an instance is created with new-instance, even if the
   // invoked constructor got "relaxed".
+  // Exercises L15.
 
   // Check that later unreachable methods are initially present
   ASSERT_TRUE(find_dmethod(*classes, "LE;", "V", "<init>", {"I"}));

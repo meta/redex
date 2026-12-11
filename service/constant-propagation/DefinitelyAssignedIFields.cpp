@@ -325,6 +325,7 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
   walk::parallel::classes(scope, [&](DexClass* cls) {
     if (classes_with_relaxed_invoke_init.count(cls->get_type()) != 0u) {
       // All constructors, if any, of this class may be skipped.
+      // Accounts for L15: a superclass constructor may initialize its objects.
       // TODO: Analyze all new-instance occurrences to see if the fields still
       // get initialized before being used.
       return;

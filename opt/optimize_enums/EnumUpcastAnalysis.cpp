@@ -1195,6 +1195,8 @@ void reject_enums_for_colliding_constructors(
   }
 }
 
+// Accounts for L15: reject an enum if a relaxed init initializes a new
+// instance of it with a superclass constructor instead of one of its own.
 void reject_enums_for_relaxed_inits(
     const std::vector<DexClass*>& classes,
     ConcurrentSet<const DexType*>* candidate_enums) {

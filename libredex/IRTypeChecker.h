@@ -94,7 +94,7 @@ class IRTypeChecker final {
   /*
    * Starting with minsdk 21, the verifier allows the constructor invoked after
    * a new-instance instruction to be of a super-type, and doesn't have to be an
-   * exact type match.
+   * exact type match. Accounts for L15: constructor inlining creates such code.
    */
   IRTypeChecker& relaxed_init_check() {
     m_relaxed_init_check = true;

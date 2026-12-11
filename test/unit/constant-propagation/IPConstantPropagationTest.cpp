@@ -4544,6 +4544,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L15.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_relaxed_init) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -7258,6 +7259,7 @@ INSTANTIATE_TEST_SUITE_P(CopiesOfThis,
 class AncestorReadTest : public InterproceduralConstantPropagationTest,
                          public ::testing::WithParamInterface<bool> {};
 
+// Exercises L15.
 TEST_P(AncestorReadTest, ancestorReadingTheFieldEndsDefiniteAssignment) {
   // `Foo` extends `Middle`, which extends `Base`, and `Foo()` calls `Base()`
   // directly, as Redex's constructor inlining leaves it. If `Base()` casts

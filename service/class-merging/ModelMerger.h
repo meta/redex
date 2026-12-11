@@ -56,6 +56,7 @@ class ModelMerger {
   // constructor for each super-type constructor they invoke, and points the
   // relaxed inits at them, so that constructor merging handles them like any
   // other constructor call. Returns the constructors it created, by merger.
+  // Relies on L15: a forwarder may call a constructor of any superclass.
   MergerToMethods materialize_relaxed_inits(
       const Scope& scope,
       ConfigFiles& conf,

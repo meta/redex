@@ -472,7 +472,7 @@ direction.
   emission applies the constructor rule `PassManager` applies to every method
   (`IRTypeChecker::relaxed_init_check`): from API 21 on, ART lets a superclass's
   `<init>` initialize a `new-instance`, which is what constructor inlining
-  leaves in a host.
+  leaves in a host, as L15 allows.
 
 The instruction-sequence outliner uses the same analysis.
 

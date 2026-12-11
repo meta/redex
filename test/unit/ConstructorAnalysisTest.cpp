@@ -162,6 +162,7 @@ TEST_F(ConstructorAnalysisTest, can_inline_init_supertype_relaxed) {
       foo_init1, /* finalizable_fields */ nullptr, /* relaxed */ true));
 }
 
+// Exercises L15.
 TEST_F(ConstructorAnalysisTest, find_relaxed_inits) {
   // Set up a couple of classes, and usages of them (some of which will look
   // like its constructor was inlined).

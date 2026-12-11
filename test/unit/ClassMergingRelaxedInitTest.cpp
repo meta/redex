@@ -28,6 +28,7 @@ namespace {
 //
 // and deletes A's constructor once no caller is left. These tests check how
 // class merging handles such sites.
+// Exercises L15.
 class ClassMergingRelaxedInitTest : public ClassMergingTest {
  protected:
   void SetUp() override {

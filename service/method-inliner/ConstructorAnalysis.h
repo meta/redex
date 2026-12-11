@@ -34,6 +34,8 @@ namespace constructor_analysis {
 //   that is final or in `finalizable_fields`. When the first two checks
 //   pass, each field failing this one (nullptr for an unresolvable one) is
 //   added to `written_final_fields`, when given.
+// Relies on L15 when `relaxed`: inlining such a constructor leaves its
+// caller initializing the new object with a superclass constructor.
 bool can_inline_init(
     const DexMethod* init_method,
     const UnorderedSet<const DexField*>* finalizable_fields = nullptr,
@@ -51,10 +53,10 @@ bool can_inline_inits_in_same_class(DexMethod* caller_method,
 
 // A constructor invocation that initializes the object created by a
 // new-instance instruction with a constructor that the instantiated type does
-// not define. Relaxed init inlining (by Redex, or in the input dex of an
-// application) produces them: after inlining `A.<init>` into its caller, the
-// caller's `new-instance A` is initialized by `invoke-direct S.<init>`, where S
-// is a super type of A.
+// not define. Accounts for L15: constructor inlining produces it, and the
+// input dex may already contain it. After inlining `A.<init>` into its caller,
+// the caller's `new-instance A` is initialized by `invoke-direct S.<init>`,
+// where S is a superclass of A.
 struct RelaxedInit {
   IRInstruction* new_instance;
   IRInstruction* invoke;

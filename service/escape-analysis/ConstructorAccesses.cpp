@@ -184,7 +184,9 @@ UnorderedSet<const DexMethod*> get_constructors_keeping_this(
       // until no more constructors are found to keep `this`. Cycles stay
       // escaping.
       // A constructor may call the constructor of any ancestor once Redex
-      // has inlined the ones in between.
+      // has inlined the ones in between. Accounts for L15: `known` starts with
+      // every ancestor's constructors that keep `this`, not only the direct
+      // superclass's.
       UnorderedSet<const DexMethod*> known;
       for (const auto* ancestor = type_class(cls->get_super_class());
            ancestor != nullptr;

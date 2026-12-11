@@ -2593,6 +2593,28 @@ TEST_F(SourceBlocksTest, summing_call_sites_sums_every_interaction_at_once) {
     EXPECT_EQ(count_and_appear(*sb, 1), CountAndAppear(kBig + 2, 30));
   } while (std::next_permutation(many.begin(), many.end()));
 }
+
+// A method that runs at most once, whichever of two code points makes it run,
+// runs about as often as the more frequent of them.
+TEST_F(SourceBlocksTest, insert_source_blocks_maxing) {
+  const auto* s = DexString::make_string("x");
+  SourceBlock s1(s, 7, std::vector<SourceBlock::Val>{SourceBlock::Val(1, 5)});
+  SourceBlock s2(s, 8,
+                 std::vector<SourceBlock::Val>{SourceBlock::Val(0.5, 90)});
+  auto* method = create_method("LBar");
+  method->set_code(assembler::ircode_from_string("((return-void))"));
+  method->get_code()->build_cfg();
+
+  source_blocks::insert_source_blocks_maxing(method, {});
+  EXPECT_EQ(source_blocks::get_first_source_block_of_method(method), nullptr);
+
+  source_blocks::insert_source_blocks_maxing(method, {&s1, &s2});
+  auto* sb = source_blocks::get_first_source_block_of_method(method);
+  ASSERT_NE(sb, nullptr);
+  EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+  EXPECT_FLOAT_EQ(*sb->get_val(0), 1.0f);
+  EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
+}
 TEST_F(SourceBlocksTest, violation_name_round_trip) {
   for (size_t i = 0;
        i != static_cast<size_t>(ViolationsHelper::Violation::ViolationSize);

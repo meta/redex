@@ -1758,6 +1758,18 @@ void insert_source_blocks_summing_call_sites(
       method, [&]() { return std::make_unique<SourceBlock>(*summed); });
 }
 
+void insert_source_blocks_maxing(
+    DexMethod* method, const std::vector<SourceBlock*>& source_blocks) {
+  if (source_blocks.empty()) {
+    return;
+  }
+  always_assert_log(method->get_code() != nullptr, "%s has no code",
+                    SHOW(method));
+  insert_synthetic_source_blocks_in_method(method, [&]() {
+    return clone_as_synthetic(source_blocks.front(), method, source_blocks);
+  });
+}
+
 void adjust_block_hits_with_appear100_threshold(
     ControlFlowGraph* cfg, int32_t block_appear100_threshold) {
   for (auto* block : cfg->blocks()) {

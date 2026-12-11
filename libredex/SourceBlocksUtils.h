@@ -95,4 +95,13 @@ void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks);
 
+// Gives `method`, a generated method that runs at most once, at whichever of
+// several places that can make it run comes first (such as a `<clinit>`),
+// synthetic source blocks with the largest count among the given source blocks
+// of those places and, separately, the largest share of profiles. Its counts
+// then say how hot the code that triggers it is; their sum would grow with
+// every extra trigger. Does nothing when `source_blocks` is empty.
+void insert_source_blocks_maxing(
+    DexMethod* method, const std::vector<SourceBlock*>& source_blocks);
+
 } // namespace source_blocks

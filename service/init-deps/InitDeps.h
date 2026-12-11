@@ -37,6 +37,7 @@ struct ClinitOrder {
  * Note that the class initialization graph is *not* guaranteed to be acyclic.
  * (JLS SE7 12.4.1 indicates that cycles are indeed allowed.) The classes in a
  * cycle, and those that depend on one, are returned in `left_out`.
+ * Keeps L22: no initialization order is assumed for them.
  */
 [[nodiscard]] ClinitOrder reverse_tsort_by_clinit_deps(const Scope& scope);
 

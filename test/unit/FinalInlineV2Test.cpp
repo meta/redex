@@ -4724,6 +4724,7 @@ class FinalInlineWriteTimingTest
 // before the write, `observe` reads 0, so its read of `X` must not become 5.
 // Started after the write, `observe` reads 5 in either initialization order,
 // so its read becomes 5. `X` stays unencoded either way.
+// Exercises L22.
 TEST_P(FinalInlineWriteTimingTest,
        staticFinalReadByClassInitializerItsInitializerStarts) {
   auto* field_x = create_field_with_zero_value(

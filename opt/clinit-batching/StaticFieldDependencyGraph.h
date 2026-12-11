@@ -77,8 +77,9 @@ class StaticFieldDependencyGraph {
    * Performs a topological sort of the classes in the graph.
    *
    * Classes are ordered so that dependencies come before dependents.
-   * If cycles are detected, the cyclic classes are excluded from the
-   * ordered result and reported separately.
+   * The classes the search finds in a cycle are excluded from the ordered
+   * result and reported separately. Keeps L22: batching a cycle could produce a
+   * state that no initialization order produces.
    *
    * @return TopologicalSortResult containing ordered and cyclic classes
    */

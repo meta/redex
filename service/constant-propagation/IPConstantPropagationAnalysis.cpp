@@ -613,10 +613,8 @@ void set_clinit_entry_values(
   // ends up in that order, which later passes still change by renaming,
   // removing or adding fields. So a field in `written_before` whose encoded
   // value is zero is unknown here, wherever it sorts now. Assuming its value
-  // could let the program show a state that
-  // `website/docs/fb/faq/specbreaker.md` rules out in its Limit "Static
-  // initializers still run in some order", because no initialization order of
-  // the original program produces it.
+  // could let the program show a state that no initialization order of the
+  // original program produces. Keeps L22.
   // Example: a superclass initializer writes 7 to `A0`, which has no encoded
   // value, and `C` has the encoded value 5. The list is then 0 for `A0` and 5
   // for `C`, so when the class initializes first, ART overwrites the 7 with 0.

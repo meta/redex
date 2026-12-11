@@ -24,6 +24,8 @@
  * zero/null default values instead of the values the clinit would have
  * assigned. We must therefore identify every class that could be loaded
  * before the orchestrator call and exclude it from batching.
+ * Keeps L22: such an access could see a default value that
+ * no initialization order lets it see.
  *
  * Entry points:
  *

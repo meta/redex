@@ -7226,6 +7226,7 @@ std::string clinit_reading_outer_a(const std::string& type) {
 // so `Outer.A.i` throws; initializing `H` first ends with `snapshot == A.i`.
 // Once boxed, `A` is never null and the read would see `A`'s slot before it
 // is written, so `snapshot` would end as 0, a state neither order produces.
+// Exercises L22.
 TEST_F(OptimizeEnumsTest, storedFieldReadByTriggeredInitializerKeepsEnum) {
   auto store = create_enum_store();
   build_outer_computing(store, OUTER_CLINIT_READING_H);

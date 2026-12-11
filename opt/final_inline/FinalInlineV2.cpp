@@ -145,10 +145,8 @@ class encoding_visitor
 // is zero (no value, or 0, false, null or 0.0, but not -0.0). Then, whatever
 // order the fields end up in, ART stores into the same fields as it would
 // without this encoding, so the encoding never makes ART overwrite, or stop
-// overwriting, a value those initializers wrote
-// (`website/docs/fb/faq/specbreaker.md`, Limit "Static initializers still run
-// in some order"). This does not stop a later pass that renames, removes or
-// adds fields from changing those stores.
+// overwriting, a value those initializers wrote. Keeps L22. This does not stop
+// a later pass that renames, removes or adds fields from changing those stores.
 // Example: a superclass initializer writes 7 to `A0`. Encoding `A = 5` would
 // store nothing into `A0` while `A` sorts first, but would store 0 into it
 // once renaming moves `A` after `A0`.
@@ -300,7 +298,8 @@ cp::WholeProgramState analyze_and_simplify_clinits(
     // The initializers that run before this one read the fields before ART
     // installs their encoded values, so they see the default values. That
     // holds whatever the encoded values are, so those reads do not prevent
-    // encoding.
+    // encoding. Keeps L22: joining 0 keeps those reads from being folded to the
+    // values the <clinit> stores.
     const auto read_before_clinit = analysis.analyze_reads_before_clinit(cls);
     for (const auto* field : read_before_clinit.elements()) {
       field_env.update(field, [](const ConstantValue& value) {

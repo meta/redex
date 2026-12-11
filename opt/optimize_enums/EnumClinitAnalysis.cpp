@@ -899,8 +899,7 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   // the original program when it runs first and its read initializes the enum.
   // Relies on L02: the triggered initializer behaves as if it had run first.
   // A stored field's slot is still unwritten at that point, a state that no
-  // initialization order produces (website/docs/fb/faq/specbreaker.md, Static
-  // initializers still run in some order).
+  // initialization order produces. Keeps L22.
   if (initializer_reads_early && !attributes.m_stored_fields.empty()) {
     TRACE(ENUM, 2,
           "\t%s stores instance fields and may trigger a static initializer "

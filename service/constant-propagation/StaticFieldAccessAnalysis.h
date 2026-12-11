@@ -70,6 +70,10 @@ class StaticFieldAccessAnalysis {
    * Keeping a field unencoded only when such a read can actually precede the
    * write would take a dominance check, and static fields are rarely read
    * while their class initializer runs, so it is not attempted.
+   *
+   * Keeps L22: if A's initializer starts B's, and B's reads a field of A,
+   * `at_insn` and `read_during_clinit` include that field: B's initializer may
+   * read it before A's finishes.
    */
   struct ClinitReads {
     UnorderedMap<const IRInstruction*, Result> at_insn;

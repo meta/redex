@@ -895,6 +895,8 @@ std::optional<RClassArrayValues> RClassReader::analyze_r_class_arrays(
   // An R class that reads another R class sees either its values or their
   // defaults, depending on which starts initializing first, if initializing
   // the other may start the reader again, directly or through other classes.
+  // Keeps L22: the analysis then gives up instead of assuming the reader saw
+  // the other class's values.
   UnorderedSet<const DexClass*> r_class_set(r_classes.begin(), r_classes.end());
   std::unique_ptr<const method_override_graph::Graph> override_graph;
   auto get_override_graph = [&]() -> const method_override_graph::Graph& {

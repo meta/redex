@@ -1192,6 +1192,8 @@ const DexMethod* get_clinit_under_init(const ClinitFieldAnalyzerState& state) {
 
 // An sget, sput, new-instance or init-class that may start other class
 // initializers runs them, which may write the tracked fields like a call can.
+// Keeps L22: those writes happen before the <clinit> under analysis finishes,
+// so the fields they may write are forgotten.
 void forget_fields_written_by_started_clinits(
     const ClinitFieldAnalyzerState& state,
     const IRInstruction* insn,

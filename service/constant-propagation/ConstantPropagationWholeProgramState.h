@@ -494,7 +494,8 @@ InstructionAnalyzer<ConstantEnvironment> make_wps_aware_no_throw_analyzer(
 
 // Joins into `values` each field's value on entry to every initializer
 // instruction that runs code which may read it (`reads.at_insn`). `fp_iter`
-// has run on `cfg`.
+// has run on `cfg`. Keeps L22: such a read can see a value other than the
+// field's value at the end of the initializer.
 void join_values_seen_during_clinit(
     const StaticFieldAccessAnalysis::ClinitReads& reads,
     const intraprocedural::FixpointIterator& fp_iter,

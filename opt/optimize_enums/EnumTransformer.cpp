@@ -1306,6 +1306,8 @@ class CodeTransformer final {
         !method->is_external() || is_static(method),
         "[%s] with candidate type %s resolved to external non-static method %s",
         SHOW(insn), SHOW(candidate_type), SHOW(method));
+    // Relies on L04 for a virtual method that does not use `this`: the static
+    // call no longer checks the receiver for null.
     require_integer(insn, 0);
     auto* new_insn = (new IRInstruction(*insn))
                          ->set_opcode(OPCODE_INVOKE_STATIC)

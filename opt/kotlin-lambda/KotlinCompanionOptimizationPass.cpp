@@ -989,6 +989,8 @@ void rewrite_call_sites(const Scope& scope,
            insn->opcode() == OPCODE_INVOKE_DIRECT) &&
           relocated_methods.count(insn->get_method()) != 0u) {
         // Rewrite to static dispatch and strip the companion `this` argument.
+        // Relies on L04 for virtual methods, which do not use `this`: the
+        // static call no longer checks the companion for null.
         insn->set_opcode(OPCODE_INVOKE_STATIC);
         auto nargs = insn->srcs_size();
         for (uint16_t i = 0; i < nargs - 1; i++) {

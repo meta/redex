@@ -259,6 +259,7 @@ DevirtualizerMetrics MethodDevirtualizer::devirtualize_methods(
         using_this.size(),
         not_using_this.size());
 
+  // Relies on L04: the converted calls no longer check the receiver for null.
   if (m_config.vmethods_not_using_this) {
     staticize_methods_not_using_this(scope, not_using_this);
   }

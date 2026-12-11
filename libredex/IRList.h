@@ -965,6 +965,16 @@ class IRList {
   };
   static ConsecutiveStyle CONSECUTIVE_STYLE;
 
+  // Merges each run of consecutive source blocks, with nothing but debug
+  // positions, debug info and remarks between them, into the entry of its
+  // first one, as `style` says: `kChain` appends the others to its chain
+  // (`next`), keeping them all; `kDrop` keeps one and drops the others; `kMax`
+  // keeps one with the max of their values. A synthetic copy has no identity
+  // of its own, so when the kept one is a synthetic copy and the next one an
+  // original, the original takes over: `kDrop` keeps the original whole, and
+  // `kMax` gives the merged one the original's identity (`src` and `id`).
+  // `kChain` keeps the original in the chain. With `disable_violation_fixes`,
+  // `kDrop` and `kMax` keep the first one's identity.
   void chain_consecutive_source_blocks(
       ConsecutiveStyle style = CONSECUTIVE_STYLE);
 

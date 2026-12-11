@@ -19,6 +19,7 @@
 #include "DexInstruction.h"
 #include "DexPosition.h"
 #include "IRInstruction.h"
+#include "RedexContext.h"
 #include "Show.h"
 
 bool TryEntry::operator==(const TryEntry& other) const {
@@ -1415,14 +1416,28 @@ void IRList::chain_consecutive_source_blocks(ConsecutiveStyle style) {
     }
 
     if (last_it) {
+      auto& kept = (*last_it)->src_block;
+      // A synthetic copy has no identity of its own, so an original source
+      // block after it does not lose its identity to it. With
+      // `disable_violation_fixes`, the first one is kept, as before.
+      bool original_after_copy = !g_redex->disable_violation_fixes &&
+                                 kept->id == SourceBlock::kSyntheticId &&
+                                 it->src_block->id != SourceBlock::kSyntheticId;
       switch (style) {
       case ConsecutiveStyle::kChain:
-        (*last_it)->src_block->append(std::move(it->src_block));
+        kept->append(std::move(it->src_block));
         break;
       case ConsecutiveStyle::kDrop:
+        if (original_after_copy) {
+          kept = std::move(it->src_block);
+        }
         break;
       case ConsecutiveStyle::kMax:
-        (*last_it)->src_block->max(*it->src_block);
+        if (original_after_copy) {
+          kept->src = it->src_block->src;
+          kept->id = it->src_block->id;
+        }
+        kept->max(*it->src_block);
         break;
       }
 

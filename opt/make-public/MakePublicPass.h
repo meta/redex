@@ -17,6 +17,7 @@
  * the method override graph (it is then package-private, and the subclass
  * methods with its signature do not override it) or that method's ancestors in
  * the graph: making those public would create overrides.
+ * Relies on L13: reflection sees the wider access.
  */
 class MakePublicPass : public Pass {
  public:

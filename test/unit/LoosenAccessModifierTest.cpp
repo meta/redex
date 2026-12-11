@@ -27,6 +27,7 @@ class LoosenAccessModifierTest : public RedexTest {};
  * a.A.bar() <- final a.A1.bar() -\- b.A11.bar()
  * b.A11.bar() does not override a.A1.bar() because of the visibility, so the
  * first two methods should not be public.
+ * Exercises L13: b.A11.bar() becomes public.
  */
 TEST_F(LoosenAccessModifierTest, virtual_methods) {
   Scope scope;

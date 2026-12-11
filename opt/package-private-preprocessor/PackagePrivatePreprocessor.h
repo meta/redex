@@ -14,6 +14,8 @@
 
 // Relies on L07: renames the methods that only appear to override a
 // package-private method of another package, if no rule keeps their names.
+// Relies on L13: classes and members reached through
+// package-private access become public.
 class PackagePrivatePreprocessorPass : public Pass {
  public:
   PackagePrivatePreprocessorPass() : Pass("PackagePrivatePreprocessorPass") {}

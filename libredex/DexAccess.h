@@ -114,9 +114,14 @@ void loosen_access_modifier_except_vmethods(DexClass* clazz);
 /*
  * Loosen access modifier of classes and @InnerClass annotations without needing
  * change opcodes.
+ * Relies on L13: the InnerClass accessFlags that Class.getModifiers() reports
+ * for a nested class become public.
  */
 void loosen_access_modifier(const DexClasses& classes);
 
+// Relies on L13: reflection on the class or member sees public instead of the
+// access the input declares. For a nested class, Class.getModifiers() reads
+// the InnerClass accessFlags, which only loosen_access_modifier updates.
 template <class DexMember>
 void set_public(DexMember* m) {
   m->set_access((m->get_access() & ~VISIBILITY_MASK) | ACC_PUBLIC);

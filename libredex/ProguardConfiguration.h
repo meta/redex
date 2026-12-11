@@ -88,11 +88,12 @@ struct ClassSpecification {
 size_t hash_value(const ClassSpecification&);
 
 struct KeepSpec {
-  // "includedescriptorclasses" is not implemented. We just parse this option
-  // and save for the future, but the actual behavior is not implemented.
+  // Also keeps the classes named in the descriptors of the fields and methods
+  // the rule keeps.
   bool includedescriptorclasses{false};
   bool allowshrinking{false};
-  bool allowoptimization{false}; // Same. Not implemented.
+  // Parsed, but not implemented.
+  bool allowoptimization{false};
   bool allowobfuscation{false};
   bool mark_classes{true};
   bool mark_conditionally{false};

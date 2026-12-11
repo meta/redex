@@ -115,6 +115,8 @@ SafetyResult check_batching_safety_impl(
 
 // Helper to recursively check a triggered clinit for batching safety.
 // Walks the superclass chain, checking each class's own clinit.
+// Relies on L24: the walk stops at a framework class, whose initializer has no
+// effect the app can observe.
 SafetyResult check_clinit_safety(
     DexClass* cls,
     UnorderedSet<const DexMethod*>& visited,

@@ -270,7 +270,8 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * program behavior.
  *
  * Returns the first type along the chain of super types whose <clinit> actually
- * may have side effects.
+ * may have side effects. Relies on L24: the chain ends at a framework class,
+ * whose initializer has no effect the app can observe.
  *
  * Note that when a parent class' <clinit> has side effect, then we
  * conservatively assume that all of its children's <clinits> have side effects,

@@ -159,6 +159,8 @@ class StaticFieldDependencyGraph {
    * Walks the superclass chain of cls, traversing each class's clinit for
    * transitive dependencies. Per JVMS 5.5, when a class is initialized, its
    * direct superclass must be initialized first (recursively).
+   * Relies on L24: the walk stops at a framework class, whose initializer has
+   * no effect the app can observe.
    */
   void walk_clinit_chain(DexClass* cls,
                          const UnorderedSet<DexClass*>& candidate_classes,

@@ -82,6 +82,8 @@ UnorderedSet<const DexClass*> get_classes_started_initializing(
  * run. It holds only the initializers that `insn` itself may start, and only
  * of classes inside the app: not those that the code it calls, or the
  * initializers it starts, start in turn.
+ * Relies on L24: initializers of framework classes, which have no effect the
+ * app can observe, are not counted.
  */
 std::vector<DexMethod*> get_clinits_run_by(const DexMethod* method,
                                            const IRInstruction* insn);
@@ -100,8 +102,9 @@ std::vector<const DexClass*> get_classes_started_by(const IRInstruction* insn);
 /**
  * The class initializers that initializing `cls` runs before its own: those
  * of its superclasses and of its superinterfaces that declare default methods.
- * As above, the result is an unordered set of initializers of classes inside
- * the app, and only those that initializing `cls` starts itself.
+ * As for `get_clinits_run_by`, the result is an unordered set of initializers
+ * of classes inside the app, and only those that initializing `cls` starts
+ * itself. Relies on L24: initializers of framework classes are not counted.
  */
 std::vector<DexMethod*> get_clinits_run_before(const DexClass* cls);
 

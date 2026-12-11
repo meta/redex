@@ -624,6 +624,7 @@ TEST_F(ClassInitializationTest, instructionThatInitializesNothingRunsNothing) {
   EXPECT_THAT(get_clinits_run_by(method_of("LX;.s:()V"), &insn), IsEmpty());
 }
 
+// Exercises L24: the external superclass's initializer is not in the result.
 TEST_F(ClassInitializationTest, externalSuperclassIsNotFollowed) {
   make_class({.name = "LExt;",
               .interfaces = {},

@@ -59,6 +59,9 @@ auto compute_deps(const Scope& scope,
   ConcurrentSet<DexClass*> all;
   walk::parallel::classes(scope, [&](DexClass* cls) {
     std::vector<DexClass*> deps_vec;
+    // Relies on L24: an external class, as a superclass or as a class the
+    // <clinit> initializes, adds no dependency, since its initializer has no
+    // effect the app can observe.
     auto add_dep = [&](auto* dependee_cls) {
       if (dependee_cls == nullptr || dependee_cls == cls ||
           scope_set.count(dependee_cls) == 0) {

@@ -235,15 +235,13 @@ SwitchEquivFinder::SwitchEquivFinder(
     uint32_t leaf_duplication_threshold,
     std::shared_ptr<constant_propagation::intraprocedural::FixpointIterator>
         fixpoint_iterator,
-    DuplicateCaseStrategy duplicates_strategy,
-    std::shared_ptr<DefUseBlocks> def_use_blocks)
+    DuplicateCaseStrategy duplicates_strategy)
     : m_cfg(cfg),
       m_root_branch(root_branch),
       m_switching_reg(switching_reg),
       m_leaf_duplication_threshold(leaf_duplication_threshold),
       m_fixpoint_iterator(std::move(fixpoint_iterator)),
-      m_duplicates_strategy(duplicates_strategy),
-      m_def_use_blocks(std::move(def_use_blocks)) {
+      m_duplicates_strategy(duplicates_strategy) {
   {
     // make sure the input is well-formed
     auto* insn = m_root_branch->insn;
@@ -647,59 +645,38 @@ bool SwitchEquivFinder::move_edges(
   return true;
 }
 
-SwitchEquivFinder::DefUseBlocks SwitchEquivFinder::GetDefUseBlocks(
-    cfg::ControlFlowGraph& cfg) {
-  DefUseBlocks res;
-  reaching_defs::FixpointIterator fixpoint_iter(cfg);
-  fixpoint_iter.run(reaching_defs::Environment());
-  for (cfg::Block* block : cfg.blocks()) {
-    reaching_defs::Environment defs_in =
-        fixpoint_iter.get_entry_state_at(block);
-    if (defs_in.is_bottom()) {
-      continue;
-    }
-    for (const auto& mie : InstructionIterable(block)) {
-      auto* insn = mie.insn;
-      for (size_t i = 0; i < insn->srcs_size(); ++i) {
-        auto src = insn->src(i);
-        const auto& defs = defs_in.get(src);
-        always_assert_log(!defs.is_top(), "Undefined register v%u", src);
-        for (IRInstruction* def : defs.elements()) {
-          res[def].insert(block);
-        }
-      }
-      fixpoint_iter.analyze_instruction(insn, &defs_in);
-    }
-  }
-  return res;
-}
-
 // Before this function, m_extra_loads is overly broad
 // * Remove loads that are never used outside the if-else chain blocks
 // * Remove empty lists of loads from the map (possibly emptying the map)
 void SwitchEquivFinder::normalize_extra_loads(
     const UnorderedMap<cfg::Block*, bool>& block_to_is_leaf) {
 
-  // Use ReachingDefinitions to find the loads that are used outside the if-else
-  // chain blocks
-  auto& def_use_blocks = get_def_use_blocks();
-  UnorderedSet<IRInstruction*> used_defs;
+  // Use reaching definitions to find the loads that are used outside the
+  // if-else chain blocks
+  std::vector<IRInstruction*> loads;
   for (const auto& [b, is_leaf] : UnorderedIterable(block_to_is_leaf)) {
     if (is_leaf) {
       continue;
     }
     for (const auto& mie : InstructionIterable(b)) {
-      if (!is_valid_load_for_nonleaf(mie.insn->opcode())) {
-        continue;
-      }
-      for (auto* use_block : UnorderedIterable(def_use_blocks[mie.insn])) {
-        auto search = block_to_is_leaf.find(use_block);
-        if (search != block_to_is_leaf.end() && !search->second) {
-          continue;
-        }
-        used_defs.insert(mie.insn);
+      if (is_valid_load_for_nonleaf(mie.insn->opcode())) {
+        loads.push_back(mie.insn);
       }
     }
+  }
+  UnorderedSet<IRInstruction*> used_defs;
+  // Without loads there are no uses to look up.
+  if (!loads.empty()) {
+    reaching_defs::for_each_use(
+        *m_cfg, loads,
+        [&](IRInstruction* load, cfg::Block* use_block, IRInstruction*,
+            size_t) {
+          // A use in one of the chain's non-leaf blocks does not count.
+          auto search = block_to_is_leaf.find(use_block);
+          if (search == block_to_is_leaf.end() || search->second) {
+            used_defs.insert(load);
+          }
+        });
   }
 
   // Remove loads that aren't used outside the if-else chain blocks
@@ -722,13 +699,6 @@ cp::intraprocedural::FixpointIterator& SwitchEquivFinder::get_analyzed_cfg() {
     m_fixpoint_iterator->run(ConstantEnvironment());
   }
   return *m_fixpoint_iterator;
-}
-
-SwitchEquivFinder::DefUseBlocks& SwitchEquivFinder::get_def_use_blocks() {
-  if (!m_def_use_blocks) {
-    m_def_use_blocks = std::make_shared<DefUseBlocks>(GetDefUseBlocks(*m_cfg));
-  }
-  return *m_def_use_blocks;
 }
 
 // Use a sparta analysis to find the value of reg at the beginning of each leaf

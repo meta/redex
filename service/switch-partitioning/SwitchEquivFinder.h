@@ -32,9 +32,6 @@ class SwitchEquivFinder {
       constant_propagation::StringAnalyzer,
       constant_propagation::PrimitiveAnalyzer>;
 
-  using DefUseBlocks = UnorderedMap<IRInstruction*, UnorderedSet<cfg::Block*>>;
-  static DefUseBlocks GetDefUseBlocks(cfg::ControlFlowGraph& cfg);
-
   static constexpr uint32_t NO_LEAF_DUPLICATION = 0;
 
   // Token to denote the default case/last else block.
@@ -77,8 +74,7 @@ class SwitchEquivFinder {
       uint32_t leaf_duplication_threshold = NO_LEAF_DUPLICATION,
       std::shared_ptr<constant_propagation::intraprocedural::FixpointIterator>
           fixpoint_iterator = {},
-      DuplicateCaseStrategy duplicates_strategy = NOT_ALLOWED,
-      std::shared_ptr<DefUseBlocks> def_use_blocks = {});
+      DuplicateCaseStrategy duplicates_strategy = NOT_ALLOWED);
 
   SwitchEquivFinder() = delete;
   SwitchEquivFinder(const SwitchEquivFinder&) = delete;
@@ -135,7 +131,6 @@ class SwitchEquivFinder {
       const std::vector<std::pair<cfg::Edge*, cfg::Block*>>& edges_to_move);
   void find_case_keys(const std::vector<cfg::Edge*>& leaves);
   constant_propagation::intraprocedural::FixpointIterator& get_analyzed_cfg();
-  DefUseBlocks& get_def_use_blocks();
 
   cfg::ControlFlowGraph* m_cfg;
   // The top-most branch instruction of the tree
@@ -168,9 +163,6 @@ class SwitchEquivFinder {
   // block that would be encountered at runtime, if all later duplicates have no
   // extra loads.
   DuplicateCaseStrategy m_duplicates_strategy;
-  // Def-use-blocks for the given cfg; will be lazily constructed if not passed
-  // from above.
-  std::shared_ptr<DefUseBlocks> m_def_use_blocks;
   // If a switch equivalent cannot be found starting from `m_root_branch` this
   // flag will be false, otherwise true.
   bool m_success{false};

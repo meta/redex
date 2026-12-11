@@ -99,8 +99,7 @@ class SwitchEquivFinderTest : public RedexTest {
         auto& cfg = code->cfg();
         const auto before = show(cfg);
         auto root = get_first_branch(cfg);
-        SwitchEquivFinder finder(&cfg, root, 0, threshold, nullptr, strategy,
-                                 {});
+        SwitchEquivFinder finder(&cfg, root, 0, threshold, nullptr, strategy);
         EXPECT_FALSE(finder.success());
         EXPECT_TRUE(finder.key_to_case().empty());
         EXPECT_TRUE(finder.extra_loads().empty());
@@ -873,7 +872,7 @@ TEST_F(SwitchEquivFinderTest, goto_default_stops_at_unsupported) {
   auto& cfg = code->cfg();
   SwitchEquivFinder finder(
       &cfg, get_first_branch(cfg), 0, SwitchEquivFinder::NO_LEAF_DUPLICATION,
-      nullptr, SwitchEquivFinder::DuplicateCaseStrategy::EXECUTION_ORDER, {});
+      nullptr, SwitchEquivFinder::DuplicateCaseStrategy::EXECUTION_ORDER);
   EXPECT_FALSE(finder.success());
   code->clear_cfg();
 }

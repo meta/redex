@@ -107,6 +107,15 @@ uint64_t pow_base(size_t exponent) {
   return result;
 }
 
+// Returns the number of base-62 digits needed to write `index`.
+size_t count_digits(uint64_t index) {
+  size_t digits = 1;
+  while (index >= pow_base(digits)) {
+    ++digits;
+  }
+  return digits;
+}
+
 } // namespace
 
 // Returns the class descriptor that writes `index` with `digits` base-62
@@ -1133,9 +1142,8 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   auto scope = build_class_scope(stores);
 
   // encode the whole sequence as base 62: [0 - 9], [A - Z], [a - z]
-  auto digits =
-      (size_t)std::ceil(std::log(scope.size()) /
-                        std::log(Locator::global_class_index_digits_base));
+  size_t last_index = scope.empty() ? 0 : scope.size() - 1;
+  size_t digits = count_digits(last_index);
   TRACE(RENAME, 1,
         "Total classes in scope for renaming: %zu chosen number of digits: %zu",
         scope.size(), digits);

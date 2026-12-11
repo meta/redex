@@ -592,19 +592,20 @@ class walk {
           std::move(init));
     }
 
-    // The `*_individually` walks are like `methods` and `fields`, but each
-    // method or field, not its class, is one unit of work. They first list
+    // The `*_individually` walks are like `methods`, `fields` and `code`, but
+    // each method or field, not its class, is one unit of work. They first list
     // the members of `classes` that `filter` accepts (all of them without a
     // filter), class by class, then process the list in parallel, in no
     // particular order, so members of one class can run at the same time. Use
     // them when a few members dominate the cost and may share a class;
-    // `methods` and `fields` pay for fewer, larger units of work.
+    // `methods`, `fields` and `code` pay for fewer, larger units of work.
     //   FilterFn should accept a `DexMethod*` (`DexField*`) and return a bool.
-    //   WalkerFn should accept a `DexMethod*` (`DexField*`). The reducing
-    //   walks take one of two kinds of walker: one that also takes an
-    //   `Accumulator*` and updates it, or one that returns an `Accumulator`,
-    //   which the walk combines with `Reduce`. A walker that can be called both
-    //   ways counts as the first kind.
+    //   WalkerFn should accept a `DexMethod*` (`DexField*`), except that
+    //   `code_individually`'s accepts `(DexMethod*, IRCode&)` and has no
+    //   reducing form. The reducing walks take one of two kinds of walker: one
+    //   that also takes an `Accumulator*` and updates it, or one that returns
+    //   an `Accumulator`, which the walk combines with `Reduce`. A walker that
+    //   can be called both ways counts as the first kind.
     template <class Classes,
               typename FilterFn,
               typename WalkerFn,
@@ -795,6 +796,45 @@ class walk {
         Accumulator init = Accumulator()) {
       return fields_individually<Accumulator, Reduce>(
           classes, all_fields, walker, num_threads, std::move(init));
+    }
+
+    // Like `code`, with each method as one unit of work, as in
+    // `methods_individually`. A method is listed when it has code, and its
+    // walker gets that code later, so no walker may remove or replace the code
+    // of any method other than its own.
+    //   FilterFn should accept a `DexMethod*` and return a bool.
+    //   WalkerFn should accept `(DexMethod*, IRCode&)`.
+    template <class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexMethod*> &&
+                      std::is_invocable_v<const WalkerFn&, DexMethod*, IRCode&>,
+                  int> = 0>
+    static void code_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      methods_individually(
+          classes,
+          [&filter](DexMethod* method) {
+            return filter(method) && method->get_code() != nullptr;
+          },
+          [&walker](DexMethod* method) { walker(method, *method->get_code()); },
+          num_threads);
+    }
+
+    template <class Classes,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_v<const WalkerFn&, DexMethod*, IRCode&>,
+                  int> = 0>
+    static void code_individually(
+        const Classes& classes,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      code_individually(classes, all_methods, walker, num_threads);
     }
 
     // Call `walker` on all code (of methods approved by `filter`) in `classes`

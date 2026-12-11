@@ -20,6 +20,7 @@
 
 #include "Creators.h"
 #include "DexAnnotation.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 #include "Show.h"
 
@@ -428,4 +429,42 @@ TEST_F(WalkersTest, methods_individually_runs_one_classes_methods_together) {
       },
       /* num_threads */ 2);
   EXPECT_EQ(together, 2u);
+}
+
+// `code_individually` visits each method that has code and that the filter
+// accepts, once, with that method's code.
+TEST_F(WalkersTest, code_individually_visits_each_accepted_code_once) {
+  ClassCreator cc(DexType::make_type("LCode;"));
+  cc.set_super(type::java_lang_Object());
+  for (const char* m : {"a", "b", "skip"}) {
+    cc.add_method(
+        DexMethod::make_method(std::string("LCode;.") + m + ":()V")
+            ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                            assembler::ircode_from_string("((return-void))"),
+                            /* is_virtual */ false));
+  }
+  cc.add_method(DexMethod::make_method("LCode;.no_code:()V")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC, false));
+  Scope scope{cc.create()};
+  auto not_skip = [](DexMethod* m) { return m->str() != "skip"; };
+  for (size_t num_threads : {size_t(1), size_t(2), size_t(8)}) {
+    std::mutex mutex;
+    std::vector<std::string> visited;
+    walk::parallel::code_individually(
+        scope, not_skip,
+        [&](DexMethod* m, IRCode& code) {
+          EXPECT_EQ(&code, m->get_code());
+          std::lock_guard<std::mutex> lock(mutex);
+          visited.push_back(show(m));
+        },
+        num_threads);
+    EXPECT_THAT(visited,
+                ::testing::UnorderedElementsAre("LCode;.a:()V", "LCode;.b:()V"))
+        << num_threads << " threads";
+
+    std::atomic<size_t> all_visits{0};
+    walk::parallel::code_individually(
+        scope, [&](DexMethod*, IRCode&) { all_visits++; }, num_threads);
+    EXPECT_EQ(all_visits, 3u) << num_threads << " threads";
+  }
 }

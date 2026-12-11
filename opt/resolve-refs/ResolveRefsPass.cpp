@@ -551,7 +551,7 @@ void ResolveRefsPass::run_pass(DexStoresVector& stores,
     subtype_maps = build_subtype_maps(scope);
   }
   const auto* rtype_subtype_maps = subtype_maps ? &*subtype_maps : nullptr;
-  impl::RefStats stats = walk::parallel::methods<impl::RefStats>(
+  impl::RefStats stats = walk::parallel::methods_individually<impl::RefStats>(
       scope, [this, &xstores, rtype_subtype_maps](DexMethod* method) {
         auto local_stats = resolve_refs(method);
         local_stats += refine_virtual_callsites(xstores, method, m_desuperify,
@@ -570,8 +570,8 @@ void ResolveRefsPass::run_pass(DexStoresVector& stores,
 
   // Resolve virtual method refs again based on the new rtypes. But further
   // rtypes collection is disabled.
-  stats =
-      walk::parallel::methods<impl::RefStats>(scope, [&](DexMethod* method) {
+  stats = walk::parallel::methods_individually<impl::RefStats>(
+      scope, [&](DexMethod* method) {
         auto local_stats =
             refine_virtual_callsites(xstores, method, false /* desuperfy */,
                                      nullptr /* rtype_subtype_maps */);

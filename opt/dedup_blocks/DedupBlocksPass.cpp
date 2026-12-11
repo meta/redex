@@ -30,28 +30,29 @@ void DedupBlocksPass::run_pass(DexStoresVector& stores,
                                PassManager& mgr) {
   const auto& scope = build_class_scope(stores);
 
-  const auto stats = walk::parallel::methods<dedup_blocks_impl::Stats>(
-      scope,
-      [&](DexMethod* method) {
-        auto* const code = method->get_code();
-        if (!method::is_optimizable(method) ||
-            m_config.method_blocklist.count(method) != 0) {
-          return dedup_blocks_impl::Stats();
-        }
+  const auto stats =
+      walk::parallel::methods_individually<dedup_blocks_impl::Stats>(
+          scope,
+          [&](DexMethod* method) {
+            auto* const code = method->get_code();
+            if (!method::is_optimizable(method) ||
+                m_config.method_blocklist.count(method) != 0) {
+              return dedup_blocks_impl::Stats();
+            }
 
-        TRACE(DEDUP_BLOCKS, 3, "[dedup blocks] method %s", SHOW(method));
-        always_assert(code->cfg_built());
-        auto& cfg = code->cfg();
+            TRACE(DEDUP_BLOCKS, 3, "[dedup blocks] method %s", SHOW(method));
+            always_assert(code->cfg_built());
+            auto& cfg = code->cfg();
 
-        TRACE(DEDUP_BLOCKS, 5, "[dedup blocks] method %s before:\n%s",
-              SHOW(method), SHOW(cfg));
+            TRACE(DEDUP_BLOCKS, 5, "[dedup blocks] method %s before:\n%s",
+                  SHOW(method), SHOW(cfg));
 
-        dedup_blocks_impl::DedupBlocks impl(&m_config, method);
-        impl.run();
+            dedup_blocks_impl::DedupBlocks impl(&m_config, method);
+            impl.run();
 
-        return impl.get_stats();
-      },
-      m_config.debug ? 1 : redex_parallel::default_num_threads());
+            return impl.get_stats();
+          },
+          m_config.debug ? 1 : redex_parallel::default_num_threads());
 
   report_stats(mgr, stats);
 }

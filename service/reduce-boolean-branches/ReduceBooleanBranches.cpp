@@ -27,6 +27,8 @@
  * - "o" is an Object
  * - "!b" is encoded as "b xor 1"
  * - ?: is encoded a branching diamond pattern
+ *
+ * Relies on L20: a boolean is 0 or 1.
  */
 
 #include "ReduceBooleanBranches.h"

@@ -355,6 +355,7 @@ bool LocalArrayAnalyzer::analyze_aget(const IRInstruction* insn,
   return true;
 }
 
+// Relies on L20: a narrow element holds the int stored to it.
 bool LocalArrayAnalyzer::analyze_aput(const IRInstruction* insn,
                                       ConstantEnvironment* env) {
   if (insn->opcode() == OPCODE_APUT_OBJECT) {
@@ -1220,6 +1221,7 @@ bool ClinitFieldAnalyzer::analyze_sget(const ClinitFieldAnalyzerState& state,
   return false;
 }
 
+// Relies on L20: a narrow field holds the int stored to it.
 bool ClinitFieldAnalyzer::analyze_sput(const ClinitFieldAnalyzerState& state,
                                        const IRInstruction* insn,
                                        ConstantEnvironment* env) {
@@ -1574,6 +1576,7 @@ bool ConstructorFieldAnalyzer::analyze_iget(
   return true;
 }
 
+// Relies on L20: a narrow field holds the int stored to it.
 bool ConstructorFieldAnalyzer::analyze_iput(
     const ConstructorFieldAnalyzerState* state,
     const IRInstruction* insn,
@@ -2056,6 +2059,8 @@ bool ImmutableAttributeAnalyzerState::compute_may_be_initialized_type(
   return false;
 }
 
+// Relies on L20: a narrow field holds the int passed to the constructor or
+// factory method that initialized its object.
 bool ImmutableAttributeAnalyzer::analyze_iget(
     const ImmutableAttributeAnalyzerState* state,
     const IRInstruction* insn,

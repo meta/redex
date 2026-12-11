@@ -461,6 +461,7 @@ std::optional<std::string> TypedefAnnoChecker::check_typedef_value(
       // this is for cases similar to testIfElseParam in the integ tests
       // where the boolean parameter undergoes an OPCODE_MOVE and
       // gets returned instead of one of the two ints
+      // Relies on L20: a boolean parameter is 0 or 1.
       auto env = m_envs->find(def);
       if (env->second.get_int_type(def->dest()).element() ==
           (IntType::BOOLEAN)) {

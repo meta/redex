@@ -161,7 +161,8 @@ class WholeProgramState {
    * it writes and the value written; `env` is the environment at `insn`. The
    * analysis tracks no field that a method handle names (see
    * add_known_fields_and_methods), so writes through method handles are not
-   * reported.
+   * reported. Relies on L20: for a narrow field, `f` receives the source
+   * register's value without truncation.
    */
   template <typename Fn>
   static void for_each_field_write(const IRInstruction* insn,

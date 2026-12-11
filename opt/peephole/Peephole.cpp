@@ -1336,6 +1336,7 @@ std::vector<DexPattern> aput_aget_x_patterns(
           move_pseudo_func(Register::A)};
 }
 
+// Relies on L20: a narrow element holds the int stored to it.
 std::vector<Pattern> get_aputaget_patterns() {
   return {{{"Replace_AputAget",
             aput_aget_x_patterns(OPCODE_APUT, OPCODE_AGET, move_result_pseudo),
@@ -1375,6 +1376,7 @@ std::vector<Pattern> get_aputaget_patterns() {
 // The following patterns match the case when the destination register of
 // the put instruction is the same as the destination register of the get
 // instruction.
+// Relies on L20: a narrow field holds the int stored to it.
 std::vector<Pattern> get_putget_same_reg_patterns() {
   return {{{"Replace_PutGet",
             put_get_x_patterns(OPCODE_IPUT, OPCODE_IGET, move_result_pseudo),
@@ -1436,6 +1438,7 @@ std::vector<Pattern> get_putget_same_reg_patterns() {
 // instruction is different from the destination register of the get
 // instruction.  put_move_x_patterns replaces the put/get/move-pseudo sequence
 // with the put instruction followed by a move instruction.
+// Relies on L20: a narrow field holds the int stored to it.
 std::vector<Pattern> get_putget_diff_reg_patterns() {
   return {
       {{"Replace_PutGetDiffSrcDest",

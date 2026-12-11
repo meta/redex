@@ -182,6 +182,8 @@ std::vector<IRInstruction*> make_initializations(
 
 } // namespace
 
+// Relies on L20: an iget of a narrow builder field becomes a
+// move of the int stored to it.
 void BuilderTransform::replace_fields(const InstantiationToUsage& usage,
                                       DexMethod* method) {
   auto* code = method->get_code();

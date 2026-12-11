@@ -12,6 +12,8 @@
 #include "Pass.h"
 #include "TypeInference.h"
 
+// Relies on L20: a returned narrow parameter or call result needs no conversion
+// when its declared type fits the method's return type.
 class IntTypePatcherPass : public Pass {
  public:
   IntTypePatcherPass() : Pass("IntTypePatcherPass") {}

@@ -610,6 +610,7 @@ void TypeInference::run(bool is_static,
       break;
     }
     case IOPCODE_LOAD_PARAM: {
+      // Relies on L20: a narrow parameter holds only values of its type.
       always_assert(sig_it != args->end());
       if (type::is_float(*sig_it)) {
         set_float(&init_state, insn->dest());
@@ -1331,6 +1332,7 @@ void TypeInference::analyze_instruction(const IRInstruction* insn,
                               return_typedef_anno());
       break;
     }
+    // Relies on L20: a narrow call result holds only values of its type.
     if (type::is_integral(return_type)) {
       if (type::is_int(return_type)) {
         set_int(current_state, RESULT_REGISTER, return_typedef_anno());

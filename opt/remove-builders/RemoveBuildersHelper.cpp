@@ -89,6 +89,8 @@ std::unique_ptr<UnorderedMap<IRInstruction*, FieldsRegs>> fields_setters(
                            trans);
 }
 
+// Relies on L20: a move without a conversion replaces an
+// iget of a narrow field.
 IROpcode get_move_opcode(const IRInstruction* insn) {
   always_assert(insn != nullptr);
   always_assert(opcode::is_an_iget(insn->opcode()));

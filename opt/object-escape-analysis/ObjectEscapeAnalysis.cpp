@@ -1502,6 +1502,7 @@ class RootMethodReducer {
   // accesses to registers, one per field. Records every modified or removed
   // instruction in `modified_insns`, and the number of instructions pruned by
   // the trailing simplification in `num_pruned_insns`.
+  // Relies on L20: a narrow field holds the stored int.
   bool stackify(IRInstruction* new_instance_insn,
                 const live_range::Uses& new_instance_insn_uses,
                 UnorderedSet<IRInstruction*>* modified_insns,

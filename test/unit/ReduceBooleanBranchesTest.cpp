@@ -38,6 +38,7 @@ void test(const std::string& code_str,
       << "  " << assembler::to_s_expr(expected.get()).str();
 }
 
+// Exercises L20: XOR with 1 negates the field only because it is 0 or 1.
 TEST_F(ReduceBooleanBranchesTest, boolean_negation_diamond) {
   const auto* code_str = R"(
     (
@@ -63,6 +64,7 @@ TEST_F(ReduceBooleanBranchesTest, boolean_negation_diamond) {
   test(code_str, expected_str, 1, 0, 0);
 }
 
+// Exercises L20: the field already holds the 0 or 1 the branch returns.
 TEST_F(ReduceBooleanBranchesTest, boolean_redundant_diamond) {
   const auto* code_str = R"(
     (
@@ -88,6 +90,7 @@ TEST_F(ReduceBooleanBranchesTest, boolean_redundant_diamond) {
   test(code_str, expected_str, 1, 0, 0);
 }
 
+// Exercises L20: the field already holds the 0 or 1 the branch returns.
 TEST_F(ReduceBooleanBranchesTest, boolean_redundant_diamond2) {
   const auto* code_str = R"(
     (
@@ -166,6 +169,7 @@ TEST_F(ReduceBooleanBranchesTest, object_negative_diamond) {
   test(code_str, expected_str, 0, 1, 0);
 }
 
+// Exercises L20: `(b ^ 1) == 0` equals `b != 0` only if b is 0 or 1.
 TEST_F(ReduceBooleanBranchesTest, reduce_xor_conditional_branch) {
   const auto* code_str = R"(
     (

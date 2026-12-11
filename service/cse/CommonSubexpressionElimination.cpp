@@ -41,6 +41,7 @@
  *   it (store-to-load forwarding), except for aput-object, and for fields of
  *   an array type whose merges ART's verifier may give a type the field's
  *   users reject (see get_equivalent_put_value).
+ *   Relies on L20: a narrow field or element holds the int stored to it.
  * - There is no proper notion of phi-nodes at this time. Instead, conflicting
  *   information in the register-to-values and values'-first-definitions envs
  *   simply merge to top. Similarly, (memory) barriers are realized by setting

@@ -22,9 +22,21 @@
 #include "Walkers.h"
 
 void ClinitOutlinePass::bind_config() {
-  bind("min_clinit_size", 16, m_min_clinit_size);
-  bind("interaction_pattern", "", m_interaction_pattern);
-  bind("interaction_threshold_override", -1, m_interaction_threshold_override);
+  bind("min_clinit_size", 16, m_min_clinit_size,
+       "Hot static initializers smaller than this many estimated code "
+       "units are left in place, since an extra method is unlikely to "
+       "pay off for them.");
+  bind("interaction_pattern", "", m_interaction_pattern,
+       "Full-match regular expression for the configured profile "
+       "interactions used to select hot static initializers, such as "
+       "`ColdStart`. Empty keeps all configured interactions; manual hot "
+       "entries still apply.");
+  bind("interaction_threshold_override", -1, m_interaction_threshold_override,
+       "When 0 or more, replaces the minimum appearance percentage of "
+       "each considered interaction when selecting hot static "
+       "initializers; a negative value keeps the configured thresholds. "
+       "When an outlined method's recorded percentage meets the lowered "
+       "threshold but not the original one, Redex raises it.");
   trait(Traits::Pass::unique, true);
 }
 

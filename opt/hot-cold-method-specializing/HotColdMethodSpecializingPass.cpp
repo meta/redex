@@ -466,11 +466,18 @@ HotColdMethodSpecializingPass::analyze_and_specialize(
 }
 
 void HotColdMethodSpecializingPass::bind_config() {
-  bind("threshold_factor", m_config.threshold_factor,
-       m_config.threshold_factor);
-  bind("threshold_offset", m_config.threshold_offset,
-       m_config.threshold_offset);
-  bind("blocklist", m_config.blocklist, m_config.blocklist);
+  bind("threshold_factor", m_config.threshold_factor, m_config.threshold_factor,
+       "A split passes the size check when `hot_size * threshold_factor "
+       "+ threshold_offset` is at most the original size, using adjusted "
+       "code-unit estimates. Raising the factor requires a smaller hot "
+       "version.");
+  bind("threshold_offset", m_config.threshold_offset, m_config.threshold_offset,
+       "Adds a fixed cost, in estimated code units, to the split size "
+       "check in `threshold_factor`. Raise it to reject splits whose hot "
+       "version is only a few code units smaller than the original.");
+  bind("blocklist", m_config.blocklist, m_config.blocklist,
+       "Methods of classes whose deobfuscated descriptor starts with any "
+       "of these prefixes (for example `Lcom/example/`) are never split.");
 }
 
 void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,

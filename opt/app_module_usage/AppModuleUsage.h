@@ -65,11 +65,32 @@ number of places it's referenced.
   void bind_config() override {
     bind("uses_app_module_annotation_descriptor",
          DexType::get_type("Lcom/facebook/redex/annotations/UsesAppModule;"),
-         m_uses_app_module_annotation);
+         m_uses_app_module_annotation,
+         "Type descriptor of the annotation whose `value` is an array of "
+         "allowed module names. Put it on the referencing method or field, "
+         "its class, or an enclosing class. If Redex cannot resolve the "
+         "annotation type, it warns and skips the check.");
     bind("preexisting_violations_filepath", "",
-         m_preexisting_violations_filepath);
-    bind("output_module_use", true, m_output_module_use);
-    bind("crash_with_violations", false, m_crash_with_violations);
+         m_preexisting_violations_filepath,
+         "Path to a baseline file in the same format as the violations "
+         "report (per line, a field or method descriptor followed by "
+         "comma-separated module names); the listed entrypoint-module "
+         "pairs are not counted as violations, so existing violations can "
+         "be accepted while new ones are still reported. Module names that "
+         "no longer exist are ignored, and a file that cannot be opened "
+         "only prints a warning.");
+    bind("output_module_use", true, m_output_module_use,
+         "Writes `redex-app-module-usage.txt` to list each method's "
+         "detected uses of other non-root modules, marking reflection-only "
+         "uses. `redex-app-module-count.csv` counts methods with direct or "
+         "reflection-only use of each referenced module. The violations "
+         "report is independent.");
+    bind("crash_with_violations", false, m_crash_with_violations,
+         "When true, fails the build after writing the report if it finds "
+         "a violation not excused by the "
+         "`uses_app_module_annotation_descriptor` annotation or by "
+         "`preexisting_violations_filepath`. When false, violations are "
+         "reported without failing the build.");
   }
 
   // Entrypoint for the AppModuleUsagePass pass

@@ -22,6 +22,14 @@ class ArtProfileWriterPass : public Pass {
 
   ArtProfileWriterPass() : Pass("ArtProfileWriterPass") {}
 
+  std::string get_config_doc() override {
+    return "Writes human-readable ART baseline profiles from the app's "
+           "profile data, including `<config>-baseline-profile.txt` for each "
+           "generated configuration. It writes only root-store entries and "
+           "drops methods that ART cannot compile. Run it near the end, "
+           "after passes that change the code.";
+  }
+
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     return redex_properties::simple::preserves_all();

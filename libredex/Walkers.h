@@ -17,42 +17,8 @@
 #include "EditableCfgAdapter.h"
 #include "IRCode.h"
 #include "Match.h"
-#include "Thread.h"
 #include "Trace.h"
 #include "WorkQueue.h"
-
-/**
- * A wrapper around a type which allocates it aligned to the cache line.
- * This avoids potential cache line bouncing as different cores issue
- * concurrent writes to distinct instances of \p T that would otherwise have
- * occupied the same line.
- */
-template <typename T>
-class CacheAligned {
- public:
-  template <typename... Args>
-  // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions)
-  CacheAligned(Args&&... args) : m_aligned(std::forward<Args>(args)...) {}
-
-  // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions)
-  inline operator T&();
-
- private:
-  alignas(CACHE_LINE_SIZE) T m_aligned;
-};
-
-template <typename T>
-inline CacheAligned<T>::operator T&() {
-  // TODO: Restore assertion.
-  // struct Canary {
-  //   int x;
-  //   CacheAligned<T> aligned;
-  // };
-  // static_assert(offsetof(Canary, aligned) % CACHE_LINE_SIZE == 0,
-  //              "Expecting alignment to cache line size.");
-
-  return m_aligned;
-}
 
 /**
  * A collection of methods useful for iterating over elements of DexClasses.

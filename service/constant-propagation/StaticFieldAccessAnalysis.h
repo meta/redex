@@ -33,11 +33,11 @@ namespace constant_propagation {
  * These may read any of the fields: a call into a class that is not part of
  * the app (`is_external_call`) unless it runs no app code
  * (`CallsRunningNoAppCode`), which Redex assumes of methods of classes that
- * are not part of the app (liberty "Static Initializers") but not of a call
- * that may dispatch to a method of the app that overrides one; a native method
- * of the app, through JNI; a method excluded from optimization, since it may
- * run other code at run time than the code Redex sees; and code decided at run
- * time. A method allowed to be opaque is assumed to read none.
+ * are not part of the app, relying on L02, but not of a call that may dispatch
+ * to a method of the app that overrides one; a native method of the app,
+ * through JNI; a method excluded from optimization, since it may run other code
+ * at run time than the code Redex sees; and code decided at run time. A method
+ * allowed to be opaque is assumed to read none.
  *
  * For writes, every kind of code above, and methods allowed to be opaque, may
  * write any field: the analysis does not look at their code, so a write

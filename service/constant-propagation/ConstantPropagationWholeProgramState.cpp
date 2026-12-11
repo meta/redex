@@ -52,7 +52,8 @@ void set_fields_in_partition(const DexClass* cls,
  * wherever code its initializer runs may read it earlier (`clinit_reads`): the
  * methods it calls and the class initializers it starts, including reads in
  * a cycle of initializers that reach the class while its initializer is
- * already running.
+ * already running. Relies on L02: reads in app code that a library call runs
+ * are not among these earlier reads.
  */
 void analyze_clinits(const Scope& scope,
                      const interprocedural::FixpointIterator& fp_iter,

@@ -985,9 +985,9 @@ class CodeTransformer final {
    * did: a read of one of its constants or a call of its `values()`. Their
    * replacements read a `$EnumUtils` holder or call its `values(int)`, which
    * initialize only that holder. An initializer that has no effect outside its
-   * class may be skipped (specbreaker.md, "Static Initializers"); any other
-   * keeps running, through an `init-class` (InitClassesWithSideEffects, as
-   * FinalInlinePassV2 keeps the initialization of the fields it folds).
+   * class may be skipped, relying on L02; any other keeps running, through an
+   * `init-class` (InitClassesWithSideEffects, as FinalInlinePassV2 keeps the
+   * initialization of the fields it folds).
    * Inside the enum's own methods, InitClassLoweringPass prunes it.
    */
   std::vector<IRInstruction*> init_enum_insns(const DexType* enum_type) {

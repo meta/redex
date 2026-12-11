@@ -58,10 +58,9 @@ bool is_trivial_clinit(const IRCode& code);
  * For listed library methods, ignoring the app code they run through
  * callbacks (an override of toString, hashCode or equals, a CharsetProvider,
  * a logging handler) or reflection (the static initializer that
- * Class.forName(String) runs) is a deliberate liberty. It does not cover a
- * change the library method itself makes to an object other code can see, or
- * methods accepted by name alone. See "Static Initializers" in
- * website/docs/fb/faq/specbreaker.md.
+ * Class.forName(String) runs) relies on L02. That does not cover a change the
+ * library method itself makes to an object other code can see, or methods
+ * accepted by name alone.
  */
 bool is_clinit_invoked_method_benign(const DexMethodRef*);
 
@@ -273,8 +272,8 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * When `allow_benign_method_invocations` is true, we assume that invocations to
  * certain framework methods are benign, i.e. trigger no side effects. Ignoring
  * the app code that listed library methods run through callbacks or reflection
- * is a documented liberty (see is_clinit_invoked_method_benign). Beyond that,
- * this is somewhat optimistic, and not currently conservative.
+ * relies on L02; see is_clinit_invoked_method_benign. Beyond that, this is
+ * somewhat optimistic, and not currently conservative.
  * TODO: Make this less optimistic and more precise.
  *
  * A call of one of `pure_methods` (get_pure_methods in Purity.h) has no side

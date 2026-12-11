@@ -2795,8 +2795,8 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), SignedConstantDomain(1));
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Foo.x = 2; return "fast"; } }
@@ -2885,9 +2885,8 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(wps.get_field_value(corge), ConstantValue::top());
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), so the effects of app code it runs
-// may not happen:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so the effects of app code it runs may not happen:
 //   class Foo {
 //     static int x;
 //     static int corge;

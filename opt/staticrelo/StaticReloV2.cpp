@@ -273,6 +273,8 @@ std::vector<DexClass*> StaticReloPassV2::gen_candidates(const Scope& scope) {
           return;
         }
       }
+      // Relies on L02: relocated calls no longer initialize the class or its
+      // superclasses, whose initializers have no effect outside their classes.
       if (method::clinit_may_have_side_effects(
               cls, /* allow_benign_method_invocations */ false,
               /* clinit_has_no_side_effects */ nullptr,

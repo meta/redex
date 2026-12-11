@@ -27,6 +27,8 @@ struct Stats {
 // initialization in between. It refines the class of each one it keeps
 // (`InitClassesWithSideEffects::refine`). `cfg` is the code of a method
 // declared by `declaring_type` (a static method if `is_static`).
+// Relies on L02: when every path later initializes the same class, removing the
+// init-class delays its initializer to that later point.
 class InitClassPruner {
  public:
   InitClassPruner(

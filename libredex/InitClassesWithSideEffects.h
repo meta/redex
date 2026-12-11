@@ -24,6 +24,8 @@ using InitClasses = std::vector<const DexClass*>;
 /**
  * For a given scope, this class provides information about which static
  * initializer with side effects get triggered when some class is initialized.
+ * Relies on L02: an initializer with no effect outside its
+ * class need not run.
  */
 class InitClassesWithSideEffects {
  private:

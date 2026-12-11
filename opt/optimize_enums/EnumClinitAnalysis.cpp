@@ -392,9 +392,8 @@ bool reads_unassigned_constant(
  * `enum E { A(E.B == null), B(false); }`, but would see the boxed constant once
  * the enum is boxed. `<clinit>` makes no `invoke-polymorphic` or
  * `invoke-custom` call, as `analyze_enum_clinit` checks first. The class
- * initializers that this code triggers are not followed: Redex may change when
- * static initializers run (website/docs/fb/faq/specbreaker.md, Static
- * Initializers), as FinalInlinePassV2 already does.
+ * initializers that this code triggers are checked separately, by
+ * `initializer_may_read_unassigned_constant`.
  */
 bool may_read_unassigned_constant(
     const DexClass* cls,
@@ -898,6 +897,7 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   // <clinit> has not assigned yet, sees null; once boxed, it sees the boxed
   // constant. While every field has a constant value, that is what it sees in
   // the original program when it runs first and its read initializes the enum.
+  // Relies on L02: the triggered initializer behaves as if it had run first.
   // A stored field's slot is still unwritten at that point, a state that no
   // initialization order produces (website/docs/fb/faq/specbreaker.md, Static
   // initializers still run in some order).

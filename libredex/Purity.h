@@ -113,13 +113,13 @@ UnorderedSet<DexMethodRef*> get_pure_methods();
 /*
  * The calls that run no code of the app, and so, by the assumptions below, read
  * and write no static field of the app: calls all of whose possible targets are
- * methods of classes that are not part of the app. Redex assumes that such a
- * method runs no app code, although it may call an app object's `toString`,
- * run another class's initializer, or, like `System.loadLibrary`, run the app's
- * native code (`JNI_OnLoad`) (liberty "Static Initializers"). When analyzing a
- * static initializer, Redex also assumes that a method of a class that is not
- * part of the app does not itself read or write a static field of the app,
- * whether directly, through reflection, or through JNI. This does not apply to
+ * methods of classes that are not part of the app. Relies on L02: Redex assumes
+ * that such a method runs no app code, although it may call an app object's
+ * `toString`, run another class's initializer, or, like `System.loadLibrary`,
+ * run the app's native code (`JNI_OnLoad`). When analyzing a static
+ * initializer, Redex also assumes that a method of a class that is not part of
+ * the app does not itself read or write a static field of the app, whether
+ * directly, through reflection, or through JNI. This does not apply to
  * the app's native methods, to calls that may dispatch to the app's methods, or
  * to calls that invoke a method handle. A class missing from the input counts
  * as a class that is not part of the app.

@@ -23,6 +23,9 @@
  * 4. Generates an orchestrator method that calls all __initStatics$*() methods
  *    in dependency order
  *
+ * Relies on L02: the initializer bodies run together in the startup batch
+ * instead of at the first use of each class.
+ *
  * Configuration:
  * - interaction_pattern: Regex to filter baseline profile interactions
  */

@@ -1241,9 +1241,9 @@ bool ClinitFieldAnalyzer::analyze_invoke(const ClinitFieldAnalyzerState& state,
   }
   // A call's entry in `invalidated_fields` decides which fields it may change:
   // it counts the class initializers the call may start, and nothing for the
-  // methods of a call that runs no app code (liberty "Static Initializers",
-  // `CallsRunningNoAppCode`). A call without an entry was created after the
-  // entries were computed, as by IPCP's wrapped-primitives rewrite before its
+  // methods of a call that runs no app code (`CallsRunningNoAppCode`),
+  // relying on L02. A call without an entry was created after the entries
+  // were computed, as by IPCP's wrapped-primitives rewrite before its
   // StringBuilder steps re-analyze the class initializer; like
   // `StaticFieldAccessAnalysis`, such a call writes nothing only if it starts
   // no class initializer and runs no app code. An invoke that a transform

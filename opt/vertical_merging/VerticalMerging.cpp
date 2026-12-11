@@ -1163,6 +1163,8 @@ void VerticalMergingPass::move_methods(DexClass* from_cls,
     if (method::is_clinit(method)) {
       // We have removed pairs that both have clinit, so we can just move
       // clinit to target class.
+      // Relies on L02: the moved <clinit> runs when the merged class
+      // initializes, which can change when it runs.
       auto* target_method_ref = DexMethod::get_method(
           target_cls_type, method->get_name(), method->get_proto());
       if (target_method_ref != nullptr) {

@@ -193,6 +193,9 @@ namespace final_inline {
  *
  * Additionally, for static final fields, it returns, as a WholeProgramState,
  * the values that code outside the <clinit> can see.
+ *
+ * Relies on L02: app code that a library call in the <clinit> runs may see a
+ * field's encoded value before the <clinit> would have stored it.
  */
 cp::WholeProgramState analyze_and_simplify_clinits(
     const Scope& scope,

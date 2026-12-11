@@ -4005,8 +4005,8 @@ TEST_F(OptimizeEnumsTest, clinitAnalysisRejectsUntrustedKotlinNullAssertion) {
 //   class Registry { static final boolean SLOW_KNOWN = Mode.SLOW != null; }
 //   enum Mode { FAST, SLOW(record(Registry.SLOW_KNOWN)); ... }
 //
-// The enum is still boxed: Redex may change when static initializers run
-// (specbreaker.md, Static Initializers).
+// Exercises L02: the enum is still boxed, since Redex may change when static
+// initializers run.
 TEST_F(OptimizeEnumsTest, clinitAnalysisIgnoresTriggeredClassInitializer) {
   ClassCreator rc(DexType::make_type("LRegistry;"));
   rc.set_super(type::java_lang_Object());
@@ -9230,9 +9230,8 @@ TEST_F(OptimizeEnumsTest, clinitEffectOutsideClassRunsAtValuesCall) {
                                      OPCODE_INVOKE_STATIC));
 }
 
-// Without an effect outside Bar, skipping Bar's initialization is a liberty
-// (specbreaker.md, "Static Initializers"): the boxed read initializes nothing
-// else.
+// Exercises L02: without an effect outside Bar, Bar's initialization is
+// skipped; the boxed read initializes nothing else.
 TEST_F(OptimizeEnumsTest, clinitWithoutEffectOutsideClassAddsNoInitClass) {
   auto* read = make_read_of_bar("Y");
   auto metrics = run_pass_with_bar_user(read, /* clinit_writes_side */ false);

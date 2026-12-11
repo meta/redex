@@ -432,7 +432,8 @@ bool CallsRunningNoAppCode::contains(IROpcode op,
   // "Types missing from the input"). For a receiver typed as an interface or a
   // class that is not part of the app, the check above covers the overrides
   // that a missing link hides from the graph. Redex assumes that an override
-  // in a class that is not part of the app runs no app code.
+  // in a class that is not part of the app runs no app code, relying on
+  // L02.
   return method_override_graph::all_overriding_methods(
       m_method_override_graph, callee,
       [](const DexMethod* overriding) {

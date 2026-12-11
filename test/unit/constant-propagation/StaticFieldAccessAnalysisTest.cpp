@@ -817,12 +817,11 @@ TEST_F(StaticFieldAccessAnalysisTest,
 //   static { FooTask.task.run(); }
 // }
 // where MissingBase is missing from the input, so it is not part of the app.
-// On an Adapter, the call runs the run() that MissingBase may declare. Redex
-// assumes that such a method reads no static field of the app itself (liberty
-// "Static Initializers"), and code of the app it calls back may see the
-// values the initializer stores after the call, so the analysis reads what
-// Task.run reads, the one method the class initializer graph links the call
-// to.
+// On an Adapter, the call runs the run() that MissingBase may declare.
+// Exercises L02: Redex assumes that such a method reads no static field of the
+// app itself, and code of the app it calls back may see the values the
+// initializer stores after the call. So the analysis counts the reads of
+// Task.run, the one method the class initializer graph links the call to.
 TEST_F(
     StaticFieldAccessAnalysisTest,
     DefaultMethodCallOnAClassWithAMissingSuperclassReadsWhatTheDefaultReads) {

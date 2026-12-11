@@ -1077,8 +1077,8 @@ TEST_F(FinalInlineTest, unknownCalleeReadsFieldMissingSuperclass) {
   EXPECT_EQ(field_y->get_static_value()->value(), 0);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Bar.seen = Foo.x; return "fast"; } }
@@ -1265,11 +1265,10 @@ TEST_F(FinalInlineTest, fieldWrittenAfterCallOnExternalFinalClassEncoded) {
   EXPECT_EQ(field_x->get_static_value()->value(), 5);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code, so app code that one runs may see the value the class initializer
-// writes after the call (liberty "Static Initializers"). `MODE` is a static
-// final field, whose reads elsewhere FinalInline replaces by the value it
-// encodes:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so app code that one runs may see the value the class
+// initializer writes after the call. `MODE` is a static final field, whose
+// reads elsewhere FinalInline replaces by the value it encodes:
 //   class ByMode implements Comparator<String> {
 //     public int compare(String a, String b) { return Foo.MODE; }
 //   }
@@ -5145,8 +5144,8 @@ TEST_F(FinalInlineTest, fieldWrittenThroughMethodNotOptimizedNotFolded) {
   EXPECT_EQ(field_y->get_static_value()->value(), 0);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), but a call of one may dispatch to
+// Exercises L02: Redex assumes that a method of a class that
+// is not part of the app runs no app code, but a call of one may dispatch to
 // an override in the app:
 //   enum Mode {
 //     FAST { public String toString() { Foo.x = 2; return "fast"; } }
@@ -5237,9 +5236,8 @@ TEST_F(FinalInlineTest, fieldWrittenByOverrideInTheAppNotFolded) {
   EXPECT_TRUE(reads_x);
 }
 
-// Redex assumes that a method of a class that is not part of the app runs no
-// app code (liberty "Static Initializers"), so the effects of app code it runs
-// may not happen:
+// Exercises L02: Redex assumes that a method of a class that is not part of the
+// app runs no app code, so the effects of app code it runs may not happen:
 //   class Foo {
 //     static int x;
 //     static final int Y;

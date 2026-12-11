@@ -95,6 +95,9 @@ class ClInitSideEffectsAnalysis {
           field->get_class());
     } else {
       always_assert(opcode::is_an_sput(insn->opcode()));
+      // Relies on L02: in a static initializer, a store to a static field of
+      // its own class has no effect outside that class, so it does not keep the
+      // initializer from being skipped.
       return !method::is_clinit(effective_caller) ||
              field->get_class() != effective_caller->get_class();
     }
@@ -232,8 +235,7 @@ bool is_clinit_invoked_method_benign(const DexMethodRef* method_ref) {
   // With benign invocations allowed, the static initializer analysis ignores a
   // call of a listed method entirely; it does not inspect the receiver or the
   // arguments. Ignoring the app code a listed method runs through callbacks or
-  // reflection is a documented liberty (see is_clinit_invoked_method_benign in
-  // MethodUtil.h).
+  // reflection relies on L02; see is_clinit_invoked_method_benign.
   // Ignoring a change the method itself makes to an object other code can see,
   // such as a map entry, is not: check a method's own effects before adding it.
   // Some listed methods, such as HashMap.put, change their receiver; ignoring

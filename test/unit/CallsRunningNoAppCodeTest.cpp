@@ -197,10 +197,10 @@ class CallsRunningNoAppCodeTest : public RedexTest {
   Scope m_scope;
 };
 
-// Every method of a class that is not part of the app is assumed to run no
-// app code, also one that may, such as `System.loadLibrary`, which runs the
-// loaded native library's `JNI_OnLoad`. A method of the app runs app code, a
-// native one included.
+// Exercises L02: a static call of a method of a class that is not part of the
+// app is assumed to run no app code, even `System.loadLibrary`, which runs the
+// loaded native library's `JNI_OnLoad`. A static call of a method of the app
+// runs app code, a native one included.
 TEST_F(CallsRunningNoAppCodeTest, staticCallRunsNoAppCodeOnlyOutsideTheApp) {
   EXPECT_TRUE(runs_no_app_code(OPCODE_INVOKE_STATIC,
                                "Ljava/lang/System;.currentTimeMillis:()J",

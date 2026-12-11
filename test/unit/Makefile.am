@@ -212,6 +212,7 @@ check_PROGRAMS = \
     position_map_reader_test \
     position_map_trailer_test \
     print_kotlin_stats_test \
+    priority_thread_pool_test \
     proguard_lexer_test \
     proguard_map_test \
     proguard_matcher_test \
@@ -792,6 +793,8 @@ position_map_reader_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tools/debug-i
 position_map_trailer_test_SOURCES = PositionMapTrailerTest.cpp
 
 print_kotlin_stats_test_SOURCES = PrintKotlinStatsTest.cpp
+
+priority_thread_pool_test_SOURCES = PriorityThreadPoolTest.cpp
 
 proguard_lexer_test_SOURCES = ProguardLexerTest.cpp
 

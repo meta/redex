@@ -25,12 +25,16 @@ class KotlinLambdaDeduplicationPass : public Pass {
   // allows us to pick the canonical lambda from the lowest-indexed dex file
   // (e.g., classes.dex < classes2.dex) so that higher-indexed dexes can
   // reference it without creating illegal cross-dex references.
+  // The canonical lambda can be a package-private class in another package
+  // than code redirected to it. We establish NeedsEverythingPublic, so the
+  // pass-order check requires a later MakePublicPass to widen access.
   redex_properties::PropertyInteractions get_property_interactions()
       const override {
     using namespace redex_properties::interactions;
     using namespace redex_properties::names;
     return {
         {DexLimitsObeyed, RequiresAndPreserves},
+        {NeedsEverythingPublic, Establishes},
     };
   }
 
@@ -51,6 +55,11 @@ constructors):
 1. Picks the canonical lambda from the lowest-indexed dex file
 2. Rewrites all new-instance and constructor calls of duplicate lambdas to
    use the canonical's type and constructor
+
+In both cases, every other reference to a duplicate lambda's type or methods
+is redirected to the canonical lambda too. The canonical lambda can be a
+package-private class in another package, so `MakePublicPass` must run after
+this pass.
     )";
   }
 

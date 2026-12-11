@@ -191,6 +191,7 @@ check_PROGRAMS = \
     leb_test \
     native_test \
     native_names_test \
+    needs_everything_public_test \
     never_compile_selection_test \
     never_inline_eligibility_test \
     nopper_test \
@@ -747,6 +748,8 @@ EXTRA_native_test_DEPENDENCIES = native_test.env
 $(eval $(call make_env,native_test,native_jni_output_path=$(srcdir)))
 
 native_names_test_SOURCES = NativeNamesTest.cpp
+
+needs_everything_public_test_SOURCES = NeedsEverythingPublicTest.cpp
 
 never_compile_selection_test_SOURCES = NeverCompileSelectionTest.cpp
 

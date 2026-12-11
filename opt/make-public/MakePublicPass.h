@@ -31,7 +31,8 @@ class MakePublicPass : public Pass {
            "methods keep their access. Run `PackagePrivatePreprocessorPass` "
            "earlier so widening does not turn apparent package-private "
            "overrides into real ones, and keep a `MakePublicPass` after "
-           "`VerticalMergingPass`, which requires it.";
+           "every pass that establishes `NeedsEverythingPublic`, such as "
+           "`VerticalMergingPass`.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

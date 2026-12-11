@@ -30,5 +30,8 @@ enum OptWarningLevel {
 
 extern OptWarningLevel g_warning_level;
 
+// Safe to call from several threads at once, as long as g_warning_level does
+// not change meanwhile. With WARN_FULL, the printed warnings of concurrent
+// calls may interleave.
 void opt_warn(OptWarning warn, const char* fmt, ...);
 void print_warning_summary();

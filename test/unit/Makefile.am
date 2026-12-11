@@ -303,6 +303,7 @@ check_PROGRAMS = \
     virtual_merging_test \
     virtual_scopes_test \
     walkers_test \
+    warning_test \
     work_queue_test \
     xstorerefs_test \
     string_tree_test
@@ -995,6 +996,8 @@ virtual_scopes_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 walkers_test_SOURCES = WalkersTest.cpp
 walkers_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+warning_test_SOURCES = WarningTest.cpp
 
 work_queue_test_SOURCES = WorkQueueTest.cpp
 

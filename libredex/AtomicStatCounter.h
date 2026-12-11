@@ -51,7 +51,7 @@ class AtomicStatCounter final {
  public:
   // Require providing explicit value in construction to enforce better clarity.
   AtomicStatCounter() = delete;
-  explicit AtomicStatCounter(T value) noexcept : counter{value} {}
+  constexpr explicit AtomicStatCounter(T value) noexcept : counter{value} {}
   AtomicStatCounter(const AtomicStatCounter& other) noexcept
       : counter{other.counter.load(std::memory_order_relaxed)} {}
   AtomicStatCounter(AtomicStatCounter&& other) noexcept

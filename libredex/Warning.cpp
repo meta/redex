@@ -11,6 +11,8 @@
 #include <cstdarg>
 #include <cstdio>
 
+#include "AtomicStatCounter.h"
+
 OptWarningLevel g_warning_level = NO_WARN;
 
 constexpr std::array<const char*, 6> s_warning_text = {
@@ -19,8 +21,9 @@ constexpr std::array<const char*, 6> s_warning_text = {
 #undef OPT_WARN
 };
 
-std::array<size_t, 6> s_warning_counts = {
-#define OPT_WARN(...) 0,
+// Constant-initialized, so that warnings during static initialization count.
+constinit std::array<AtomicStatCounter<size_t>, 6> s_warning_counts = {
+#define OPT_WARN(...) AtomicStatCounter<size_t>(0),
     OPT_WARNINGS
 #undef OPT_WARN
 };

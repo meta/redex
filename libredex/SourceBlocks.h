@@ -590,6 +590,19 @@ inline const SourceBlock* get_first_source_block_after(
   return sb != nullptr ? sb : nullptr;
 }
 
+// Where the code of `block` from `from` on needs a source block that it does
+// not have, such as a copy of the source block before a split: in front of its
+// first instruction that is neither `ignored` nor a move-result, or at the end
+// of `block` when there is none. A move-result belongs to the instruction
+// before it, and `ignored`, an instruction about to be removed, needs no
+// source block. Returns std::nullopt when a source block comes first, since it
+// covers that code, or when no instruction of `block` other than `ignored` is
+// left, since `block` then has no code to cover.
+std::optional<IRList::iterator> first_uncovered_insn(
+    cfg::Block* block,
+    const IRList::iterator& from,
+    const IRInstruction* ignored = nullptr);
+
 inline SourceBlock* get_first_source_block(cfg::ControlFlowGraph* cfg) {
   for (auto* b : cfg->blocks()) {
     auto* sb = get_first_source_block(b);

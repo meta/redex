@@ -65,17 +65,24 @@ class CFGInliner {
 
   static void rewrite_invoke_supers(ControlFlowGraph* cfg, DexMethod* method);
 
+  // The blocks split off by the functions below, each with the block it was
+  // split from, in the order of the splits; they get their source blocks at
+  // the end of `inline_cfg`, once the instructions it drops are gone.
+  using SplitBlocks = std::vector<std::pair<Block*, Block*>>;
+
   /*
    * If `it` isn't already, make it the last instruction of its block
    */
   static std::pair<Block*, Block*> maybe_split_block(
-      ControlFlowGraph* caller, const InstructionIterator& it);
+      ControlFlowGraph* caller,
+      const InstructionIterator& it,
+      SplitBlocks* splits);
 
   /*
    * If `it` isn't first, make it the first instruction of its block
    */
   static std::pair<Block*, Block*> maybe_split_block_before(
-      ControlFlowGraph* caller, InstructionIterator& it);
+      ControlFlowGraph* caller, InstructionIterator& it, SplitBlocks* splits);
 
   /*
    * Change the register numbers to not overlap with caller.
@@ -93,7 +100,7 @@ class CFGInliner {
    * If `insert_after`, add edges from callsite to the entry point and back from
    * the exit points to to the block after the callsite. Otherwise add edges
    * into callsite to the entry point and from the exit points to the block
-   * after.
+   * after. Sets `*fence` to the constructor fence block it creates, if any.
    */
   static void connect_cfgs(bool inline_after,
                            ControlFlowGraph* cfg,
@@ -102,7 +109,8 @@ class CFGInliner {
                            Block* callee_entry,
                            const std::vector<Block*>& callee_exits,
                            Block* callsite_split,
-                           bool needs_constructor_fence = false);
+                           bool needs_constructor_fence,
+                           Block** fence);
 
   /*
    * Convert load-params to moves, from a set of sources.
@@ -124,7 +132,8 @@ class CFGInliner {
    *
    * Assumption: callsite is in a try region
    */
-  static void split_on_callee_throws(ControlFlowGraph* callee);
+  static void split_on_callee_throws(ControlFlowGraph* callee,
+                                     SplitBlocks* splits);
 
   /*
    * Add a throw edge from each may_throw to each catch that is thrown to from

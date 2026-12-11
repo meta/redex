@@ -14,9 +14,11 @@
 #include "DexPosition.h"
 #include "IRList.h"
 #include "IROpcode.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
+#include "SourceBlocksUtils.h"
 #include "Trace.h"
 
 namespace cfg {
@@ -55,6 +57,44 @@ void normalize_source_blocks(const InstructionIterator& inline_site,
   source_blocks::normalize::normalize(
       callee_cfg, caller_sb,
       source_blocks::normalize::num_interactions(callee_cfg, caller_sb));
+}
+
+// `after`, a block the inliner split off `before`, runs as often as the end
+// of `before`: unless an exception is thrown, the two run equally often. Gives
+// `after` a copy of the last source block of `before`, unless `after` already
+// has a source block covering its code, has no instruction left, or `before`
+// has no source block. The copy goes after a leading move-result, which
+// belongs to the instruction before it. Called once inlining is otherwise
+// done, after the instructions it and its plugin drop (the call site and its
+// move-result, the callee's `return-void`) are gone, so that no copy is left
+// in a block that becomes empty or next to a source block of its own.
+// With `disable_violation_fixes`, `after` gets no copy, as before.
+void give_split_block_source_block(Block* before, Block* after) {
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
+  auto it = source_blocks::first_uncovered_insn(after, after->begin());
+  if (!it) {
+    return;
+  }
+  auto* sb = source_blocks::get_last_source_block_before(before, before->end());
+  if (sb != nullptr) {
+    after->insert_before(*it, source_blocks::clone_as_synthetic(sb));
+  }
+}
+
+// Gives `fence`, a constructor fence block, a synthetic copy of the first
+// source block of the block it goes to, if that block has one, as the fence
+// always got. Called after `give_split_block_source_block`, which may give
+// that block its source block.
+void give_fence_source_block(Block* fence) {
+  auto* template_sb = source_blocks::get_first_source_block(fence->goes_to());
+  if (template_sb != nullptr) {
+    auto new_sb = std::make_unique<SourceBlock>(*template_sb);
+    new_sb->id = SourceBlock::kSyntheticId;
+    new_sb->next = nullptr;
+    fence->insert_before(fence->get_first_insn(), std::move(new_sb));
+  }
 }
 
 void remove_dangling_partial_inline_dex_positions(
@@ -120,9 +160,12 @@ void CFGInliner::inline_cfg(ControlFlowGraph* caller,
   TRACE(CFG, 3, "caller %s", SHOW(*caller));
   TRACE(CFG, 3, "callee %s", SHOW(callee));
 
+  // The blocks split off below get their source blocks once inlining has
+  // removed the instructions it drops.
+  SplitBlocks splits;
   if (caller->get_succ_edge_of_type(inline_site.block(), EDGE_THROW) !=
       nullptr) {
-    split_on_callee_throws(&callee);
+    split_on_callee_throws(&callee, &splits);
   }
 
   // we save these blocks here because we're going to empty out the callee CFG
@@ -140,8 +183,9 @@ void CFGInliner::inline_cfg(ControlFlowGraph* caller,
   }
 
   // make the invoke last of its block or first based on inline_after
-  auto split = inline_after ? maybe_split_block(caller, inline_site)
-                            : maybe_split_block_before(caller, inline_site);
+  auto split = inline_after
+                   ? maybe_split_block(caller, inline_site, &splits)
+                   : maybe_split_block_before(caller, inline_site, &splits);
   Block* split_on_inline = split.first;
   Block* callsite_blk = split.second;
   TRACE(CFG, 3, "split caller %s : %s", inline_after ? "after" : "before",
@@ -201,9 +245,10 @@ void CFGInliner::inline_cfg(ControlFlowGraph* caller,
   // redirect to callee
   const std::vector<Block*> callee_blocks = callee.blocks();
   steal_contents(caller, callsite_blk, &callee);
+  Block* fence = nullptr;
   connect_cfgs(inline_after, caller, callsite_blk, callee_blocks,
                callee_entry_block, callee_return_blocks, split_on_inline,
-               needs_constructor_fence);
+               needs_constructor_fence, &fence);
   if (need_reg_size_recompute) {
     caller->recompute_registers_size();
   } else {
@@ -219,6 +264,13 @@ void CFGInliner::inline_cfg(ControlFlowGraph* caller,
     // delete the invoke after connecting the CFGs because remove_insn will
     // remove the outgoing throw if we remove the callsite
     caller->remove_insn(inline_site);
+  }
+
+  for (const auto& [before, after] : splits) {
+    give_split_block_source_block(before, after);
+  }
+  if (fence != nullptr) {
+    give_fence_source_block(fence);
   }
 
   if (ControlFlowGraph::s_DEBUG) {
@@ -268,13 +320,16 @@ void CFGInliner::rewrite_invoke_supers(ControlFlowGraph* cfg,
  * callsite as a pair.
  */
 std::pair<Block*, Block*> CFGInliner::maybe_split_block(
-    ControlFlowGraph* caller, const InstructionIterator& it) {
+    ControlFlowGraph* caller,
+    const InstructionIterator& it,
+    SplitBlocks* splits) {
   always_assert(!it.block()->empty());
 
   const IRList::iterator& raw_it = it.unwrap();
   Block* old_block = it.block();
   if (raw_it != old_block->get_last_insn()) {
-    caller->split_block(it);
+    auto* new_block = caller->split_block(it);
+    splits->emplace_back(old_block, new_block);
   }
 
   // The call is already the last instruction of the block.
@@ -288,7 +343,7 @@ std::pair<Block*, Block*> CFGInliner::maybe_split_block(
 // return the block that should be run before the callee and the block that
 // should contain the callsite as a pair.
 std::pair<Block*, Block*> CFGInliner::maybe_split_block_before(
-    ControlFlowGraph* caller, InstructionIterator& it) {
+    ControlFlowGraph* caller, InstructionIterator& it, SplitBlocks* splits) {
   always_assert(!it.block()->empty());
 
   const IRList::iterator& raw_it = it.unwrap();
@@ -308,6 +363,7 @@ std::pair<Block*, Block*> CFGInliner::maybe_split_block_before(
   caller->insert_before(it, dummy_end_instruction);
   auto* new_blk = caller->split_block(
       old_block, caller->find_insn(dummy_end_instruction).unwrap());
+  splits->emplace_back(old_block, new_blk);
   auto new_it = new_blk->to_cfg_instruction_iterator(new_blk->get_first_insn());
   always_assert(insn == new_it->insn);
   it = new_it;
@@ -365,7 +421,8 @@ void CFGInliner::connect_cfgs(bool inline_after,
                               Block* callee_entry,
                               const std::vector<Block*>& callee_exits,
                               Block* callsite_split,
-                              bool needs_constructor_fence) {
+                              bool needs_constructor_fence,
+                              Block** fence) {
 
   // Add edges from callee throw sites to caller catch sites
   const auto& caller_throws = callsite->get_outgoing_throws_in_order();
@@ -402,16 +459,9 @@ void CFGInliner::connect_cfgs(bool inline_after,
     }
     auto* c = cfg->create_block();
     c->push_back((new IRInstruction(IOPCODE_WRITE_BARRIER)));
-    // Get this block its own source block and debug position
-    // if this method has any.
-    auto* template_sb = source_blocks::get_first_source_block(b);
-    if (template_sb != nullptr) {
-      auto new_sb = std::make_unique<SourceBlock>(*template_sb);
-      new_sb->id = SourceBlock::kSyntheticId;
-      new_sb->next = nullptr;
-      auto c_it = c->get_first_insn();
-      c->insert_before(c_it, std::move(new_sb));
-    }
+    // Get this block its debug position if this method has any; its source
+    // block comes at the end of inlining (`give_fence_source_block`).
+    *fence = c;
 
     auto last_insn = b->get_last_insn();
     if (last_insn != b->end()) {
@@ -493,7 +543,8 @@ void CFGInliner::move_return_reg(cfg::ControlFlowGraph* callee,
  *
  * Assumption: callsite is in a try region
  */
-void CFGInliner::split_on_callee_throws(ControlFlowGraph* callee) {
+void CFGInliner::split_on_callee_throws(ControlFlowGraph* callee,
+                                        SplitBlocks* splits) {
   std::vector<Block*> work_list = callee->blocks();
   // iterate with an index instead of an iterator because we're adding to the
   // end while we iterate
@@ -509,6 +560,7 @@ void CFGInliner::split_on_callee_throws(ControlFlowGraph* callee) {
       if (opcode::can_throw(op) && it.unwrap() != last) {
         const auto& cfg_it = b->to_cfg_instruction_iterator(it);
         Block* new_block = callee->split_block(cfg_it);
+        splits->emplace_back(b, new_block);
         work_list.push_back(new_block);
       }
     }

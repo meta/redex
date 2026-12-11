@@ -1714,6 +1714,73 @@ TEST_F(SourceBlocksTest, get_last_source_block_before_non_entry) {
   }
 }
 
+// The code of a block from a position on needs a source block in front of its
+// first instruction that is not a move-result, unless a source block comes
+// first.
+TEST_F(SourceBlocksTest, first_uncovered_insn) {
+  auto* foo_method = create_method("LFoo");
+  foo_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (invoke-static () "LFoo;.baz:()I")
+      (move-result v1)
+      (.src_block "LFoo;.bar:()V" 1)
+      (const v2 2)
+      (invoke-static () "LFoo;.baz:()I")
+      (move-result v3)
+      (const v4 4)
+      (return-void)
+    )
+  )"));
+  foo_method->get_code()->build_cfg();
+  auto* b = foo_method->get_code()->cfg().entry_block();
+  auto find = [b](IROpcode op, size_t n) {
+    for (auto it = b->begin(); it != b->end(); ++it) {
+      if (it->type == MFLOW_OPCODE && it->insn->opcode() == op && n-- == 0) {
+        return it;
+      }
+    }
+    return b->end();
+  };
+  auto first_invoke = find(OPCODE_INVOKE_STATIC, 0);
+  auto first_move_result = find(OPCODE_MOVE_RESULT, 0);
+  auto second_move_result = find(OPCODE_MOVE_RESULT, 1);
+
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin()),
+            std::optional(find(OPCODE_CONST, 0)));
+  // A move-result belongs to the instruction before it: the source block after
+  // it covers the code from it on.
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, first_move_result),
+            std::nullopt);
+  EXPECT_EQ(
+      source_blocks::first_uncovered_insn(b, first_invoke, first_invoke->insn),
+      std::nullopt);
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, second_move_result),
+            std::optional(find(OPCODE_CONST, 2)));
+  // Instructions are left, but none from `from` on.
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->end()),
+            std::optional(b->end()));
+}
+
+// A block without any instruction other than the ignored one has no code to
+// cover.
+TEST_F(SourceBlocksTest, first_uncovered_insn_no_instruction_left) {
+  auto* foo_method = create_method("LFoo");
+  foo_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (return-void)
+    )
+  )"));
+  foo_method->get_code()->build_cfg();
+  auto* b = foo_method->get_code()->cfg().entry_block();
+  auto ret = b->get_last_insn();
+
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin()),
+            std::optional(ret));
+  EXPECT_EQ(source_blocks::first_uncovered_insn(b, b->begin(), ret->insn),
+            std::nullopt);
+}
+
 // dedup the diamond test code from the DedupBlocks unit tests
 TEST_F(SourceBlocksTest, dedup_diamond_with_interactions) {
   g_redex->instrument_mode = true;

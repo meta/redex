@@ -278,7 +278,9 @@ TEST_F(SourceBlocksTest, source_blocks) {
               "\"Lcom/facebook/redextest/SourceBlocksTest;.mHello:Ljava/lang/"
               "String;\") (.pos:dbg_2 "
               "\"Lcom/facebook/redextest/SourceBlocksTest;.bar:()V\" "
-              "SourceBlocksTest.java 19) (return-void))");
+              "SourceBlocksTest.java 19) (.src_block "
+              "\"Lcom/facebook/redextest/SourceBlocksTest;.bar:()V\" "
+              "4294967295) (return-void))");
 
     // Also check the assembler in a full-circle check.
     auto code = assembler::ircode_from_string(bar_str);

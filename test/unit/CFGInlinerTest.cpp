@@ -5,16 +5,25 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "CFGInliner.h"
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 
 cfg::InstructionIterator get_invoke(cfg::ControlFlowGraph* cfg) {
   auto iterable = cfg::InstructionIterable(*cfg);
@@ -984,4 +993,468 @@ TEST_F(CFGInlinerTest, needs_init_class) {
                expected_str,
                needs_receiver_cast,
                needs_init_class);
+}
+
+// Inlined into a try region, a callee block is split after each instruction
+// that can throw, so that each part can get the caller's throw edges. Each new
+// part runs as often as the part before it, and carries a copy of the source
+// block that covered it in the callee.
+TEST_F(CFGInlinerTest, try_catch_split_callee_blocks_keep_source_blocks) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (4.0 1.0))
+      (.try_start outer)
+      (invoke-static () "LCls;.foo:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (.src_block "LCaller;.m:()V" 1 (4.0 1.0))
+      (invoke-static (v0) "LCls;.use:(Ljava/lang/Object;)V")
+      (.src_block "LCaller;.m:()V" 2 (4.0 1.0))
+      (.try_end outer)
+      (return-void)
+      (.catch (outer) "LOuterExcept;")
+      (.src_block "LCaller;.m:()V" 3 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  for (auto* block : caller.blocks()) {
+    ASSERT_TRUE(source_blocks::has_source_blocks(block)) << show(caller);
+  }
+  // Outside a try region, the callee's straight-line code is one block, with
+  // one source block, although it can throw in several places.
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()Ljava/lang/Object;" 0 (1.0 1.0))
+      (sget-object "LCls;.field:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (invoke-static (v0) "LCls;.use:(Ljava/lang/Object;)V")
+      (return-object v0)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(
+      &caller,
+      get_invoke(&caller),
+      /* needs_receiver_cast */ nullptr,
+      /* needs_init_class */ DexType::make_type("LCls;"),
+      callee_code->cfg(),
+      caller.get_registers_size());
+
+  const auto* callee_src =
+      DexString::make_string("LCls;.foo:()Ljava/lang/Object;");
+  // The callee's own source block, as the inliner scaled it.
+  std::optional<SourceBlock::Val> callee_val;
+  for (auto* block : caller.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    if (sb != nullptr && sb->src == callee_src &&
+        sb->id != SourceBlock::kSyntheticId) {
+      callee_val = sb->get_at(0);
+    }
+  }
+  ASSERT_TRUE(callee_val.has_value()) << show(caller);
+  size_t synthetic = 0;
+  for (auto* block : caller.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(caller);
+    if (sb->src != callee_src || sb->id != SourceBlock::kSyntheticId) {
+      continue;
+    }
+    ++synthetic;
+    EXPECT_EQ(sb->get_at(0), *callee_val) << show(caller);
+  }
+  // The `sget`, the call and the return each start a new block.
+  EXPECT_EQ(synthetic, 3u) << show(caller);
+}
+
+// The caller's code after the call site moves to a block of its own, which
+// runs as often as the call site.
+TEST_F(CFGInlinerTest, code_after_the_call_site_keeps_a_source_block) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (4.0 1.0))
+      (invoke-static () "LCls;.foo:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (invoke-static (v0) "LCls;.use:(Ljava/lang/Object;)V")
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()Ljava/lang/Object;" 0 (4.0 1.0))
+      (sget-object "LCls;.field:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size());
+
+  const auto* caller_src = DexString::make_string("LCaller;.m:()V");
+  size_t synthetic = 0;
+  for (auto* block : caller.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(caller);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(4, 1)) << show(caller);
+    if (sb->src == caller_src && sb->id == SourceBlock::kSyntheticId) {
+      ++synthetic;
+    }
+  }
+  EXPECT_EQ(synthetic, 1u) << show(caller);
+}
+
+namespace {
+
+// The synthetic source blocks of `src` in `cfg`.
+size_t count_synthetic_source_blocks(const cfg::ControlFlowGraph& cfg,
+                                     const DexString* src) {
+  size_t n = 0;
+  for (const auto* block : cfg.blocks()) {
+    for (const auto& mie : *block) {
+      n += mie.type == MFLOW_SOURCE_BLOCK && mie.src_block->src == src &&
+                   mie.src_block->id == SourceBlock::kSyntheticId
+               ? 1
+               : 0;
+    }
+  }
+  return n;
+}
+
+// Whether the last source block of `src` before an instruction calling
+// `callee` has the given id.
+bool call_covered_by(const cfg::ControlFlowGraph& cfg,
+                     const DexMethodRef* callee,
+                     uint32_t id) {
+  for (const auto* block : cfg.blocks()) {
+    const SourceBlock* last = nullptr;
+    for (const auto& mie : *block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        last = mie.src_block.get();
+      } else if (mie.type == MFLOW_OPCODE &&
+                 opcode::is_an_invoke(mie.insn->opcode()) &&
+                 mie.insn->get_method() == callee) {
+        return last != nullptr && last->id == id;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+// A call at the end of its block leaves only its move-result behind the split,
+// which inlining removes; that block gets no copy, so the join after it keeps
+// its own source block.
+TEST_F(CFGInlinerTest, move_result_only_split_gets_no_source_block) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (.src_block "LCaller;.m:(I)V" 0 (4.0 1.0))
+      (if-eqz v1 :join)
+      (.src_block "LCaller;.m:(I)V" 1 (3.0 1.0))
+      (invoke-static () "LCls;.foo:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (:join)
+      (.src_block "LCaller;.m:(I)V" 2 (4.0 1.0))
+      (invoke-static () "LCls;.bar:()V")
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()Ljava/lang/Object;" 0 (3.0 1.0))
+      (const v0 0)
+      (return-object v0)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size());
+
+  const auto* caller_src = DexString::make_string("LCaller;.m:(I)V");
+  EXPECT_EQ(count_synthetic_source_blocks(caller, caller_src), 0u)
+      << show(caller);
+  caller.simplify();
+  EXPECT_TRUE(
+      call_covered_by(caller, DexMethod::get_method("LCls;.bar:()V"), 2))
+      << show(caller);
+}
+
+// A void callee whose last instruction is a call is split after that call in
+// a try region, and inlining then removes the callee's `return-void`: the
+// block left empty gets no copy, so the caller's code after the call keeps its
+// own source block.
+TEST_F(CFGInlinerTest, split_before_removed_return_gets_no_source_block) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (4.0 1.0))
+      (.try_start outer)
+      (invoke-static () "LCls;.foo:()V")
+      (.try_end outer)
+      (.src_block "LCaller;.m:()V" 1 (4.0 1.0))
+      (invoke-static () "LCls;.bar:()V")
+      (return-void)
+      (.catch (outer) "LOuterExcept;")
+      (.src_block "LCaller;.m:()V" 2 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()V" 0 (4.0 1.0))
+      (invoke-static () "LCls;.baz:()V")
+      (return-void)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size());
+
+  const auto* callee_src = DexString::make_string("LCls;.foo:()V");
+  EXPECT_EQ(count_synthetic_source_blocks(caller, callee_src), 0u)
+      << show(caller);
+  caller.simplify();
+  EXPECT_TRUE(
+      call_covered_by(caller, DexMethod::get_method("LCls;.bar:()V"), 1))
+      << show(caller);
+}
+
+// A callee block that keeps only the move-result of the throwing instruction
+// before it gets a copy after that move-result.
+TEST_F(CFGInlinerTest, move_result_only_callee_split_gets_source_block) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v1)
+      (.src_block "LCaller;.m:(I)V" 0 (4.0 1.0))
+      (.try_start outer)
+      (invoke-static (v1) "LCls;.foo:(I)Ljava/lang/Object;")
+      (move-result-object v0)
+      (.try_end outer)
+      (.src_block "LCaller;.m:(I)V" 1 (4.0 1.0))
+      (return-void)
+      (.catch (outer) "LOuterExcept;")
+      (.src_block "LCaller;.m:(I)V" 2 (0.0 0.0))
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LCls;.foo:(I)Ljava/lang/Object;" 0 (4.0 1.0))
+      (if-eqz v0 :other)
+      (.src_block "LCls;.foo:(I)Ljava/lang/Object;" 1 (3.0 1.0))
+      (sget-object "LCls;.a:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (:join)
+      (.src_block "LCls;.foo:(I)Ljava/lang/Object;" 2 (4.0 1.0))
+      (return-object v1)
+      (:other)
+      (.src_block "LCls;.foo:(I)Ljava/lang/Object;" 3 (1.0 1.0))
+      (sget-object "LCls;.b:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (goto :join)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size());
+
+  // Each field read's move-result is left alone in a block of its own, with
+  // the copy after it, carrying the count of the read's path.
+  std::map<std::string, float> count_by_field;
+  for (auto* block : caller.blocks()) {
+    auto first = block->get_first_insn();
+    if (first == block->end() ||
+        first->insn->opcode() != IOPCODE_MOVE_RESULT_PSEUDO_OBJECT) {
+      continue;
+    }
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << show(caller);
+    EXPECT_EQ(sb->id, SourceBlock::kSyntheticId) << show(caller);
+    EXPECT_EQ(source_blocks::get_last_source_block_before(block, first),
+              nullptr)
+        << show(caller);
+    ASSERT_EQ(block->preds().size(), 1u) << show(caller);
+    auto* read = block->preds()[0]->src()->get_last_insn()->insn;
+    ASSERT_EQ(read->opcode(), OPCODE_SGET_OBJECT) << show(caller);
+    count_by_field[read->get_field()->get_name()->str_copy()] =
+        sb->get_val(0).value_or(-1);
+  }
+  EXPECT_EQ(count_by_field,
+            (std::map<std::string, float>{{"a", 3.0f}, {"b", 1.0f}}))
+      << show(caller);
+}
+
+// A constructor fence goes before the caller's code after the call and gets a
+// copy of that code's source block, which inlining gives it at the end.
+TEST_F(CFGInlinerTest, constructor_fence_gets_source_block_of_continuation) {
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (4.0 1.0))
+      (new-instance "LCls;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LCls;.<init>:()V")
+      (const v1 0)
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LCls;.<init>:()V" 0 (4.0 1.0))
+      (return-void)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size(),
+                              /* rewrite_invoke_super_callee */ nullptr,
+                              /* needs_constructor_fence */ true);
+
+  auto ii = cfg::InstructionIterable(caller);
+  auto it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+    return mie.insn->opcode() == IOPCODE_WRITE_BARRIER;
+  });
+  ASSERT_FALSE(it.is_end()) << show(caller);
+  auto* sb =
+      source_blocks::get_last_source_block_before(it.block(), it.unwrap());
+  ASSERT_NE(sb, nullptr) << show(caller);
+  EXPECT_EQ(sb->id, SourceBlock::kSyntheticId) << show(caller);
+  EXPECT_EQ(sb->get_val(0), std::optional<float>(4.0f)) << show(caller);
+}
+
+// When the inliner splits before the call site, it gives the block that
+// starts at the call site no copy once the call site is gone and a source
+// block of its own covers what follows.
+TEST_F(CFGInlinerTest, split_before_removed_call_site_gets_no_source_block) {
+  struct InlineBefore : public cfg::CFGInlinerPlugin {
+    bool inline_after() override { return false; }
+  };
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (5.0 1.0))
+      (const v1 0)
+      (invoke-static () "LCls;.foo:()V")
+      (.src_block "LCaller;.m:()V" 1 (3.0 1.0))
+      (invoke-static () "LCls;.bar:()V")
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()V" 0 (5.0 1.0))
+      (const v0 0)
+      (return-void)
+    )
+  )");
+  callee_code->build_cfg();
+
+  InlineBefore plugin;
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size(),
+                              plugin);
+  caller.simplify();
+
+  EXPECT_TRUE(
+      call_covered_by(caller, DexMethod::get_method("LCls;.bar:()V"), 1))
+      << show(caller);
+}
+
+// With `disable_violation_fixes`, that block gets no source block, as before.
+TEST_F(CFGInlinerTest,
+       code_after_the_call_site_has_no_source_block_without_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto caller_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCaller;.m:()V" 0 (4.0 1.0))
+      (invoke-static () "LCls;.foo:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (invoke-static (v0) "LCls;.use:(Ljava/lang/Object;)V")
+      (return-void)
+    )
+  )");
+  caller_code->build_cfg();
+  auto& caller = caller_code->cfg();
+  auto callee_code = assembler::ircode_from_string(R"(
+    (
+      (.src_block "LCls;.foo:()Ljava/lang/Object;" 0 (4.0 1.0))
+      (sget-object "LCls;.field:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+    )
+  )");
+  callee_code->build_cfg();
+
+  cfg::CFGInliner::inline_cfg(&caller,
+                              get_invoke(&caller),
+                              /* needs_receiver_cast */ nullptr,
+                              /* needs_init_class */ nullptr,
+                              callee_code->cfg(),
+                              caller.get_registers_size());
+
+  // The caller's code after the call, the call of `use`, has no source block.
+  const auto* use = DexMethod::get_method("LCls;.use:(Ljava/lang/Object;)V");
+  size_t without = 0;
+  for (auto* block : caller.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    if (sb != nullptr) {
+      EXPECT_NE(sb->id, SourceBlock::kSyntheticId) << show(caller);
+      continue;
+    }
+    ++without;
+    bool calls_use = false;
+    for (const auto& mie : InstructionIterable(block)) {
+      calls_use |= opcode::is_an_invoke(mie.insn->opcode()) &&
+                   mie.insn->get_method() == use;
+    }
+    EXPECT_TRUE(calls_use) << "B" << block->id() << ":\n" << show(caller);
+  }
+  EXPECT_EQ(without, 1u) << show(caller);
 }

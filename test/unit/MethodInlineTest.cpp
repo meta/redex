@@ -3301,6 +3301,7 @@ TEST_F(MethodInlineTest, partially_inline) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v3) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L1)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (move-object v4 v0)
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 1 (1.0 1.0))
@@ -3311,6 +3312,7 @@ TEST_F(MethodInlineTest, partially_inline) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v6) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L2)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (return-void)
     )
   )";
@@ -4809,6 +4811,7 @@ TEST_F(MethodInlineTest, partially_inline_dex_position_marker_gone) {
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 2 (0.0 0.0))
       (invoke-static (v3) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L1)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (move-object v4 v0)
       (.src_block "LFoo;.callee:(Ljava/lang/Object;)V" 1 (1.0 1.0))
@@ -4819,6 +4822,7 @@ TEST_F(MethodInlineTest, partially_inline_dex_position_marker_gone) {
       (.pos:callsite "LFoo;.caller:()V" "Foo.java" 10)
       (invoke-static (v6) "LFoo;.callee:(Ljava/lang/Object;)V")
     (:L2)
+      (.src_block "LFoo;.caller:()V" 4294967295 (1.0 1.0))
       (return-void)
     )
   )";

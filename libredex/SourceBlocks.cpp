@@ -1535,6 +1535,27 @@ void move_counts_of_deleted_edges(
 
 } // namespace apportion
 
+std::optional<IRList::iterator> first_uncovered_insn(
+    cfg::Block* block,
+    const IRList::iterator& from,
+    const IRInstruction* ignored) {
+  auto is_left = [ignored](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE && mie.insn != ignored;
+  };
+  for (auto it = from; it != block->end(); ++it) {
+    if (it->type == MFLOW_SOURCE_BLOCK) {
+      return std::nullopt;
+    }
+    if (is_left(*it) && !opcode::is_move_result_any(it->insn->opcode())) {
+      return it;
+    }
+  }
+  if (std::none_of(block->begin(), block->end(), is_left)) {
+    return std::nullopt;
+  }
+  return block->end();
+}
+
 SourceBlock* get_first_source_block_of_method(const DexMethod* m) {
   const auto* code = m->get_code();
   if (code->cfg_built()) {

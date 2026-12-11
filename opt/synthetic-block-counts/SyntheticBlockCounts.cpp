@@ -463,9 +463,11 @@ UnorderedMap<const cfg::Block*, double> forward_propagate(
     // p_back over back-edges into the header (source inside the loop).
     double p_back = 0.0;
     // Whether coverage leaves open that a back-edge was taken: a back-edge
-    // source whose last SourceBlock is covered or has no value. When every
-    // back-edge source is cold, coverage pins p_back to 0 and the loop never
-    // iterated in this interaction
+    // source whose last SourceBlock is covered. When no back-edge source is,
+    // the loop never iterated in this interaction as far as coverage shows: a
+    // source with no value carries what reaches it from the header, which
+    // p_back counts, and that is nothing when every way to it passes a block
+    // that never ran
     bool back_edge_may_run = false;
     for (auto* pe : header->preds()) {
       auto* u = pe->src();
@@ -483,7 +485,7 @@ UnorderedMap<const cfg::Block*, double> forward_propagate(
       p_back += uf * ep;
       auto* usb = source_blocks::get_last_source_block(u);
       const auto uval = (usb != nullptr) ? usb->get_val(i) : std::nullopt;
-      back_edge_may_run = back_edge_may_run || !uval || *uval > 0.0f;
+      back_edge_may_run = back_edge_may_run || (uval && *uval > 0.0f);
     }
     auto* hsb = source_blocks::get_first_source_block(header);
     const auto hval = (hsb != nullptr) ? hsb->get_val(i) : std::nullopt;

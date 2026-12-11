@@ -444,6 +444,41 @@ TEST_F(SyntheticBlockCountsTest, LoopWithColdBodyIsNotAmplified) {
   }
 }
 
+// The loop's body never ran, and its latch has no value in this interaction,
+// as code added since the profile was taken has: nothing reaches the latch, so
+// the back edge never ran and the header gets no loop multiplier. The exit
+// counts no more than the entry.
+TEST_F(SyntheticBlockCountsTest,
+       LoopWithColdBodyAndNoValueLatchIsNotAmplified) {
+  auto* m = make(R"((
+      (.src_block "LD;.f:()V" 0 (1.0 1.0))
+      (const v0 0)
+      (const v1 0)
+      (:head)
+      (.src_block "LD;.f:()V" 1 (1.0 1.0))
+      (if-eqz v0 :exit)
+      (.src_block "LD;.f:()V" 2 (0.0 1.0))
+      (if-eqz v1 :latch)
+      (const v2 2)
+      (:latch)
+      (.src_block "LD;.f:()V" 3 ())
+      (const v3 3)
+      (goto :head)
+      (:exit)
+      (.src_block "LD;.f:()V" 4 (1.0 1.0))
+      (return-void)
+    ))");
+  auto profiles = profile_with(m, 100.0);
+  run(m, profiles);
+  auto& cfg = m->get_code()->cfg();
+  auto* head = single_succ(cfg.entry_block());
+  ASSERT_NE(head, nullptr);
+  EXPECT_FLOAT_EQ(fv(head), 100.0f);
+  for (auto* b : cfg.blocks()) {
+    EXPECT_LE(fv(b), 100.0f) << show(b);
+  }
+}
+
 // The latch is covered although the only way to it from the header is cold, so
 // coverage does not settle whether the back-edge ran. With p_back 0 and the
 // header covered, loop_geometric_mult falls back to `default_backedge_prob`
@@ -462,6 +497,7 @@ TEST_F(SyntheticBlockCountsTest,
       (const v2 2)
       (:latch)
       (.src_block "LD;.f:()V" 3 (1.0 1.0))
+      (const v3 3)
       (goto :head)
       (:exit)
       (.src_block "LD;.f:()V" 4 (1.0 1.0))

@@ -665,6 +665,8 @@ void gather_true_virtual_methods(
 // remove the final modifier of any field, then we need to insert an explicit
 // store-store fence when the constructor returns. Eventually, the CFGInliner is
 // inserting a write barrier pseudo instruction to lower at the end.
+// Relies on L16: Redex may remove `final`, but the barrier must order the
+// constructor's stores before the object is published.
 void unfinalize_fields_if_beneficial_for_relaxed_init_inlining(
     const Scope& scope,
     const inliner::UnfinalizePerfMode& unfinalize_perf_mode,
@@ -933,6 +935,7 @@ void run_inliner(
         // callsites, or it's called reflectively. We are inserting write
         // barrier for every constructors because can_inline_init can have early
         // return before registering written_final_fields.
+        // Accounts for L16: the field is no longer final.
         for (auto* init_method : type_class(field->get_class())->get_ctors()) {
           auto emplaced = inits_inserted_barrier.emplace(init_method).second;
           if (!emplaced) {

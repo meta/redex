@@ -757,6 +757,10 @@ const DexType* MultiMethodInliner::get_needs_init_class(
   return type;
 }
 
+// Accounts for L16: a constructor that writes fields that lost `final` needs
+// a store-store barrier after its inlined code, unless the caller is another
+// constructor of its class; that caller then needs the barrier when it is
+// inlined.
 bool MultiMethodInliner::get_needs_constructor_fence(
     const DexMethod* caller, const DexMethod* callee) const {
   if (!method::is_init(callee)) {

@@ -10,6 +10,8 @@
 #include "Pass.h"
 #include "PassManager.h"
 
+// Accounts for L16: lowers the store-store barrier that follows the stores of
+// a constructor whose fields lost `final`.
 class WriteBarrierLoweringPass : public Pass {
  public:
   WriteBarrierLoweringPass() : Pass("WriteBarrierLoweringPass") {}

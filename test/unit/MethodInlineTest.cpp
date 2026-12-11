@@ -2820,7 +2820,7 @@ TEST_F(MethodInlineTest, inline_init_relaxed_stores) {
   EXPECT_CODE_EQ(caller_actual, caller_expected.get());
 }
 
-// Exercises L15.
+// Exercises L15, L16.
 TEST_F(MethodInlineTest, inline_init_unfinalized_relaxed) {
   auto* foo_cls = create_a_class("LFoo;");
   auto* bar_cls = create_a_class("LBar;");
@@ -5711,7 +5711,7 @@ std::pair<DexClass*, DexClass*> make_anonymous_class_instantiation(
 
 // With relaxed_init_inline_maybe_anonymous, the anonymous class's constructor
 // is relaxed-inlined like any other class's, with the field unfinalized.
-// Exercises L15.
+// Exercises L15, L16.
 TEST_F(MethodInlineTest, inline_init_relaxed_anonymous_class) {
   DexStoresVector stores;
   auto [outer_cls, anonymous_cls] = make_anonymous_class_instantiation(stores);

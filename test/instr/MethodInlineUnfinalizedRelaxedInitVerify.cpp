@@ -14,9 +14,9 @@
  * Check that testWithFinalField has WithFinalField's ctor inlined,
  * unfinalized its field and added write barrier.
  * testWithFinalFieldAndNoOptimize didn't inline WithFinalField's ctor because
- * of DoNotOptimize annotation And because the field is finalized, there are
- * write barrier added at the end of constructor.
- * Exercises L15.
+ * of DoNotOptimize annotation. Because the field is no longer final, the
+ * constructor that remains callable also ends with a write barrier.
+ * Exercises L15, L16.
  */
 
 TEST_F(PreVerify, InlineWithFinalField) {

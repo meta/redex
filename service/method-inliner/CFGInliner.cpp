@@ -394,6 +394,8 @@ void CFGInliner::connect_cfgs(bool inline_after,
   }
   // TODO: tail call optimization (if callsite_split is a return & inline_after)
 
+  // Accounts for L16: when the callee's fields lost `final`, end the inlined
+  // constructor with a store-store barrier.
   auto constructor_fence = [&](Block* b) {
     if (!needs_constructor_fence) {
       return b;

@@ -8,7 +8,10 @@
 #include "Purity.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
+#include <limits>
+#include <numeric>
 #include <vector>
 
 #include <sparta/WeakTopologicalOrdering.h>
@@ -574,106 +577,6 @@ namespace {
 AccumulatingTimer s_wto_timer("compute_locations_closure_wto");
 
 class WtoOrdering {
-  static constexpr const DexMethod* WTO_ROOT = nullptr;
-
-  struct FirstIterationData {
-    std::vector<const DexMethod*> root_cache;
-    UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>&
-        inverse_dependencies;
-    const std::vector<const DexMethod*> empty;
-
-    const std::vector<const DexMethod*>& get(const DexMethod* m) {
-      if (m == WTO_ROOT) {
-        // Pre-initialized and pre-sorted
-        return root_cache;
-      }
-      auto it = inverse_dependencies.find(m);
-      if (it != inverse_dependencies.end()) {
-        // Pre-sorted
-        return it->second;
-      }
-      return empty;
-    }
-  };
-
-  static FirstIterationData create_first_iteration_data(
-      UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>&
-          inverse_dependencies,
-      const UnorderedSet<const DexMethod*>& impacted_methods) {
-    std::vector<const DexMethod*> wto_nodes{WTO_ROOT};
-    wto_nodes.reserve(wto_nodes.size() + impacted_methods.size());
-    insert_unordered_iterable(wto_nodes, wto_nodes.end(), impacted_methods);
-
-    // In the first iteration, besides computing the sorted root successors, we
-    // also sort all inverse_dependencies entries in-place. They represent the
-    // full successor vectors.
-    std::vector<const DexMethod*> root_cache;
-    workqueue_run<const DexMethod*>(
-        [&inverse_dependencies, &root_cache,
-         &impacted_methods](const DexMethod* m) {
-          if (m == WTO_ROOT) {
-            root_cache = get_sorted_impacted_methods(impacted_methods);
-            return;
-          }
-          auto it = inverse_dependencies.find(m);
-          if (it != inverse_dependencies.end()) {
-            auto& entries = it->second;
-            entries.shrink_to_fit();
-            std::sort(entries.begin(), entries.end(), compare_dexmethods);
-          }
-        },
-        wto_nodes);
-
-    return {std::move(root_cache), inverse_dependencies, {}};
-  }
-
-  struct OtherIterationData {
-    InsertOnlyConcurrentMap<const DexMethod*, std::vector<const DexMethod*>>
-        concurrent_cache;
-
-    const std::vector<const DexMethod*>& get(const DexMethod* const& m) {
-      return concurrent_cache.at_unsafe(m);
-    }
-  };
-
-  static OtherIterationData create_other_iteration_data(
-      UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>&
-          inverse_dependencies,
-      const UnorderedSet<const DexMethod*>& impacted_methods) {
-    std::vector<const DexMethod*> wto_nodes{WTO_ROOT};
-    wto_nodes.reserve(wto_nodes.size() + impacted_methods.size());
-    insert_unordered_iterable(wto_nodes, wto_nodes.end(), impacted_methods);
-
-    // In subsequent iteration, besides computing the sorted root successors
-    // again, we also filter all previously sorted inverse_dependencies entries.
-    InsertOnlyConcurrentMap<const DexMethod*, std::vector<const DexMethod*>>
-        concurrent_cache;
-    workqueue_run<const DexMethod*>(
-        [&impacted_methods, &concurrent_cache,
-         &inverse_dependencies](const DexMethod* m) {
-          std::vector<const DexMethod*> successors;
-          if (m == WTO_ROOT) {
-            // Re-initialize and re-sort
-            successors = get_sorted_impacted_methods(impacted_methods);
-          }
-          auto it = inverse_dependencies.find(m);
-          if (it != inverse_dependencies.end()) {
-            // Note that we are filtering on an already pre-sorted vector
-            for (const auto* n : it->second) {
-              if (impacted_methods.count(n) != 0u) {
-                successors.push_back(n);
-              }
-            }
-          }
-          auto [_, emplaced] =
-              concurrent_cache.emplace(m, std::move(successors));
-          always_assert(emplaced);
-        },
-        wto_nodes);
-
-    return {std::move(concurrent_cache)};
-  }
-
   static std::vector<const DexMethod*> get_sorted_impacted_methods(
       const UnorderedSet<const DexMethod*>& impacted_methods) {
     return unordered_to_ordered(impacted_methods, compare_dexmethods);
@@ -711,15 +614,72 @@ class WtoOrdering {
 
   // We saw big slowdowns when there are too many components, possibly
   // driven by the fact there is a lot of dependencies.
-  template <typename SuccFn>
-  static void run_wto(const SuccFn& succ_fn,
-                      std::vector<const DexMethod*>& ordered_impacted_methods) {
-    sparta::WeakTopologicalOrdering<const DexMethod*> wto(WTO_ROOT, succ_fn);
-    wto.visit_depth_first([&ordered_impacted_methods](const DexMethod* m) {
-      if (m) {
-        ordered_impacted_methods.push_back(m);
+  //
+  // Orders the impacted methods in a weak topological ordering of the graph
+  // from a root to every impacted method, sorted, and from each impacted
+  // method to its impacted dependents, in the order `inverse_dependencies`
+  // lists them. With `sort_dependents`, each impacted method's list of
+  // dependents is first sorted in place, which later iterations rely on.
+  static std::vector<const DexMethod*> run_wto(
+      const UnorderedSet<const DexMethod*>& impacted_methods,
+      UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>&
+          inverse_dependencies,
+      bool sort_dependents) {
+    // The ordering runs on the graph with each method replaced by its id: 0 is
+    // the root and i + 1 is nodes[i]. Bourdoncle's depth-first numbers then
+    // live in a vector instead of a hash map that each followed edge looks up.
+    // A dependent without an id is not impacted and is left out. In the first
+    // iteration every dependent is impacted, as it has a dependency.
+    const auto nodes = get_sorted_impacted_methods(impacted_methods);
+    always_assert_log(nodes.size() < std::numeric_limits<uint32_t>::max(),
+                      "%zu impacted methods do not fit uint32_t ids",
+                      nodes.size());
+    UnorderedMap<const DexMethod*, uint32_t> ids;
+    ids.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      ids.emplace(nodes[i], static_cast<uint32_t>(i + 1));
+    }
+    // Each work item reads or sorts only the list of dependents of its own
+    // method, and the map itself does not change, so the successor lists are
+    // built in parallel.
+    auto successors = workqueue_map<std::vector<uint32_t>>(
+        nodes.size() + 1, [&](size_t id, std::vector<uint32_t>& succ_ids) {
+          if (id == 0) {
+            succ_ids.resize(nodes.size());
+            std::iota(succ_ids.begin(), succ_ids.end(), uint32_t{1});
+            return;
+          }
+          auto it = inverse_dependencies.find(nodes[id - 1]);
+          if (it == inverse_dependencies.end()) {
+            return;
+          }
+          auto& dependents = it->second;
+          if (sort_dependents) {
+            dependents.shrink_to_fit();
+            std::sort(dependents.begin(), dependents.end(), compare_dexmethods);
+          }
+          succ_ids.reserve(dependents.size());
+          for (const auto* m : dependents) {
+            auto id_it = ids.find(m);
+            if (id_it != ids.end()) {
+              succ_ids.push_back(id_it->second);
+            }
+          }
+        });
+    sparta::WeakTopologicalOrdering<uint32_t> wto(
+        0,
+        [&successors](uint32_t id) -> const std::vector<uint32_t>& {
+          return successors[id];
+        },
+        sparta::dense_node_ids);
+    std::vector<const DexMethod*> ordered_impacted_methods;
+    ordered_impacted_methods.reserve(nodes.size());
+    wto.visit_depth_first([&](uint32_t id) {
+      if (id != 0) {
+        ordered_impacted_methods.push_back(nodes[id - 1]);
       }
     });
+    return ordered_impacted_methods;
   }
 
   static bool should_use_wto(
@@ -752,35 +712,13 @@ class WtoOrdering {
     Timer prepare_wto{"Prepare Ordering"};
     auto wto_timer_scope = s_wto_timer.scope();
 
-    std::vector<const DexMethod*> ordered_impacted_methods;
-
-    // To avoid std::function overhead we have to split here.
     if (iterations == 1 &&
-        should_use_wto(impacted_methods, inverse_dependencies)) {
-      auto first_data =
-          create_first_iteration_data(inverse_dependencies, impacted_methods);
-      run_wto(
-          [&first_data](
-              const DexMethod* m) -> const std::vector<const DexMethod*>& {
-            return first_data.get(m);
-          },
-          ordered_impacted_methods);
-    } else if (iterations == 1) {
+        !should_use_wto(impacted_methods, inverse_dependencies)) {
       // Simple sorting for determinism.
-      ordered_impacted_methods =
-          sort_by_inverse_deps(impacted_methods, inverse_dependencies);
-    } else {
-      auto other_data =
-          create_other_iteration_data(inverse_dependencies, impacted_methods);
-      run_wto(
-          [&other_data](
-              const DexMethod* m) -> const std::vector<const DexMethod*>& {
-            return other_data.get(m);
-          },
-          ordered_impacted_methods);
+      return sort_by_inverse_deps(impacted_methods, inverse_dependencies);
     }
-
-    return ordered_impacted_methods;
+    return run_wto(impacted_methods, inverse_dependencies,
+                   /* sort_dependents */ iterations == 1);
   }
 };
 

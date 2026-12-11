@@ -8,6 +8,7 @@
 #pragma once
 
 #include <boost/functional/hash.hpp>
+#include <functional>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -188,6 +189,28 @@ inline MethodSearch opcode_to_search(const IROpcode opcode) {
 inline MethodSearch opcode_to_search(const IRInstruction* insn) {
   return opcode_to_search(insn->opcode());
 }
+
+/**
+ * The most specific of the methods named `name` with prototype `proto` that
+ * the interfaces of `cls` declare and `accept` accepts. With
+ * `walk_through_super`, the interfaces of its superclasses count too.
+ *
+ * A method is left out when the interface of another accepted method extends
+ * its interface. An interface whose method `accept` rejects hides nothing: the
+ * search goes on in the interfaces it extends, as if it declared no method.
+ *
+ * std::nullopt when a type missing from the input could change the answer,
+ * as for `resolve_method`: a superclass (with `walk_through_super`), or a
+ * superinterface on a path the search has not matched yet, could declare the
+ * method itself, and a superinterface of one of several methods could make
+ * another one less specific.
+ */
+std::optional<std::vector<DexMethod*>> find_most_specific_interface_methods(
+    const DexClass* cls,
+    const DexString* name,
+    const DexProto* proto,
+    bool walk_through_super,
+    const std::function<bool(const DexMethod*)>& accept);
 
 /**
  * The instruction that calling `method_handle` acts like: the invoke it

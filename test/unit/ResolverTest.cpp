@@ -430,6 +430,61 @@ TEST_F(ResolverTest, ResolveMethod) {
   EXPECT_TRUE(resolve_method(g_method, MethodSearch::Virtual) == e_method);
 }
 
+/*
+ * interface I0 { void m(); }
+ * interface I1 extends I0 { void m(); }
+ * interface I2 extends IMissing {}  // IMissing has no definition
+ * class C implements I1
+ * class D implements I2
+ */
+TEST_F(ResolverTest, FindMostSpecificInterfaceMethods) {
+  create_object_class();
+  auto* obj_t = type::java_lang_Object();
+  std::vector<DexField*> no_fields{};
+  auto* i0 = DexType::make_type("LI0;");
+  auto* i1 = DexType::make_type("LI1;");
+  auto* i2 = DexType::make_type("LI2;");
+  auto* missing = DexType::make_type("LIMissing;");
+  std::vector<DexType*> no_interfaces{};
+  std::vector<DexType*> extends_i0{i0};
+  std::vector<DexType*> extends_i1{i1};
+  std::vector<DexType*> extends_missing{missing};
+  std::vector<DexType*> extends_i2{i2};
+  auto* cls_i0 = create_class(i0, obj_t, no_interfaces, no_fields,
+                              ACC_PUBLIC | ACC_INTERFACE);
+  auto* m0 = create_method(cls_i0, "m", ACC_PUBLIC | ACC_ABSTRACT);
+  auto* cls_i1 = create_class(i1, obj_t, extends_i0, no_fields,
+                              ACC_PUBLIC | ACC_INTERFACE);
+  auto* m1 = create_method(cls_i1, "m", ACC_PUBLIC | ACC_ABSTRACT);
+  create_class(i2, obj_t, extends_missing, no_fields,
+               ACC_PUBLIC | ACC_INTERFACE);
+  auto* cls_c =
+      create_class(DexType::make_type("LC;"), obj_t, extends_i1, no_fields);
+  auto* cls_d =
+      create_class(DexType::make_type("LD;"), obj_t, extends_i2, no_fields);
+  const auto* name = m0->get_name();
+  const auto* proto = m0->get_proto();
+
+  // I1's method is more specific than I0's.
+  auto all = find_most_specific_interface_methods(
+      cls_c, name, proto, /* walk_through_super */ true,
+      [](const DexMethod*) { return true; });
+  ASSERT_TRUE(all);
+  EXPECT_EQ(*all, std::vector<DexMethod*>{m1->as_def()});
+
+  // When I1's method is not accepted, the search goes on into I0.
+  auto only_i0 = find_most_specific_interface_methods(
+      cls_c, name, proto, /* walk_through_super */ true,
+      [&](const DexMethod* m) { return m == m0; });
+  ASSERT_TRUE(only_i0);
+  EXPECT_EQ(*only_i0, std::vector<DexMethod*>{m0->as_def()});
+
+  // A missing interface leaves the answer unknown.
+  EXPECT_FALSE(find_most_specific_interface_methods(
+      cls_d, name, proto, /* walk_through_super */ true,
+      [](const DexMethod*) { return true; }));
+}
+
 TEST_F(ResolverTest, HasSignatureCollision) {
   auto* string_proto = DexProto::make_proto(type::java_lang_String(),
                                             DexTypeList::make_type_list({}));

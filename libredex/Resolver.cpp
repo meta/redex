@@ -72,10 +72,11 @@ DexMethod* resolve_intf_method_ref(const DexClass* cls,
   return nullptr;
 }
 
-// Helper method to find the most specific interface method matching
-// name and proto in the interface hierarchy of the class or interface `cls`
-// including `cls` itself. Returns nullptr when there is none, and also when
-// a type missing from the input could change the answer: a superclass (with
+// The most specific interface method matching `name` and `proto` in the
+// interface hierarchy of the class or interface `cls`, including `cls` itself,
+// that runtime selection picks (JVMS 5.4.6). Returns nullptr when there is
+// none, when several default methods are equally specific, and when a type
+// missing from the input could change the answer: a superclass (with
 // `walk_through_super`), or a superinterface on a path the search has not
 // matched yet, could declare the method itself, and a superinterface of one of
 // several candidates could make another candidate less specific.
@@ -88,8 +89,41 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
       return vmeth;
     }
   }
-  // If not found directly in this interface, check parent interfaces
-  // We need to collect ALL candidates and find the most specific one
+  const auto candidates = find_most_specific_interface_methods(
+      cls, name, proto, walk_through_super,
+      [](const DexMethod* /* method */) { return true; });
+  if (!candidates || candidates->empty()) {
+    return nullptr;
+  }
+  // As at runtime (JVMS 5.4.6), the target is the only non-abstract one of
+  // these most specific methods. If there are several, the call throws an
+  // IncompatibleClassChangeError and there is no target. If there is none, any
+  // abstract one is as good as another.
+  DexMethod* default_method = nullptr;
+  for (auto* candidate : *candidates) {
+    if (!is_abstract(candidate)) {
+      if (default_method != nullptr) {
+        return nullptr;
+      }
+      default_method = candidate;
+    }
+  }
+  if (default_method != nullptr) {
+    return default_method;
+  }
+  return candidates->front();
+}
+
+} // namespace
+
+std::optional<std::vector<DexMethod*>> find_most_specific_interface_methods(
+    const DexClass* cls,
+    const DexString* name,
+    const DexProto* proto,
+    bool walk_through_super,
+    const std::function<bool(const DexMethod*)>& accept) {
+  // Collect ALL accepted methods of the interfaces, then keep the most
+  // specific ones.
   std::set<DexMethod*, dexmethods_comparator> candidates;
   const auto* cur_cls = cls;
   while (cur_cls != nullptr) {
@@ -98,7 +132,7 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
       for (const auto& parent_intf : *cur_cls->get_interfaces()) {
         auto* parent_intf_cls = type_class(parent_intf);
         if (parent_intf_cls == nullptr) {
-          return nullptr;
+          return std::nullopt;
         }
         intf_queue.push_back(parent_intf_cls);
       }
@@ -110,7 +144,7 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
       // Check if this interface has a matching method
       bool has_match = false;
       for (const auto& vmeth : current_intf->get_vmethods()) {
-        if (match(name, proto, vmeth)) {
+        if (match(name, proto, vmeth) && accept(vmeth)) {
           has_match = true;
           candidates.emplace(vmeth);
           break;
@@ -123,7 +157,7 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
           for (const auto& parent_intf : *current_intf->get_interfaces()) {
             auto* intf_cls = type_class(parent_intf);
             if (intf_cls == nullptr) {
-              return nullptr;
+              return std::nullopt;
             }
             intf_queue.push_back(intf_cls);
           }
@@ -143,21 +177,17 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
     if (cur_cls == nullptr) {
       // The superclass, missing from the input, could declare the method, and
       // a class method takes precedence over interface methods.
-      return nullptr;
+      return std::nullopt;
     }
   }
 
-  if (candidates.empty()) {
-    return nullptr;
-  }
-
-  if (candidates.size() == 1) {
+  if (candidates.size() <= 1) {
     // No other candidate can be more specific, so superinterfaces of this one
     // that are missing from the input do not matter.
-    return *candidates.begin();
+    return std::vector<DexMethod*>(candidates.begin(), candidates.end());
   }
 
-  // Find the most specific interface method
+  // Find the most specific interface methods
   UnorderedSet<const DexType*> super_intfs;
   for (auto* candidate : UnorderedIterable(candidates)) {
     // Collect all intfs that are extended by candidate
@@ -168,7 +198,7 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
       // A superinterface missing from the input could extend another
       // candidate's interface, so which candidates are most specific is
       // unknown.
-      return nullptr;
+      return std::nullopt;
     }
   }
 
@@ -180,26 +210,14 @@ DexMethod* find_most_specific_interface_method(const DexClass* cls,
       filtered_candidates.emplace_back(candidate);
     }
   }
-  // As at runtime (JVMS 5.4.6), the target is the only non-abstract one of
-  // these most specific methods. If there are several, the call throws an
-  // IncompatibleClassChangeError and there is no target. If there is none, any
-  // abstract one is as good as another.
-  DexMethod* default_method = nullptr;
-  for (auto* candidate : filtered_candidates) {
-    if (!is_abstract(candidate)) {
-      if (default_method != nullptr) {
-        return nullptr;
-      }
-      default_method = candidate;
-    }
-  }
-  if (default_method != nullptr) {
-    return default_method;
-  }
   always_assert_log(!filtered_candidates.empty(),
-                    "filtered_candidates is empty for %s", SHOW(cls));
-  return filtered_candidates[0];
+                    "Every interface of %s declaring %s extends another of "
+                    "them, so they extend each other in a cycle",
+                    SHOW(cls), SHOW(name));
+  return filtered_candidates;
 }
+
+namespace {
 
 DexMethod* resolve_method_impl(const DexClass* cls,
                                const DexString* name,

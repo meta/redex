@@ -15,7 +15,9 @@
 #include "Creators.h"
 #include "DexClass.h"
 #include "DexUtil.h"
+#include "JsonWrapper.h"
 #include "PassManager.h"
+#include "RedexException.h"
 #include "RedexTest.h"
 #include "RenameClassesV2.h"
 #include <locator.h>
@@ -255,6 +257,17 @@ TEST_F(RenameClassesV2Test, markerBoundaries) {
   EXPECT_EQ(pass.make_class_name(472811, one_marker).value_or(""), "LX/zzzz;");
   EXPECT_FALSE(pass.make_class_name(472812, one_marker).has_value());
 
+  // Renamed names have at most five digits, whatever the layout admits.
+  const RenameClassesPassV2::NameLayout five{5, 0};
+  EXPECT_EQ(pass.make_class_name(0, five).value_or(""), "LX/00000;");
+  const RenameClassesPassV2::NameLayout four_one_marker{4, 1};
+  EXPECT_EQ(pass.make_class_name(14538008, four_one_marker).value_or(""),
+            "LX/z0000;");
+  const RenameClassesPassV2::NameLayout six{6, 0};
+  EXPECT_FALSE(pass.make_class_name(0, six).has_value());
+  const RenameClassesPassV2::NameLayout five_one_marker{5, 1};
+  EXPECT_FALSE(pass.make_class_name(901356496, five_one_marker).has_value());
+
   const RenameClassesPassV2::NameLayout two_markers{3, 2};
   EXPECT_EQ(pass.make_class_name(230639, two_markers).value_or(""), "LX/xzz;");
   EXPECT_EQ(pass.make_class_name(230640, two_markers).value_or(""), "LX/y000;");
@@ -323,6 +336,36 @@ TEST_F(RenameClassesV2Test, widestFiveDigitNameFitsAJavaInt) {
   EXPECT_LE(facebook::Locator::decodeGlobalClassIndex(name.c_str()),
             static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
   EXPECT_FALSE(pass.make_class_name(last + 1, layout).has_value());
+}
+
+// Returns a pass configured with `value` as its `package_letter` option.
+// Every call reconfigures the same pass, because a pass registers itself in
+// the global pass registry for the life of the process.
+RenameClassesPassV2& pass_with_package_letter(const char* value) {
+  static RenameClassesPassV2 pass;
+  Json::Value json;
+  json["package_letter"] = value;
+  pass.parse_config(JsonWrapper(json));
+  return pass;
+}
+
+TEST_F(RenameClassesV2Test, acceptsPackageLetters) {
+  for (const char* value : {"X", "S", "Z"}) {
+    EXPECT_NO_THROW(pass_with_package_letter(value)) << value;
+  }
+}
+
+TEST_F(RenameClassesV2Test, rejectsOtherPackageLetters) {
+  for (const char* value :
+       {"", "P", "R", "J", "A", "x", "t", "XY", "X ", "from_major_version"}) {
+    EXPECT_THROW(pass_with_package_letter(value), RedexException) << value;
+  }
+}
+
+TEST_F(RenameClassesV2Test, pinnedPackageLetterNamesClasses) {
+  const RenameClassesPassV2::NameLayout layout{1, 0};
+  EXPECT_EQ(pass_with_package_letter("Y").make_class_name(0, layout), "LY/0;");
+  EXPECT_EQ(pass_with_package_letter("S").make_class_name(0, layout), "LS/0;");
 }
 
 } // namespace

@@ -89,6 +89,8 @@ using namespace optimize_enums;
 using namespace dex_asm;
 using EnumAttributeMap = UnorderedMap<const DexType*, EnumAttributes>;
 namespace ptrs = local_pointers;
+// The source blocks of a generated method's call sites.
+using CallSiteSourceBlocks = std::vector<std::unique_ptr<SourceBlock>>;
 
 /**
  * A structure holding the enum utils and constant values.
@@ -98,10 +100,9 @@ struct EnumUtil {
 
   // Store the needed helper methods for toString(), valueOf() and other
   // invocations at Code transformation phase, then implement these methods
-  // later. Also stores the source block at the callsite to duplicate into these
+  // later. Also stores the source blocks at the callsites to combine into these
   // methods.
-  ConcurrentMap<DexMethodRef*, std::unique_ptr<SourceBlock>>
-      m_substitute_methods;
+  ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks> m_substitute_methods;
 
   // Store virtual and direct methods of candidate enums that will be
   // made static later.
@@ -187,28 +188,18 @@ struct EnumUtil {
 
   void collect_callsite_source_blocks(DexMethodRef* method,
                                       SourceBlock* prev_sb) {
-    m_substitute_methods.update(method, [method, prev_sb](auto&, auto& value,
-                                                          bool exists) {
-      if (!exists || value == nullptr) {
-        if (prev_sb == nullptr) {
-          value = nullptr;
-        } else if (g_redex->disable_violation_fixes) {
-          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def());
-        } else {
-          value = source_blocks::clone_as_synthetic(prev_sb, method->as_def(),
-                                                    SourceBlock::Val::none());
-          source_blocks::add_call_site_source_block(*value, *prev_sb);
-        }
-      } else if (prev_sb != nullptr) {
-        // Distinct candidate methods' calls all reach the one substitute
-        // method, so their counts add up
-        if (g_redex->disable_violation_fixes) {
-          value->max(*prev_sb);
-        } else {
-          source_blocks::add_call_site_source_block(*value, *prev_sb);
-        }
-      }
-    });
+    std::unique_ptr<SourceBlock> synthetic_block =
+        prev_sb == nullptr
+            ? nullptr
+            : source_blocks::clone_as_synthetic(prev_sb, method->as_def());
+    // Insert the entry even without a source block: its key is what makes
+    // `create_substitute_methods` create the method.
+    m_substitute_methods.update(
+        method, [&synthetic_block](auto&, auto& value, bool /* exists */) {
+          if (synthetic_block != nullptr) {
+            value.push_back(std::move(synthetic_block));
+          }
+        });
   }
 
   /**
@@ -1813,12 +1804,10 @@ class EnumTransformer final {
   }
 
   void create_substitute_methods(
-      const ConcurrentMap<DexMethodRef*, std::unique_ptr<SourceBlock>>&
-          methods) {
-    DexMethod* created_method = nullptr;
+      const ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>& methods) {
     for (const auto& entry : UnorderedIterable(methods)) {
       DexMethodRef* ref = entry.first;
-      SourceBlock* source_block = entry.second.get();
+      DexMethod* created_method = nullptr;
       if (ref->get_name() == m_enum_util->REDEX_NAME) {
         created_method = create_name_method(ref);
       } else if (ref->get_name() == m_enum_util->REDEX_HASHCODE) {
@@ -1828,41 +1817,63 @@ class EnumTransformer final {
       } else if (ref->get_name() == m_enum_util->REDEX_STRING_VALUEOF) {
         created_method = create_stringvalueof_method(ref);
       }
-
       if (created_method != nullptr) {
-        if (source_block == nullptr) {
-          // If the source block is a nullptr, try to insert a hot source block
-          // instead
-          size_t interaction_size = 0;
-          if (g_redex != nullptr) {
-            interaction_size = g_redex->num_sb_interaction_indices();
-          }
-
-          if (interaction_size == 0) {
-            continue;
-          }
-          source_blocks::insert_synthetic_source_blocks_in_method(
-              created_method, [created_method, interaction_size]() {
-                std::vector<SourceBlock::Val> hot_values(
-                    interaction_size, SourceBlock::Val(1, 1));
-
-                return std::make_unique<SourceBlock>(
-                    &created_method->get_deobfuscated_name(),
-                    SourceBlock::kSyntheticId,
-                    hot_values);
-              });
-        } else {
-          // Otherwise duplicate the existing block
-          source_blocks::insert_synthetic_source_blocks_in_method(
-              created_method, [&]() {
-                return source_blocks::clone_as_synthetic(source_block,
-                                                         created_method);
-              });
-        }
-        if (g_redex->preserve_count_integrity) {
-          source_blocks::apportion::among_paths(created_method);
-        }
+        insert_callsite_source_blocks(created_method, entry.second);
       }
+    }
+  }
+
+  /**
+   * Give a created helper method the combined source block of its call sites,
+   * or hot source blocks when none of them has a source block. With counts,
+   * each block then takes its share of the calls
+   * (`source_blocks::apportion::among_paths`).
+   */
+  void insert_callsite_source_blocks(DexMethod* created_method,
+                                     const CallSiteSourceBlocks& callsite_sbs) {
+    if (callsite_sbs.empty()) {
+      // If no call site has a source block, try to insert a hot source block
+      // instead
+      size_t interaction_size = 0;
+      if (g_redex != nullptr) {
+        interaction_size = g_redex->num_sb_interaction_indices();
+      }
+
+      if (interaction_size == 0) {
+        return;
+      }
+      source_blocks::insert_synthetic_source_blocks_in_method(
+          created_method, [created_method, interaction_size]() {
+            std::vector<SourceBlock::Val> hot_values(interaction_size,
+                                                     SourceBlock::Val(1, 1));
+
+            return std::make_unique<SourceBlock>(
+                &created_method->get_deobfuscated_name(),
+                SourceBlock::kSyntheticId,
+                hot_values);
+          });
+    } else {
+      std::vector<SourceBlock*> sbs;
+      sbs.reserve(callsite_sbs.size());
+      for (const auto& sb : callsite_sbs) {
+        sbs.push_back(sb.get());
+      }
+      if (g_redex->disable_violation_fixes) {
+        // As before the call sites' counts were summed: their max.
+        source_blocks::insert_synthetic_source_blocks_in_method(
+            created_method, [&]() {
+              return source_blocks::clone_as_synthetic(sbs.front(),
+                                                       created_method, sbs);
+            });
+      } else {
+        // Distinct candidate methods' source blocks accumulate into the one
+        // substitute method, so their counts sum (appear100 maxes).
+        source_blocks::insert_source_blocks_summing_call_sites(created_method,
+                                                               sbs);
+      }
+    }
+    if (g_redex->preserve_count_integrity) {
+      source_blocks::apportion::among_paths(created_method);
     }
   }
 

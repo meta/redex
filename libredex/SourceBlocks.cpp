@@ -1729,11 +1729,6 @@ std::unique_ptr<SourceBlock> make_call_site_contribution(
 
 } // namespace
 
-void add_call_site_source_block(SourceBlock& into,
-                                const SourceBlock& call_site) {
-  into.add(*make_call_site_contribution(call_site));
-}
-
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks) {

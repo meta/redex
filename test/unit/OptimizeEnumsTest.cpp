@@ -16,7 +16,9 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "ControlFlow.h"
 #include "CppUtil.h"
@@ -828,6 +830,114 @@ TEST_F(OptimizeEnumsTest, compareToOnNullTakesBoxedArgument) {
     )
   )");
   EXPECT_CODE_EQ(compare_null->get_code(), expected.get());
+}
+
+namespace {
+
+// Adds a class `LNameUser;` with one method per entry of
+// `source_block_per_caller`, each calling `LBar;.Y.name()` after that source
+// block (an empty string leaves the caller without one).
+void add_name_callers(DexStore* store,
+                      const std::vector<std::string>& source_block_per_caller) {
+  ClassCreator uc(DexType::make_type("LNameUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  for (size_t i = 0; i < source_block_per_caller.size(); i++) {
+    const auto name =
+        "LNameUser;.caller" + std::to_string(i) + ":()Ljava/lang/String;";
+    auto* m = assembler::method_from_string(R"(
+      (method (public static) ")" + name + R"("
+        (
+)" + source_block_per_caller[i] +
+                                            R"(
+          (sget-object "LBar;.Y:LBar;")
+          (move-result-pseudo-object v0)
+          (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+          (move-result-object v0)
+          (return-object v0)
+        )
+      )
+    )");
+    m->get_code()->build_cfg();
+    uc.add_method(m);
+  }
+  store->add_classes({uc.create()});
+}
+
+void run_optimize_enums(DexStoresVector& stores) {
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+}
+
+// The first source block of the generated method `name` of `LBar;`.
+const SourceBlock* generated_method_source_block(const char* name) {
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* method = bar->find_method_from_simple_deobfuscated_name(name);
+  if (method == nullptr) {
+    ADD_FAILURE() << "no " << name;
+    return nullptr;
+  }
+  method->get_code()->build_cfg();
+  return source_blocks::get_first_source_block(
+      method->get_code()->cfg().entry_block());
+}
+
+} // namespace
+
+// A substitute runs whenever one of its call sites does, so it gets the sum of
+// their counts; appearances are probabilities, so they max.
+TEST_F(OptimizeEnumsTest, substituteSumsCallSiteSourceBlocks) {
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       R"((.src_block "LNameUser;.caller1:()Ljava/lang/String;" 0 (5 80)))"});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 7.0f);
+  EXPECT_EQ(sb->get_appear100(0), 80.0f);
+}
+
+// With `disable_violation_fixes`, the substitute takes the max of its call
+// sites' counts, as before they were summed.
+TEST_F(OptimizeEnumsTest, substituteMaxesCallSiteSourceBlocksWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       R"((.src_block "LNameUser;.caller1:()Ljava/lang/String;" 0 (5 80)))"});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 5.0f);
+  EXPECT_EQ(sb->get_appear100(0), 80.0f);
+}
+
+// A call site without a source block adds nothing to the substitute's counts.
+TEST_F(OptimizeEnumsTest, substituteSkipsCallSitesWithoutSourceBlocks) {
+  auto store = create_enum_store();
+  add_name_callers(
+      &store,
+      {R"((.src_block "LNameUser;.caller0:()Ljava/lang/String;" 0 (2 30)))",
+       ""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 2.0f);
+  EXPECT_EQ(sb->get_appear100(0), 30.0f);
 }
 
 // An enum with an instance kept only in its values array is not boxed, and the

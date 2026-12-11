@@ -54,6 +54,14 @@ struct TypeDefinition {
   std::vector<uint32_t> source_res_ids;
 };
 
+// The XML namespace URI of the attributes the Android framework defines, such
+// as `android:name`. Manifest readers match an attribute by this namespace and
+// its name, as Android does: an attribute of the same name in another
+// namespace is a different attribute. A few attributes Android reads have no
+// namespace at all, such as the manifest's `package`.
+inline constexpr const char* ANDROID_XML_NAMESPACE =
+    "http://schemas.android.com/apk/res/android";
+
 // List of attribute names (without namespace) in xml documents for which we
 // should hunt for class names. This is intentionally broad, as narrowly
 // targeting specific element names would require analyzing parent element names

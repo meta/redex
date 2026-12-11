@@ -103,6 +103,50 @@ TEST_F(BundleResourcesTest, TestReadManifest) {
   EXPECT_STREQ(package_name->c_str(), "com.fb.bundles");
 }
 
+namespace {
+// Returns resources of a bundle whose base module holds only the manifest
+// named by the environment variable `manifest_env`.
+BundleResources make_bundle_with_manifest(const redex::TempDir& tmp_dir,
+                                          const char* manifest_env) {
+  auto manifest_dir = path(tmp_dir.path) / "base/manifest";
+  create_directories(manifest_dir);
+  redex::copy_file(get_env(manifest_env),
+                   (manifest_dir / "AndroidManifest.xml").string());
+  return BundleResources{tmp_dir.path};
+}
+} // namespace
+
+TEST(BundleResourcesManifest, ManifestAttributesInOtherNamespacesAreIgnored) {
+  {
+    auto tmp_dir = redex::make_tmp_dir("BundleResourcesTest%%%%%%%%");
+    auto resources = make_bundle_with_manifest(
+        tmp_dir, "foreign_attributes_first_manifest_path");
+    EXPECT_EQ(resources.get_min_sdk(), std::optional<int32_t>(21));
+    EXPECT_EQ(resources.get_manifest_package_name(),
+              std::optional<std::string>("com.a"));
+    auto manifest_info = resources.get_manifest_class_info();
+    EXPECT_EQ(manifest_info.application_classes.size(), 1);
+    EXPECT_EQ(manifest_info.application_classes.count("Lcom/a/MyApplication;"),
+              1);
+    ASSERT_EQ(manifest_info.component_tags.size(), 1);
+    const auto& activity = manifest_info.component_tags[0];
+    EXPECT_EQ(activity.classname, "Lcom/a/MainActivity;");
+    EXPECT_EQ(activity.is_exported, BooleanXMLAttribute::True);
+  }
+  {
+    auto tmp_dir = redex::make_tmp_dir("BundleResourcesTest%%%%%%%%");
+    auto resources = make_bundle_with_manifest(
+        tmp_dir, "foreign_attributes_only_manifest_path");
+    EXPECT_EQ(resources.get_min_sdk(), std::nullopt);
+    auto manifest_info = resources.get_manifest_class_info();
+    EXPECT_EQ(manifest_info.application_classes.size(), 0);
+    ASSERT_EQ(manifest_info.component_tags.size(), 1);
+    const auto& activity = manifest_info.component_tags[0];
+    EXPECT_EQ(activity.classname, "Lcom/a/MainActivity;");
+    EXPECT_EQ(activity.is_exported, BooleanXMLAttribute::Undefined);
+  }
+}
+
 TEST_F(BundleResourcesTest, TestReadManifestClasses) {
   auto manifest_info = resources.get_manifest_class_info();
   auto app_classes = manifest_info.application_classes;

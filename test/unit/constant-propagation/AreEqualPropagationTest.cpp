@@ -29,15 +29,16 @@ struct TypePairParam {
   std::string_view type1;
 };
 
-class AreEqualSwapSafeTypesTest
-    : public AreEqualSwappingTest,
-      public ::testing::WithParamInterface<TypePairParam> {};
-
-TEST_P(AreEqualSwapSafeTypesTest, SecondArgNonNullBothSafeTypes_ArgsSwapped) {
-  DexMethod::make_method("Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z");
-  const auto& param = GetParam();
-  std::string method_str = R"(
-    (method (static) "LFoo;.test:($T0$T1)Z"
+// `areEqual(a, b)` with a non-null `b`, of types `type0` and `type1`, in a
+// static method `name` of `LFoo;`.
+DexMethod* make_are_equal_of_nullable_and_non_null(std::string_view name,
+                                                   std::string_view type0,
+                                                   std::string_view type1) {
+  return assembler::method_from_string(
+      R"(
+    (method (static) "LFoo;.)" +
+      std::string(name) + ":(" + std::string(type0) + std::string(type1) +
+      R"()Z"
      (
       (load-param-object v0)
       (load-param-object v1)
@@ -50,26 +51,37 @@ TEST_P(AreEqualSwapSafeTypesTest, SecondArgNonNullBothSafeTypes_ArgsSwapped) {
       (return v2)
      )
     )
-  )";
-  method_str.replace(method_str.find("$T0"), 3, param.type0);
-  method_str.replace(method_str.find("$T1"), 3, param.type1);
-  auto* m = assembler::method_from_string(method_str);
-  do_const_prop(m);
+  )");
+}
 
-  std::string expected_str = R"(
-    (
-      (load-param-object v0)
-      (load-param-object v1)
-      (if-eqz v1 :is_null)
-      (invoke-virtual (v1 v0) "Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z")
-      (move-result v2)
-      (return v2)
-      (:is_null)
-      (const v2 0)
-      (return v2)
-    )
-  )";
-  const auto expected_code = assembler::ircode_from_string(expected_str);
+// The code of make_are_equal_of_nullable_and_non_null's method once the
+// arguments are swapped and the call becomes `b.equals(a)`.
+constexpr std::string_view kSwappedAreEqual = R"(
+  (
+    (load-param-object v0)
+    (load-param-object v1)
+    (if-eqz v1 :is_null)
+    (invoke-virtual (v1 v0) "Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z")
+    (move-result v2)
+    (return v2)
+    (:is_null)
+    (const v2 0)
+    (return v2)
+  )
+)";
+
+class AreEqualSwapSafeTypesTest
+    : public AreEqualSwappingTest,
+      public ::testing::WithParamInterface<TypePairParam> {};
+
+TEST_P(AreEqualSwapSafeTypesTest, SecondArgNonNullBothSafeTypes_ArgsSwapped) {
+  DexMethod::make_method("Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z");
+  const auto& param = GetParam();
+  auto* m =
+      make_are_equal_of_nullable_and_non_null("test", param.type0, param.type1);
+  do_const_prop(m);
+  const auto expected_code =
+      assembler::ircode_from_string(std::string(kSwappedAreEqual));
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
@@ -91,24 +103,8 @@ class AreEqualNoSwapUnsafeTypeTest
 
 TEST_P(AreEqualNoSwapUnsafeTypeTest, SecondArgNonNullUnsafeType_Retained) {
   const auto& param = GetParam();
-  std::string method_str = R"(
-    (method (static) "LFoo;.test:($T0$T1)Z"
-     (
-      (load-param-object v0)
-      (load-param-object v1)
-      (if-eqz v1 :is_null)
-      (invoke-static (v0 v1) "Lkotlin/jvm/internal/Intrinsics;.areEqual:(Ljava/lang/Object;Ljava/lang/Object;)Z")
-      (move-result v2)
-      (return v2)
-      (:is_null)
-      (const v2 0)
-      (return v2)
-     )
-    )
-  )";
-  method_str.replace(method_str.find("$T0"), 3, param.type0);
-  method_str.replace(method_str.find("$T1"), 3, param.type1);
-  auto* m = assembler::method_from_string(method_str);
+  auto* m =
+      make_are_equal_of_nullable_and_non_null("test", param.type0, param.type1);
   const auto expected = assembler::to_s_expr(m->get_code());
   do_const_prop(m);
   EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
@@ -202,6 +198,34 @@ TEST_F(AreEqualSwappingTest, FirstArgKnownNull_Retained) {
   const auto expected = assembler::to_s_expr(m->get_code());
   do_const_prop(m);
   EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
+}
+
+// Whether a type is safe to swap for does not depend on when Redex first sees
+// it: `Rect` counts both when it exists before the first swap check and when
+// it first appears after one. Either way the code comes out the same.
+TEST_F(AreEqualSwappingTest, SafeTypeSeenBeforeFirstCheck_ArgsSwapped) {
+  DexMethod::make_method("Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z");
+  auto* rects = make_are_equal_of_nullable_and_non_null(
+      "rects", "Landroid/graphics/Rect;", "Landroid/graphics/Rect;");
+  do_const_prop(rects);
+  const auto expected_code =
+      assembler::ircode_from_string(std::string(kSwappedAreEqual));
+  EXPECT_CODE_EQ(rects->get_code(), expected_code.get());
+}
+
+TEST_F(AreEqualSwappingTest, SafeTypeSeenAfterFirstCheck_ArgsSwapped) {
+  DexMethod::make_method("Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z");
+  auto* strings = make_are_equal_of_nullable_and_non_null(
+      "strings", "Ljava/lang/String;", "Ljava/lang/String;");
+  do_const_prop(strings);
+  ASSERT_EQ(DexType::get_type("Landroid/graphics/Rect;"), nullptr);
+
+  auto* rects = make_are_equal_of_nullable_and_non_null(
+      "rects", "Landroid/graphics/Rect;", "Landroid/graphics/Rect;");
+  do_const_prop(rects);
+  const auto expected_code =
+      assembler::ircode_from_string(std::string(kSwappedAreEqual));
+  EXPECT_CODE_EQ(rects->get_code(), expected_code.get());
 }
 
 struct AreEqualReplacementTest : public ConstantPropagationTest {};

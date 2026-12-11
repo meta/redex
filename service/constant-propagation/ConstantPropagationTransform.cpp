@@ -8,8 +8,8 @@
 #include "ConstantPropagationTransform.h"
 
 #include <algorithm>
+#include <array>
 #include <optional>
-#include <unordered_set>
 #include <vector>
 
 #include "Debug.h"
@@ -285,30 +285,20 @@ bool Transform::eliminate_redundant_null_check(
 //   2. This must be true even for heterogeneous types, e.g., a
 //      is of a type that is different from that of b.
 bool is_safe_symmetric_equals_type(const DexType* t) {
-  static const std::unordered_set<const DexType*> safe_types = []() {
-    std::unordered_set<const DexType*> s = {
-        type::java_lang_Boolean(),   type::java_lang_Byte(),
-        type::java_lang_Character(), type::java_lang_Class(),
-        type::java_lang_Integer(),   type::java_lang_Long(),
-        type::java_lang_Short(),     type::java_lang_String(),
-    };
-    // Framework / stdlib types only added if present in the dex.
-    using namespace std::string_view_literals;
-    for (std::string_view desc : {
-             "Landroid/graphics/Bitmap;"sv,
-             "Landroid/graphics/Rect;"sv,
-             "Landroid/os/Bundle;"sv,
-             "Landroid/os/Looper;"sv,
-             "Ljava/util/UUID;"sv,
-         }) {
-      if (auto* type = DexType::get_type(desc)) {
-        s.insert(type);
-      }
-    }
-    return s;
-  }();
-  always_assert(!safe_types.contains(nullptr));
-  return safe_types.contains(t);
+  // Listed by descriptor, so the answer for a type does not depend on which
+  // other types exist yet when this runs.
+  using namespace std::string_view_literals;
+  static constexpr std::array kSafeTypes = {
+      "Landroid/graphics/Bitmap;"sv, "Landroid/graphics/Rect;"sv,
+      "Landroid/os/Bundle;"sv,       "Landroid/os/Looper;"sv,
+      "Ljava/lang/Boolean;"sv,       "Ljava/lang/Byte;"sv,
+      "Ljava/lang/Character;"sv,     "Ljava/lang/Class;"sv,
+      "Ljava/lang/Integer;"sv,       "Ljava/lang/Long;"sv,
+      "Ljava/lang/Short;"sv,         "Ljava/lang/String;"sv,
+      "Ljava/util/UUID;"sv,
+  };
+  return std::find(kSafeTypes.begin(), kSafeTypes.end(), t->str()) !=
+         kSafeTypes.end();
 }
 
 // Swap areEqual(a, b) to areEqual(b, a) when b is non-null and both args are

@@ -4193,6 +4193,7 @@ TEST_F(InterproceduralConstantPropagationTest, ghost_edges) {
   EXPECT_CODE_EQ(code, expected_code.get());
 }
 
+// Exercises L17.
 TEST_F(InterproceduralConstantPropagationTest,
        nezConstantFieldAfterInit_simple) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4325,6 +4326,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_EQ(assembler::to_s_expr(m->get_code()), expected);
 }
 
+// Exercises L17.
 TEST_F(InterproceduralConstantPropagationTest,
        nezConstantFieldAfterInit_branching) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4405,6 +4407,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L17: an escape before the store keeps zero possible.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_this_escaped) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -4617,6 +4620,7 @@ TEST_F(InterproceduralConstantPropagationTest,
   EXPECT_CODE_EQ(m->get_code(), expected_code.get());
 }
 
+// Exercises L17: a read before the store keeps zero possible.
 TEST_F(InterproceduralConstantPropagationTest,
        constantFieldAfterInit_read_before_write) {
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -5172,6 +5176,7 @@ TEST_F(InterproceduralConstantPropagationTest,
 }
 
 // The write after the read never runs, so `f` is always 7.
+// Exercises L17.
 TEST_F(InterproceduralConstantPropagationTest,
        readOfInstanceFieldThatNeverHoldsAValueCutsOffWhatFollows) {
   EXPECT_TRUE(
@@ -5417,6 +5422,7 @@ struct FieldSearchTest : public InterproceduralConstantPropagationTest {
 // value; `h` starts at 0. The statics `s` and `v` keep the values of the class
 // initializer, as collecting a run's field values keeps them, volatile or not;
 // `t` is unknown, because `setT` writes it too.
+// Exercises L17.
 TEST_F(FieldSearchTest, searchStartsAtInitialAndClassInitializerValues) {
   auto fp_iter = bootstrap();
   const auto* s = DexField::get_field("LBar;.s:I")->as_def();
@@ -7194,6 +7200,7 @@ std::string ipcp_reader_code(const DexType* super,
 
 } // namespace
 
+// Exercises L17.
 TEST_F(InterproceduralConstantPropagationTest,
        benignUsesOfThisDoNotEndDefiniteAssignment) {
   const auto code = ipcp_reader_code(type::java_lang_Object(), R"(
@@ -7310,6 +7317,7 @@ TEST_P(AncestorReadTest, ancestorReadingTheFieldEndsDefiniteAssignment) {
 
 INSTANTIATE_TEST_SUITE_P(AncestorReads, AncestorReadTest, ::testing::Bool());
 
+// Exercises L17.
 TEST_F(InterproceduralConstantPropagationTest,
        fieldStoredAfterSuperConstructorIsDefinitelyAssigned) {
   ClassCreator base(DexType::make_type("LBase;"));

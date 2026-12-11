@@ -173,8 +173,8 @@ void initialize_ifields(
     // ordered after a constructor's store cannot see the initial 0 value, so we
     // don't include it. A read that races with construction could see it, and
     // so could a read of an object created without a constructor; Redex assumes
-    // neither happens ("Fields that every constructor sets" and "Objects
-    // created without a constructor" in website/docs/fb/faq/specbreaker.md).
+    // neither happens. Relies on L17, and on "Objects created
+    // without a constructor" in website/docs/fb/faq/specbreaker.md.
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);

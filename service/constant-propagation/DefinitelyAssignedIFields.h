@@ -15,8 +15,8 @@ namespace definitely_assigned_ifields {
 // Computes the set of ifields which every constructor of their class writes
 // before reading them or letting `this` escape, so that no read ordered after
 // construction sees their default value. A read that races with construction
-// still could; Redex assumes it does not ("Fields that every constructor sets"
-// in website/docs/fb/faq/specbreaker.md). So could a read of an object created
+// still could; Redex assumes it does not, relying on L17. So
+// could a read of an object created
 // without a constructor (`Unsafe.allocateInstance`, JNI `AllocObject`); Redex
 // assumes every object of an app class ran one ("Objects created without a
 // constructor" there), except for fields that a keep rule stops Redex from

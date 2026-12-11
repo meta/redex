@@ -195,7 +195,8 @@ class WholeProgramState {
    *
    * Bottom means that the field holds no value once initialized. For an
    * instance field, no reachable code writes it, and every constructor writes
-   * it before any read, so no read of it completes normally. A static field's
+   * it before any read, so no read of it completes normally; this relies on
+   * L17. A static field's
    * value, Bottom included, describes it after its class initializer completes,
    * joined with what code the initializer runs may read from it earlier (see
    * analyze_clinits).

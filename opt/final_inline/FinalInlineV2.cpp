@@ -322,6 +322,10 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * for class with multiple <init>, the outcome of ifields might be different
  * based on which constructor was used when initializing the instance. So
  * we are only considering class with only one <init>.
+ *
+ * The recorded values are those at the end of the constructor. Relies on
+ * L17: no read outside the constructor, not even a racy one,
+ * sees the default a field holds before the constructor's first store to it.
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,

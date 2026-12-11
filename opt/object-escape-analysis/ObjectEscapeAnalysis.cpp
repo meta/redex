@@ -1600,7 +1600,8 @@ class RootMethodReducer {
         // The allocated object's runtime type is exactly the new-instance
         // type, so the test reduces to whether that type is assignable to the
         // tested type. This must consider implemented interfaces, not just the
-        // superclass chain.
+        // superclass chain. Relies on L12: either replacement
+        // skips resolving the tested type.
         auto* new_insn =
             (*type::is_instance_of_if_known(new_instance_insn->get_type(),
                                             insn->get_type())

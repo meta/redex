@@ -985,6 +985,8 @@ static size_t analyze_read_locations(
             method->get_code(), [&](const IRList::iterator& it) {
               auto* insn = it->insn;
               auto opcode = insn->opcode();
+              // Relies on L12: an instruction that only resolves a type adds no
+              // location: the class-loader code it may run is unobservable.
               switch (opcode) {
               case OPCODE_MONITOR_ENTER:
               case OPCODE_MONITOR_EXIT:

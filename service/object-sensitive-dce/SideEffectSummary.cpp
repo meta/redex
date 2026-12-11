@@ -199,6 +199,8 @@ void SummaryBuilder::analyze_instruction_effects(
     break;
   }
   default: {
+    // Relies on L12: resolving a type adds no effect for the
+    // class-loader code it may run.
     break;
   }
   }

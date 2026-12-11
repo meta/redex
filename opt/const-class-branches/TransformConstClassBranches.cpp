@@ -367,7 +367,8 @@ Stats apply_transform(const PassState& pass_state,
       }
     }
     // Create ordinals for each type being switched on, reserving zero to denote
-    // an explicit default case.
+    // an explicit default case. Relies on L12: comparing names
+    // instead of class literals can skip loading the case classes.
     std::map<std::string, int16_t> string_tree_items;
     std::vector<std::pair<int32_t, cfg::Block*>> new_edges;
     constexpr int16_t STRING_TREE_NO_ENTRY = 0;

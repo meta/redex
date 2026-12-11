@@ -29,6 +29,8 @@ namespace constant_propagation {
 /*
  * The static fields that a method and the code it runs -- the methods it
  * calls and the class initializers it starts -- may read, or may write.
+ * Relies on L12: the fields that class-loader code reads or
+ * writes when an instruction resolves a type are not counted.
  *
  * These may read any of the fields: a call into a class that is not part of
  * the app (`is_external_call`) unless it runs no app code

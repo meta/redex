@@ -104,6 +104,8 @@ bool has_variable_srcs_size(IROpcode op);
  * Relies on L05: instructions whose only effect besides their result is a
  * possible unchecked exception (iget, aget, array-length, check-cast, div,
  * new-array) are not listed: they are dead when unused.
+ * Relies on L12: const-class, check-cast, instance-of and
+ * new-array, which may load a class, are not listed.
  */
 bool has_side_effects(IROpcode opc);
 

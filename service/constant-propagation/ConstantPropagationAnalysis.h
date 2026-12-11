@@ -302,6 +302,9 @@ UnorderedSet<const DexField*> get_static_fields_written_outside_clinit(
 UnorderedSet<const DexField*> get_clinit_only_written_fields(
     const Scope& scope, const method::MethodHandlePins& method_handle_pins);
 
+// Tracks the static fields of `class_under_init` through its <clinit>.
+// Relies on L12: class-loader code that runs while a type is resolved writes
+// none of the tracked fields.
 class ClinitFieldAnalyzer final
     : public InstructionAnalyzerBase<ClinitFieldAnalyzer,
                                      ConstantEnvironment,

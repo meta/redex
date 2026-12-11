@@ -415,7 +415,8 @@ RemoveResult analyze_and_evaluate(DexMethod* method) {
       }
       reg_t trg_reg = move_it->insn->dest();
 
-      // Schedule a bypass.
+      // Schedule a bypass. Relies on L12: replacing the check-cast with a move
+      // can skip loading the cast's type.
       auto* move_result = new IRInstruction(OPCODE_MOVE_OBJECT);
       move_result->set_src(0, src_reg);
       move_result->set_dest(trg_reg);

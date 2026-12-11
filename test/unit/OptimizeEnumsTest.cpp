@@ -683,6 +683,112 @@ TEST_F(OptimizeEnumsTest, nameSubstituteAppearsOnlyWhereACallRan) {
   EXPECT_FLOAT_EQ(sb->get_appear100(1).value_or(-1), 0.0f);
 }
 
+namespace {
+
+// Gives each block of `Bar.fromInt` a source block with the count of the read
+// of `Bar.x` it holds (`Y.x` runs 3 times, `Z.x` 5 times; the other blocks run
+// 3 + 5 times), runs OptimizeEnums and returns the getter `redex$OE$get_x`
+// that replaces those reads, with its CFG built.
+DexMethod* run_on_counted_field_reads() {
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* from_int = bar->find_method_from_simple_deobfuscated_name("fromInt");
+  if (from_int == nullptr) {
+    ADD_FAILURE() << "no fromInt";
+    return nullptr;
+  }
+  auto& from_int_cfg = from_int->get_code()->cfg();
+  const auto* src = DexString::make_string(show(from_int));
+  uint32_t id = 0;
+  for (auto* block : from_int_cfg.blocks()) {
+    float val = 3 + 5;
+    for (const auto& mie : InstructionIterable(block)) {
+      if (mie.insn->opcode() == OPCODE_SGET_OBJECT) {
+        val = mie.insn->get_field()->get_name()->str() == "Y" ? 3 : 5;
+      }
+    }
+    block->insert_before(
+        block == from_int_cfg.entry_block()
+            ? block->get_first_non_param_loading_insn()
+            : block->get_first_insn(),
+        std::make_unique<SourceBlock>(
+            src, id++,
+            std::vector<SourceBlock::Val>{SourceBlock::Val(val, 1)}));
+  }
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto* get_x =
+      bar->find_method_from_simple_deobfuscated_name("redex$OE$get_x");
+  if (get_x == nullptr) {
+    ADD_FAILURE() << "no redex$OE$get_x";
+    return nullptr;
+  }
+  get_x->get_code()->build_cfg();
+  return get_x;
+}
+
+} // namespace
+
+// `redex$OE$get_x` replaces every read of `Bar.x`, so it runs once for each
+// time one of those reads runs: each of its blocks gets the summed counts of
+// the reads' source blocks.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodSumsTheReplacedReads) {
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(cfg);
+    EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(3 + 5, 1)) << show(cfg);
+  }
+}
+
+// With counts, the getter's entry gets the reads' total, and its switch's
+// cases share it instead of each claiming every read.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodSharesCountsAmongCases) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  float cases_total = 0;
+  for (auto* block : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << show(cfg);
+    const float val = sb->get_val(0).value_or(-1);
+    if (block == cfg.entry_block()) {
+      EXPECT_FLOAT_EQ(val, 3 + 5) << show(cfg);
+    } else {
+      EXPECT_LT(val, 3 + 5) << show(cfg);
+      cases_total += val;
+    }
+  }
+  EXPECT_FLOAT_EQ(cases_total, 3 + 5) << show(cfg);
+}
+
+// With `disable_violation_fixes`, the getter gets no source blocks, as before.
+TEST_F(OptimizeEnumsTest, getInstanceFieldMethodHasNoSourceBlocksWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* get_x = run_on_counted_field_reads();
+  ASSERT_NE(get_x, nullptr);
+  auto& cfg = get_x->get_code()->cfg();
+  for (auto* block : cfg.blocks()) {
+    EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr)
+        << show(cfg);
+  }
+}
+
 // The substitute for `Enum.hashCode()` multiplies the ordinal by an odd
 // constant, adds a seed derived from the enum's name ("LBar;" gives 8261) and
 // xors the result with its upper half.

@@ -117,6 +117,11 @@ struct EnumUtil {
   // later.
   InsertOnlyConcurrentSet<DexClass*> m_classes_to_make_public;
 
+  // The call-site source blocks of the methods in
+  // `m_get_instance_field_methods`, to combine into them.
+  ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>
+      m_get_instance_field_source_blocks;
+
   DexMethodRef* m_values_method_ref = nullptr;
   size_t m_num_holders{0};
 
@@ -188,13 +193,20 @@ struct EnumUtil {
 
   void collect_callsite_source_blocks(DexMethodRef* method,
                                       SourceBlock* prev_sb) {
+    collect_callsite_source_blocks(&m_substitute_methods, method, prev_sb);
+  }
+
+  static void collect_callsite_source_blocks(
+      ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks>* callsite_sbs,
+      DexMethodRef* method,
+      SourceBlock* prev_sb) {
     std::unique_ptr<SourceBlock> synthetic_block =
         prev_sb == nullptr
             ? nullptr
             : source_blocks::clone_as_synthetic(prev_sb, method->as_def());
-    // Insert the entry even without a source block: its key is what makes
-    // `create_substitute_methods` create the method.
-    m_substitute_methods.update(
+    // Insert the entry even without a source block: substitutes are created
+    // for the keys of `m_substitute_methods`, and getters look up their entry.
+    callsite_sbs->update(
         method, [&synthetic_block](auto&, auto& value, bool /* exists */) {
           if (synthetic_block != nullptr) {
             value.push_back(std::move(synthetic_block));
@@ -337,22 +349,27 @@ struct EnumUtil {
   /**
    * Returns a method ref to LCandidateEnum;.redex$OE$get_iField:(Integer)X
    * where `X` is the type of the instance field `iField`.
-   * Store the method ref at the same time.
+   * Store the method ref and the call-site source block at the same time.
    */
-  DexMethodRef* add_get_ifield_method(DexType* enum_type, DexFieldRef* ifield) {
-    return *m_get_instance_field_methods
-                .get_or_create_and_assert_equal(
-                    ifield,
-                    [&](auto*) {
-                      auto* proto = DexProto::make_proto(
-                          ifield->get_type(),
-                          DexTypeList::make_type_list({INTEGER_TYPE}));
-                      const auto* method_name = DexString::make_string(
-                          "redex$OE$get_" + ifield->str());
-                      return DexMethod::make_method(enum_type, method_name,
-                                                    proto);
-                    })
-                .first;
+  DexMethodRef* add_get_ifield_method(DexType* enum_type,
+                                      DexFieldRef* ifield,
+                                      SourceBlock* prev_sb) {
+    auto* method =
+        *m_get_instance_field_methods
+             .get_or_create_and_assert_equal(
+                 ifield,
+                 [&](auto*) {
+                   auto* proto = DexProto::make_proto(
+                       ifield->get_type(),
+                       DexTypeList::make_type_list({INTEGER_TYPE}));
+                   const auto* method_name =
+                       DexString::make_string("redex$OE$get_" + ifield->str());
+                   return DexMethod::make_method(enum_type, method_name, proto);
+                 })
+             .first;
+    collect_callsite_source_blocks(&m_get_instance_field_source_blocks, method,
+                                   prev_sb);
+    return method;
   }
 
   /**
@@ -893,7 +910,7 @@ class CodeTransformer final {
     case OPCODE_IGET_BYTE:
     case OPCODE_IGET_CHAR:
     case OPCODE_IGET_SHORT:
-      update_iget(cfg, block, mie);
+      update_iget(cfg, block, mie, prev_sb);
       break;
     case OPCODE_INVOKE_VIRTUAL: {
       auto* method = insn->get_method();
@@ -1047,7 +1064,8 @@ class CodeTransformer final {
    */
   void update_iget(cfg::ControlFlowGraph& cfg,
                    cfg::Block* block,
-                   MethodItemEntry* mie) {
+                   MethodItemEntry* mie,
+                   SourceBlock* prev_sb) {
     auto* insn = mie->insn;
     auto* ifield = insn->get_field();
     auto* enum_type = ifield->get_class();
@@ -1056,7 +1074,7 @@ class CodeTransformer final {
     }
     auto vObj = insn->src(0);
     auto* get_ifield_method =
-        m_enum_util->add_get_ifield_method(enum_type, ifield);
+        m_enum_util->add_get_ifield_method(enum_type, ifield, prev_sb);
     require_integer(insn, 0);
     m_replacements.emplace_back(
         cfg, block, mie,
@@ -1740,7 +1758,16 @@ class EnumTransformer final {
     insert_unordered_iterable(field_to_method,
                               m_enum_util->m_get_instance_field_methods);
     for (auto& pair : field_to_method) {
-      create_get_instance_field_method(pair.second, pair.first);
+      auto* created_method =
+          create_get_instance_field_method(pair.second, pair.first);
+      // With `disable_violation_fixes`, getters get no source blocks, as
+      // before.
+      if (!g_redex->disable_violation_fixes) {
+        insert_callsite_source_blocks(
+            created_method,
+            m_enum_util->m_get_instance_field_source_blocks.at_unsafe(
+                pair.second));
+      }
     }
     post_update_enum_classes(scope);
     // Update all methods and fields references by replacing the candidate enum
@@ -2101,8 +2128,8 @@ class EnumTransformer final {
    * A field whose values are kept in an array returns
    * redex$OE$<field>[obj.intValue()] instead.
    */
-  void create_get_instance_field_method(DexMethodRef* method_ref,
-                                        DexFieldRef* ifield_ref) {
+  DexMethod* create_get_instance_field_method(DexMethodRef* method_ref,
+                                              DexFieldRef* ifield_ref) {
     MethodCreator mc(method_ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(method_ref->get_class());
@@ -2125,7 +2152,7 @@ class EnumTransformer final {
                         dasm(opcode::move_result_pseudo_for(aget), {2_v}),
                         dasm(opcode::return_opcode(ifield_type), {2_v})});
       cfg.recompute_registers_size();
-      return;
+      return method;
     }
     std::vector<std::pair<int32_t, cfg::Block*>> cases;
     for (auto& pair :
@@ -2164,6 +2191,7 @@ class EnumTransformer final {
     cfg.create_branch(entry, dasm(OPCODE_SWITCH, {0_v}), cases.front().second,
                       cases);
     cfg.recompute_registers_size();
+    return method;
   }
 
   /**

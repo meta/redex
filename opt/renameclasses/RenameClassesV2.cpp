@@ -804,7 +804,7 @@ UnorderedSet<DexClass*> RenameClassesPassV2::get_unrenamable_classes(
   return unrenamable_classes;
 }
 
-rewriter::TypeStringMap RenameClassesPassV2::get_name_mapping(
+std::optional<rewriter::TypeStringMap> RenameClassesPassV2::get_name_mapping(
     const DexStoresVector& stores,
     size_t digits,
     const UnorderedSet<DexClass*>& unrenamable_classes) {
@@ -812,10 +812,10 @@ rewriter::TypeStringMap RenameClassesPassV2::get_name_mapping(
   uint32_t nextGlobalClassIndex = 0;
   for (const auto& store : stores) {
     for (const auto& dex : store.get_dexen()) {
-      bool fits = evolve_name_mapping(digits, dex, unrenamable_classes,
-                                      &name_mapping, &nextGlobalClassIndex);
-      always_assert_log(fits, "class indices need more than %zu digits",
-                        digits);
+      if (!evolve_name_mapping(digits, dex, unrenamable_classes, &name_mapping,
+                               &nextGlobalClassIndex)) {
+        return std::nullopt;
+      }
     }
   }
   return name_mapping;
@@ -945,54 +945,39 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
   return true;
 }
 
-rewriter::TypeStringMap
+std::optional<rewriter::TypeStringMap>
 RenameClassesPassV2::get_name_mapping_avoiding_collisions(
     const DexStoresVector& stores,
     const UnorderedSet<DexClass*>& unrenamable_classes,
-    size_t* digits,
+    size_t digits,
     size_t* avoided_collisions,
     size_t* skipped_indices_count) {
-  while (true) {
-    always_assert_log(
-        (*digits) <= Locator::global_class_index_digits_max,
-        "exceeded maximum number of digits for global class index: %zu",
-        *digits);
-
-    const uint64_t index_end = pow_base(*digits);
-    rewriter::TypeStringMap name_mapping;
-    *avoided_collisions = 0;
-    auto try_evolve_all_dexes = [&]() {
-      uint32_t next_index = 0;
-      std::set<uint32_t> skipped_indices;
-      for (const auto& store : stores) {
-        for (const auto& dex : store.get_dexen()) {
-          if (!store.is_root_store()) {
-            // VoltronModuleMetadataHelper has certain assumptions about the
-            // consecutiveness of the global class indices for non-root stores,
-            // so we are not doing anything fancy here.
-            if (next_index + dex.size() > index_end) {
-              return false;
-            }
-            bool fits = evolve_name_mapping(*digits, dex, unrenamable_classes,
-                                            &name_mapping, &next_index);
-            always_assert_log(fits, "module classes need more than %zu digits",
-                              *digits);
-          } else if (!evolve_name_mapping_avoiding_collisions(
-                         *digits, dex, unrenamable_classes, &name_mapping,
-                         &next_index, &skipped_indices, avoided_collisions)) {
-            return false;
-          }
+  rewriter::TypeStringMap name_mapping;
+  *avoided_collisions = 0;
+  uint32_t next_index = 0;
+  std::set<uint32_t> skipped_indices;
+  for (const auto& store : stores) {
+    for (const auto& dex : store.get_dexen()) {
+      if (!store.is_root_store()) {
+        // VoltronModuleMetadataHelper has certain assumptions about the
+        // consecutiveness of the global class indices for non-root stores,
+        // so we are not doing anything fancy here.
+        if (next_index + dex.size() > pow_base(digits)) {
+          return std::nullopt;
         }
+        bool fits = evolve_name_mapping(digits, dex, unrenamable_classes,
+                                        &name_mapping, &next_index);
+        always_assert_log(fits, "module classes need more than %zu digits",
+                          digits);
+      } else if (!evolve_name_mapping_avoiding_collisions(
+                     digits, dex, unrenamable_classes, &name_mapping,
+                     &next_index, &skipped_indices, avoided_collisions)) {
+        return std::nullopt;
       }
-      *skipped_indices_count = skipped_indices.size();
-      return true;
-    };
-    if (try_evolve_all_dexes()) {
-      return name_mapping;
     }
-    ++(*digits);
-    TRACE(RENAME, 1, "Increasing digits to %zu", *digits);
   }
+  *skipped_indices_count = skipped_indices.size();
+  return name_mapping;
 }
 
 namespace {
@@ -1155,14 +1140,29 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   auto avoid_type_lookup_table_collisions =
       m_avoid_type_lookup_table_collisions;
 
+  // When the indices run past the names of the current width, name every class
+  // again with one more digit.
   size_t avoided_collisions = 0;
   size_t skipped_indices = 0;
-  auto name_mapping =
-      avoid_type_lookup_table_collisions
-          ? get_name_mapping_avoiding_collisions(stores, unrenamable_classes,
-                                                 &digits, &avoided_collisions,
-                                                 &skipped_indices)
-          : get_name_mapping(stores, digits, unrenamable_classes);
+  std::optional<rewriter::TypeStringMap> maybe_name_mapping;
+  while (true) {
+    always_assert_log(
+        digits <= Locator::global_class_index_digits_max,
+        "exceeded maximum number of digits for global class index: %zu",
+        digits);
+    maybe_name_mapping =
+        avoid_type_lookup_table_collisions
+            ? get_name_mapping_avoiding_collisions(stores, unrenamable_classes,
+                                                   digits, &avoided_collisions,
+                                                   &skipped_indices)
+            : get_name_mapping(stores, digits, unrenamable_classes);
+    if (maybe_name_mapping) {
+      break;
+    }
+    ++digits;
+    TRACE(RENAME, 1, "Increasing digits to %zu", digits);
+  }
+  auto& name_mapping = *maybe_name_mapping;
 
   if (avoid_type_lookup_table_collisions) {
     TRACE(RENAME, 1, "Avoided collisions: %zu, skipped indices: %zu",

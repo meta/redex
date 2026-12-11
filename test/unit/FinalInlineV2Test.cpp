@@ -630,6 +630,7 @@ TEST_F(FinalInlineTest, constructorWritesOtherInstance) {
 //   }
 // Deserialization creates a `Foo` without running its constructor and leaves
 // the transient field `marker` 0, so the read must not become 7.
+// Exercises L18.
 TEST_F(FinalInlineTest, transientFieldReadAfterDeserializationKept) {
   m_cc->add_interface(DexType::make_type("Ljava/io/Serializable;"));
   m_cc->add_field(DexField::make_field("LFoo;.marker:I")
@@ -1532,6 +1533,7 @@ TEST_F(FinalInlineTest, encodeRConst) {
   EXPECT_CODE_EQ(bar->get_all_methods()[0]->get_code(), expected.get());
 }
 
+// Exercises L18.
 TEST_F(FinalInlineTest, rConstInstanceFieldInlining) {
   // Create a class with a final instance field
   auto* field = dynamic_cast<DexField*>(DexField::make_field("LFoo;.resId:I"));

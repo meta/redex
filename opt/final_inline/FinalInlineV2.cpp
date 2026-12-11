@@ -323,9 +323,10 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * based on which constructor was used when initializing the instance. So
  * we are only considering class with only one <init>.
  *
- * The recorded values are those at the end of the constructor. Relies on
- * L17: no read outside the constructor, not even a racy one,
- * sees the default a field holds before the constructor's first store to it.
+ * The recorded values are those at the end of the constructor.
+ * Relies on L17, L18: no read outside the constructor sees a field's default
+ * value, neither a racy read nor a read of an object created without a
+ * constructor.
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,

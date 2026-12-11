@@ -15,13 +15,12 @@ namespace definitely_assigned_ifields {
 // Computes the set of ifields which every constructor of their class writes
 // before reading them or letting `this` escape, so that no read ordered after
 // construction sees their default value. A read that races with construction
-// still could; Redex assumes it does not, relying on L17. So
-// could a read of an object created
-// without a constructor (`Unsafe.allocateInstance`, JNI `AllocObject`); Redex
-// assumes every object of an app class ran one ("Objects created without a
-// constructor" there), except for fields that a keep rule stops Redex from
-// deleting or renaming, which are never in the set. This method assumes that
-// cfgs have been built, and exit-blocks calculated.
+// still could; Redex assumes it does not, relying on L17. So could a read of
+// an object created without a constructor (`Unsafe.allocateInstance`, JNI
+// `AllocObject`); Redex assumes every object of an app class ran one, relying
+// on L18. Fields that a keep rule stops Redex from deleting or renaming are
+// never in the set. This method assumes that cfgs have been built, and
+// exit-blocks calculated.
 UnorderedSet<const DexField*> get_definitely_assigned_ifields(
     const Scope& scope);
 } // namespace definitely_assigned_ifields

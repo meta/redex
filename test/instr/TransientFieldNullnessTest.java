@@ -21,6 +21,7 @@ import org.junit.Test;
  * deserialization it is null ({@code ObjectInputStream} skips {@code <init>}). {@code run} null-checks
  * {@code buffer} before calling a method on it; the bug is that IPCP proves the field non-null from
  * its {@code <init>} store and deletes the null-check, so the call dereferences null.
+ * Exercises L18.
  *
  * <p>The ProGuard config includes the production {@code Serializable} keep rule, which keeps
  * non-transient fields but not transient ones, so the crash reproduces under production semantics.

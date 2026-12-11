@@ -1287,13 +1287,10 @@ static void get_recurring_cores(const Config& config,
                                 CandidateInstructionCoresSet* recurring_cores) {
   AtomicMap<CandidateInstructionCores, size_t, CandidateInstructionCoresHasher>
       concurrent_cores;
-  walk::parallel::code(
-      scope,
+  walk::parallel::code_individually(
+      scope, can_outline_from_method,
       [&config, &ref_checker, &outlineability,
        &concurrent_cores](DexMethod* method, IRCode& code) {
-        if (!can_outline_from_method(method)) {
-          return;
-        }
         always_assert(code.cfg_built());
         code.cfg().calculate_exit_block();
         auto& cfg = code.cfg();
@@ -1605,26 +1602,24 @@ static void get_beneficial_candidates(
   ConcurrentMap<Candidate, CandidateInfo, CandidateHasher>
       concurrent_candidates;
   FindCandidatesStats stats;
-  walk::parallel::code(dex, [&config, &ref_checker, &recurring_cores,
-                             &concurrent_candidates, &outlineability,
-                             &stats](DexMethod* method, IRCode& code) {
-    if (!can_outline_from_method(method)) {
-      return;
-    }
-    auto method_candidates =
-        find_method_candidates(config, ref_checker, outlineability, method,
-                               code.cfg(), recurring_cores, &stats);
-    for (auto& p : UnorderedIterable(method_candidates)) {
-      std::vector<CandidateMethodLocation>& cmls = p.second;
-      concurrent_candidates.update(p.first,
-                                   [method, &cmls](const Candidate&,
-                                                   CandidateInfo& info,
-                                                   bool /* exists */) {
-                                     info.methods.emplace(method, cmls);
-                                     info.count += cmls.size();
-                                   });
-    }
-  });
+  walk::parallel::code_individually(
+      dex, can_outline_from_method,
+      [&config, &ref_checker, &recurring_cores, &concurrent_candidates,
+       &outlineability, &stats](DexMethod* method, IRCode& code) {
+        auto method_candidates =
+            find_method_candidates(config, ref_checker, outlineability, method,
+                                   code.cfg(), recurring_cores, &stats);
+        for (auto& p : UnorderedIterable(method_candidates)) {
+          std::vector<CandidateMethodLocation>& cmls = p.second;
+          concurrent_candidates.update(p.first,
+                                       [method, &cmls](const Candidate&,
+                                                       CandidateInfo& info,
+                                                       bool /* exists */) {
+                                         info.methods.emplace(method, cmls);
+                                         info.count += cmls.size();
+                                       });
+        }
+      });
 #define FOR_EACH(name) mgr.incr_metric("num_candidate_" #name, stats.name);
   STATS
 #undef FOR_EACH

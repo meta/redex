@@ -290,6 +290,7 @@ check_PROGRAMS = \
     type_util_test \
     typed_nonreturning_methods_test \
     uninitialized_objects_test \
+    unique_deobfuscated_names_test \
     unique_method_tracker_test \
     unknown_virtuals_test \
     unreachable_lowering_pass_test \
@@ -965,6 +966,8 @@ type_util_test_SOURCES = TypeUtilTest.cpp
 typed_nonreturning_methods_test_SOURCES = TypedNonReturningMethodsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 uninitialized_objects_test_SOURCES = UninitializedObjectsTest.cpp
+
+unique_deobfuscated_names_test_SOURCES = UniqueDeobfuscatedNamesTest.cpp
 
 unique_method_tracker_test_SOURCES = UniqueMethodTrackerTest.cpp
 unique_method_tracker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

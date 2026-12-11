@@ -9,6 +9,7 @@
 #include "Debug.h"
 #include "DexAssessments.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <json/value.h>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 #include "AnalysisUsage.h"
@@ -29,6 +31,7 @@
 #include "AssetManager.h"
 #include "ClassChecker.h"
 #include "CommandProfiling.h"
+#include "ConcurrentContainers.h"
 #include "ConfigFiles.h"
 #include "DexClass.h"
 #include "DexStructure.h"
@@ -373,10 +376,44 @@ class CheckUniqueDeobfuscatedNames {
   }
 
  private:
+  // Fails the run when two methods, or two fields, share a deobfuscated name.
+  // The walk that looks for a duplicate is parallel and only detects one; the
+  // in-order walk of `report_first_duplicate` then names the first duplicate,
+  // so the report does not depend on thread scheduling.
   void check_unique_deobfuscated_names(const char* pass_name,
                                        const Scope& scope) {
     TRACE(PM, 1, "Running check_unique_deobfuscated_names...");
     Timer t("check_unique_deobfuscated_names");
+    std::atomic<bool> has_duplicate{false};
+    InsertOnlyConcurrentSet<const DexString*> method_names;
+    walk::parallel::methods(scope, [&](DexMethod* dex_method) {
+      if (!method_names.insert(dex_method->get_deobfuscated_name_or_null())
+               .second) {
+        has_duplicate.store(true, std::memory_order_relaxed);
+      }
+    });
+    if (!has_duplicate.load(std::memory_order_relaxed)) {
+      // The views point into the fields' own names, which outlive the set.
+      InsertOnlyConcurrentSet<std::string_view> field_names;
+      walk::parallel::fields(scope, [&](DexField* dex_field) {
+        if (!field_names.insert(dex_field->get_deobfuscated_name()).second) {
+          has_duplicate.store(true, std::memory_order_relaxed);
+        }
+      });
+    }
+    if (has_duplicate.load(std::memory_order_relaxed)) {
+      report_first_duplicate(pass_name, scope);
+      not_reached_log(
+          "[%s] The parallel walk found a duplicate deobfuscated name that "
+          "the in-order walk did not",
+          pass_name);
+    }
+  }
+
+  // Prints the first method or field, in scope order, whose deobfuscated name
+  // an earlier one has, and exits. Returns when there is none.
+  static void report_first_duplicate(const char* pass_name,
+                                     const Scope& scope) {
     UnorderedMap<const DexString*, DexMethod*> method_names;
     walk::methods(scope, [&method_names, pass_name](DexMethod* dex_method) {
       const auto* deob = dex_method->get_deobfuscated_name_or_null();

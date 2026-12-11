@@ -1032,6 +1032,8 @@ class CodeTransformer final {
       always_assert(
           m_enum_util->m_config.breaking_reference_equality_allowlist.count(
               field->get_type()));
+      // Relies on L14: `Integer.valueOf` may allocate where
+      // the `sget-object` it replaces did not.
       auto ordinal_reg = allocate_temp();
       new_insns.push_back(
           dasm(OPCODE_CONST, {{VREG, ordinal_reg}, {LITERAL, ordinal}}));
@@ -2304,6 +2306,8 @@ class EnumTransformer final {
    * after <clinit> assigns it, reads the boxed constant. Erase the put
    * instructions that write enum values and synthetic $VALUES array, then
    * erase the dead instructions.
+   * Relies on L14: loading the boxed constant replaces an
+   * enum allocation that could fail.
    *
    * The code before the transformation:
    *

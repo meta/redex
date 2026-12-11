@@ -49,6 +49,9 @@ class ControlFlowGraph;
  * (invoke-static (v0 v2)
  *  "Lkotlin/jvm/internal/Intrinsics;.$WrCheckParameter_V1_3:
  *   (Ljava/lang/Object;I)V")
+ *
+ * Relies on L14: a failing check calls the builtin one frame deeper, from its
+ * wrapper, which may also build the message.
  */
 class RemoveNullcheckStringArg : public Pass {
  public:

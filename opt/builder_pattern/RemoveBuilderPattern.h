@@ -11,6 +11,7 @@
 
 namespace builder_pattern {
 
+// Relies on L14: removed builder allocations no longer fail.
 class RemoveBuilderPatternPass : public Pass {
  public:
   RemoveBuilderPatternPass() : Pass("RemoveBuilderPatternPass") {}

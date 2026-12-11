@@ -824,6 +824,8 @@ TEST_F(LocalDceTryTest, new_instances_infinite_loop) {
   EXPECT_CODE_EQ(ircode, expected_code.get());
 }
 
+// Exercises L14: moving each new-instance to its constructor call can delay an
+// OutOfMemoryError until after an earlier constructor runs.
 TEST_F(LocalDceTryTest, normalize_new_instances) {
   auto code = assembler::ircode_from_string(R"(
     (

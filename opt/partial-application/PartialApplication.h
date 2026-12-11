@@ -21,6 +21,7 @@ struct PartialApplicationConfig {
   size_t const_obj_or_none_cost_2{3};
 };
 
+// Relies on L14: calls go through an extra helper frame.
 class PartialApplicationPass : public Pass {
  public:
   PartialApplicationPass() : Pass("PartialApplicationPass") {}

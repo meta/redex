@@ -1064,6 +1064,7 @@ void cleanup_clinits_and_fields(
            it != cfg::InstructionIterable(clinit_cfg).end();
            it++) {
         auto* insn = it->insn;
+        // Relies on L14: the companion is no longer allocated.
         if (is_companion_new_instance(insn)) {
           auto mov_result_it = clinit_cfg.move_result_of(it);
           auto* init_null = new IRInstruction(OPCODE_CONST);

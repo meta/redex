@@ -19,6 +19,7 @@ namespace method_profiles {
 class MethodProfiles;
 } // namespace method_profiles
 
+// Relies on L14: split-off cases run one frame deeper.
 class SplitHugeSwitchPass : public Pass {
  public:
   struct Stats {

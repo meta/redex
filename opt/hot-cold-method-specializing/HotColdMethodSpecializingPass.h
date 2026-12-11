@@ -10,6 +10,7 @@
 #include "Pass.h"
 #include "Shrinker.h"
 
+// Relies on L14: cold code runs one frame deeper.
 class HotColdMethodSpecializingPass : public Pass {
  public:
   struct Stats {

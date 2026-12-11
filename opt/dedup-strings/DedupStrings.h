@@ -116,6 +116,7 @@ class DedupStrings {
   const baseline_profiles::BaselineProfile& m_baseline_profile;
 };
 
+// Relies on L14: each deduplicated load becomes a call.
 class DedupStringsPass : public Pass {
  public:
   DedupStringsPass() : Pass("DedupStringsPass") {}

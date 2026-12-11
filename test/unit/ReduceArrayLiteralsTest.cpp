@@ -215,6 +215,7 @@ TEST_F(ReduceArrayLiteralsTest, array_one_cyclic_element) {
   test(code_str, expected_str, 0, 0);
 }
 
+// Exercises L14: each chunk allocates another array.
 TEST_F(ReduceArrayLiteralsTest, array_more_than_max_elements) {
   DexMethod::make_method(
       "Ljava/lang/System;.arraycopy:"

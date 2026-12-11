@@ -558,6 +558,9 @@ void ReduceArrayLiterals::patch() {
   }
 }
 
+// Relies on L14: without chunks, the array is allocated at
+// its last element store; with chunks, the original array stays and each
+// chunk allocates a temporary array.
 void ReduceArrayLiterals::patch_new_array(
     const IRInstruction* new_array_insn,
     const std::vector<const IRInstruction*>& aput_insns) {

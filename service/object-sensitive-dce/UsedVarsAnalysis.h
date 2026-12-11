@@ -82,6 +82,7 @@ class FixpointIterator final
   // Relies on L05: a possible unchecked exception alone does not make an
   // instruction required, as for a call without side effects whose result is
   // unused, or a store into a non-escaping allocation that nothing reads.
+  // Relies on L14: an unused allocation is not required, though it may fail.
   bool is_required(const IRInstruction* insn,
                    const UsedVarsSet& used_vars) const;
 

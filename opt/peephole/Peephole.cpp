@@ -1170,6 +1170,8 @@ std::vector<Pattern> get_string_patterns() {
         const_literal(
             OPCODE_CONST, Register::C, Literal::Compare_Strings_A_B)}},
 
+      // Relies on L14: the Replace_ValueOf* patterns drop the
+      // String that valueOf may allocate.
       // It replaces valueOf on a boolean value by "true" or "false" directly.
       // String.valueof(true/false) ==> "true" or "false"
       {"Replace_ValueOfBoolean",
@@ -1601,6 +1603,7 @@ DexPattern const_class(Type type) {
   return {{OPCODE_CONST_CLASS}, {}, {}, type};
 };
 
+// Relies on L14: drops the getSimpleName() call, which may allocate.
 std::vector<Pattern> get_func_patterns() {
   return {
       {"Remove_LangClass_GetSimpleName",
@@ -1633,6 +1636,8 @@ DexPattern throw_exception(Register r) {
           {}};
 }
 
+// Relies on L14: drops the NullPointerException's allocation and constructor
+// call; throwing null makes the runtime allocate one.
 std::vector<Pattern> get_throw_empty_npe_patterns() {
   return {
       {"Simplify_throw_new_NullPointerException",

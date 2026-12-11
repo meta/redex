@@ -19,6 +19,7 @@ class TypeTags;
 // (`method::MethodHandlePins`), whose methods keep their prototypes, is
 // gathered at the first `lift_constants_from` call that has methods to lift
 // from, and reused by the later calls.
+// Relies on L14: a call through a generated stub runs one frame deeper.
 class ConstantLifting {
 
  public:

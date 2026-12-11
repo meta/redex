@@ -58,6 +58,7 @@ struct RegionEmission {
   LiveExits exits;
 };
 
+// Relies on L14: the split-off code runs one frame deeper.
 class SplitMethod {
  public:
   // Creates a new static method according to a splittable closure. A region

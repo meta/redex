@@ -9,6 +9,7 @@
 
 #include "Pass.h"
 
+// Relies on L14: drops the initializer's StringBuilder allocations.
 class StringConcatenatorPass : public Pass {
  public:
   StringConcatenatorPass() : Pass("StringConcatenatorPass") {}

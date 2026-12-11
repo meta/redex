@@ -9,6 +9,7 @@
 
 #include "Pass.h"
 
+// Relies on L14: removed allocations no longer fail.
 class RemoveBuildersPass : public Pass {
  public:
   RemoveBuildersPass() : Pass("RemoveBuildersPass") {}

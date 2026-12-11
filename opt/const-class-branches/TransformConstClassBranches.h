@@ -10,6 +10,7 @@
 #include "Pass.h"
 #include "PassManager.h"
 
+// Relies on L14: the class comparisons become a call of a name lookup helper.
 class TransformConstClassBranchesPass : public Pass {
  public:
   TransformConstClassBranchesPass() : Pass("TransformConstClassBranchesPass") {}

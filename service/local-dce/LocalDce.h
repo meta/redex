@@ -129,12 +129,15 @@ class LocalDce {
   // `ignore_pure_method_init_classes` is set and its method reference is in
   // `pure_methods`; with it, `dce()` replaces a dead `sget`, `new-instance`
   // or `invoke-static` by an `init-class` when `create_init_class_insn`
-  // makes one, and removes it otherwise.
+  // makes one, and removes it otherwise. Removing a dead allocation relies on
+  // L14.
   bool is_required(const cfg::ControlFlowGraph& cfg,
                    cfg::Block* b,
                    IRInstruction* inst,
                    const boost::dynamic_bitset<>& bliveness);
   bool assumenosideeffects(DexMethodRef* ref, DexMethod* meth);
+  // Relies on L14: moving a new-instance to its constructor
+  // call can delay its allocation failure.
   void normalize_new_instances(cfg::ControlFlowGraph& cfg);
   void prune_init_classes(cfg::ControlFlowGraph& cfg,
                           bool is_static,

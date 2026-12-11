@@ -30,6 +30,8 @@
  * the `<clinit>`'s class. Redex assumes its input keeps that rule, and the
  * pass assumes ResolveRefsPass ran earlier and bound field refs to their
  * definitions.
+ *
+ * Relies on L14: the initializer body runs one frame deeper.
  */
 class ClinitOutlinePass : public Pass {
  public:

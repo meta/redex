@@ -9,6 +9,7 @@
 
 #include "Pass.h"
 
+// Relies on L14: each use allocates its own lambda.
 class KotlinStatelessLambdaSingletonRemovalPass : public Pass {
 
  public:

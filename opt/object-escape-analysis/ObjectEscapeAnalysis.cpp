@@ -35,6 +35,8 @@
  * monitor instructions are removed, so on the null path they no longer throw
  * NullPointerException.
  *
+ * Relies on L14: removed allocations no longer fail.
+ *
  * The pass computes...
  * - method summaries, indicating whether a method allocates and returns an
  *   object that doesn't otherwise escape, and which method arguments don't

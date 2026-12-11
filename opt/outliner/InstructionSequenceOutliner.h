@@ -37,6 +37,7 @@ struct Config {
 
 } // namespace outliner
 
+// Relies on L14: outlined code runs one frame deeper.
 class InstructionSequenceOutliner : public Pass {
  public:
   InstructionSequenceOutliner() : Pass("InstructionSequenceOutlinerPass") {}

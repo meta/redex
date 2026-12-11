@@ -106,6 +106,7 @@ bool has_variable_srcs_size(IROpcode op);
  * new-array) are not listed: they are dead when unused.
  * Relies on L12: const-class, check-cast, instance-of and
  * new-array, which may load a class, are not listed.
+ * Relies on L14: allocations are not listed, so a dead one may be removed.
  */
 bool has_side_effects(IROpcode opc);
 

@@ -100,6 +100,7 @@ class Outliner {
       m_target_to_callsite_source_blocks;
 };
 
+// Relies on L14: builder allocations move from callers into helper methods.
 class StringBuilderOutlinerPass : public Pass {
  public:
   StringBuilderOutlinerPass() : Pass("StringBuilderOutlinerPass") {}

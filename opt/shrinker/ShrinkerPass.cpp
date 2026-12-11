@@ -11,6 +11,7 @@
 #include "ConstantPropagationAnalysis.h"
 #include "DexUtil.h"
 #include "InitClassesWithSideEffects.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "ScopedMetrics.h"
 #include "Shrinker.h"
@@ -66,11 +67,9 @@ void ShrinkerPass::run_pass(DexStoresVector& stores,
                               conf.get_finalish_field_names(), {},
                               mgr.get_redex_options().package_name);
 
-  walk::parallel::code(scope, [&](DexMethod* method, IRCode&) {
-    if (!method->rstate.no_optimizations()) {
-      shrinker.shrink_method(method);
-    }
-  });
+  walk::parallel::methods_individually(
+      scope, method::is_optimizable,
+      [&](DexMethod* method) { shrinker.shrink_method(method); });
 
   mgr.incr_metric("methods_shrunk", shrinker.get_methods_shrunk());
   mgr.incr_metric(

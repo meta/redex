@@ -3221,6 +3221,17 @@ bool ControlFlowGraph::insert_after(const InstructionIterator& position,
   return insert_after(position, insns.begin(), insns.end());
 }
 
+bool ControlFlowGraph::violation_fixes_disabled() {
+  return g_redex->disable_violation_fixes;
+}
+
+bool ControlFlowGraph::needs_source_block_at(Block* b,
+                                             const IRList::iterator& pos,
+                                             const IRInstruction* replaced) {
+  return g_redex->disable_violation_fixes ||
+         source_blocks::first_uncovered_insn(b, pos, replaced).has_value();
+}
+
 void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
     Block* b,
     const IRList::iterator& first,

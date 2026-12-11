@@ -2090,6 +2090,150 @@ TEST_F(ControlFlowTest, insertion_split_copies_inserted_source_block) {
   EXPECT_EQ(copied->get_val(0), std::optional<float>(0.5f));
 }
 
+// With chained source blocks, the latest source block before the insertion
+// point is the last one of the chain, not its head.
+TEST_F(ControlFlowTest, insertion_split_copies_last_source_block_of_chain) {
+  auto check = [&](float expected) {
+    auto saved_style = IRList::CONSECUTIVE_STYLE;
+    IRList::CONSECUTIVE_STYLE = IRList::ConsecutiveStyle::kChain;
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (:main)
+        (.src_block "LFoo;.bar:()V" 1 (0.1 1.0) (0.1 1.0) (0.1 1.0))
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (.try_start foo)
+        (.src_block "LFoo;.bar:()V" 2 (100.0 1.0) (100.0 1.0) (100.0 1.0))
+        (.src_block "LFoo;.bar:()V" 3 (2.0 1.0) (2.0 1.0) (2.0 1.0))
+        (add-int v1 v1 v1)
+        (aput-object v0 v1 v2)
+        (goto :return)
+        (.try_end foo)
+
+        (:return)
+        (return v1)
+
+        (:catch)
+        (.catch (foo))
+        (.src_block "LFoo;.bar:()V" 4 (0.4 1.0) (0.4 1.0) (0.4 1.0))
+        (const v1 0)
+        (return v1)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    cfg.simplify();
+    IRList::CONSECUTIVE_STYLE = saved_style;
+
+    auto ii = cfg::InstructionIterable(cfg);
+    auto add_it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+      return mie.insn->opcode() == OPCODE_ADD_INT;
+    });
+    ASSERT_FALSE(add_it.is_end());
+    auto* head = source_blocks::get_first_source_block(add_it.block());
+    ASSERT_NE(head, nullptr);
+    ASSERT_NE(head->next, nullptr);
+    ASSERT_EQ(head->next->next, nullptr);
+
+    auto* div = new IRInstruction(OPCODE_DIV_INT);
+    div->set_srcs_size(2);
+    div->set_src(0, 2);
+    div->set_src(1, 2);
+    auto* move_result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+    move_result->set_dest(2);
+    auto* const_after_split = new IRInstruction(OPCODE_CONST);
+    const_after_split->set_dest(4)->set_literal(1);
+    cfg.insert_before(add_it, std::vector<IRInstruction*>{div, move_result,
+                                                          const_after_split});
+
+    auto* split_block = cfg.find_insn(const_after_split).block();
+    EXPECT_NE(split_block, cfg.find_insn(div).block());
+    auto* copied = source_blocks::get_first_source_block(split_block);
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(copied->id, SourceBlock::kSyntheticId);
+    EXPECT_EQ(copied->get_val(0), std::optional<float>(expected));
+  };
+  check(2.0f);
+
+  // With `disable_violation_fixes`, the copy is of the head of the chain, as
+  // before.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  check(100.0f);
+}
+
+// An inserted source block may itself be a chain: the new block starts with a
+// copy of the last source block of that chain.
+TEST_F(ControlFlowTest, insertion_split_copies_last_of_inserted_chain) {
+  auto check = [&](float expected) {
+    auto code = assembler::ircode_from_string(R"(
+      (
+        (:main)
+        (.src_block "LFoo;.bar:()V" 1 (0.1 1.0) (0.1 1.0) (0.1 1.0))
+        (load-param-object v0)
+        (load-param-object v1)
+        (load-param v2)
+        (.try_start foo)
+        (.src_block "LFoo;.bar:()V" 2 (0.2 1.0) (0.2 1.0) (0.2 1.0))
+        (add-int v1 v1 v1)
+        (aput-object v0 v1 v2)
+        (goto :return)
+        (.try_end foo)
+
+        (:return)
+        (return v1)
+
+        (:catch)
+        (.catch (foo))
+        (.src_block "LFoo;.bar:()V" 3 (0.3 1.0) (0.3 1.0) (0.3 1.0))
+        (const v1 0)
+        (return v1)
+      )
+    )");
+    code->build_cfg();
+    auto& cfg = code->cfg();
+    auto ii = cfg::InstructionIterable(cfg);
+    auto add_it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+      return mie.insn->opcode() == OPCODE_ADD_INT;
+    });
+    ASSERT_FALSE(add_it.is_end());
+    auto* existing = source_blocks::get_first_source_block(add_it.block());
+    ASSERT_NE(existing, nullptr);
+    auto chain = source_blocks::clone_as_synthetic(
+        existing, nullptr, SourceBlock::Val(0.5f, 1.0f));
+    chain->append(source_blocks::clone_as_synthetic(
+        existing, nullptr, SourceBlock::Val(0.7f, 1.0f)));
+    auto* div = new IRInstruction(OPCODE_DIV_INT);
+    div->set_srcs_size(2);
+    div->set_src(0, 2);
+    div->set_src(1, 2);
+    auto* move_result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+    move_result->set_dest(2);
+    auto* const_after_split = new IRInstruction(OPCODE_CONST);
+    const_after_split->set_dest(4)->set_literal(1);
+    std::vector<cfg::ControlFlowGraph::InsertVariant> to_insert;
+    to_insert.emplace_back(std::move(chain));
+    to_insert.emplace_back(div);
+    to_insert.emplace_back(move_result);
+    to_insert.emplace_back(const_after_split);
+    cfg.insert_before(add_it, to_insert.begin(), to_insert.end());
+
+    auto* split_block = cfg.find_insn(const_after_split).block();
+    EXPECT_NE(split_block, cfg.find_insn(div).block());
+    auto* copied = source_blocks::get_first_source_block(split_block);
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(copied->get_val(0), std::optional<float>(expected));
+  };
+  check(0.7f);
+
+  // With `disable_violation_fixes`, the copy is of the head of the inserted
+  // chain, as before.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  check(0.5f);
+}
+
 namespace {
 
 IRInstruction* make_array_length(reg_t src) {

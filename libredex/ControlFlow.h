@@ -1837,16 +1837,23 @@ bool ControlFlowGraph::insert_before_entry(Block* b,
   bool ended_block = false;
   // We might need to propagate source blocks if we create a block.
   // Only a split needs the latest source block before `pos` in the current
-  // block, so it is found just before the first split rather than on every
-  // call: a scan per call makes many inserts into one large block quadratic.
+  // block (the last one of its chain), so it is found just before the first
+  // split rather than on every call: a scan per call makes many inserts into
+  // one large block quadratic.
   std::optional<SourceBlock*> last_src_block;
+  // The source block a chain contributes as the latest one: its last. With
+  // `disable_violation_fixes`, its head, as before.
+  auto latest_of_chain = [](SourceBlock* head) {
+    return violation_fixes_disabled() ? head : head->get_last_in_chain();
+  };
   auto find_last_src_block = [&]() {
     if (!last_src_block) {
       auto it = std::find_if(IRList::reverse_iterator(pos), b->rend(),
                              [](const MethodItemEntry& mie) {
                                return mie.type == MFLOW_SOURCE_BLOCK;
                              });
-      last_src_block = it == b->rend() ? nullptr : it->src_block.get();
+      last_src_block =
+          it == b->rend() ? nullptr : latest_of_chain(it->src_block.get());
     }
   };
 
@@ -2004,11 +2011,11 @@ bool ControlFlowGraph::insert_before_entry(Block* b,
         pos = succ->begin();
       }
     } else if (std::holds_alternative<std::unique_ptr<SourceBlock>>(v)) {
-      last_src_block =
+      last_src_block = latest_of_chain(
           b->m_entries
               .insert_before(
                   pos, std::get<std::unique_ptr<SourceBlock>>(std::move(v)))
-              ->src_block.get();
+              ->src_block.get());
       insert_source_block = false;
     } else if (std::holds_alternative<std::unique_ptr<DexPosition>>(v)) {
       // The copy waits for what follows: an inserted source block takes its

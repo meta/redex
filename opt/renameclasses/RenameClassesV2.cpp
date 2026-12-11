@@ -962,13 +962,10 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
         // VoltronModuleMetadataHelper has certain assumptions about the
         // consecutiveness of the global class indices for non-root stores,
         // so we are not doing anything fancy here.
-        if (next_index + dex.size() > pow_base(digits)) {
+        if (!evolve_name_mapping(digits, dex, unrenamable_classes,
+                                 &name_mapping, &next_index)) {
           return std::nullopt;
         }
-        bool fits = evolve_name_mapping(digits, dex, unrenamable_classes,
-                                        &name_mapping, &next_index);
-        always_assert_log(fits, "module classes need more than %zu digits",
-                          digits);
       } else if (!evolve_name_mapping_avoiding_collisions(
                      digits, dex, unrenamable_classes, &name_mapping,
                      &next_index, &skipped_indices, avoided_collisions)) {

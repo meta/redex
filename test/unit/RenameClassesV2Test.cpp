@@ -27,9 +27,11 @@ struct StoreSpec {
 
 class RenameClassesV2Test : public RedexTest {
  protected:
-  // Creates `count` empty classes named `<prefix><i>`, all force-renamed.
+  // Creates `count` empty classes named `<prefix><i>`. Renamable classes are
+  // force-renamed; the others must be kept by the pass configuration.
   static std::vector<DexClass*> make_classes(const std::string& prefix,
-                                             uint32_t count) {
+                                             uint32_t count,
+                                             bool renamable = true) {
     std::vector<DexClass*> classes;
     classes.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -37,7 +39,9 @@ class RenameClassesV2Test : public RedexTest {
           DexType::make_type("L" + prefix + std::to_string(i) + ";"));
       cc.set_super(type::java_lang_Object());
       auto* cls = cc.create();
-      cls->rstate.set_force_rename();
+      if (renamable) {
+        cls->rstate.set_force_rename();
+      }
       classes.push_back(cls);
     }
     return classes;
@@ -177,6 +181,25 @@ TEST_F(RenameClassesV2Test, collisionAvoidanceRetriesWithOneMoreDigit) {
     EXPECT_EQ(name.size(), 6u) << name;
   }
   EXPECT_EQ(metrics.at("num_digits"), 2);
+}
+
+// A module dex fits when its renamed classes fit. Its kept classes still take
+// index slots, but they get no names. Here the root classes use up about
+// 91,000 indices while avoiding collisions, so the module's 140,000 renamed
+// classes end below 62^3, while its 10,000 kept classes at the end run past
+// it.
+TEST_F(RenameClassesV2Test, moduleKeptClassesPastItsLastNameDoNotWiden) {
+  auto root = make_classes("Root", 20000);
+  auto module = make_classes("Mod", 140000);
+  auto kept = make_classes("kept/Kept", 10000, /* renamable */ false);
+  module.insert(module.end(), kept.begin(), kept.end());
+  Json::Value pass_json(Json::objectValue);
+  pass_json["avoid_type_lookup_table_collisions"] = true;
+  pass_json["dont_rename_packages"].append("kept/");
+  run({{"classes", {root}}, {"module", {module}}}, pass_json);
+  EXPECT_EQ(module[139999]->get_name()->str(), "LX/yCo;");
+  EXPECT_EQ(kept.back()->get_name()->str(), "Lkept/Kept9999;");
+  EXPECT_EQ(metrics.at("num_digits"), 3);
 }
 
 } // namespace

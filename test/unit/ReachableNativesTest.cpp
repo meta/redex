@@ -235,7 +235,7 @@ class ReachableNativesTest : public RedexTest {
     Json::Value global_config(Json::objectValue);
     global_config["ReachableNativesPass"]["analyze_load_library"] = true;
     global_config["redex"]["passes"].append("ReachableNativesPass");
-    global_config["redex"]["passes"].append("InBetweenPass");
+    global_config["redex"]["passes"].append("CallbackPass");
     global_config["redex"]["passes"].append("ReachableNativesPass");
     ConfigFiles conf(global_config);
     conf.parse_global_config();
@@ -243,7 +243,9 @@ class ReachableNativesTest : public RedexTest {
     conf.set_outdir(tmp_dir.path);
 
     ReachableNativesPass pass;
-    InBetweenPass in_between_pass(in_between);
+    // Stands in for the passes that run between the two ReachableNativesPass
+    // runs, and can rewrite the code the final analysis sees.
+    CallbackPass in_between_pass(in_between);
     PassManager manager({&pass, &in_between_pass}, conf, RedexOptions{});
     manager.run_passes(stores, conf);
 
@@ -256,27 +258,6 @@ class ReachableNativesTest : public RedexTest {
     return {read("redex-live-load-library.txt"),
             read("redex-dead-load-library.txt")};
   }
-
- private:
-  // Stands in for the passes that run between the two ReachableNativesPass
-  // runs, and can rewrite the code the final analysis sees.
-  class InBetweenPass : public Pass {
-   public:
-    explicit InBetweenPass(std::function<void()> fn)
-        : Pass("InBetweenPass"), m_fn(std::move(fn)) {}
-
-    redex_properties::PropertyInteractions get_property_interactions()
-        const override {
-      return {};
-    }
-
-    void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override {
-      m_fn();
-    }
-
-   private:
-    std::function<void()> m_fn;
-  };
 };
 
 // An app that links no native libraries never pulls in SoLoader. That used to

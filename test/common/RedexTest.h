@@ -25,6 +25,7 @@
 #include "DexStore.h"
 #include "IRAssembler.h"
 #include "IRList.h"
+#include "Pass.h"
 #include "PassManager.h"
 #include "ProguardConfiguration.h"
 #include "ProguardMap.h"
@@ -80,6 +81,29 @@ struct ScopedConsecutiveStyle {
   ScopedConsecutiveStyle& operator=(const ScopedConsecutiveStyle&) = delete;
 
   IRList::ConsecutiveStyle m_previous;
+};
+
+// A pass that only runs `fn`. Listed after another pass, it lets a test
+// read or change the code as the next pass will see it: each CFG already
+// simplified, as PassManager does after every pass. After the last pass,
+// PassManager clears every CFG, so none is left once `run_passes`
+// returns.
+class CallbackPass : public Pass {
+ public:
+  explicit CallbackPass(std::function<void()> fn)
+      : Pass("CallbackPass"), m_fn(std::move(fn)) {}
+
+  redex_properties::PropertyInteractions get_property_interactions()
+      const override {
+    return {};
+  }
+
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override {
+    m_fn();
+  }
+
+ private:
+  std::function<void()> m_fn;
 };
 
 struct RedexTest : public testing::Test {

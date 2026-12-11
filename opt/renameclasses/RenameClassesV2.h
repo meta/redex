@@ -155,6 +155,40 @@ class RenameClassesPassV2 : public Pass {
                          const ClassHierarchy& class_hierarchy,
                          PassManager& mgr);
 
+  // How generated names use their digits; see `make_class_name`. A layout
+  // needs at least one minimum digit, fewer than 62 wide markers, and names of
+  // at most six digits.
+  struct NameLayout {
+    // Width of the shortest names.
+    size_t min_digits;
+    // How many of the highest base-62 digits start names one digit wider than
+    // `min_digits`.
+    size_t wide_markers;
+
+    // Width of the widest names.
+    size_t max_digits() const {
+      return min_digits + (wide_markers > 0 ? 1 : 0);
+    }
+
+    // How many indices get names of `min_digits` digits. The wider names
+    // follow them.
+    uint64_t narrow_capacity() const;
+
+    // How many indices get names.
+    uint64_t capacity() const;
+
+    // The layout with one more wide marker. With all 62 digits as markers,
+    // every name would be one digit wider than `min_digits`, which is the
+    // layout with one more minimum digit and no markers.
+    NameLayout with_one_more_marker() const;
+
+    // Whether every name decodes to a value a Java int holds.
+    bool values_fit_java_int() const;
+  };
+
+  std::optional<std::string> make_class_name(uint32_t index,
+                                             const NameLayout& layout) const;
+
  private:
   UnorderedSet<const DexType*> build_force_rename_hierarchies(
       PassManager&, Scope&, const ClassHierarchy&);
@@ -185,9 +219,9 @@ class RenameClassesPassV2 : public Pass {
 
   std::optional<rewriter::TypeStringMap> get_name_mapping(
       const DexStoresVector& stores,
-      size_t digits,
+      const NameLayout& layout,
       const UnorderedSet<DexClass*>& unrenamable_classes);
-  bool evolve_name_mapping(size_t digits,
+  bool evolve_name_mapping(const NameLayout& layout,
                            const DexClasses& dex,
                            const UnorderedSet<DexClass*>& unrenamable_classes,
                            rewriter::TypeStringMap* name_mapping,
@@ -196,11 +230,11 @@ class RenameClassesPassV2 : public Pass {
   std::optional<rewriter::TypeStringMap> get_name_mapping_avoiding_collisions(
       const DexStoresVector& stores,
       const UnorderedSet<DexClass*>& unrenamable_classes,
-      size_t digits,
+      const NameLayout& layout,
       size_t* avoided_collisions,
       size_t* skipped_indices_count);
   bool evolve_name_mapping_avoiding_collisions(
-      size_t digits,
+      const NameLayout& layout,
       const DexClasses& dex,
       const UnorderedSet<DexClass*>& unrenamable_classes,
       rewriter::TypeStringMap* name_mapping,
@@ -215,8 +249,7 @@ class RenameClassesPassV2 : public Pass {
                                  PassManager& mgr);
 
   std::string prepend_package_prefix(const char* descriptor) const;
-  std::optional<std::string> make_class_name(uint32_t index,
-                                             size_t digits) const;
+  std::string encode_class_name(uint32_t value, size_t digits) const;
 
   uint32_t m_base_strings_size = 0;
   uint32_t m_ren_strings_size = 0;

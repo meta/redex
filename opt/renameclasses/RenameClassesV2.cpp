@@ -9,6 +9,7 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/regex.hpp>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -99,12 +100,29 @@ bool dont_rename_reason_to_metric_per_rule(DontRenameReasonCode reason) {
   }
 }
 
-uint64_t pow_base(size_t exponent) {
+constexpr uint64_t pow_base(size_t exponent) {
   uint64_t result = 1;
   for (size_t i = 0; i < exponent; i++) {
     result *= Locator::global_class_index_digits_base;
   }
   return result;
+}
+
+// A Java int holds every five-digit base-62 value but not every six-digit one.
+constexpr size_t JAVA_INT_DIGITS = 5;
+static_assert(pow_base(JAVA_INT_DIGITS) - 1 <=
+              static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+static_assert(pow_base(JAVA_INT_DIGITS + 1) - 1 >
+              static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+
+void assert_valid(const RenameClassesPassV2::NameLayout& layout) {
+  always_assert_log(
+      layout.min_digits >= 1 &&
+          layout.wide_markers < Locator::global_class_index_digits_base &&
+          layout.min_digits <= Locator::global_class_index_digits_max -
+                                   (layout.wide_markers > 0 ? 1 : 0),
+      "invalid class name layout with %zu minimum digits and %zu wide markers",
+      layout.min_digits, layout.wide_markers);
 }
 
 // Returns the number of base-62 digits needed to write `index`.
@@ -118,23 +136,76 @@ size_t count_digits(uint64_t index) {
 
 } // namespace
 
-// Returns the class descriptor that writes `index` with `digits` base-62
-// digits, such as `LX/0a;`, or nullopt when `index` needs more digits.
-std::optional<std::string> RenameClassesPassV2::make_class_name(
-    uint32_t index, size_t digits) const {
-  if (index >= pow_base(digits)) {
-    return std::nullopt;
-  }
+// Returns the class descriptor that writes `value` with `digits` base-62
+// digits, such as `LX/0a;`.
+std::string RenameClassesPassV2::encode_class_name(uint32_t value,
+                                                   size_t digits) const {
+  const uint64_t names_of_width = pow_base(digits);
+  redex_assert(value < names_of_width);
   std::array<char, Locator::encoded_global_class_index_max> array;
   char* descriptor = array.data();
-  always_assert(index != Locator::invalid_global_class_index);
-  Locator::encodeGlobalClassIndex(index, digits, descriptor);
+  always_assert(value != Locator::invalid_global_class_index);
+  Locator::encodeGlobalClassIndex(value, digits, descriptor);
   always_assert_log(
-      facebook::Locator::decodeGlobalClassIndex(descriptor) == index,
+      facebook::Locator::decodeGlobalClassIndex(descriptor) == value,
       "global class index didn't roundtrip; %s generated from "
       "%u parsed to %u",
-      descriptor, index, facebook::Locator::decodeGlobalClassIndex(descriptor));
+      descriptor, value, facebook::Locator::decodeGlobalClassIndex(descriptor));
   return prepend_package_prefix(descriptor);
+}
+
+uint64_t RenameClassesPassV2::NameLayout::narrow_capacity() const {
+  assert_valid(*this);
+  return (Locator::global_class_index_digits_base - wide_markers) *
+         pow_base(min_digits - 1);
+}
+
+uint64_t RenameClassesPassV2::NameLayout::capacity() const {
+  return narrow_capacity() + wide_markers * pow_base(min_digits);
+}
+
+RenameClassesPassV2::NameLayout
+RenameClassesPassV2::NameLayout::with_one_more_marker() const {
+  assert_valid(*this);
+  if (wide_markers + 1 == Locator::global_class_index_digits_base) {
+    return NameLayout{min_digits + 1, 0};
+  }
+  return NameLayout{min_digits, wide_markers + 1};
+}
+
+bool RenameClassesPassV2::NameLayout::values_fit_java_int() const {
+  return max_digits() <= JAVA_INT_DIGITS;
+}
+
+// Names are "LX/<digits>;" with base-62 digits '0'-'9', 'A'-'Z', 'a'-'z',
+// which sort in that order. The names of the minimum width come first and
+// start with any digit but the `wide_markers` highest ones ('z', 'y', ...),
+// which start the names one digit wider. For example, with a three-digit
+// minimum and one wide marker, names run from "000" through "yzz", then from
+// "z000" through "zzzz". So a larger index gets a larger name, both as a
+// string and as a decoded base-62 value, which RenameClassChecker and
+// the runtime module lookup rely on: a name of w digits decodes below 62^w,
+// and a wider name starts with a marker, which is never '0', so it decodes to
+// at least 62^w. The first digits of a wider name never form a shorter name,
+// because shorter names never start with a marker. Returns nullopt when
+// `index` does not fit the layout.
+std::optional<std::string> RenameClassesPassV2::make_class_name(
+    uint32_t index, const NameLayout& layout) const {
+  assert_valid(layout);
+  if (index >= layout.capacity()) {
+    return std::nullopt;
+  }
+  const uint64_t narrow = layout.narrow_capacity();
+  if (index < narrow) {
+    return encode_class_name(index, layout.min_digits);
+  }
+  // The first wide index, `narrow`, gets the lowest marker followed by zeros,
+  // which is the value 62 * narrow; later wide indices follow it.
+  const uint64_t value =
+      index + (Locator::global_class_index_digits_base - 1) * narrow;
+  always_assert_log(value < Locator::invalid_global_class_index,
+                    "class index %u needs a name beyond 32-bit values", index);
+  return encode_class_name(static_cast<uint32_t>(value), layout.min_digits + 1);
 }
 
 // Returns idx of the vector of packages if the given class name matches, or -1
@@ -735,7 +806,7 @@ UnorderedSet<DexClass*> RenameClassesPassV2::get_renamable_classes(
 }
 
 bool RenameClassesPassV2::evolve_name_mapping(
-    size_t digits,
+    const NameLayout& layout,
     const DexClasses& dex,
     const UnorderedSet<DexClass*>& unrenamable_classes,
     rewriter::TypeStringMap* name_mapping,
@@ -750,7 +821,7 @@ bool RenameClassesPassV2::evolve_name_mapping(
 
     uint32_t globalClassIndex =
         *nextGlobalClassIndex + static_cast<uint32_t>(i);
-    auto prefixed_descriptor = make_class_name(globalClassIndex, digits);
+    auto prefixed_descriptor = make_class_name(globalClassIndex, layout);
     if (!prefixed_descriptor) {
       return false;
     }
@@ -806,13 +877,13 @@ UnorderedSet<DexClass*> RenameClassesPassV2::get_unrenamable_classes(
 
 std::optional<rewriter::TypeStringMap> RenameClassesPassV2::get_name_mapping(
     const DexStoresVector& stores,
-    size_t digits,
+    const NameLayout& layout,
     const UnorderedSet<DexClass*>& unrenamable_classes) {
   rewriter::TypeStringMap name_mapping;
   uint32_t nextGlobalClassIndex = 0;
   for (const auto& store : stores) {
     for (const auto& dex : store.get_dexen()) {
-      if (!evolve_name_mapping(digits, dex, unrenamable_classes, &name_mapping,
+      if (!evolve_name_mapping(layout, dex, unrenamable_classes, &name_mapping,
                                &nextGlobalClassIndex)) {
         return std::nullopt;
       }
@@ -871,7 +942,7 @@ void ArtTypeLookupTable::insert(uint32_t hash) {
 }
 
 bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
-    size_t digits,
+    const NameLayout& layout,
     const DexClasses& dex,
     const UnorderedSet<DexClass*>& unrenamable_classes,
     rewriter::TypeStringMap* name_mapping,
@@ -912,7 +983,7 @@ bool RenameClassesPassV2::evolve_name_mapping_avoiding_collisions(
         index = (*next_index)++;
       }
 
-      auto name = make_class_name(index, digits);
+      auto name = make_class_name(index, layout);
       if (!name) {
         return false;
       }
@@ -949,7 +1020,7 @@ std::optional<rewriter::TypeStringMap>
 RenameClassesPassV2::get_name_mapping_avoiding_collisions(
     const DexStoresVector& stores,
     const UnorderedSet<DexClass*>& unrenamable_classes,
-    size_t digits,
+    const NameLayout& layout,
     size_t* avoided_collisions,
     size_t* skipped_indices_count) {
   rewriter::TypeStringMap name_mapping;
@@ -962,12 +1033,12 @@ RenameClassesPassV2::get_name_mapping_avoiding_collisions(
         // VoltronModuleMetadataHelper has certain assumptions about the
         // consecutiveness of the global class indices for non-root stores,
         // so we are not doing anything fancy here.
-        if (!evolve_name_mapping(digits, dex, unrenamable_classes,
+        if (!evolve_name_mapping(layout, dex, unrenamable_classes,
                                  &name_mapping, &next_index)) {
           return std::nullopt;
         }
       } else if (!evolve_name_mapping_avoiding_collisions(
-                     digits, dex, unrenamable_classes, &name_mapping,
+                     layout, dex, unrenamable_classes, &name_mapping,
                      &next_index, &skipped_indices, avoided_collisions)) {
         return std::nullopt;
       }
@@ -1125,10 +1196,11 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
 
   // encode the whole sequence as base 62: [0 - 9], [A - Z], [a - z]
   size_t last_index = scope.empty() ? 0 : scope.size() - 1;
-  size_t digits = count_digits(last_index);
+  NameLayout layout{count_digits(last_index), 0};
   TRACE(RENAME, 1,
-        "Total classes in scope for renaming: %zu chosen number of digits: %zu",
-        scope.size(), digits);
+        "Total classes in scope for renaming: %zu minimum number of digits: "
+        "%zu",
+        scope.size(), layout.min_digits);
 
   auto renamable_classes = get_renamable_classes(scope, conf, mgr);
   auto unrenamable_classes =
@@ -1144,20 +1216,20 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
   std::optional<rewriter::TypeStringMap> maybe_name_mapping;
   while (true) {
     always_assert_log(
-        digits <= Locator::global_class_index_digits_max,
+        layout.min_digits <= Locator::global_class_index_digits_max,
         "exceeded maximum number of digits for global class index: %zu",
-        digits);
+        layout.min_digits);
     maybe_name_mapping =
         avoid_type_lookup_table_collisions
             ? get_name_mapping_avoiding_collisions(stores, unrenamable_classes,
-                                                   digits, &avoided_collisions,
+                                                   layout, &avoided_collisions,
                                                    &skipped_indices)
-            : get_name_mapping(stores, digits, unrenamable_classes);
+            : get_name_mapping(stores, layout, unrenamable_classes);
     if (maybe_name_mapping) {
       break;
     }
-    ++digits;
-    TRACE(RENAME, 1, "Increasing digits to %zu", digits);
+    ++layout.min_digits;
+    TRACE(RENAME, 1, "Increasing digits to %zu", layout.min_digits);
   }
   auto& name_mapping = *maybe_name_mapping;
 
@@ -1178,7 +1250,7 @@ void RenameClassesPassV2::run_pass(DexStoresVector& stores,
 
   rename_classes(scope, name_mapping, mgr);
 
-  mgr.incr_metric(METRIC_DIGITS, digits);
+  mgr.incr_metric(METRIC_DIGITS, layout.min_digits);
 
   TRACE(RENAME, 1, "String savings, at least %u-%u = %u bytes ",
         m_base_strings_size, m_ren_strings_size,

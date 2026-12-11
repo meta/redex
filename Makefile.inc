@@ -36,6 +36,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/delsuper \
 	-I$(top_srcdir)/opt/evaluate_type_checks \
 	-I$(top_srcdir)/opt/final_inline \
+	-I$(top_srcdir)/opt/hot-cold-method-specializing \
 	-I$(top_srcdir)/opt/init-classes \
 	-I$(top_srcdir)/opt/insert-source-blocks \
 	-I$(top_srcdir)/opt/insert_debug_info \
@@ -48,6 +49,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/make-public \
 	-I$(top_srcdir)/opt/merge_interface \
 	-I$(top_srcdir)/opt/methodinline \
+	-I$(top_srcdir)/opt/nopper \
 	-I$(top_srcdir)/opt/nullcheck_conversion \
 	-I$(top_srcdir)/opt/obfuscate \
 	-I$(top_srcdir)/opt/obfuscate_resources \
@@ -103,6 +105,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/track_resources \
 	-I$(top_srcdir)/opt/type-analysis \
 	-I$(top_srcdir)/opt/unmark_proguard_keep \
+	-I$(top_srcdir)/opt/unreachable \
 	-I$(top_srcdir)/opt/unreferenced_interfaces \
 	-I$(top_srcdir)/opt/unterface \
 	-I$(top_srcdir)/opt/up-code-motion \

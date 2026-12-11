@@ -973,6 +973,7 @@ TEST_F(MethodSplitterTest, SplitHotColdSwitch) {
       (.pos:dbg_0 "LFoo;.bar:(I)I" RedexGenerated 0)
       (invoke-static (v0) "LFoo;.bar$split$hot_cold0:(I)I")
       (move-result v0)
+      (.src_block "LFoo;.bar:(I)I" 4294967295 (0.0 0.0))
       (return v0)
     (:c 2)
       (.src_block "LFoo;.bar:()V" 5 (0.5 0.5))

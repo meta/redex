@@ -878,10 +878,11 @@ class ControlFlowGraph {
   //    `InsertSourceBlocksPass` gives the code after a throwing instruction
   //    one, unless the instruction's segment has none, the instruction is the
   //    last one inserted and may still get a move-result, or
-  //    `disable_violation_fixes` is set. The instruction's own segment, when
-  //    it has no source block, gets a synthetic copy of the source block of
-  //    the segment the instructions were inserted into, if that one follows
-  //    them.
+  //    `disable_violation_fixes` is set. A move-result inserted later, on its
+  //    own, completes the instruction before it, which gets the copy then.
+  //    The instruction's own segment, when it has no source block, gets a
+  //    synthetic copy of the source block of the segment the instructions were
+  //    inserted into, if that one follows them.
   //
   // insert insns before position
   // return a boolean:

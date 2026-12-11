@@ -2254,7 +2254,8 @@ TEST_F(ControlFlowTest,
 }
 
 // An invoke inserted last may still get its move-result in a later insert, and
-// nothing may come between the two.
+// nothing may come between the two. The move-result completes the invoke, and
+// the code after it gets the copy then.
 TEST_F(ControlFlowTest,
        insertion_without_throw_edges_keeps_invoke_move_result) {
   auto code = assembler::ircode_from_string(R"(
@@ -2279,6 +2280,7 @@ TEST_F(ControlFlowTest,
       (.src_block "LFoo;.bar:()V" 1 (0.5 1.0))
       (invoke-static () "LFoo;.baz:()I")
       (move-result v1)
+      (.src_block "LFoo;.bar:()V" 4294967295 (0.5 1.0))
       (const v0 1)
       (return-void)
     )

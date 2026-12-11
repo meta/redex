@@ -3236,7 +3236,23 @@ void ControlFlowGraph::copy_source_blocks_after_inserted_throws(
   auto is_source_block_or_segment_end = [&](const MethodItemEntry& mie) {
     return mie.type == MFLOW_SOURCE_BLOCK || is_segment_end(mie);
   };
-  for (auto it = first; it != last; ++it) {
+  auto is_opcode = [](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE;
+  };
+  // A move-result inserted on its own completes the instruction before it,
+  // which an earlier call inserted without a copy after it.
+  auto start = first;
+  if (auto first_insn = std::find_if(first, last, is_opcode);
+      first_insn != last &&
+      opcode::is_move_result_any(first_insn->insn->opcode())) {
+    auto prev_insn =
+        std::find_if(IRList::reverse_iterator(first), b->rend(), is_opcode);
+    if (prev_insn != b->rend() &&
+        opcode::may_throw(prev_insn->insn->opcode())) {
+      start = std::prev(prev_insn.base());
+    }
+  }
+  for (auto it = start; it != last; ++it) {
     if (it->type != MFLOW_OPCODE || !opcode::may_throw(it->insn->opcode())) {
       continue;
     }

@@ -1418,6 +1418,14 @@ VirtualMergingStats apply_ordering(
           push_insn = [=](IRInstruction* insn) { new_block->push_back(insn); };
           auto* cfg_ptr = &overridden_cfg;
           push_sb = [=](std::unique_ptr<SourceBlock> sb) {
+            // A source block right at the end is the copy `insert` gave the
+            // code after the arm's last throwing instruction. The arm's own
+            // source block replaces it rather than following it at the same
+            // point with other values.
+            if (!g_redex->disable_violation_fixes && !new_block->empty() &&
+                std::prev(new_block->end())->type == MFLOW_SOURCE_BLOCK) {
+              new_block->remove_mie(std::prev(new_block->end()));
+            }
             new_block->insert_before(new_block->end(), std::move(sb));
           };
           allocate_temp = [=]() { return cfg_ptr->allocate_temp(); };

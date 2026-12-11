@@ -9,6 +9,7 @@
 
 #include "Pass.h"
 
+// Relies on L07: renames members no rule keeps by name.
 class ObfuscatePass : public Pass {
  public:
   ObfuscatePass() : Pass("ObfuscatePass") {}

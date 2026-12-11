@@ -12,6 +12,8 @@
 #include "Pass.h"
 #include "TypeInference.h"
 
+// Relies on L07: renames the methods that only appear to override a
+// package-private method of another package, if no rule keeps their names.
 class PackagePrivatePreprocessorPass : public Pass {
  public:
   PackagePrivatePreprocessorPass() : Pass("PackagePrivatePreprocessorPass") {}

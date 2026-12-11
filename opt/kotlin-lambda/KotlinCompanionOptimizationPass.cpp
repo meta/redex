@@ -172,6 +172,8 @@ void make_static_and_relocate_method(DexMethod* method, DexType* to_type) {
   // name and proto as the companion method.  After make_static(KeepThis::No),
   // the companion method has the same proto, so relocation would collide.
   // Rename the bridge to free the name for the companion method.
+  // Relies on L07: code Redex cannot see calls the bridge by name only if a
+  // rule keeps its name, which can_rename checks below.
   // Non-static collisions (e.g., the outer class has its own virtual method
   // with the same name) are handled by relocate_method's rename_on_collision.
   auto* existing =

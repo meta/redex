@@ -467,6 +467,9 @@ struct Stats {
  * retain (or not) implementations of interface methods. These elements are
  * placed in the cond_marked_* sets; care must be taken to promote
  * conditionally marked elements to fully marked.
+ *
+ * Relies on L07: a use from reflection or native code that Redex cannot see
+ * retains nothing, so an object used only that way needs a keep rule.
  */
 class RootSetMarker {
  public:

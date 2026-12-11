@@ -92,6 +92,8 @@ class ArtTypeLookupTable {
 // the two `package_prefix` checks above, a first component from 'S' to 'Z' is
 // always the build's letter, never part of a prefix: without the second, the
 // prefix "W/" with the letter X would give "W.X.0Ab", read as W.
+//
+// Relies on L07: renames classes no rule keeps by name.
 class RenameClassesPassV2 : public Pass {
  public:
   RenameClassesPassV2() : Pass("RenameClassesPassV2") {}

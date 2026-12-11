@@ -22,6 +22,7 @@ class ExtendsParameterized extends Parameterized<RenameClassesTest> {}
 
 public class RenameClassesTest {
 
+  // Exercises L07: reflection sees the renamed class.
   @Test
   public void testIAmRenamed() {
     assertThat(this.getClass().getName().startsWith("X.")).isTrue();

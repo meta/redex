@@ -1318,6 +1318,8 @@ void TransitiveClosureMarkerWorker::gather_and_push(
   }
   auto* type = meth->get_class();
   auto* cls = type_class(type);
+  // Relies on L07: a string literal that names a class counts as a reference
+  // to the class only if check_strings ends up true.
   bool check_strings = m_shared_state->ignore_sets->keep_class_in_string;
   if (!check_strings && !refs.strings.empty() && has_class_forName(meth)) {
     check_strings = true;

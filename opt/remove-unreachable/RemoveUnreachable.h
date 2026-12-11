@@ -12,6 +12,7 @@
 #include "Pass.h"
 #include "Reachability.h"
 
+// Relies on L07: removes what no root reaches.
 class RemoveUnreachablePassBase : public Pass {
  public:
   explicit RemoveUnreachablePassBase(const std::string& name) : Pass(name) {}

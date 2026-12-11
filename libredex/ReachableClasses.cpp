@@ -125,6 +125,8 @@ void blocklist_method(DexMethod* reflecting_method,
   }
 }
 
+// Relies on L07: makes a member a root only for a reflective lookup it
+// recognizes and whose class and member name it can determine.
 void analyze_reflection(const Scope& scope) {
   enum ReflectionType {
     GET_FIELD,

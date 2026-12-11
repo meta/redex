@@ -334,12 +334,14 @@ class ReferencedState {
   // ProGuard keep options
 
   // -keep
+  // Relies on L07: an entity no rule keeps may be deleted.
   bool can_delete() const {
     return (!inner_struct.m_keep || allowshrinking()) &&
            !inner_struct.m_by_resources;
   }
 
   // -keepnames
+  // Relies on L07: what no rule keeps by name may be renamed.
   bool can_rename() const {
     return can_rename_if_also_renaming_xml() && !inner_struct.m_by_resources &&
            !inner_struct.m_name_used;

@@ -119,9 +119,16 @@ UnorderedSet<cfg::Block*> propose_cold_frontier(
     // its first source block records a positive value in some interaction:
     // splitting at a block that ran (a worker loop, an exception used for
     // control flow) would move code that ran into the cold copy, which the
-    // baseline profile normally omits and whose source blocks read 0.
-    if (!source_blocks::maybe_hot(block) ||
-        ((normal_blocks.count(block) == 0u) && !source_blocks::is_hot(block))) {
+    // baseline profile normally omits and whose source blocks read 0. With
+    // `disable_violation_fixes` set, every block that cannot reach a return is
+    // cold, whatever its values (see `RedexContext::disable_violation_fixes`).
+    const bool is_cold = g_redex->disable_violation_fixes
+                             ? normal_blocks.count(block) == 0u ||
+                                   !source_blocks::maybe_hot(block)
+                             : !source_blocks::maybe_hot(block) ||
+                                   ((normal_blocks.count(block) == 0u) &&
+                                    !source_blocks::is_hot(block));
+    if (is_cold) {
       cold_frontier.insert(block);
       continue;
     }

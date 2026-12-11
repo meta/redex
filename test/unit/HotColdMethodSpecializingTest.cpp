@@ -14,9 +14,11 @@
 #include "HotColdMethodSpecializingPass.h"
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "SourceBlocks.h"
@@ -424,9 +426,10 @@ TEST_F(HotColdMethodSpecializingTest, HotLoopThatNeverReturnsKeepsItsProfile) {
   ASSERT_TRUE(keeps_executed_blocks_hot(method, defaultConfig()));
 }
 
-TEST_F(HotColdMethodSpecializingTest, HotThrowPathKeepsItsProfile) {
-  // Block 3 throws, and runs: exceptions as control flow.
-  const auto* code = R"(
+namespace {
+
+// Block 3 throws, and runs: exceptions as control flow.
+constexpr const char* kHotThrowPathCode = R"(
     (
       (load-param v0)
       (.src_block "LFoo;.bar:(I)I" 1 (1.0 1.0))
@@ -448,8 +451,38 @@ TEST_F(HotColdMethodSpecializingTest, HotThrowPathKeepsItsProfile) {
       (invoke-direct (v1) "Ljava/lang/RuntimeException;.<init>:()V")
       (throw v1)
     ))";
-  auto [cls, method] = create("(I)I", code);
+
+} // namespace
+
+TEST_F(HotColdMethodSpecializingTest, HotThrowPathKeepsItsProfile) {
+  auto [cls, method] = create("(I)I", kHotThrowPathCode);
   ASSERT_TRUE(keeps_executed_blocks_hot(method, defaultConfig()));
+}
+
+// With `disable_violation_fixes` set, a block that cannot reach a return is
+// cold whatever its values: the throw path of `kHotThrowPathCode`, which ran,
+// goes to the cold copy, where its source block reads 0.
+TEST_F(HotColdMethodSpecializingTest, HotThrowPathIsSplitOffWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto [cls, method] = create("(I)I", kHotThrowPathCode);
+  method->get_code()->build_cfg();
+  DexMethod* cold_copy{nullptr};
+  HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+  ASSERT_NE(cold_copy, nullptr);
+  std::map<uint32_t, float> hot_values;
+  collect_max_values(method->get_code()->cfg(), &hot_values);
+  EXPECT_EQ(hot_values.count(3), 0u);
+  const SourceBlock* cold_throw_sb{nullptr};
+  for (auto* block : cold_copy->get_code()->cfg().blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    if (sb != nullptr && sb->id == 3) {
+      cold_throw_sb = sb;
+    }
+  }
+  ASSERT_NE(cold_throw_sb, nullptr);
+  EXPECT_EQ(cold_throw_sb->get_val(0), std::optional<float>{0.0f});
 }
 
 TEST_F(HotColdMethodSpecializingTest,

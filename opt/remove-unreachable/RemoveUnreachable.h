@@ -12,7 +12,8 @@
 #include "Pass.h"
 #include "Reachability.h"
 
-// Relies on L07: removes what no root reaches.
+// Relies on L07, L08: removes what no root reaches, even if reflection or
+// native code uses it; a rule with allowshrinking makes no root.
 class RemoveUnreachablePassBase : public Pass {
  public:
   explicit RemoveUnreachablePassBase(const std::string& name) : Pass(name) {}

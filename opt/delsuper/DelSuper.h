@@ -9,6 +9,8 @@
 
 #include "Pass.h"
 
+// Relies on L08: deletes overrides that only call super, even those kept only
+// with allowshrinking, once their callers call the superclass method.
 class DelSuperPass : public Pass {
  public:
   DelSuperPass() : Pass("DelSuperPass") {}

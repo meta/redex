@@ -687,6 +687,8 @@ TEST_F(MethodUtilTest, may_run_runtime_implementation) {
   EXPECT_TRUE(method::may_have_runtime_implementations(kept));
   EXPECT_TRUE(
       method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE, i, kept));
+  // Exercises L08: neither helper allows a Proxy implementation of I.plain(),
+  // which is not a root and may be renamed.
   EXPECT_FALSE(method::may_have_runtime_implementations(plain));
   EXPECT_FALSE(method::may_run_runtime_implementation(OPCODE_INVOKE_INTERFACE,
                                                       i, plain));

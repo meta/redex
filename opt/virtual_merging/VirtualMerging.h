@@ -195,6 +195,9 @@ class VirtualMerging {
   void remap_invoke_virtuals();
 };
 
+// Relies on L08: moves the code of overriding methods,
+// even those kept only with allowshrinking and allowobfuscation, into the
+// method they override and removes them.
 class VirtualMergingPass : public Pass {
  public:
   VirtualMergingPass() : Pass("VirtualMergingPass") {}

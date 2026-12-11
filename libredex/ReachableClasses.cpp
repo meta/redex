@@ -304,6 +304,9 @@ void mark_reachable_by_classname(DexClass* dclass) {
   dclass->rstate.referenced_by_string();
 }
 
+// Relies on L08: a class name found in a native library keeps the names of
+// the class and its members but makes none of them a root; JNI entry points
+// need their own keep rules.
 void mark_reachable_by_native(const DexType* dtype) {
   auto* dclass = type_class_internal(dtype);
   if (dclass == nullptr) {

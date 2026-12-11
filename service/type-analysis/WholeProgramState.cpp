@@ -174,6 +174,8 @@ WholeProgramState::WholeProgramState(
     // or an annotation. The reason behind is that the field is referenced by
     // non-dex code. A field that a method handle names can be got or put
     // through the handle, which the analysis does not model either.
+    // Relies on L07, L08: non-dex code writes only fields that a keep rule
+    // without allowshrinking matches.
     if (!method_handle_pins.can_delete(field) || is_volatile(field)) {
       return;
     }

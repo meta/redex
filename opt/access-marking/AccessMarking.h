@@ -9,6 +9,8 @@
 
 #include "Pass.h"
 
+// Relies on L08: a class or member kept only with
+// allowshrinking and allowobfuscation may be made final.
 class AccessMarkingPass : public Pass {
  public:
   AccessMarkingPass() : Pass("AccessMarkingPass") {}

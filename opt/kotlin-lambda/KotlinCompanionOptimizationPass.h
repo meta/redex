@@ -9,6 +9,8 @@
 
 #include "Pass.h"
 
+// Relies on L08: moves companion methods into the outer class, even those
+// kept only with allowshrinking and allowobfuscation.
 class KotlinCompanionOptimizationPass : public Pass {
   struct Stats {
     size_t kotlin_candidate_companion_objects{0};

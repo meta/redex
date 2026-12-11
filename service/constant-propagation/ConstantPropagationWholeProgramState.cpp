@@ -277,10 +277,9 @@ void WholeProgramState::add_known_fields_and_methods(
     // written to by non-Dex bytecode. Likewise any field that a method handle
     // names, even a get handle, wherever the handle is held: code in a class
     // that is not part of the app may use the handle, as through reflection.
-    // A keep rule makes a field a root only if it lacks `allowshrinking`, so a
-    // field matched only by rules with `allowshrinking` is analyzed like any
-    // other ("Keep rules with `allowshrinking`" in
-    // website/docs/fb/faq/specbreaker.md).
+    // Relies on L08: a keep rule makes a field a root only if it lacks
+    // `allowshrinking`, so a field matched only by rules with `allowshrinking`
+    // is analyzed like any other.
     // All fields not in m_known_fields will be bound to Top.
     if (field_blocklist.count(field->get_class()) != 0u ||
         method_handle_pins.contains(field)) {

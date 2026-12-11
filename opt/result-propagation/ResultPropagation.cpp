@@ -294,6 +294,8 @@ std::optional<ParamIndex> ReturnParamResolver::get_return_param_index(
     always_assert(callee->is_virtual());
     // Make sure all implementations of this method have the same param index
 
+    // Relies on L08: unless the interface is an annotation, a Proxy can
+    // implement the callee only if the callee is a root or cannot be renamed.
     if (opcode == OPCODE_INVOKE_INTERFACE &&
         (root(callee) || !can_rename(callee))) {
       // We cannot rule out that there are dynamically added classes, created

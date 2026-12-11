@@ -22,6 +22,8 @@ struct SingleImplConfig {
   bool filter_proguard_special_interfaces;
 };
 
+// Relies on L08: merges an interface, even one kept only with allowshrinking,
+// into its only implementation and retypes its uses.
 class SingleImplPass : public Pass {
  public:
   SingleImplPass() : Pass("SingleImplPass") {}

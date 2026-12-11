@@ -11,6 +11,8 @@
 
 namespace optimize_enums {
 
+// Relies on L08: rewrites the uses of enums, even those kept only with
+// allowshrinking, so their classes and values() methods can go.
 class OptimizeEnumsPass : public Pass {
 
  public:

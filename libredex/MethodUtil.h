@@ -84,6 +84,9 @@ bool may_be_invoke_target(const DexMethod* method);
  * Redex does not implement. Whether its references, overrides and colliding
  * signatures allow the change is up to the caller. Making an instance method
  * static needs this too: reflection may call it as an instance method.
+ *
+ * Relies on L08: keep rules that allow both shrinking and renaming do not
+ * prevent a signature change.
  */
 bool can_change_signature(const DexMethod* method);
 
@@ -95,6 +98,9 @@ bool can_change_signature(const DexMethod* method);
  * look at whether `method` is virtual or fits the call;
  * `may_have_runtime_implementations` and `may_run_runtime_implementation` add
  * those tests.
+ *
+ * Relies on L08: unless `intf` is an annotation, assumes that a Proxy can
+ * implement `method` only if it is a root or cannot be renamed.
  */
 bool may_be_implemented_at_run_time(const DexClass* intf,
                                     const DexMethod* method);

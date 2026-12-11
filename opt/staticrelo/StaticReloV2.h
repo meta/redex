@@ -11,6 +11,8 @@
 
 namespace static_relo_v2 {
 
+// Relies on L08: moves static methods, even those kept only with
+// allowshrinking and allowobfuscation, to other classes.
 class StaticReloPassV2 : public Pass {
  public:
   StaticReloPassV2() : Pass("StaticReloPassV2") {}

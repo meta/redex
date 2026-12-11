@@ -129,9 +129,9 @@ bool maybe_anonymous_class(const DexClass* cls);
 /**
  * Whether the runtime may create instances of the interface without a class
  * in the input implementing it: a java.lang.reflect.Proxy class for it, or the
- * implementation of an annotation. Keep rules mark the interfaces a proxy may
- * be created for: they keep the interface or one of its methods, or do not
- * allow renaming them (`method::may_have_runtime_implementations`).
+ * implementation of an annotation. Relies on L08: for any other interface,
+ * Redex assumes a proxy only if the interface or one of its virtual methods
+ * is a root or cannot be renamed (`method::may_have_runtime_implementations`).
  */
 bool may_be_instantiated_at_runtime(const DexClass* intf);
 

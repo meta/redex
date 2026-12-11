@@ -29,6 +29,9 @@
  * become ineligible for optimization. In any case, this pass will not transform
  * a root method with the no_optimizations annotation.
  *
+ * Relies on L03: a value that is either a tracked allocation or null counts as
+ * the allocation, so calls on it can be inlined without a receiver null check.
+ *
  * The pass computes...
  * - method summaries, indicating whether a method allocates and returns an
  *   object that doesn't otherwise escape, and which method arguments don't

@@ -357,6 +357,7 @@ TEST_F(ObjectEscapeAnalysisTest, optionalReduceTo42CheckCast) {
 
 // This test case documents how we suppress NPEs. This is a tolerated artefact
 // of the transformation, not something we have to do.
+// Exercises L03.
 TEST_F(ObjectEscapeAnalysisTest, optionalReduceTo42SuppressNPE) {
   run();
 

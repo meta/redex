@@ -389,15 +389,12 @@ class walk {
   //     worker-id order and work is distributed by a stealing queue, so which
   //     element lands in which slot is not reproducible.
   //
-  // Neither can be expressed as a static_assert, so they are stated here. A
+  // These are the requirements of `workqueue_reduce` and
+  // `workqueue_reduce_with_reducer`, which these overloads use. A
   // `Reduce` that violates either makes the walk's result depend on the host's
   // core count and on thread timing.
   template <class T>
-  struct plus_assign {
-    void operator()(const T& addend, T* accumulator) const {
-      *accumulator += addend;
-    }
-  };
+  using plus_assign = redex_parallel::plus_assign<T>;
 
  public:
   /**
@@ -437,25 +434,13 @@ class walk {
         const WalkerFn& walker,
         size_t num_threads = redex_parallel::default_num_threads(),
         Accumulator init = Accumulator()) {
-      // Seed the per-thread slots with the identity, not with `init`: the
-      // loop below reduces every slot into `init` as well, so seeding them
-      // with `init` folds it num_threads + 1 times, and the result then
-      // depends on the host's thread count.
-      std::vector<CacheAligned<Accumulator>> acc_vec(num_threads,
-                                                     Accumulator());
-      auto reduce = Reduce();
-      workqueue_run<DexClass*>( // over-parallelized maybe
-          [&walker, &acc_vec, &reduce](sparta::WorkerState<DexClass*>* state,
-                                       DexClass* cls) {
-            Accumulator& acc = acc_vec[state->worker_id()];
+      return workqueue_reduce_with_reducer<DexClass*, Accumulator, Reduce>(
+          [&walker](DexClass* cls, Accumulator& acc, Reduce& reduce) {
             reduce(walker(cls), &acc);
           },
           classes,
-          num_threads);
-      for (Accumulator& acc : acc_vec) {
-        reduce(acc, &init);
-      }
-      return init;
+          num_threads,
+          std::move(init));
     }
 
     // Call `walker` on all methods in `classes` in parallel.
@@ -489,33 +474,14 @@ class walk {
         const WalkerFn& walker,
         size_t num_threads = redex_parallel::default_num_threads(),
         Accumulator init = Accumulator()) {
-      // Seed the per-thread slots with the identity, not with `init`: the
-      // loop below reduces every slot into `init` as well, so seeding them
-      // with `init` folds it num_threads + 1 times, and the result then
-      // depends on the host's thread count.
-      std::vector<CacheAligned<Accumulator>> acc_vec(num_threads,
-                                                     Accumulator());
-
-      workqueue_run<DexClass*>(
-          [&](sparta::WorkerState<DexClass*>* state, DexClass* cls) {
-            Accumulator& acc = acc_vec[state->worker_id()];
-            for (auto* dmethod : cls->get_dmethods()) {
-              TraceContext context(dmethod);
-              walker(dmethod, &acc);
-            }
-            for (auto* vmethod : cls->get_vmethods()) {
-              TraceContext context(vmethod);
-              walker(vmethod, &acc);
-            }
+      return workqueue_reduce<DexClass*, Accumulator, Reduce>(
+          [&walker](DexClass* cls, Accumulator& acc) {
+            walk::iterate_methods(
+                cls, [&walker, &acc](DexMethod* m) { walker(m, &acc); });
           },
           classes,
-          num_threads);
-
-      auto reduce = Reduce();
-      for (Accumulator& acc : acc_vec) {
-        reduce(acc, &init);
-      }
-      return init;
+          num_threads,
+          std::move(init));
     }
 
     // Call `walker` on all methods in `classes` in parallel. Then combine the
@@ -543,7 +509,7 @@ class walk {
             reduce(walker(method), acc);
           },
           num_threads,
-          init);
+          std::move(init));
     }
 
     //
@@ -569,26 +535,14 @@ class walk {
         const WalkerFn& walker,
         size_t num_threads = redex_parallel::default_num_threads(),
         Accumulator init = Accumulator()) {
-      // Seed the per-thread slots with the identity, not with `init`: the
-      // loop below reduces every slot into `init` as well, so seeding them
-      // with `init` folds it num_threads + 1 times, and the result then
-      // depends on the host's thread count.
-      std::vector<CacheAligned<Accumulator>> acc_vec(num_threads,
-                                                     Accumulator());
-      auto reduce = Reduce();
-      workqueue_run<DexClass*>(
-          [&walker, &acc_vec, &reduce](sparta::WorkerState<DexClass*>* state,
-                                       DexClass* cls) {
-            Accumulator& acc = acc_vec[state->worker_id()];
+      return workqueue_reduce_with_reducer<DexClass*, Accumulator, Reduce>(
+          [&walker](DexClass* cls, Accumulator& acc, Reduce& reduce) {
             walk::iterate_fields(cls,
                                  [&](auto arg) { reduce(walker(arg), &acc); });
           },
           classes,
-          num_threads);
-      for (Accumulator& acc : acc_vec) {
-        reduce(acc, &init);
-      }
-      return init;
+          num_threads,
+          std::move(init));
     }
 
     // Call `walker` on all code (of methods approved by `filter`) in `classes`

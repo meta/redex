@@ -587,6 +587,75 @@ TEST_F(RegAllocTest, NoCoalesceWide) {
   EXPECT_EQ(assembler::to_s_expr(code.get()), original_code_s_expr);
 }
 
+TEST_F(RegAllocTest, AdjacencyMatrixIsSymmetricAndKeepsNonCoalesceable) {
+  interference::impl::AdjacencyMatrix matrix;
+  EXPECT_FALSE(matrix.contains(3, 70));
+  EXPECT_TRUE(matrix.is_coalesceable(3, 70));
+  const bool first_add_was_new = matrix.add(3, 70, /* coalesceable */ true);
+  EXPECT_TRUE(first_add_was_new);
+  EXPECT_TRUE(matrix.contains(3, 70));
+  EXPECT_TRUE(matrix.contains(70, 3));
+  EXPECT_TRUE(matrix.is_coalesceable(70, 3));
+  // A later non-coalesceable edge between the same registers makes the edge
+  // non-coalesceable; a later coalesceable one does not undo that.
+  const bool second_add_was_new = matrix.add(70, 3, /* coalesceable */ false);
+  EXPECT_FALSE(second_add_was_new);
+  EXPECT_FALSE(matrix.is_coalesceable(3, 70));
+  const bool third_add_was_new = matrix.add(3, 70, /* coalesceable */ true);
+  EXPECT_FALSE(third_add_was_new);
+  EXPECT_FALSE(matrix.is_coalesceable(70, 3));
+  // An edge first added as non-coalesceable stays so after a coalesceable add.
+  const bool edge_first_was_new = matrix.add(9, 5, /* coalesceable */ false);
+  EXPECT_TRUE(edge_first_was_new);
+  EXPECT_FALSE(matrix.is_coalesceable(5, 9));
+  const bool edge_second_was_new = matrix.add(5, 9, /* coalesceable */ true);
+  EXPECT_FALSE(edge_second_was_new);
+  EXPECT_FALSE(matrix.is_coalesceable(9, 5));
+  EXPECT_FALSE(matrix.contains(3, 69));
+  EXPECT_FALSE(matrix.contains(1000, 2000));
+  EXPECT_TRUE(matrix.is_coalesceable(1000, 2000));
+}
+
+// The matrix agrees with a reference map from register pairs to whether any
+// add of the edge was non-coalesceable, over random edges.
+TEST_F(RegAllocTest, AdjacencyMatrixMatchesAMapOfPairs) {
+  std::mt19937 rng(7);
+  for (int rep = 0; rep < 200; ++rep) {
+    interference::impl::AdjacencyMatrix matrix;
+    UnorderedMap<uint64_t, bool> ref;
+    auto key = [](reg_t u, reg_t v) {
+      if (u > v) {
+        std::swap(u, v);
+      }
+      return (uint64_t(u) << 32) | v;
+    };
+    reg_t maxr = 1 + rng() % 300;
+    for (int i = 0; i < 2000; ++i) {
+      reg_t u = rng() % maxr, v = rng() % maxr;
+      if (u == v) {
+        continue;
+      }
+      bool nc = rng() % 3 == 0;
+      bool was_absent = ref.find(key(u, v)) == ref.end();
+      const bool added = matrix.add(u, v, !nc);
+      ASSERT_EQ(added, was_absent);
+      ref[key(u, v)] = ref[key(u, v)] || nc;
+    }
+    for (reg_t u = 0; u < maxr + 5; ++u) {
+      for (reg_t v = 0; v < maxr + 5; ++v) {
+        if (u == v) {
+          ASSERT_FALSE(matrix.contains(u, u));
+          ASSERT_TRUE(matrix.is_coalesceable(u, u));
+          continue;
+        }
+        auto it = ref.find(key(u, v));
+        ASSERT_EQ(matrix.contains(u, v), it != ref.end());
+        ASSERT_EQ(matrix.is_coalesceable(u, v), it == ref.end() || !it->second);
+      }
+    }
+  }
+}
+
 TEST_F(RegAllocTest, NoOverlapWideSrcs) {
   auto* method = assembler::method_from_string(R"(
     (method (public static) "LFoo;.bar:()Z"

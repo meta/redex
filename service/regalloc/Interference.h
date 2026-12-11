@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include <boost/dynamic_bitset/dynamic_bitset.hpp>
+#include <utility>
 #include <vector>
 
 #include "ControlFlow.h"
+#include "Debug.h"
 #include "DeterministicContainers.h"
 #include "Liveness.h"
 #include "RegisterType.h"
@@ -84,6 +87,81 @@ inline reg_pair_t build_edge(reg_t u, reg_t v) {
   }
   return (hi << (sizeof(reg_t) * 8)) | lo;
 }
+
+/*
+ * The interference edges between registers, as a lower-triangular bit matrix:
+ * register r's row has one bit per register numbered below r, and grows only
+ * as far as r's highest-numbered neighbor below r. A nearly complete graph on
+ * n registers takes about n^2/16 bytes. A graph with few edges can take as
+ * much, since a row's length follows its highest-numbered neighbor, not its
+ * number of edges: the n - 1 edges between registers k and k + 1 also take
+ * about n^2/16 bytes.
+ *
+ * A second matrix with the same layout marks the edges that may be coalesced.
+ * Its rows grow like the first matrix's wherever an edge is marked, and no
+ * row shrinks when a mark is cleared, so the two together can take up to
+ * about n^2/8 bytes, plus the vectors' spare capacity.
+ */
+class AdjacencyMatrix {
+ public:
+  bool contains(reg_t u, reg_t v) const {
+    auto [hi, lo] = ordered(u, v);
+    return test(m_adjacent, hi, lo);
+  }
+
+  // True for absent edges.
+  bool is_coalesceable(reg_t u, reg_t v) const {
+    auto [hi, lo] = ordered(u, v);
+    return !test(m_adjacent, hi, lo) || test(m_coalesceable, hi, lo);
+  }
+
+  // Adds the edge, if absent. The edge stays coalesceable only while every add
+  // of it is. Returns whether it was absent. u and v must differ.
+  bool add(reg_t u, reg_t v, bool coalesceable) {
+    always_assert(u != v);
+    auto [hi, lo] = ordered(u, v);
+    bool added = set(m_adjacent, hi, lo);
+    if (added && coalesceable) {
+      set(m_coalesceable, hi, lo);
+    } else if (!added && !coalesceable) {
+      clear(m_coalesceable, hi, lo);
+    }
+    return added;
+  }
+
+ private:
+  using Rows = std::vector<boost::dynamic_bitset<>>;
+
+  // An edge's bit is in the row of its higher-numbered register.
+  static std::pair<reg_t, reg_t> ordered(reg_t u, reg_t v) {
+    return u < v ? std::make_pair(v, u) : std::make_pair(u, v);
+  }
+
+  static bool test(const Rows& rows, reg_t hi, reg_t lo) {
+    return hi < rows.size() && lo < rows[hi].size() && rows[hi].test(lo);
+  }
+
+  // Returns whether the bit was clear.
+  static bool set(Rows& rows, reg_t hi, reg_t lo) {
+    if (hi >= rows.size()) {
+      rows.resize(static_cast<size_t>(hi) + 1);
+    }
+    auto& row = rows[hi];
+    if (lo >= row.size()) {
+      row.resize(static_cast<size_t>(lo) + 1);
+    }
+    return !row.test_set(lo);
+  }
+
+  static void clear(Rows& rows, reg_t hi, reg_t lo) {
+    if (hi < rows.size() && lo < rows[hi].size()) {
+      rows[hi].reset(lo);
+    }
+  }
+
+  Rows m_adjacent;
+  Rows m_coalesceable;
+};
 
 } // namespace impl
 

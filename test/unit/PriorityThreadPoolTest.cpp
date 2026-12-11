@@ -319,3 +319,145 @@ TEST(PriorityThreadPoolTest, joinWithoutNewWorkRejectsPostsAndRunsQueuedWork) {
   EXPECT_TRUE(marker_ran.load());
   EXPECT_THROW(pool.post(0, [] {}), RedexException);
 }
+
+// Idle workers take work from other workers' queues. One work item posts seven
+// more, which go to its own worker's queue; all eight can run at once only if
+// the other seven workers take them from that queue.
+TEST(PriorityThreadPoolTest, idleWorkersTakeWorkPostedByAnotherWorker) {
+  const size_t threads = 8;
+  std::atomic<size_t> started{0};
+  std::atomic<size_t> timed_out{0};
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  PriorityThreadPool pool(threads);
+  auto wait_for_all = [&] {
+    started++;
+    while (started.load() < threads) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        timed_out++;
+        return;
+      }
+      std::this_thread::yield();
+    }
+  };
+  pool.post(0, [&] {
+    for (size_t i = 1; i < threads; ++i) {
+      pool.post(0, wait_for_all);
+    }
+    wait_for_all();
+  });
+  pool.join();
+  EXPECT_EQ(timed_out.load(), 0u);
+}
+
+// A thread other than the workers posts a work item, which posts another one,
+// while `join` shuts the pool down. The post fails, because the pool was shut
+// down before it, or the pool stays open until both work items have run. The
+// race is short, so the test repeats it many times with varying delays; set
+// PRIORITY_THREAD_POOL_JOIN_RACE_ITERATIONS to repeat it more.
+TEST(PriorityThreadPoolTest, postRacingJoinFailsOrRunsWithTheWorkItPosts) {
+  const size_t iterations =
+      env_count("PRIORITY_THREAD_POOL_JOIN_RACE_ITERATIONS", 2000);
+  Watchdog watchdog(std::chrono::seconds(300));
+  std::atomic<size_t> spins{0};
+  auto spin = [&spins](size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+      spins.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  size_t failed_posts = 0;
+  for (size_t i = 0; i < iterations; ++i) {
+    std::atomic<bool> ready{false};
+    std::atomic<bool> go{false};
+    std::atomic<bool> ran{false};
+    std::atomic<bool> continuation_ran{false};
+    bool failed = false;
+    PriorityThreadPool pool(2);
+    // Delays the poster in even iterations and `join` in odd ones.
+    const size_t delay = (i / 2) % 64;
+    std::thread poster([&] {
+      ready = true;
+      while (!go.load()) {
+      }
+      spin(i % 2 == 0 ? delay : 0);
+      try {
+        pool.post(0, [&] {
+          ran = true;
+          pool.post(0, [&] { continuation_ran = true; });
+        });
+      } catch (const RedexException&) {
+        failed = true;
+      }
+    });
+    while (!ready.load()) {
+    }
+    go = true;
+    spin(i % 2 == 1 ? delay : 0);
+    EXPECT_NO_THROW(pool.join()) << "iteration " << i;
+    poster.join();
+    if (failed) {
+      ++failed_posts;
+      EXPECT_FALSE(ran.load()) << "iteration " << i;
+    } else {
+      EXPECT_TRUE(ran.load()) << "iteration " << i;
+      EXPECT_TRUE(continuation_ran.load()) << "iteration " << i;
+    }
+  }
+  std::cerr << "postRacingJoinFailsOrRunsWithTheWorkItPosts: " << failed_posts
+            << " of " << iterations << " posts failed\n";
+}
+
+// Posts that `join(false)` rejects leave the pool unchanged, so that a closed
+// pool finishes its queued work and stops while other threads keep posting.
+// A work item holds the only worker, with a marker queued behind it before the
+// shutdown, until every poster has had a post rejected; the posters keep
+// posting until `join` returns.
+TEST(PriorityThreadPoolTest, rejectedPostsLetAClosedPoolFinish) {
+  Watchdog watchdog(std::chrono::seconds(60));
+  constexpr size_t kPosters = 4;
+  std::atomic<bool> release{false};
+  std::atomic<bool> joined{false};
+  std::atomic<bool> marker_ran{false};
+  std::atomic<size_t> accepted{0};
+  std::atomic<size_t> rejecting_posters{0};
+  std::atomic<size_t> ran{0};
+  PriorityThreadPool pool(1);
+  pool.post(0, [&release] {
+    while (!release.load()) {
+      std::this_thread::yield();
+    }
+  });
+  pool.post(0, [&marker_ran] { marker_ran.store(true); });
+  std::thread joiner([&] {
+    pool.join(/* allow_new_work */ false);
+    joined.store(true);
+  });
+  std::vector<std::thread> posters;
+  posters.reserve(kPosters);
+  for (size_t i = 0; i < kPosters; ++i) {
+    posters.emplace_back([&] {
+      bool rejected = false;
+      while (!joined.load()) {
+        try {
+          pool.post(0, [&ran] { ran.fetch_add(1); });
+          accepted.fetch_add(1);
+        } catch (const RedexException&) {
+          if (!rejected) {
+            rejected = true;
+            rejecting_posters.fetch_add(1);
+          }
+        }
+      }
+    });
+  }
+  while (rejecting_posters.load() < kPosters) {
+    std::this_thread::yield();
+  }
+  release.store(true);
+  joiner.join();
+  for (auto& poster : posters) {
+    poster.join();
+  }
+  EXPECT_TRUE(marker_ran.load());
+  EXPECT_EQ(ran.load(), accepted.load());
+}

@@ -10,11 +10,13 @@
 #include <algorithm>
 #include <inttypes.h>
 #include <limits>
+#include <ranges>
 
 #include "BalancedPartitioning.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "Show.h"
+#include "WorkQueue.h"
 
 namespace {
 
@@ -256,7 +258,6 @@ void MethodSimilarityCompressionConsciousOrderer::order(
     return;
   }
 
-  EncodingScratch scratch;
   auto dodx = m_gtypes->get_dodx();
 
   // Collect binary functions in the original order
@@ -270,13 +271,33 @@ void MethodSimilarityCompressionConsciousOrderer::order(
       continue;
     }
     functions.emplace_back(method);
-    auto& func = functions.back();
-    auto content = get_encoded_method_content(method, dodx, scratch);
-    func.kmers = create_kmers(content);
   }
 
-  // Apply the reordering
   if (!functions.empty()) {
+    // Encoding a method reads its code and the dex's index maps (`dodx`),
+    // which nothing changes while the methods are encoded, and writes only the
+    // method's k-mers and its worker's scratch buffer, apart from `opt_warn`,
+    // which is thread-safe (with full warnings on, the warnings of methods
+    // encoded at the same time may interleave on stderr). So the methods are
+    // encoded in parallel.
+    {
+      // Each worker reuses its own scratch buffer, freed before the
+      // partitioning.
+      const size_t num_threads = redex_parallel::default_num_threads();
+      std::vector<EncodingScratch> scratches(num_threads);
+      auto indices = std::views::iota(size_t{0}, functions.size());
+      workqueue_run<size_t>(
+          [&](sparta::WorkerState<size_t>* state, size_t index) {
+            auto& func = functions[index];
+            auto content = get_encoded_method_content(
+                func.method, dodx, scratches[state->worker_id()]);
+            func.kmers = create_kmers(content);
+          },
+          indices,
+          num_threads);
+    }
+
+    // Apply the reordering
     apply_bpc(functions);
   }
   methods.clear();

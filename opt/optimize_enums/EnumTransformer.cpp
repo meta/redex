@@ -98,10 +98,9 @@ using CallSiteSourceBlocks = std::vector<std::unique_ptr<SourceBlock>>;
 struct EnumUtil {
   std::vector<DexFieldRef*> m_fields;
 
-  // Store the needed helper methods for toString(), valueOf() and other
-  // invocations at Code transformation phase, then implement these methods
-  // later. Also stores the source blocks at the callsites to combine into these
-  // methods.
+  // Stores each substitute method's call-site source blocks. The `values(I)`
+  // substitute is created with the holders; the other substitutes are created
+  // after the walk. All get their combined source blocks after the walk.
   ConcurrentMap<DexMethodRef*, CallSiteSourceBlocks> m_substitute_methods;
 
   // Store virtual and direct methods of candidate enums that will be
@@ -178,9 +177,22 @@ struct EnumUtil {
 
   explicit EnumUtil(const Config& config) : m_config(config) {}
 
-  void create_util_class(DexStoresVector* stores, uint32_t fields_count) {
-    auto classes =
-        make_enumutils_classes(std::min(fields_count, m_config.max_enum_size));
+  /**
+   * A boxed enum's number of constants and a copy of the first source block of
+   * its `<clinit>`, taken before the pass changes that method.
+   * `entry_source_block` is never null: an enum whose `<clinit>` has no source
+   * block is left out.
+   */
+  struct BoxedEnumClinit {
+    uint32_t num_constants;
+    std::unique_ptr<SourceBlock> entry_source_block;
+  };
+
+  void create_util_class(DexStoresVector* stores,
+                         uint32_t fields_count,
+                         const std::vector<BoxedEnumClinit>& boxed_clinits) {
+    auto classes = make_enumutils_classes(
+        std::min(fields_count, m_config.max_enum_size), boxed_clinits);
     m_num_holders = classes.size();
     auto& dexen = (*stores)[0].get_dexen()[0];
     dexen.insert(dexen.end(), classes.begin(), classes.end());
@@ -413,7 +425,9 @@ struct EnumUtil {
    * first reads one of its fields or values() needs its block. Otherwise one
    * class holds every value.
    */
-  std::vector<DexClass*> make_enumutils_classes(uint32_t fields_count) {
+  std::vector<DexClass*> make_enumutils_classes(
+      uint32_t fields_count,
+      const std::vector<BoxedEnumClinit>& boxed_clinits) {
     // Note that the EnumUtilsFieldAnalyzer recognizes the fXXX fields of these
     // classes through enum_utils, by their names and the holder flag that
     // `enum_utils::record_holder` sets.
@@ -433,7 +447,7 @@ struct EnumUtil {
                            ? fields_count
                            : std::min(split_size, fields_count - first);
       auto& holder = holders.emplace_back(make_holder_class(
-          enum_utils::holder_name(family, chunk), first, count));
+          enum_utils::holder_name(family, chunk), first, count, boxed_clinits));
       m_fields.insert(m_fields.end(), holder.fields.begin(),
                       holder.fields.end());
     }
@@ -451,7 +465,8 @@ struct EnumUtil {
 
   Holder make_holder_class(const std::string& name,
                            uint32_t first,
-                           uint32_t count) {
+                           uint32_t count,
+                           const std::vector<BoxedEnumClinit>& boxed_clinits) {
     DexType* type = DexType::make_type(name);
     ClassCreator cc(type);
     cc.set_access(ACC_PUBLIC | ACC_FINAL);
@@ -476,6 +491,20 @@ struct EnumUtil {
     clinit_code->push_back(dasm(OPCODE_RETURN_VOID));
     clinit_code->build_cfg();
     clinit_code->cfg().recompute_registers_size();
+    // The boxed enums with more than `first` constants use this holder's
+    // values. Its <clinit> runs at most once, the first time code reads one of
+    // those values. Each such read replaces a use of one of those enums, which
+    // ran that enum's <clinit> unless code had used the enum before. So each
+    // block here gets the largest counts among the first source blocks of
+    // those enums' <clinit>s; their sum would count one run several times.
+    std::vector<SourceBlock*> reader_source_blocks;
+    for (const auto& boxed : boxed_clinits) {
+      if (boxed.num_constants > first) {
+        reader_source_blocks.push_back(boxed.entry_source_block.get());
+      }
+    }
+    source_blocks::insert_source_blocks_maxing(clinit_method,
+                                               reader_source_blocks);
     return {cls, values_field, first, count, std::move(fields)};
   }
 
@@ -948,7 +977,7 @@ class CodeTransformer final {
       if (method == m_enum_util->STRING_VALUEOF_METHOD) {
         update_invoke_string_valueof(env, cfg, block, mie, prev_sb);
       } else if (is_enum_values(method)) {
-        update_invoke_values(env, cfg, block, mie);
+        update_invoke_values(env, cfg, block, mie, prev_sb);
       } else if (is_enum_valueof(method)) {
         update_invoke_valueof(env, cfg, block, mie, prev_sb);
       }
@@ -1091,7 +1120,8 @@ class CodeTransformer final {
   void update_invoke_values(const optimize_enums::EnumTypeEnvironment&,
                             cfg::ControlFlowGraph& cfg,
                             cfg::Block* block,
-                            MethodItemEntry* mie) {
+                            MethodItemEntry* mie,
+                            SourceBlock* prev_sb) {
     auto* insn = mie->insn;
     auto* method = insn->get_method();
     auto* container = method->get_class();
@@ -1107,6 +1137,10 @@ class CodeTransformer final {
       new_insns.push_back(dasm(OPCODE_INVOKE_STATIC,
                                m_enum_util->m_values_method_ref,
                                {{VREG, reg}}));
+      if (!g_redex->disable_violation_fixes) {
+        m_enum_util->collect_callsite_source_blocks(
+            m_enum_util->m_values_method_ref, prev_sb);
+      }
       m_replacements.emplace_back(cfg, block, mie, new_insns);
     }
   }
@@ -1679,12 +1713,23 @@ class EnumTransformer final {
   EnumTransformer(const Config& config, DexStoresVector* stores)
       : m_stores(*stores), m_int_objs(0) {
     m_enum_util = std::make_unique<EnumUtil>(config);
+    std::vector<EnumUtil::BoxedEnumClinit> boxed_clinits;
     for (const auto& enum_type : UnorderedIterable(config.candidate_enums)) {
       auto* enum_cls = type_class(enum_type);
       // check_transformable analyzed the candidate before the transformation
       // changed any code.
       const auto& attributes = config.enum_attributes.at(enum_type);
       size_t num_enum_constants = attributes.m_constants_map.size();
+      // Read the old entry before store_instance_fields prepends an allocation
+      // block. The holder gets the counts of the enum's original entry.
+      std::unique_ptr<SourceBlock> clinit_sb;
+      if (!g_redex->disable_violation_fixes) {
+        auto* entry_sb = source_blocks::get_first_source_block_of_method(
+            enum_cls->get_clinit());
+        if (entry_sb != nullptr) {
+          clinit_sb = source_blocks::clone_as_synthetic(entry_sb);
+        }
+      }
       // Recomputed rather than recorded: it reads only this enum's constructors
       // and instance fields, and earlier iterations, each of which changes only
       // its own enum, leave them as check_transformable saw them.
@@ -1696,6 +1741,10 @@ class EnumTransformer final {
           m_int_objs, static_cast<uint32_t>(num_enum_constants));
       m_enum_objs += static_cast<uint32_t>(num_enum_constants);
       m_enum_attributes_map.emplace(enum_type, attributes);
+      if (clinit_sb != nullptr) {
+        boxed_clinits.push_back(
+            {static_cast<uint32_t>(num_enum_constants), std::move(clinit_sb)});
+      }
       TRACE(ENUM, 2, "\tcleaning enum %s with num const values %zu",
             SHOW(enum_cls), num_enum_constants);
       clean_generated_methods_fields(enum_cls);
@@ -1705,7 +1754,7 @@ class EnumTransformer final {
         m_kotlin_enum_classes++;
       }
     }
-    m_enum_util->create_util_class(stores, m_int_objs);
+    m_enum_util->create_util_class(stores, m_int_objs, boxed_clinits);
   }
 
   EnumTransformer(const EnumTransformer&) = delete;
@@ -1843,6 +1892,9 @@ class EnumTransformer final {
         created_method = create_valueof_method(ref);
       } else if (ref->get_name() == m_enum_util->REDEX_STRING_VALUEOF) {
         created_method = create_stringvalueof_method(ref);
+      } else if (ref == m_enum_util->m_values_method_ref) {
+        // Created with the holders, before the transformation.
+        created_method = ref->as_def();
       }
       if (created_method != nullptr) {
         insert_callsite_source_blocks(created_method, entry.second);

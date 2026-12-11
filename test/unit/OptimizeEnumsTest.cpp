@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "ControlFlow.h"
@@ -10083,4 +10084,208 @@ TEST_P(OptimizeEnumsAllocationSourceBlocksTest,
         }
       });
   EXPECT_TRUE(inspected);
+}
+
+// Adds at the start of `block` the source block that profiling would put
+// there, with the one value `val`.
+void add_source_block(const DexMethod* method,
+                      cfg::Block* block,
+                      SourceBlock::Val val) {
+  block->insert_before(
+      block->get_first_insn(),
+      std::make_unique<SourceBlock>(DexString::make_string(show(method)), 0,
+                                    std::vector<SourceBlock::Val>{val}));
+}
+
+enum class ValuesCallSiteProfile { LargeFirst, LargeLast, Absent };
+
+class OptimizeEnumsUtilsSourceBlocksTest
+    : public OptimizeEnumsTest,
+      public ::testing::WithParamInterface<
+          std::tuple<bool, ValuesCallSiteProfile>> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    SourceBlockFixes,
+    OptimizeEnumsUtilsSourceBlocksTest,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(ValuesCallSiteProfile::LargeFirst,
+                                         ValuesCallSiteProfile::LargeLast,
+                                         ValuesCallSiteProfile::Absent)),
+    [](const auto& info) {
+      const auto profile = std::get<1>(info.param);
+      const char* suffix =
+          profile == ValuesCallSiteProfile::Absent       ? "NoCallSiteProfile"
+          : profile == ValuesCallSiteProfile::LargeFirst ? "LargeFirst"
+                                                         : "LargeLast";
+      return std::string(std::get<0>(info.param) ? "Disabled" : "Enabled") +
+             suffix;
+    });
+
+// `$EnumUtils.values(I)` replaces every call of a boxed enum's `values()` and
+// runs once for each time one of those calls runs: each of its blocks adds up
+// the calls' counts and takes the largest of their appearance percentages. A
+// holder's `<clinit>` runs at most once, when code first reads one of its
+// values: it gets the largest counts among the first source blocks of the
+// `<clinit>`s of the boxed enums that use them.
+//
+// Three calls exercise a count of 2^24 plus two counts of 1. Adding the large
+// count first can round away both small counts; the result must be the same
+// regardless of which call site has the large count. Without source blocks
+// at any call site, values(I) gets none even when the app has profile data.
+TEST_P(OptimizeEnumsUtilsSourceBlocksTest, enumUtilsMethodsGetSourceBlocks) {
+  const auto [disable_violation_fixes, profile] = GetParam();
+  const auto previous = g_redex->disable_violation_fixes;
+  ScopeGuard restore{
+      [previous]() { g_redex->disable_violation_fixes = previous; }};
+  g_redex->disable_violation_fixes = disable_violation_fixes;
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  const bool has_profile = profile != ValuesCallSiteProfile::Absent;
+  const bool large_first = profile == ValuesCallSiteProfile::LargeFirst;
+  auto store = create_enum_store();
+  auto* bar = type_class(DexType::get_type("LBar;"));
+  auto* values = assembler::method_from_string(R"(
+    (method (public static) "LBar;.values:()[LBar;"
+      (
+        (sget-object "LBar;.$VALUES:[LBar;")
+        (move-result-pseudo-object v0)
+        (invoke-virtual (v0) "[LBar;.clone:()Ljava/lang/Object;")
+        (move-result-object v0)
+        (check-cast v0 "[LBar;")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )");
+  bar->add_method(values);
+  values->get_code()->build_cfg();
+  auto* bar_clinit = bar->get_clinit();
+  add_source_block(bar_clinit, bar_clinit->get_code()->cfg().entry_block(),
+                   SourceBlock::Val(1, 100));
+
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  constexpr float large_count = 16'777'216.0f;
+  for (const auto& [name, val] : {
+           std::pair{"a", SourceBlock::Val(large_first ? large_count : 1, 50)},
+           std::pair{"b", SourceBlock::Val(1, 40)},
+           std::pair{"c", SourceBlock::Val(large_first ? 1 : large_count, 30)},
+       }) {
+    auto* method = assembler::method_from_string(
+        std::string("(method (public static) \"LUser;.") + name + R"(:()I"
+      (
+        (invoke-static () "LBar;.values:()[LBar;")
+        (move-result-object v0)
+        (array-length v0)
+        (move-result-pseudo v1)
+        (return v1)
+      )
+    ))");
+    uc.add_method(method);
+    method->get_code()->build_cfg();
+    if (has_profile) {
+      add_source_block(method, method->get_code()->cfg().entry_block(), val);
+    }
+  }
+  auto* user = uc.create();
+  store.add_classes({user});
+
+  run_optimize_enums(std::move(store));
+
+  ASSERT_EQ(bar->get_super_class(), type::java_lang_Object());
+  auto* holder = type_class(DexType::get_type("Lredex/$EnumUtils;"));
+  ASSERT_NE(holder, nullptr);
+  auto* utils_values =
+      holder->find_method_from_simple_deobfuscated_name("values");
+  ASSERT_NE(utils_values, nullptr);
+  ASSERT_NE(holder->get_clinit(), nullptr);
+  ASSERT_EQ(user->get_dmethods().size(), 3u);
+  for (auto* caller : user->get_dmethods()) {
+    bool calls_utils_values = false;
+    for (const auto& mie : InstructionIterable(caller->get_code())) {
+      calls_utils_values |= mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+                            mie.insn->get_method() == utils_values;
+    }
+    EXPECT_TRUE(calls_utils_values) << show(caller);
+  }
+  for (const auto& [method, expected] :
+       {std::pair{utils_values, SourceBlock::Val(large_count + 2, 50)},
+        std::pair{holder->get_clinit(), SourceBlock::Val(1, 100)}}) {
+    cfg::ScopedCFG cfg(method->get_code());
+    for (auto* block : cfg->blocks()) {
+      auto* sb = source_blocks::get_first_source_block(block);
+      if (disable_violation_fixes || (method == utils_values && !has_profile)) {
+        EXPECT_EQ(sb, nullptr) << show(method) << '\n' << show(*cfg);
+        continue;
+      }
+      ASSERT_NE(sb, nullptr) << "B" << block->id() << " of " << show(method)
+                             << " has no source block:\n"
+                             << show(*cfg);
+      EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+      ASSERT_EQ(sb->vals_size, 1u);
+      EXPECT_EQ(sb->get_at(0), expected) << show(*cfg);
+    }
+  }
+}
+
+// A boxed enum whose field values OptimizeEnums keeps in arrays gets a new
+// first block in its `<clinit>`; the holder's `<clinit>` still takes the counts
+// the enum's `<clinit>` had before the pass added that block.
+TEST_F(OptimizeEnumsTest, holderClinitGetsCountsOfEnumWithStoredFields) {
+  auto store = create_enum_store();
+  add_helper(store, "D", "(const-wide v0 1) (return-wide v0)");
+  build_outer(store, "LOuter;.d:D", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ID)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-wide v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-wide v3 v0 "LOuter;.d:D")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((.src_block "LOuter;.<clinit>:()V" 0 (1.0 100.0))
+       (invoke-static () "LHelper;.compute:()D")
+       (move-result-wide v6)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v6) "LOuter;.<init>:(Ljava/lang/String;ID)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()D"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-wide v0 "LOuter;.d:D")
+       (move-result-pseudo-wide v0)
+       (return-wide v0)))
+  )");
+
+  run_optimize_enums(std::move(store),
+                     pass_option("box_enums_with_computed_fields", true));
+
+  ASSERT_EQ(type_class(DexType::get_type("LOuter;"))->get_super_class(),
+            type::java_lang_Object());
+  auto* holder = type_class(DexType::get_type("Lredex/$EnumUtils;"));
+  ASSERT_NE(holder, nullptr);
+  ASSERT_NE(holder->get_clinit(), nullptr);
+  cfg::ScopedCFG cfg(holder->get_clinit()->get_code());
+  for (auto* block : cfg->blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << " has no source block:\n"
+                           << show(*cfg);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(1, 100)) << show(*cfg);
+  }
 }

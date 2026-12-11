@@ -1246,8 +1246,15 @@ class CodeTransformer final {
    * invoke-virtual v0, v1 LCandidateEnum;.equals:(Ljava/lang/Object;)Z =>
    * invoke-virtual v0, v1 Integer.equals(Ljava/lang/Object;)Z,
    *
-   * invoke-virtual v0, v1 LCandidateEnum;.compareTo:(Ljava/lang/Object;)I =>
+   * invoke-virtual v0, v1 LCandidateEnum;.compareTo:(Ljava/lang/Enum;)I =>
    * invoke-virtual v0, v1 Integer.compareTo(Ljava/lang/Integer;)I
+   *
+   * An Integer is not an `Enum`, so an argument the method declares as an
+   * `Enum` (`compareTo`'s) needs the rewrite as much as the receiver does:
+   * in `null.compareTo(Bar.Z)` only the argument holds the candidate, and the
+   * rewritten call, which takes it as an Integer, still throws
+   * NullPointerException. The usage analysis rejects a call whose receiver and
+   * argument hold different enums.
    */
   void update_invoke_virtual(const optimize_enums::EnumTypeEnvironment& env,
                              cfg::ControlFlowGraph& cfg,
@@ -1255,14 +1262,26 @@ class CodeTransformer final {
                              MethodItemEntry* mie,
                              DexMethodRef* integer_meth) {
     auto* insn = mie->insn;
-    auto* container = insn->get_method()->get_class();
-    auto src_reg = insn->src(0);
-    const auto* candidate_type =
-        infer_candidate_type(env.get(src_reg), container);
+    auto* method = insn->get_method();
+    auto* container = method->get_class();
+    std::vector<src_index_t> enum_srcs{0};
+    const auto* args = method->get_proto()->get_args();
+    for (size_t i = 0; i < args->size(); ++i) {
+      if (args->at(i) == m_enum_util->ENUM_TYPE) {
+        enum_srcs.push_back(i + 1);
+      }
+    }
+    auto types = env.get(insn->src(0));
+    for (const auto src_index : enum_srcs) {
+      types.join_with(env.get(insn->src(src_index)));
+    }
+    const auto* candidate_type = infer_candidate_type(types, container);
     if (candidate_type == nullptr) {
       return;
     }
-    require_integer(insn, 0);
+    for (const auto src_index : enum_srcs) {
+      require_integer(insn, src_index);
+    }
     auto* new_insn = new IRInstruction(OPCODE_INVOKE_VIRTUAL);
     new_insn->set_method(integer_meth)->set_srcs(insn->srcs());
     m_replacements.emplace_back(cfg, block, mie, new_insn);

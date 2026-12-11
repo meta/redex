@@ -785,6 +785,49 @@ TEST_F(OptimizeEnumsTest, substituteTakesLastSourceBlockOfChain) {
   EXPECT_EQ(*sb->get_val(0), 3.0f);
 }
 
+// `Enum.compareTo` takes an `Enum`, which an Integer is not. A receiver that
+// holds only null, as constant propagation or inlining can leave it, gets
+// `Integer.compareTo` when the argument is a boxed constant, and the call still
+// throws NullPointerException.
+TEST_F(OptimizeEnumsTest, compareToOnNullTakesBoxedArgument) {
+  DexStoresVector stores({create_enum_store()});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* compare_null = assembler::method_from_string(R"(
+    (method (public static) "LBar;.compareNull:()I"
+     (
+      (const v0 0)
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/Enum;.compareTo:(Ljava/lang/Enum;)I")
+      (move-result v0)
+      (return v0)
+     )
+    )
+  )");
+  compare_null->get_code()->build_cfg();
+  bar->add_method(compare_null);
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  Json::Value conf_obj = Json::nullValue;
+  ConfigFiles dummy_config(conf_obj);
+  dummy_config.parse_global_config();
+  manager.run_passes(stores, dummy_config);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (sget-object "Lredex/$EnumUtils;.f1:Ljava/lang/Integer;")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/Integer;.compareTo:(Ljava/lang/Integer;)I")
+      (move-result v0)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(compare_null->get_code(), expected.get());
+}
+
 // An enum with an instance kept only in its values array is not boxed, and the
 // pass records why.
 TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {

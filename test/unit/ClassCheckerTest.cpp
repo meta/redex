@@ -531,3 +531,20 @@ TEST_F(ClassVCheckerTest, testClassCheckerRunFailsOnCycle) {
                 "Class LA; is its own supertype: LA; -> LB; -> LA;"),
             std::string::npos);
 }
+
+// The report lists the classes in name order, not in scope order:
+// interface I {}  // external
+// class Z extends I {}  class A extends I {}
+TEST_F(ClassVCheckerTest, testClassHierarchyErrorsAreInNameOrder) {
+  Scope scope = create_empty_scope();
+  make_class("LI;", nullptr, {}, kInterface, /* external */ true);
+  scope.push_back(make_class("LZ;", "LI;"));
+  scope.push_back(make_class("LA;", "LI;"));
+
+  auto errors = hierarchy_errors(scope);
+  auto a = errors.find("Superclass LI; of LA; is an interface");
+  auto z = errors.find("Superclass LI; of LZ; is an interface");
+  ASSERT_NE(a, std::string::npos) << errors;
+  ASSERT_NE(z, std::string::npos) << errors;
+  EXPECT_LT(a, z) << errors;
+}

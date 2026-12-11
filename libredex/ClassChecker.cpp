@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -235,6 +236,58 @@ void find_supertype_cycles(const std::vector<const DexClass*>& classes,
   }
 }
 
+// Adds to `errors` what keeps the runtime from linking `cls` to its direct
+// supertypes. The messages follow ART's ClassLinker.
+void collect_linking_errors(const DexClass* cls,
+                            std::vector<std::string>* errors) {
+  const auto* super = cls->get_super_class();
+  if (is_interface(cls)) {
+    if (super != type::java_lang_Object()) {
+      errors->push_back(
+          "Interface " + describe(cls->get_type()) +
+          (super == nullptr ? std::string(" has no superclass")
+                            : " has superclass " + describe(super)) +
+          ", but interfaces must have java.lang.Object as superclass");
+    }
+  } else if (super != nullptr) {
+    const auto* super_cls = type_class(super);
+    if (super_cls != nullptr && is_interface(super_cls)) {
+      errors->push_back("Superclass " + describe(super) + " of " +
+                        describe(cls->get_type()) + " is an interface");
+    } else if (super_cls != nullptr && is_final(super_cls)) {
+      errors->push_back("Superclass " + describe(super) + " of " +
+                        describe(cls->get_type()) + " is declared final");
+    }
+  }
+  for (const auto* intf : *cls->get_interfaces()) {
+    const auto* intf_cls = type_class(intf);
+    if (intf_cls != nullptr && !is_interface(intf_cls)) {
+      errors->push_back("Class " + describe(cls->get_type()) +
+                        " implements non-interface class " + describe(intf));
+    }
+  }
+}
+
+// Whether `collect_linking_errors` or `find_supertype_cycles` reports anything
+// for `classes`. That does not depend on the order of the classes, nor on
+// duplicates, while the report does.
+bool has_linking_errors(const std::vector<const DexClass*>& classes) {
+  std::atomic<bool> found{false};
+  workqueue_run_for<size_t>(0, classes.size(), [&](size_t i) {
+    std::vector<std::string> errors;
+    collect_linking_errors(classes[i], &errors);
+    if (!errors.empty()) {
+      found.store(true, std::memory_order_relaxed);
+    }
+  });
+  if (found.load(std::memory_order_relaxed)) {
+    return true;
+  }
+  std::vector<std::string> errors;
+  find_supertype_cycles(classes, &errors);
+  return !errors.empty();
+}
+
 } // namespace
 
 std::optional<std::string> check_class_hierarchy(const Scope& scope) {
@@ -242,41 +295,19 @@ std::optional<std::string> check_class_hierarchy(const Scope& scope) {
   const auto& external_classes = g_redex->external_classes();
   classes.insert(classes.end(), external_classes.begin(),
                  external_classes.end());
+  // The report follows the classes in name order. Sorting them takes seconds
+  // for a large app, so it waits until there is something to report.
+  if (!has_linking_errors(classes)) {
+    return std::nullopt;
+  }
   std::sort(classes.begin(), classes.end(), compare_dexclasses);
   classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
 
-  // The messages follow ART's ClassLinker. Each class's messages go to its own
-  // slot, so that the report does not depend on thread scheduling.
+  // Each class's messages go to its own slot, so that the report does not
+  // depend on thread scheduling.
   std::vector<std::vector<std::string>> errors_by_class(classes.size());
   workqueue_run_for<size_t>(0, classes.size(), [&](size_t i) {
-    const auto* cls = classes[i];
-    auto& errors = errors_by_class[i];
-    const auto* super = cls->get_super_class();
-    if (is_interface(cls)) {
-      if (super != type::java_lang_Object()) {
-        errors.push_back(
-            "Interface " + describe(cls->get_type()) +
-            (super == nullptr ? std::string(" has no superclass")
-                              : " has superclass " + describe(super)) +
-            ", but interfaces must have java.lang.Object as superclass");
-      }
-    } else if (super != nullptr) {
-      const auto* super_cls = type_class(super);
-      if (super_cls != nullptr && is_interface(super_cls)) {
-        errors.push_back("Superclass " + describe(super) + " of " +
-                         describe(cls->get_type()) + " is an interface");
-      } else if (super_cls != nullptr && is_final(super_cls)) {
-        errors.push_back("Superclass " + describe(super) + " of " +
-                         describe(cls->get_type()) + " is declared final");
-      }
-    }
-    for (const auto* intf : *cls->get_interfaces()) {
-      const auto* intf_cls = type_class(intf);
-      if (intf_cls != nullptr && !is_interface(intf_cls)) {
-        errors.push_back("Class " + describe(cls->get_type()) +
-                         " implements non-interface class " + describe(intf));
-      }
-    }
+    collect_linking_errors(classes[i], &errors_by_class[i]);
   });
   std::vector<std::string> errors;
   for (auto& class_errors : errors_by_class) {

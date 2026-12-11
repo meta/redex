@@ -22,11 +22,9 @@ namespace {
 void insert_debug_info(DexMethod* method,
                        IRCode& code,
                        cfg::ControlFlowGraph& cfg) {
-  always_assert_log(!code.get_debug_item(),
-                    "%s has no DexPosition, but has a DexDebugItem %s",
-                    SHOW(method),
-                    SHOW(code.cfg()));
-  code.set_debug_item(std::make_unique<DexDebugItem>());
+  if (code.get_debug_item() == nullptr) {
+    code.set_debug_item(std::make_unique<DexDebugItem>());
+  }
   auto* block = cfg.entry_block();
   auto last_param = block->get_last_param_loading_insn();
   auto artificial_pos = std::make_unique<DexPosition>(

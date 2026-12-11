@@ -40,10 +40,21 @@ class InsertDebugInfoPassTest : public RedexTest {
   // governs the parameter check, or nullptr when none does.
   static const DexPosition* run_and_get_entry_position(
       const std::string& rest, std::string_view source_file = "Caller.kt") {
+    auto* cls = make_class(rest, source_file);
+    run_pass(cls);
+    return get_entry_position(cls);
+  }
+
+  static DexClass* make_class(const std::string& rest,
+                              std::string_view source_file = "Caller.kt") {
     auto* cls = assembler::class_from_string(
         std::string(R"((class (public) "LFoo;" (method (public static) ")") +
         kMethod + "\" (" + kParameterCheck + rest + ")))");
     cls->set_source_file(DexString::make_string(source_file));
+    return cls;
+  }
+
+  static void run_pass(DexClass* cls) {
     DexStoresVector stores;
     DexStore store("root");
     store.add_classes({cls});
@@ -55,7 +66,9 @@ class InsertDebugInfoPassTest : public RedexTest {
     InsertDebugInfoPass pass;
     PassManager manager({&pass}, conf, options);
     manager.run_passes(stores, conf);
+  }
 
+  static const DexPosition* get_entry_position(DexClass* cls) {
     auto* code = cls->get_dmethods().front()->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -202,4 +215,40 @@ TEST_F(InsertDebugInfoPassTest, coversParameterCheckWithRenamedPositions) {
                   "Orig.java",
                   33,
                   "Lcom/Orig;.original:(Ljava/lang/Object;)V");
+}
+
+// A method without any line number gets the placeholder position, and a debug
+// item to carry it into the output.
+TEST_F(InsertDebugInfoPassTest, coversMethodWithoutDebugInfo) {
+  auto* cls = make_class("(return-void)");
+  run_pass(cls);
+  expect_own_line(get_entry_position(cls), "UnknownSource", 0);
+  EXPECT_NE(cls->get_dmethods().front()->get_code()->get_debug_item(), nullptr);
+}
+
+// A debug item can name parameters and locals without any position, e.g. in a
+// dex that `StripDebugInfoPass` wrote with `drop_line_numbers` while keeping
+// local variables. The method gets the placeholder position and keeps its
+// debug item and its local-variable entries.
+TEST_F(InsertDebugInfoPassTest, coversMethodWithLocalsButNoPositions) {
+  auto* cls = make_class(R"(
+    (.dbg DBG_START_LOCAL 0 "p" "Ljava/lang/Object;")
+    (return-void)
+  )");
+  auto* code = cls->get_dmethods().front()->get_code();
+  code->set_debug_item(std::make_unique<DexDebugItem>());
+  const auto* debug_item = code->get_debug_item();
+  run_pass(cls);
+
+  EXPECT_EQ(code->get_debug_item(), debug_item);
+  expect_own_line(get_entry_position(cls), "UnknownSource", 0);
+  size_t num_locals = 0;
+  for (const auto* block : code->cfg().blocks()) {
+    for (const auto& mie : *block) {
+      if (mie.type == MFLOW_DEBUG && mie.dbgop->opcode() == DBG_START_LOCAL) {
+        ++num_locals;
+      }
+    }
+  }
+  EXPECT_EQ(num_locals, 1);
 }

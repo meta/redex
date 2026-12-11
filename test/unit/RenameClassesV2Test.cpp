@@ -350,14 +350,20 @@ RenameClassesPassV2& pass_with_package_letter(const char* value) {
 }
 
 TEST_F(RenameClassesV2Test, acceptsPackageLetters) {
-  for (const char* value : {"X", "S", "Z"}) {
+  for (const char* value : {"X", "S", "Z", "from_major_version"}) {
     EXPECT_NO_THROW(pass_with_package_letter(value)) << value;
   }
 }
 
+TEST_F(RenameClassesV2Test, majorVersionLetterIsUnknownBeforeEvalPass) {
+  auto& pass = pass_with_package_letter("from_major_version");
+  const RenameClassesPassV2::NameLayout layout{1, 0};
+  EXPECT_THROW(pass.make_class_name(0, layout), RedexException);
+}
+
 TEST_F(RenameClassesV2Test, rejectsOtherPackageLetters) {
   for (const char* value :
-       {"", "P", "R", "J", "A", "x", "t", "XY", "X ", "from_major_version"}) {
+       {"", "P", "R", "J", "A", "x", "t", "XY", "X ", "from_major", "major"}) {
     EXPECT_THROW(pass_with_package_letter(value), RedexException) << value;
   }
 }

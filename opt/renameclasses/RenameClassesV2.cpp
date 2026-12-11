@@ -11,6 +11,7 @@
 #include <boost/regex.hpp>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,36 @@ size_t count_digits(uint64_t index) {
   return digits;
 }
 
+// Returns the letter that `package_letter` from_major_version selects for
+// `version_name`; fails the build (always_assert_log) when there is no
+// version name or it does not start with a decimal digit.
+char get_package_letter_from_version_name(
+    const std::optional<std::string>& version_name) {
+  always_assert_log(version_name,
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "needs the manifest's android:versionName, but the app "
+                    "has no manifest or no literal versionName");
+  constexpr uint32_t letters = Locator::renamed_package_letter_last -
+                               Locator::renamed_package_letter_first + 1;
+  // The major version modulo the letter count, digit by digit, so that a long
+  // major version cannot overflow.
+  uint32_t major_mod = 0;
+  size_t digits = 0;
+  for (char c : *version_name) {
+    if (c < '0' || c > '9') {
+      break;
+    }
+    major_mod = (major_mod * 10 + (c - '0')) % letters;
+    ++digits;
+  }
+  always_assert_log(digits > 0,
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "needs a versionName that starts with a decimal major "
+                    "version, got \"%s\"",
+                    version_name->c_str());
+  return static_cast<char>(Locator::renamed_package_letter_first + major_mod);
+}
+
 } // namespace
 
 // Returns the class descriptor that writes `value` with `digits` base-62
@@ -146,7 +177,10 @@ std::string RenameClassesPassV2::encode_class_name(uint32_t value,
   std::array<char, Locator::encoded_global_class_index_max> array;
   char* descriptor = array.data();
   always_assert(value != Locator::invalid_global_class_index);
-  Locator::encodeGlobalClassIndex(value, digits, m_package_letter, descriptor);
+  always_assert_log(m_package_letter.has_value(),
+                    "RenameClassesPassV2.package_letter from_major_version "
+                    "gives a letter only in eval_pass");
+  Locator::encodeGlobalClassIndex(value, digits, *m_package_letter, descriptor);
   always_assert_log(facebook::Locator::decodeRenamedClassIndex(descriptor) ==
                         value,
                     "global class index didn't roundtrip; %s generated from "
@@ -229,11 +263,15 @@ ssize_t find_matching_package(
   return -1;
 }
 
-char RenameClassesPassV2::parse_package_letter(std::string_view value) {
+RenameClassesPassV2::PackageLetterChoice
+RenameClassesPassV2::parse_package_letter(std::string_view value) {
+  if (value == "from_major_version") {
+    return FromMajorVersion{};
+  }
   always_assert_log(
       value.size() == 1 && Locator::isRenamedPackageLetter(value[0]),
-      "RenameClassesPassV2.package_letter must be a letter from S to Z, got "
-      "\"%s\"",
+      "RenameClassesPassV2.package_letter must be a letter from S to Z or "
+      "from_major_version, got \"%s\"",
       str_copy(value).c_str());
   return value[0];
 }
@@ -241,7 +279,10 @@ char RenameClassesPassV2::parse_package_letter(std::string_view value) {
 // Consumers of the rename maps have to read the letter from the top-level
 // one-letter package of the renamed names, which a prefix would hide.
 void RenameClassesPassV2::check_package_prefix() const {
-  always_assert_log(m_package_letter == 'X' || m_package_prefix.empty(),
+  // from_major_version selects letters other than X, too.
+  const auto* letter = std::get_if<char>(&m_package_letter_choice);
+  always_assert_log((letter != nullptr && *letter == 'X') ||
+                        m_package_prefix.empty(),
                     "RenameClassesPassV2.package_prefix must be empty when "
                     "package_letter is not X, got \"%s\"",
                     m_package_prefix.c_str());
@@ -814,6 +855,14 @@ void RenameClassesPassV2::eval_pass(DexStoresVector& stores,
   const auto& json = conf.get_json_config();
   json.get("apk_dir", "", m_apk_dir);
   TRACE(RENAME, 3, "APK Dir: %s", m_apk_dir.c_str());
+  if (std::holds_alternative<FromMajorVersion>(m_package_letter_choice)) {
+    always_assert_log(!m_apk_dir.empty(),
+                      "RenameClassesPassV2.package_letter from_major_version "
+                      "needs the manifest's android:versionName, but the "
+                      "config sets no apk_dir");
+    m_package_letter = get_package_letter_from_version_name(
+        create_resource_reader(m_apk_dir)->get_version_name());
+  }
   auto scope = build_class_scope(stores);
   ClassHierarchy class_hierarchy = build_type_hierarchy(scope);
   eval_classes(scope, class_hierarchy, conf, m_rename_annotations, mgr);

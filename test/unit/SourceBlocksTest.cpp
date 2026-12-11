@@ -2490,6 +2490,109 @@ TEST_F(SourceBlocksTest,
   EXPECT_FLOAT_EQ(*sb->get_appear100(0), 90.0f);
   EXPECT_FLOAT_EQ(*sb->get_appear100(1), 50.0f);
 }
+
+// Float addition is not associative: 2^24 + 1 rounds back to 2^24, so adding
+// two counts of 1 to 2^24 one at a time loses both, while adding them first
+// keeps them. The sum must not depend on the order the inputs come in.
+TEST_F(SourceBlocksTest, clone_as_synthetic_summing_ignores_input_order) {
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock big(s, 1, std::vector<Val>{Val(16777216, 10), Val::none()});
+  SourceBlock one_a(s, 2, std::vector<Val>{Val(1, 50), Val(3, 20)});
+  SourceBlock one_b(s, 3, std::vector<Val>{Val(1, 30), Val::none()});
+  std::vector<SourceBlock*> many{&big, &one_a, &one_b};
+  std::sort(many.begin(), many.end());
+  do {
+    auto summed =
+        source_blocks::clone_as_synthetic_summing(many.front(), nullptr, many);
+    ASSERT_TRUE(summed->get_val(0).has_value());
+    EXPECT_EQ(*summed->get_val(0), 16777218.0f);
+    EXPECT_EQ(*summed->get_appear100(0), 50.0f);
+    ASSERT_TRUE(summed->get_val(1).has_value());
+    EXPECT_EQ(*summed->get_val(1), 3.0f);
+    EXPECT_EQ(*summed->get_appear100(1), 20.0f);
+  } while (std::next_permutation(many.begin(), many.end()));
+}
+
+// A method created for call sites gets the same counts whatever order its call
+// sites come in: adding the two counts of 1 to 2^24 one at a time would lose
+// both. A call that never ran still adds no appearance.
+TEST_F(SourceBlocksTest,
+       insert_source_blocks_summing_call_sites_ignores_input_order) {
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock big(s, 1, std::vector<Val>{Val(16777216, 10), Val::none()});
+  SourceBlock one_a(s, 2, std::vector<Val>{Val(1, 50), Val(3, 20)});
+  SourceBlock one_b(s, 3, std::vector<Val>{Val(1, 30), Val::none()});
+  SourceBlock never_ran(s, 4, std::vector<Val>{Val(0, 90), Val(0, 60)});
+  std::vector<SourceBlock*> many{&big, &one_a, &one_b, &never_ran};
+  std::sort(many.begin(), many.end());
+  do {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(sb->get_val(0), std::optional<float>(16777218.0f));
+    EXPECT_EQ(sb->get_appear100(0), std::optional<float>(50.0f));
+    EXPECT_EQ(sb->get_val(1), std::optional<float>(3.0f));
+    EXPECT_EQ(sb->get_appear100(1), std::optional<float>(20.0f));
+  } while (std::next_permutation(many.begin(), many.end()));
+}
+
+namespace {
+
+using CountAndAppear = std::pair<float, float>;
+
+// The count and appear100 of interaction `i` of `sb`, -1 for an unknown value.
+CountAndAppear count_and_appear(const SourceBlock& sb, size_t i) {
+  return {sb.get_val(i).value_or(-1), sb.get_appear100(i).value_or(-1)};
+}
+
+} // namespace
+
+// Each interaction is summed at once, not only the first: ordering whole blocks
+// by their first interaction would add 1 and 1 to 2^24 one at a time in the
+// second one, which gives 2^24.
+TEST_F(SourceBlocksTest, summing_call_sites_sums_every_interaction_at_once) {
+  constexpr float kBig = 16777216.0f; // 2^24
+  const auto* s = DexString::make_string("x");
+  using Val = SourceBlock::Val;
+  SourceBlock a(s, 1, std::vector<Val>{Val(1, 10), Val(kBig, 10)});
+  SourceBlock b(s, 2, std::vector<Val>{Val(2, 20), Val(1, 20)});
+  SourceBlock c(s, 3, std::vector<Val>{Val(3, 30), Val(1, 30)});
+  std::vector<SourceBlock*> many{&a, &b, &c};
+  std::sort(many.begin(), many.end());
+  do {
+    auto summed =
+        source_blocks::clone_as_synthetic_summing(many.front(), nullptr, many);
+    EXPECT_EQ(count_and_appear(*summed, 0), CountAndAppear(6, 30));
+    EXPECT_EQ(count_and_appear(*summed, 1), CountAndAppear(kBig + 2, 30));
+
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(count_and_appear(*sb, 0), CountAndAppear(6, 30));
+    EXPECT_EQ(count_and_appear(*sb, 1), CountAndAppear(kBig + 2, 30));
+  } while (std::next_permutation(many.begin(), many.end()));
+
+  // So does `disable_violation_fixes`, which sums the call sites as they are.
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  do {
+    auto* method = create_method("LBar");
+    method->set_code(assembler::ircode_from_string("((return-void))"));
+    method->get_code()->build_cfg();
+    source_blocks::insert_source_blocks_summing_call_sites(method, many);
+    auto* sb = source_blocks::get_first_source_block_of_method(method);
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(count_and_appear(*sb, 1), CountAndAppear(kBig + 2, 30));
+  } while (std::next_permutation(many.begin(), many.end()));
+}
 TEST_F(SourceBlocksTest, violation_name_round_trip) {
   for (size_t i = 0;
        i != static_cast<size_t>(ViolationsHelper::Violation::ViolationSize);

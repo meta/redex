@@ -64,6 +64,9 @@ std::unique_ptr<SourceBlock> clone_as_synthetic(
 // (appear100 still maxes). Use for an N:1 OUTLINE where a body shared by N call
 // sites runs about the sum of those sites' counts; use the `max` overload only
 // when stamping a single representative onto many blocks (TEMPLATE-CLONE).
+// The result has `sb`'s interactions; it sums each of them with
+// `SourceBlock::add` of several, so the summed values do not depend on the
+// order of `many`.
 std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
     SourceBlock* sb,
     const DexMethod* ref,
@@ -74,14 +77,20 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
 // adds up, and the appear100 is the largest among the calls that ran there. The
 // method runs only when one of its calls does, so a call that never ran is no
 // evidence that it appeared, however often the call's caller appears.
+// `insert_source_blocks_summing_call_sites` applies the same rule to all of a
+// method's call sites at once.
 void add_call_site_source_block(SourceBlock& into,
                                 const SourceBlock& call_site);
 
 // Gives `method`, a method created to serve several call sites, synthetic
-// source blocks that add up the given call sites' source blocks with
-// `add_call_site_source_block`: it runs once for each time one of those sites
-// runs. With `disable_violation_fixes`, the appear100 is the largest among all
-// of the calls. Does nothing when `call_site_source_blocks` is empty.
+// source blocks that add up the given call sites' source blocks: it runs once
+// for each time one of those sites runs, and its appear100 is the largest
+// among the calls that ran (`add_call_site_source_block`'s rule). The call
+// sites are summed at once with `clone_as_synthetic_summing`, over the first
+// call site's interactions, so the summed values do not depend on the order
+// of the call sites. With `disable_violation_fixes`, the appear100 is the
+// largest among all of the calls. Does nothing when `call_site_source_blocks`
+// is empty.
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks);

@@ -1701,32 +1701,37 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
     new_sb->src = ref->get_deobfuscated_name_or_null();
   }
   new_sb->fill(SourceBlock::Val::none());
-  for (const auto& other : many) {
-    // N:1 outline: the body runs about the sum of its call sites' counts, so
-    // accumulate `val` (appear100 maxes, since it is a probability).
-    new_sb->add(*other);
-  }
+  // N:1 outline: the body runs about the sum of its call sites' counts, so
+  // accumulate `val` (appear100 maxes, since it is a probability). Adding them
+  // all at once makes the sum independent of the order of `many`.
+  new_sb->add(std::vector<const SourceBlock*>(many.begin(), many.end()));
   return new_sb;
 }
 
+namespace {
+
+// Makes what `call_site`, the source block of a call of a method created for
+// call sites, gives that method: its values, with appear100 0 in every
+// interaction in which the call did not run (count 0). The method runs only
+// when one of its calls does, so a call that never ran is no evidence that it
+// appeared, however often the call's caller appears. Such a call still makes
+// the interaction known. Copies `call_site` alone, not its chain.
+std::unique_ptr<SourceBlock> make_call_site_contribution(
+    const SourceBlock& call_site) {
+  std::vector<SourceBlock::Val> vals;
+  vals.reserve(call_site.vals_size);
+  for (size_t i = 0; i != call_site.vals_size; ++i) {
+    const auto& val = call_site.get_at(i);
+    vals.push_back(val && val->val <= 0 ? SourceBlock::Val(val->val, 0) : val);
+  }
+  return std::make_unique<SourceBlock>(call_site.src, call_site.id, vals);
+}
+
+} // namespace
+
 void add_call_site_source_block(SourceBlock& into,
                                 const SourceBlock& call_site) {
-  const size_t len = std::min(into.vals_size, call_site.vals_size);
-  for (size_t i = 0; i != len; ++i) {
-    const auto& other = call_site.get_at(i);
-    if (!other) {
-      continue;
-    }
-    const float appear100 = other->val > 0 ? other->appear100 : 0;
-    into.apply_at(i, [&](auto& val) {
-      if (!val) {
-        val = SourceBlock::Val(other->val, appear100);
-      } else {
-        val->val += other->val;
-        val->appear100 = std::max(val->appear100, appear100);
-      }
-    });
-  }
+  into.add(*make_call_site_contribution(call_site));
 }
 
 void insert_source_blocks_summing_call_sites(
@@ -1737,17 +1742,18 @@ void insert_source_blocks_summing_call_sites(
   }
   always_assert_log(method->get_code() != nullptr, "%s has no code",
                     SHOW(method));
-  std::unique_ptr<SourceBlock> summed;
-  if (g_redex->disable_violation_fixes) {
-    summed = clone_as_synthetic_summing(call_site_source_blocks.front(), method,
-                                        call_site_source_blocks);
-  } else {
-    summed = clone_as_synthetic(call_site_source_blocks.front(), method,
-                                SourceBlock::Val::none());
-    for (const auto* call_site : call_site_source_blocks) {
-      add_call_site_source_block(*summed, *call_site);
+  // With `disable_violation_fixes`, every call site gives its appear100.
+  std::vector<std::unique_ptr<SourceBlock>> contributions;
+  std::vector<SourceBlock*> summands = call_site_source_blocks;
+  if (!g_redex->disable_violation_fixes) {
+    contributions.reserve(summands.size());
+    for (auto*& summand : summands) {
+      contributions.push_back(make_call_site_contribution(*summand));
+      summand = contributions.back().get();
     }
   }
+  auto summed = clone_as_synthetic_summing(call_site_source_blocks.front(),
+                                           method, summands);
   insert_synthetic_source_blocks_in_method(
       method, [&]() { return std::make_unique<SourceBlock>(*summed); });
 }

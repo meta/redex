@@ -8,23 +8,38 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "HotColdMethodSpecializingPass.h"
 
+#include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "CppUtil.h"
 #include "Creators.h"
 #include "DexClass.h"
+#include "DexStore.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
+#include "InitClassesWithSideEffects.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
+#include "Resolver.h"
 #include "Show.h"
+#include "Shrinker.h"
 #include "SourceBlocks.h"
 
 class HotColdMethodSpecializingTest : public RedexTest {
  public:
+  // The pass splits a method only when all supertypes of its class and of that
+  // class's subtypes are defined, as `java.lang.Object` is in an app's library.
+  HotColdMethodSpecializingTest() {
+    ClassCreator object_creator(type::java_lang_Object());
+    object_creator.create()->set_external();
+  }
+
   static std::pair<DexClass*, DexMethod*> create(const std::string& sig,
                                                  const std::string& code_str) {
     // Create a totally new class.
@@ -77,10 +92,12 @@ class HotColdMethodSpecializingTest : public RedexTest {
       const std::string& expected_cold = "") {
     auto [cls, method] = create(sig, code_str);
     method->get_code()->build_cfg();
+    const Scope scope{cls};
+    HotColdMethodSpecializingPass::Naming naming(scope);
     HotColdMethodSpecializingPass::Stats stats;
     DexMethod* cold_copy{nullptr};
     stats = HotColdMethodSpecializingPass::analyze_and_specialize(
-        config, /* iteration */ 42, method, &cold_copy);
+        config, /* iteration */ 42, naming, method, &cold_copy);
     if (expected.empty()) {
       if (cold_copy != nullptr) {
         return ::testing::AssertionFailure() << "Unexpected cold copy";
@@ -173,30 +190,36 @@ TEST_F(HotColdMethodSpecializingTest, NoImpurePathHotColdSpecialization) {
   ASSERT_TRUE(res);
 }
 
-TEST_F(HotColdMethodSpecializingTest, BasicHotColdSpecialization) {
-  const auto* before = R"(
-    (
-      (load-param v0)
-      (.src_block "LFoo;.bar:(I)I" 1 (0.5 0.5))
-      (if-eqz v0 :cold)
+namespace {
 
-      (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
-      (return v0)
-    (:cold)
-      (.src_block "LFoo;.bar:(I)I" 3 (0 0))
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (add-int v0 v0 v0)
-      (return v0)
-    ))";
+// A method to split, with a hot and a cold path.
+constexpr const char* kSplitBar = R"(
+  (
+    (load-param v0)
+    (.src_block "LFoo;.bar:(I)I" 1 (0.5 0.5))
+    (if-eqz v0 :cold)
+
+    (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
+    (return v0)
+  (:cold)
+    (.src_block "LFoo;.bar:(I)I" 3 (0 0))
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (add-int v0 v0 v0)
+    (return v0)
+  ))";
+
+} // namespace
+
+TEST_F(HotColdMethodSpecializingTest, BasicHotColdSpecialization) {
   const auto* after = R"(
       (
         (load-param v0)
@@ -238,7 +261,7 @@ TEST_F(HotColdMethodSpecializingTest, BasicHotColdSpecialization) {
         (return v0)
     ))";
   auto config = defaultConfig();
-  auto res = test("(I)I", before, config, after, cold_after);
+  auto res = test("(I)I", kSplitBar, config, after, cold_after);
   ASSERT_TRUE(res);
 }
 
@@ -319,6 +342,599 @@ TEST_F(HotColdMethodSpecializingTest, MutableHeapReadingHotColdSpecialization) {
   ASSERT_TRUE(res);
 }
 
+namespace {
+
+// A method to split whose cold path stores to a field, so that only the call
+// to the cold copy keeps the store.
+constexpr const char* kSplitStoringBar = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LSub;.bar:(II)V" 1 (0.5 0.5))
+    (if-eqz v0 :cold)
+
+    (.src_block "LSub;.bar:(II)V" 2 (0.5 0.5))
+    (return-void)
+  (:cold)
+    (.src_block "LSub;.bar:(II)V" 3 (0 0))
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (sput v1 "LSub;.f:I")
+    (return-void)
+  ))";
+
+// The method that `bar`'s hot code calls.
+DexMethodRef* called_cold_copy(DexMethod* bar) {
+  for (const auto& mie : cfg::InstructionIterable(bar->get_code()->cfg())) {
+    if (mie.insn->has_method()) {
+      return mie.insn->get_method();
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+// A class may already have a method with the name the pass gives a cold copy,
+// such as `int bar$hcms$42(int x) { return x; }` written in the source. The
+// cold copy takes another name, and the existing method keeps its code.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotOverwriteAnExistingMethod) {
+  auto [cls, bar] = create("(I)I", kSplitBar);
+  const auto* existing_code = "((load-param v0) (return v0))";
+  auto* existing_ref =
+      DexMethod::make_method(cls->get_type()->str_copy() + ".bar$hcms$42:(I)I");
+  auto existing_ir = assembler::ircode_from_string(existing_code);
+  auto* existing = existing_ref->make_concrete(
+      ACC_PUBLIC | ACC_STATIC, std::move(existing_ir), /* is_virtual */ false);
+  cls->add_method(existing);
+  bar->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  ASSERT_NE(cold_copy, existing);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42r$0");
+  EXPECT_EQ(called_cold_copy(bar), cold_copy);
+  auto expected_ir = assembler::ircode_from_string(existing_code);
+  EXPECT_EQ(assembler::to_string(existing->get_code()),
+            assembler::to_string(expected_ir.get()));
+}
+
+// Code can call a method of the class that the input does not define, such as
+// `bar$hcms$42(int)` of an older version of the class. Defining the cold copy
+// under that name would make such calls run it, so it takes another name.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeTheNameOfAMissingMethod) {
+  auto [cls, bar] = create("(I)I", kSplitBar);
+  auto* missing =
+      DexMethod::make_method(cls->get_type()->str_copy() + ".bar$hcms$42:(I)I");
+  bar->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  EXPECT_NE(cold_copy, missing);
+  EXPECT_FALSE(missing->is_def());
+  EXPECT_EQ(called_cold_copy(bar), cold_copy);
+}
+
+// Code can also call such a method through a subclass, such as
+// `Sub.bar$hcms$42(int)` where `Sub extends Foo` and no class defines that
+// method. Defining the cold copy in `Foo` under that name would make such
+// calls run it, so it takes another name.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeTheNameOfAMissingMethodOfASubclass) {
+  auto [cls, bar] = create("(I)I", kSplitBar);
+  auto* sub_type = DexType::make_type("LSub;");
+  ClassCreator sub_creator(sub_type);
+  sub_creator.set_super(cls->get_type());
+  auto* sub = sub_creator.create();
+  auto* missing = DexMethod::make_method("LSub;.bar$hcms$42:(I)I");
+  bar->get_code()->build_cfg();
+  const Scope scope{cls, sub};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42r$0");
+  EXPECT_FALSE(missing->is_def());
+  EXPECT_EQ(called_cold_copy(bar), cold_copy);
+  // As in `HotColdMethodSpecializingPass::run_pass`.
+  cls->add_method(cold_copy);
+  EXPECT_EQ(resolve_method(missing, MethodSearch::Static), nullptr);
+}
+
+// A subclass's method with the same name and types, such as a second
+// `static int bar(int x)` in `Sub extends Foo`, gets a cold copy of the same
+// name in the subclass. The reference either analysis makes does not count
+// against the other's cold copy, so the names are the same whichever analysis
+// runs first: the parameter says whether `Foo`'s runs first. The name exists
+// before the pass runs, as in a string constant, so that both analyses check
+// it against the types.
+class HotColdMethodSpecializingOrderTest
+    : public HotColdMethodSpecializingTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(HotColdMethodSpecializingOrderTest,
+       ColdCopyNameDoesNotDependOnTheOrderOfAnalyses) {
+  DexString::make_string("bar$hcms$42");
+  auto [cls, bar] = create("(I)I", kSplitBar);
+  auto* sub_type = DexType::make_type("LSub;");
+  ClassCreator sub_creator(sub_type);
+  sub_creator.set_super(cls->get_type());
+  auto* sub_bar_ref = DexMethod::make_method("LSub;.bar:(I)I");
+  auto sub_bar_ir = assembler::ircode_from_string(kSplitBar);
+  auto* sub_bar = sub_bar_ref->make_concrete(
+      ACC_PUBLIC | ACC_STATIC, std::move(sub_bar_ir), /* is_virtual */ false);
+  sub_bar->set_deobfuscated_name(show(sub_bar));
+  sub_creator.add_method(sub_bar);
+  auto* sub = sub_creator.create();
+  bar->get_code()->build_cfg();
+  sub_bar->get_code()->build_cfg();
+  const Scope scope{cls, sub};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+  auto analyze = [&](DexMethod* method) {
+    DexMethod* cold_copy{nullptr};
+    const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+        defaultConfig(), /* iteration */ 42, naming, method, &cold_copy);
+    EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+    return cold_copy;
+  };
+
+  DexMethod* cold_copy{nullptr};
+  DexMethod* sub_cold_copy{nullptr};
+  if (GetParam()) {
+    cold_copy = analyze(bar);
+    sub_cold_copy = analyze(sub_bar);
+  } else {
+    sub_cold_copy = analyze(sub_bar);
+    cold_copy = analyze(bar);
+  }
+
+  ASSERT_NE(cold_copy, nullptr);
+  ASSERT_NE(sub_cold_copy, nullptr);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42");
+  EXPECT_EQ(sub_cold_copy->get_name()->str(), "bar$hcms$42");
+}
+
+INSTANTIATE_TEST_SUITE_P(ParentFirstAndChildFirst,
+                         HotColdMethodSpecializingOrderTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ParentFirst" : "ChildFirst";
+                         });
+
+// A method with the same name but other parameter types, such as
+// `long bar$hcms$42(long x)`, is an overload, not a clash: the cold copy keeps
+// its usual name.
+TEST_F(HotColdMethodSpecializingTest, ColdCopyKeepsItsNameBesideAnOverload) {
+  auto [cls, bar] = create("(I)I", kSplitBar);
+  auto* overload_ref =
+      DexMethod::make_method(cls->get_type()->str_copy() + ".bar$hcms$42:(J)J");
+  auto overload_ir =
+      assembler::ircode_from_string("((load-param-wide v0) (return-wide v0))");
+  auto* overload = overload_ref->make_concrete(
+      ACC_PUBLIC | ACC_STATIC, std::move(overload_ir), /* is_virtual */ false);
+  cls->add_method(overload);
+  bar->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42");
+}
+
+// A superclass may declare a static method with the name the pass would give a
+// cold copy, such as `static void bar$hcms$42(int x, int y) {}`, which the
+// configuration may mark as free of side effects. The hot code calls the cold
+// copy through the subclass. Under that name, the shrinker would take the call
+// for a call to the superclass's method and delete it, and with it the cold
+// path's store. So the cold copy takes another name, and the call stays.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeTheNameOfAnInheritedMethod) {
+  auto* super_type = DexType::make_type("LSuper;");
+  ClassCreator super_creator(super_type);
+  super_creator.set_super(type::java_lang_Object());
+  auto* inherited_ref = DexMethod::make_method("LSuper;.bar$hcms$42:(II)V");
+  auto inherited_ir = assembler::ircode_from_string(
+      "((load-param v0) (load-param v1) (return-void))");
+  auto* inherited = inherited_ref->make_concrete(
+      ACC_PUBLIC | ACC_STATIC, std::move(inherited_ir), /* is_virtual */ false);
+  inherited->rstate.set_assumenosideeffects();
+  super_creator.add_method(inherited);
+  auto* super_cls = super_creator.create();
+
+  auto* sub_type = DexType::make_type("LSub;");
+  ClassCreator sub_creator(sub_type);
+  sub_creator.set_super(super_type);
+  auto* f =
+      DexField::make_field("LSub;.f:I")->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  sub_creator.add_field(f);
+  auto* bar_ref = DexMethod::make_method("LSub;.bar:(II)V");
+  auto bar_ir = assembler::ircode_from_string(kSplitStoringBar);
+  auto* bar = bar_ref->make_concrete(ACC_PUBLIC | ACC_STATIC, std::move(bar_ir),
+                                     /* is_virtual */ false);
+  bar->set_deobfuscated_name(show(bar));
+  sub_creator.add_method(bar);
+  auto* sub_cls = sub_creator.create();
+
+  DexStore store("store");
+  store.add_classes({super_cls, sub_cls});
+  DexStoresVector stores{store};
+  auto scope = build_class_scope(stores);
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  ConfigFiles conf(Json::nullValue);
+  // As in `HotColdMethodSpecializingPass::run_pass`.
+  shrinker::ShrinkerConfig shrinker_config;
+  shrinker_config.run_const_prop = true;
+  shrinker_config.run_cse = false;
+  shrinker_config.run_copy_prop = true;
+  shrinker_config.run_local_dce = true;
+  shrinker_config.compute_pure_methods = false;
+  shrinker::Shrinker shrinker(stores, scope, init_classes_with_side_effects,
+                              conf, shrinker_config, /* min_sdk */ 0);
+  bar->get_code()->build_cfg();
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy, &shrinker);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42r$0");
+  auto* called = called_cold_copy(bar);
+  ASSERT_NE(called, nullptr);
+  EXPECT_EQ(resolve_method(called, MethodSearch::Static), cold_copy);
+  auto cold_insns = cfg::InstructionIterable(cold_copy->get_code()->cfg());
+  EXPECT_TRUE(std::any_of(
+      cold_insns.begin(), cold_insns.end(), [&](const MethodItemEntry& mie) {
+        return mie.insn->opcode() == OPCODE_SPUT && mie.insn->get_field() == f;
+      }));
+}
+
+namespace {
+
+// A method to split that is private and not static, so that its hot code calls
+// the cold copy with invoke-direct.
+constexpr const char* kSplitPrivateBar = R"(
+  (
+    (load-param-object v0)
+    (load-param v1)
+    (.src_block "LFoo;.bar:(I)I" 1 (0.5 0.5))
+    (if-eqz v1 :cold)
+
+    (.src_block "LFoo;.bar:(I)I" 2 (0.5 0.5))
+    (return v1)
+  (:cold)
+    (.src_block "LFoo;.bar:(I)I" 3 (0 0))
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (add-int v1 v1 v1)
+    (return v1)
+  ))";
+
+// Creates `interface <name> extends <supers...>`.
+DexClass* create_interface(const std::string& name,
+                           const std::vector<DexType*>& supers = {}) {
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  creator.set_super(type::java_lang_Object());
+  for (auto* super : supers) {
+    creator.add_interface(super);
+  }
+  return creator.create();
+}
+
+// Creates `class <name> extends <super> implements <interfaces...>`.
+DexClass* create_class(const std::string& name,
+                       DexType* super,
+                       const std::vector<DexType*>& interfaces = {}) {
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(super);
+  for (auto* intf : interfaces) {
+    creator.add_interface(intf);
+  }
+  return creator.create();
+}
+
+// Adds the instance method `int <name>(int x) { return x; }` with `access` to
+// `cls`, as a default method of an interface when `is_virtual` is set.
+DexMethod* add_identity_method(DexClass* cls,
+                               const std::string& name,
+                               DexAccessFlags access,
+                               bool is_virtual) {
+  auto* method =
+      DexMethod::make_method(cls->get_type()->str_copy() + "." + name + ":(I)I")
+          ->make_concrete(access,
+                          assembler::ircode_from_string(
+                              "((load-param-object v0) (load-param v1) "
+                              "(return v1))"),
+                          is_virtual);
+  cls->add_method(method);
+  return method;
+}
+
+// Adds the public static method `descriptor` with `code` to `cls`.
+void add_static_method(DexClass* cls,
+                       const std::string& descriptor,
+                       const std::string& code) {
+  cls->add_method(DexMethod::make_method(descriptor)
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                      assembler::ircode_from_string(code),
+                                      /* is_virtual */ false));
+}
+
+// Adds `static int bar(int x)`, with a hot and a cold path, to `cls`.
+DexMethod* add_split_bar(DexClass* cls) {
+  auto* bar = DexMethod::make_method(cls->get_type()->str_copy() + ".bar:(I)I")
+                  ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                  assembler::ircode_from_string(kSplitBar),
+                                  /* is_virtual */ false);
+  bar->set_deobfuscated_name(show(bar));
+  cls->add_method(bar);
+  bar->get_code()->build_cfg();
+  return bar;
+}
+
+// The name of the cold copy that splitting `bar` makes, or "" for none.
+std::string split(const Scope& scope, DexMethod* bar) {
+  HotColdMethodSpecializingPass::Naming naming(scope);
+  DexMethod* cold_copy{nullptr};
+  HotColdMethodSpecializingPass::analyze_and_specialize(
+      HotColdMethodSpecializingTest::defaultConfig(), /* iteration */ 42,
+      naming, bar, &cold_copy);
+  if (cold_copy == nullptr) {
+    return "";
+  }
+  EXPECT_EQ(called_cold_copy(bar), cold_copy);
+  return cold_copy->get_name()->str_copy();
+}
+
+} // namespace
+
+// `Class.getMethod` takes only a name and parameter types, and looks at the
+// methods a class declares before the ones it inherits. Take `Base` with
+// `public static int bar$hcms$42(int x)` and
+// `public static Object bar$hcms$42r$0(int x)`, and `Foo extends Base` with
+// `public static int bar(int x)`. A public static cold copy
+// `int bar$hcms$42r$0(int x)` in `Foo` would change what
+// `Foo.class.getMethod("bar$hcms$42r$0", int.class)` returns from `Base`'s
+// method to the cold copy. So the cold copy takes the name after that.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeANameDeclaredWithAnotherReturnType) {
+  auto* base = create_class("LBase;", type::java_lang_Object());
+  add_static_method(base, "LBase;.bar$hcms$42:(I)I",
+                    "((load-param v0) (return v0))");
+  add_static_method(base, "LBase;.bar$hcms$42r$0:(I)Ljava/lang/Object;",
+                    "((load-param v0) (const v1 0) (return-object v1))");
+  auto* cls = create_class("LFoo;", base->get_type());
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{base, cls}, bar), "bar$hcms$42r$1");
+}
+
+// A private method that is not static, such as `private int bar(int x)`, may
+// share its class with a method of the name its cold copy would get, such as
+// `private int bar$hcms$42(int x)`. The cold copy, which the hot code calls
+// with invoke-direct, takes another name, and the existing method keeps its
+// code.
+TEST_F(HotColdMethodSpecializingTest,
+       PrivateColdCopyDoesNotOverwriteAnExistingMethod) {
+  auto* cls = create_class("LPrivateFoo;", type::java_lang_Object());
+  auto* bar =
+      DexMethod::make_method("LPrivateFoo;.bar:(I)I")
+          ->make_concrete(ACC_PRIVATE,
+                          assembler::ircode_from_string(kSplitPrivateBar),
+                          /* is_virtual */ false);
+  bar->set_deobfuscated_name(show(bar));
+  cls->add_method(bar);
+  auto* existing = add_identity_method(cls, "bar$hcms$42", ACC_PRIVATE,
+                                       /* is_virtual */ false);
+  const auto existing_code = assembler::to_string(existing->get_code());
+  bar->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 1u);
+  ASSERT_NE(cold_copy, nullptr);
+  ASSERT_NE(cold_copy, existing);
+  EXPECT_EQ(cold_copy->get_name()->str(), "bar$hcms$42r$0");
+  auto hot_insns = cfg::InstructionIterable(bar->get_code()->cfg());
+  EXPECT_TRUE(std::any_of(hot_insns.begin(), hot_insns.end(),
+                          [&](const MethodItemEntry& mie) {
+                            return mie.insn->opcode() == OPCODE_INVOKE_DIRECT &&
+                                   mie.insn->get_method() == cold_copy;
+                          }));
+  EXPECT_EQ(assembler::to_string(existing->get_code()), existing_code);
+}
+
+// An interface the class implements may declare a default method with the name
+// the pass would give a cold copy, such as `default int bar$hcms$42(int x)` in
+// `interface I`, where `Foo implements I`. `Foo.class.getMethod("bar$hcms$42",
+// int.class)` finds that default method, but would find a public static cold
+// copy of that name first. So the cold copy takes another name.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeTheNameOfAnInterfaceDefaultMethod) {
+  auto* intf = create_interface("LI;");
+  add_identity_method(intf, "bar$hcms$42", ACC_PUBLIC, /* is_virtual */ true);
+  auto* cls =
+      create_class("LFoo;", type::java_lang_Object(), {intf->get_type()});
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{intf, cls}, bar), "bar$hcms$42r$0");
+}
+
+// Only a subclass may implement that interface, as in
+// `Sub extends Foo implements I`. `Sub.class.getMethod` searches `Foo` before
+// `I`, so it would find a public static cold copy in `Foo` instead of `I`'s
+// default method. So the cold copy takes another name here too.
+TEST_F(HotColdMethodSpecializingTest,
+       ColdCopyDoesNotTakeTheNameOfADefaultMethodOfASubclassInterface) {
+  auto* intf = create_interface("LI;");
+  add_identity_method(intf, "bar$hcms$42", ACC_PUBLIC, /* is_virtual */ true);
+  auto* cls = create_class("LFoo;", type::java_lang_Object());
+  auto* sub = create_class("LSub;", cls->get_type(), {intf->get_type()});
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{intf, cls, sub}, bar), "bar$hcms$42r$0");
+}
+
+// The method to split may be a static method of an interface, such as
+// `static int bar(int x)` in `interface SubI extends SuperI`, where `SuperI`
+// declares `default int bar$hcms$42(int x)`.
+// `SubI.class.getMethod("bar$hcms$42", int.class)` finds the public default
+// method on `SuperI`. A public static copy in `SubI` would hide it from that
+// lookup, so the copy takes another name.
+TEST_F(HotColdMethodSpecializingTest,
+       InterfaceColdCopyDoesNotTakeTheNameOfASuperinterfaceMethod) {
+  auto* super_intf = create_interface("LSuperI;");
+  add_identity_method(super_intf, "bar$hcms$42", ACC_PUBLIC,
+                      /* is_virtual */ true);
+  auto* intf = create_interface("LSubI;", {super_intf->get_type()});
+  auto* bar = add_split_bar(intf);
+
+  EXPECT_EQ(split(Scope{super_intf, intf}, bar), "bar$hcms$42r$0");
+}
+
+// Code may refer to a method of such a name through a subinterface or a class
+// implementing one, although no class defines it, such as
+// `SubSubI.bar$hcms$42(int)` where `interface SubSubI extends SubI`, and
+// `Impl.bar$hcms$42r$0(int)` where `Impl implements SubSubI`. Each of these
+// names is taken, so the cold copy takes the next one.
+TEST_F(HotColdMethodSpecializingTest,
+       InterfaceColdCopyDoesNotTakeTheNameOfAMissingMethodOfASubtype) {
+  auto* intf = create_interface("LSubI;");
+  auto* sub_intf = create_interface("LSubSubI;", {intf->get_type()});
+  auto* impl =
+      create_class("LImpl;", type::java_lang_Object(), {sub_intf->get_type()});
+  auto* missing_through_intf =
+      DexMethod::make_method("LSubSubI;.bar$hcms$42:(I)I");
+  auto* missing_through_impl =
+      DexMethod::make_method("LImpl;.bar$hcms$42r$0:(I)I");
+  auto* bar = add_split_bar(intf);
+
+  EXPECT_EQ(split(Scope{intf, sub_intf, impl}, bar), "bar$hcms$42r$1");
+  EXPECT_FALSE(missing_through_intf->is_def());
+  EXPECT_FALSE(missing_through_impl->is_def());
+}
+
+// When a superclass is missing from the input, its methods are unknown, so no
+// name can be shown to be free, and the pass does not split the method.
+TEST_F(HotColdMethodSpecializingTest, NoColdCopyWhenASuperclassIsNotDefined) {
+  auto* cls = create_class("LFoo;", DexType::make_type("LMissingSuper;"));
+  auto* bar = add_split_bar(cls);
+  const auto code = show(bar->get_code()->cfg());
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
+
+  DexMethod* cold_copy{nullptr};
+  const auto stats = HotColdMethodSpecializingPass::analyze_and_specialize(
+      defaultConfig(), /* iteration */ 42, naming, bar, &cold_copy);
+
+  EXPECT_EQ(stats.methods_with_unknown_supertypes, 1u);
+  EXPECT_EQ(stats.methods_with_efficient_cold_frontier, 0u);
+  EXPECT_EQ(cold_copy, nullptr);
+  EXPECT_EQ(show(bar->get_code()->cfg()), code);
+}
+
+// The same holds for a supertype of a subclass that is missing from the input,
+// such as `MissingI` in `Sub extends Foo implements MissingI`: lookups through
+// `Sub` would find a public static cold copy in `Foo` before a method of
+// `MissingI`.
+TEST_F(HotColdMethodSpecializingTest,
+       NoColdCopyWhenAnInterfaceOfASubclassIsNotDefined) {
+  auto* cls = create_class("LFoo;", type::java_lang_Object());
+  auto* sub = create_class("LSub;", cls->get_type(),
+                           {DexType::make_type("LMissingI;")});
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{cls, sub}, bar), "");
+}
+
+// The subclass may be an external class, such as `Ext` in
+// `Ext extends Foo implements MissingI` from a library that the external check
+// allows to extend `Foo`. It is not in the scope, but its missing supertype
+// still counts.
+TEST_F(HotColdMethodSpecializingTest,
+       NoColdCopyWhenAnInterfaceOfAnExternalSubclassIsNotDefined) {
+  auto* cls = create_class("LFoo;", type::java_lang_Object());
+  auto* ext = create_class("LExt;", cls->get_type(),
+                           {DexType::make_type("LMissingI;")});
+  ext->set_external();
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{cls}, bar), "");
+}
+
+// A supertype missing from the input counts however far below the class the
+// subtype is, such as `MissingK` in `SubSub extends Sub implements J`, where
+// `Sub extends Foo` and `interface J extends MissingK`. The method is not
+// split, and no name is even tried.
+TEST_F(HotColdMethodSpecializingTest,
+       NoColdCopyWhenASuperinterfaceOfAnIndirectSubclassIsNotDefined) {
+  auto* intf = create_interface("LJ;", {DexType::make_type("LMissingK;")});
+  auto* cls = create_class("LFoo;", type::java_lang_Object());
+  auto* sub = create_class("LSub;", cls->get_type());
+  auto* sub_sub = create_class("LSubSub;", sub->get_type(), {intf->get_type()});
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{intf, cls, sub, sub_sub}, bar), "");
+  EXPECT_EQ(DexString::get_string("bar$hcms$42"), nullptr);
+}
+
+// A name may exist before the pass runs without any method of that name, such
+// as `"bar$hcms$42"` in a string constant. It is still free.
+TEST_F(HotColdMethodSpecializingTest, ColdCopyTakesANameThatOnlyAStringHas) {
+  DexString::make_string("bar$hcms$42");
+  auto* cls = create_class("LFoo;", type::java_lang_Object());
+  auto* sub = create_class("LSub;", cls->get_type());
+  auto* bar = add_split_bar(cls);
+
+  EXPECT_EQ(split(Scope{cls, sub}, bar), "bar$hcms$42");
+}
+
 // A method handle call in the hot prefix may do anything, so the prefix is not
 // pure and must not be run again by a cold copy.
 TEST_F(HotColdMethodSpecializingTest, InvokePolymorphicInHotPrefixIsImpure) {
@@ -374,9 +990,11 @@ void collect_max_values(const cfg::ControlFlowGraph& cfg,
   method->get_code()->build_cfg();
   std::map<uint32_t, float> before;
   collect_max_values(method->get_code()->cfg(), &before);
+  const Scope scope{type_class(method->get_class())};
+  HotColdMethodSpecializingPass::Naming naming(scope);
   DexMethod* cold_copy{nullptr};
   HotColdMethodSpecializingPass::analyze_and_specialize(
-      config, /* iteration */ 42, method, &cold_copy);
+      config, /* iteration */ 42, naming, method, &cold_copy);
   std::map<uint32_t, float> after;
   collect_max_values(method->get_code()->cfg(), &after);
   if (cold_copy != nullptr) {
@@ -467,9 +1085,11 @@ TEST_F(HotColdMethodSpecializingTest, HotThrowPathIsSplitOffWithFixesDisabled) {
   ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
   auto [cls, method] = create("(I)I", kHotThrowPathCode);
   method->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
   DexMethod* cold_copy{nullptr};
   HotColdMethodSpecializingPass::analyze_and_specialize(
-      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+      defaultConfig(), /* iteration */ 42, naming, method, &cold_copy);
   ASSERT_NE(cold_copy, nullptr);
   std::map<uint32_t, float> hot_values;
   collect_max_values(method->get_code()->cfg(), &hot_values);
@@ -518,9 +1138,11 @@ TEST_F(HotColdMethodSpecializingTest,
     ))";
   auto [cls, method] = create("(I)I", code);
   method->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
   DexMethod* cold_copy{nullptr};
   HotColdMethodSpecializingPass::analyze_and_specialize(
-      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+      defaultConfig(), /* iteration */ 42, naming, method, &cold_copy);
   ASSERT_NE(cold_copy, nullptr);
   std::map<uint32_t, float> hot_values;
   collect_max_values(method->get_code()->cfg(), &hot_values);
@@ -557,8 +1179,10 @@ TEST_F(HotColdMethodSpecializingTest, ColdThrowPathIsSplitOff) {
     ))";
   auto [cls, method] = create("(I)I", code);
   method->get_code()->build_cfg();
+  const Scope scope{cls};
+  HotColdMethodSpecializingPass::Naming naming(scope);
   DexMethod* cold_copy{nullptr};
   HotColdMethodSpecializingPass::analyze_and_specialize(
-      defaultConfig(), /* iteration */ 42, method, &cold_copy);
+      defaultConfig(), /* iteration */ 42, naming, method, &cold_copy);
   ASSERT_NE(cold_copy, nullptr);
 }

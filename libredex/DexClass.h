@@ -1062,14 +1062,32 @@ class DexMethod : public DexMethodRef {
 
   static DexMethodRef* get_method(const DexMethodSpec& spec);
 
+  /**
+   * Returns the first of `name`, `name` + "r$0", `name` + "r$1", ... for which
+   * `is_taken` returns false. The predicate receives a view valid for that
+   * call. This helper interns only the candidate it returns; a candidate may
+   * already have been interned elsewhere.
+   */
+  template <typename IsTaken>
+  static const DexString* get_unique_name(std::string_view name,
+                                          const IsTaken& is_taken) {
+    std::string ret(name);
+    for (uint32_t i = 0; is_taken(std::string_view(ret)); i++) {
+      ret.resize(name.size());
+      ret += "r$";
+      ret += std::to_string(i);
+    }
+    return DexString::make_string(ret);
+  }
+
   static const DexString* get_unique_name(DexType* type,
                                           const DexString* name,
                                           DexProto* proto) {
-    const auto* ret = name;
-    for (uint32_t i = 0; get_method(type, ret, proto) != nullptr; i++) {
-      ret = DexString::make_string(name->str() + "r$" + std::to_string(i));
-    }
-    return ret;
+    return get_unique_name(name->str(), [&](std::string_view candidate) {
+      const auto* candidate_str = DexString::get_string(candidate);
+      return candidate_str != nullptr &&
+             get_method(type, candidate_str, proto) != nullptr;
+    });
   }
 
   const DexAnnotationSet* get_anno_set() const { return m_anno.get(); }

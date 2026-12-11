@@ -7,6 +7,12 @@
 
 #include "HotColdMethodSpecializingPass.h"
 
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include "ConfigFiles.h"
 #include "Debug.h"
 #include "DexUtil.h"
@@ -321,6 +327,36 @@ void specialize_cold_code(
   cfg.remove_unreachable_blocks();
 }
 
+// Adds to `types` every superclass and superinterface of the types it holds.
+// Returns whether all the types it then holds are defined. A type missing from
+// the input is added, but its supertypes are unknown.
+bool add_supertypes(TypeSet& types) {
+  std::vector<const DexType*> worklist(types.begin(), types.end());
+  bool all_defined = true;
+  auto visit = [&](const DexType* supertype) {
+    if (supertype == nullptr) {
+      return;
+    }
+    const auto inserted = types.insert(supertype).second;
+    if (inserted) {
+      worklist.push_back(supertype);
+    }
+  };
+  while (!worklist.empty()) {
+    const auto* current = type_class(worklist.back());
+    worklist.pop_back();
+    if (current == nullptr) {
+      all_defined = false;
+      continue;
+    }
+    visit(current->get_super_class());
+    for (const auto* intf : *current->get_interfaces()) {
+      visit(intf);
+    }
+  }
+  return all_defined;
+}
+
 UnorderedSet<cfg::Block*> map(cfg::ControlFlowGraph& target,
                               const UnorderedSet<cfg::Block*>& source) {
   UnorderedSet<cfg::Block*> res;
@@ -333,10 +369,150 @@ UnorderedSet<cfg::Block*> map(cfg::ControlFlowGraph& target,
 
 } // namespace
 
+HotColdMethodSpecializingPass::Naming::Naming(const Scope& scope)
+    : m_scope(scope) {
+  // The subtype maps that name checks read hold the external classes too, and
+  // an external class may extend or implement a class of the app: Redex's
+  // external check allows that for the classes its allowlist names. So the
+  // walk also starts from every external class, as `build_subtype_maps` takes
+  // them.
+  Scope classes = m_scope;
+  g_redex->walk_type_class([&](const DexType* type, const DexClass* cls) {
+    if (cls->is_external()) {
+      classes.push_back(type_class(type));
+    }
+  });
+  // `cls` is a name-deciding type of itself and of each of its superclasses
+  // and superinterfaces, and so is every supertype of `cls`.
+  walk::parallel::classes(classes, [&](const DexClass* cls) {
+    TypeSet types{cls->get_type()};
+    const bool all_defined = add_supertypes(types);
+    if (all_defined) {
+      return;
+    }
+    for (const auto* type : types) {
+      m_types_with_missing_name_deciding_types.insert(type);
+    }
+  });
+}
+
+const std::vector<const DexType*>&
+HotColdMethodSpecializingPass::Naming::get_name_deciding_types(
+    const DexClass* cls) {
+  std::call_once(m_subtypes_once,
+                 [&] { m_subtypes = build_subtype_maps(m_scope); });
+  const auto entry = m_name_deciding_types.get_or_create_and_assert_equal(
+      cls, [&](const DexClass* key) {
+        const auto* type = key->get_type();
+        TypeSet subtypes;
+        if (is_interface(key)) {
+          subtypes = get_all_implementors(m_subtypes->implementors, type);
+          get_all_children(m_subtypes->subinterfaces, type, subtypes);
+        } else {
+          get_all_children(m_subtypes->subclasses, type, subtypes);
+        }
+        subtypes.insert(type);
+        // `make_cold_copy_ref` gets here only when the constructor's walk
+        // found no supertype missing from the input above `key` or above
+        // any class below it that the walk started from. The subtype maps
+        // hold only such classes (see the contract of `Naming`), so none is
+        // found here either.
+        const bool all_defined = add_supertypes(subtypes);
+        always_assert_log(all_defined,
+                          "%s or one of its subtypes is not in the scope "
+                          "and has a supertype missing from the input",
+                          SHOW(type));
+        return std::vector<const DexType*>(subtypes.begin(), subtypes.end());
+      });
+  return *entry.first;
+}
+
+// A name is free when, as of the start of the run, no method reference of that
+// name and prototype names a name-deciding type of the class, and none of
+// these types declares a method of that name and parameter types. In
+// particular:
+// - `make_method_from` overwrites no method of the class.
+// - The hot code's call to the cold copy cannot resolve to an inherited method
+//   in the meantime, which the shrinker can delete if that method is marked
+//   free of side effects.
+// - A public cold copy hides no declared method, such as an interface's
+//   default method, from `Class.getMethod` through the class or a subtype.
+//   `Class.getMethod` takes a name and parameter types but no return type, so
+//   a method declared with another return type counts too.
+// - No existing call through the class or a subtype that fails because no
+//   class defines its target, as code compiled against an older version of the
+//   classes can contain, comes to run the cold copy.
+// The check may count types that none of these cases needs; that only makes the
+// pass try the next name.
+//
+// The check leaves out the references in `m_made_refs`, which other analyses
+// of this run made. Declarations need no such care: the pass adds cold copies
+// to their classes only after all analyses, so no class's method list changes
+// while names are checked.
+bool HotColdMethodSpecializingPass::Naming::is_taken(const DexClass* cls,
+                                                     const DexString* name,
+                                                     DexProto* proto) {
+  const auto& types = get_name_deciding_types(cls);
+  return std::any_of(types.begin(), types.end(), [&](const DexType* type) {
+    auto* mutable_type = type->to_mutable();
+    if (DexMethod::get_method(mutable_type, name, proto) != nullptr &&
+        m_made_refs.count(DexMethodSpec(mutable_type, name, proto)) == 0u) {
+      return true;
+    }
+    const auto* type_cls = type_class(type);
+    auto declares = [&](const std::vector<DexMethod*>& methods) {
+      return std::any_of(
+          methods.begin(), methods.end(), [&](const DexMethod* declared) {
+            return declared->get_name() == name &&
+                   declared->get_proto()->get_args() == proto->get_args();
+          });
+    };
+    return declares(type_cls->get_dmethods()) ||
+           declares(type_cls->get_vmethods());
+  });
+}
+
+DexMethodRef* HotColdMethodSpecializingPass::Naming::make_cold_copy_ref(
+    const DexMethod* method, size_t iteration) {
+  const auto* cls = type_class(method->get_class());
+  always_assert(cls != nullptr);
+  if (m_types_with_missing_name_deciding_types.count(cls->get_type()) != 0u) {
+    return nullptr;
+  }
+  const auto preferred_name =
+      method->get_name()->str_copy() + "$hcms$" + std::to_string(iteration);
+  const auto* name = DexMethod::get_unique_name(
+      preferred_name, [&](std::string_view candidate) {
+        // Every pre-existing method reference already has an interned name.
+        // During this walk only cold-copy references can acquire a method
+        // name of the form tried here; other workers can intern the same text
+        // without creating such a reference. So a name that was not interned
+        // when a check first saw it is free. `m_made_names` records it before
+        // `get_unique_name` interns it.
+        const auto* candidate_str = DexString::get_string(candidate);
+        if (candidate_str == nullptr) {
+          m_made_names.insert(std::string(candidate));
+          return false;
+        }
+        if (m_made_names.count(std::string(candidate)) != 0u) {
+          return false;
+        }
+        return is_taken(cls, candidate_str, method->get_proto());
+      });
+  // Recorded before the reference exists, so that an analysis that finds the
+  // reference also finds it here.
+  m_made_refs.insert(
+      DexMethodSpec(method->get_class(), name, method->get_proto()));
+  auto* ref =
+      DexMethod::make_method(method->get_class(), name, method->get_proto());
+  return ref;
+}
+
 HotColdMethodSpecializingPass::Stats
 HotColdMethodSpecializingPass::analyze_and_specialize(
     const Config& config,
     size_t iteration,
+    Naming& naming,
     DexMethod* method,
     DexMethod** cold_copy,
     shrinker::Shrinker* shrinker) {
@@ -362,11 +538,15 @@ HotColdMethodSpecializingPass::analyze_and_specialize(
     return stats;
   }
 
-  auto cold_copy_name_str =
-      method->get_name()->str() + "$hcms$" + std::to_string(iteration);
-  auto* cold_copy_ref = DexMethod::make_method(
-      method->get_class(), DexString::make_string(cold_copy_name_str),
-      method->get_proto());
+  // The cold copy needs a name under which defining it in the class changes no
+  // existing method reference or declaration. Names are checked against what
+  // existed before this run, so the name picked does not depend on the order of
+  // the analyses, which run in parallel.
+  auto* cold_copy_ref = naming.make_cold_copy_ref(method, iteration);
+  if (cold_copy_ref == nullptr) {
+    stats.methods_with_unknown_supertypes++;
+    return stats;
+  }
 
   auto hot_code =
       std::make_unique<IRCode>(std::make_unique<cfg::ControlFlowGraph>());
@@ -478,6 +658,7 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
   auto mog = method_override_graph::build_graph(scope);
   auto non_true_virtuals =
       method_override_graph::get_non_true_virtuals(*mog, scope);
+  Naming naming(scope);
 
   shrinker::ShrinkerConfig shrinker_config;
   shrinker_config.run_const_prop = true;
@@ -514,8 +695,8 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
       }
 
       DexMethod* cold_copy{nullptr};
-      auto local_stats = analyze_and_specialize(m_config, m_iteration, method,
-                                                &cold_copy, &shrinker);
+      auto local_stats = analyze_and_specialize(m_config, m_iteration, naming,
+                                                method, &cold_copy, &shrinker);
       if (local_stats.empty()) {
         continue;
       }
@@ -576,6 +757,8 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
   TRACE(HCMS, 1, "Cold code units: %zu", (size_t)stats.cold_code_units);
   TRACE(HCMS, 1, "Unspecializable cold code: %zu",
         (size_t)stats.unspecializable_cold_code);
+  TRACE(HCMS, 1, "Methods with unknown supertypes: %zu",
+        (size_t)stats.methods_with_unknown_supertypes);
 
   mgr.set_metric("methods_with_efficient_cold_frontier",
                  stats.methods_with_efficient_cold_frontier);
@@ -591,6 +774,8 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
   mgr.set_metric("hot_code_units", stats.hot_code_units);
   mgr.set_metric("cold_code_units", stats.cold_code_units);
   mgr.set_metric("unspecializable_cold_code", stats.unspecializable_cold_code);
+  mgr.set_metric("methods_with_unknown_supertypes",
+                 stats.methods_with_unknown_supertypes);
   m_iteration++;
 }
 

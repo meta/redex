@@ -7,6 +7,10 @@
 
 #include "DexClass.h"
 
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include "IRAssembler.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
@@ -55,6 +59,23 @@ TEST_F(DexClassTest, testUniqueMethodName) {
                                        method->get_proto());
   EXPECT_EQ(newname->str(),
             "baz"); // no conflict, expect baz not to be suffixed
+}
+
+// The predicate overload interns only the name it returns: a spelling it
+// rejects without a `DexString` stays without one.
+TEST_F(DexClassTest, testUniqueNameFromPredicateInternsOnlyTheResult) {
+  ASSERT_EQ(DexString::get_string("never_interned"), nullptr);
+  std::vector<std::string> candidates;
+  const auto* name = DexMethod::get_unique_name(
+      "never_interned", [&](std::string_view candidate) {
+        candidates.emplace_back(candidate);
+        return candidate == "never_interned";
+      });
+
+  EXPECT_EQ(name->str(), "never_internedr$0");
+  EXPECT_EQ(candidates,
+            (std::vector<std::string>{"never_interned", "never_internedr$0"}));
+  EXPECT_EQ(DexString::get_string("never_interned"), nullptr);
 }
 
 TEST_F(DexClassTest, testUniqueFieldName) {

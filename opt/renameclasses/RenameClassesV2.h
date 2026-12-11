@@ -202,7 +202,7 @@ class RenameClassesPassV2 : public Pass {
       size_t digits,
       const DexClasses& dex,
       const UnorderedSet<DexClass*>& unrenamable_classes,
-      uint32_t index_end,
+      uint64_t index_end,
       rewriter::TypeStringMap* name_mapping,
       uint32_t* next_index,
       std::set<uint32_t>* skipped_indices,

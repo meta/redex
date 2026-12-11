@@ -230,7 +230,8 @@ struct DexOutputConfig : public Configurable {
 
   // When enabled, record the authoritative post-lowering per-method code_item
   // byte size (return of DexMethod code->encode()) into
-  // enhanced_dex_stats_t::method_size. Forced on by --emit-dexvt.
+  // enhanced_dex_stats_t::method_size, and each code item's insns_size into
+  // enhanced_dex_stats_t::method_insns_size. Forced on by --emit-dexvt.
   bool write_method_sizes{false};
 
   // When enabled, emit a segment-aware, sampled class-placement fingerprint for

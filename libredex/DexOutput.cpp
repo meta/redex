@@ -1256,14 +1256,15 @@ void DexOutput::generate_code_items(const std::vector<SortMode>& mode) {
     uint64_t encoded = checked_encoded_size_within(
         size, code_bound, "DexCode::encode", describe_method);
     check_method_instruction_size_limit(m_config_files, size, describe_method);
-    if (m_dex_output_config.write_method_sizes) {
-      m_stats.method_size[meth] = encoded;
-    }
     m_method_bytecode_offsets.emplace_back(meth->get_name()->c_str(), m_offset);
     m_code_item_emits.emplace_back(meth, code,
                                    (dex_code_item*)(m_output.get() + m_offset));
     auto insns_size =
         ((const dex_code_item*)(m_output.get() + m_offset))->insns_size;
+    if (m_dex_output_config.write_method_sizes) {
+      m_stats.method_size[meth] = encoded;
+      m_stats.method_insns_size[meth] = insns_size;
+    }
     inc_offset(encoded);
     m_stats.num_instructions +=
         static_cast<int64_t>(code->get_instructions().size());

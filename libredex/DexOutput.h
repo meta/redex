@@ -119,11 +119,16 @@ struct enhanced_dex_stats_t : public dex_stats_t {
   // Authoritative post-lowering per-method code_item byte size (return of
   // DexMethod code->encode()); populated only when write_method_sizes is set.
   UnorderedMap<const DexMethod*, size_t> method_size;
+  // The same code items' encoded insns_size, in 16-bit code units: the
+  // instructions alone, without the code item's header, padding, tries and
+  // handlers. Populated together with method_size.
+  UnorderedMap<const DexMethod*, uint32_t> method_insns_size;
 
   enhanced_dex_stats_t& operator+=(const enhanced_dex_stats_t& rhs) {
     dex_stats_t::operator+=(rhs);
     insert_unordered_iterable(class_size, rhs.class_size);
     insert_unordered_iterable(method_size, rhs.method_size);
+    insert_unordered_iterable(method_insns_size, rhs.method_insns_size);
     return *this;
   }
 };

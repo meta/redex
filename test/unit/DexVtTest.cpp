@@ -398,14 +398,19 @@ TEST_F(DexVtTest, mergesMethodSizesInStats) {
 
   enhanced_dex_stats_t a;
   a.method_size[vmethods[0]] = 10;
+  a.method_insns_size[vmethods[0]] = 1;
   enhanced_dex_stats_t b;
   b.method_size[dmethods[0]] = 20;
+  b.method_insns_size[dmethods[0]] = 2;
 
   a += b;
 
   EXPECT_EQ(a.method_size.size(), 2u);
   EXPECT_EQ(a.method_size.at(vmethods[0]), 10u);
   EXPECT_EQ(a.method_size.at(dmethods[0]), 20u);
+  EXPECT_EQ(a.method_insns_size.size(), 2u);
+  EXPECT_EQ(a.method_insns_size.at(vmethods[0]), 1u);
+  EXPECT_EQ(a.method_insns_size.at(dmethods[0]), 2u);
 }
 
 // The override-resolved call graph populates MethodRecord::callers -- the data
@@ -495,7 +500,7 @@ TEST_F(DexVtTest, emitInternsCallerSets) {
   ASSERT_TRUE(static_cast<bool>(std::getline(nd, line)));
   Json::Value manifest;
   ASSERT_TRUE(Json::Reader().parse(line, manifest));
-  EXPECT_EQ(manifest["schema_version"].asInt(), 10);
+  EXPECT_EQ(manifest["schema_version"].asInt(), 11);
   // No method_to_id was passed, so there is no line map key to record.
   EXPECT_FALSE(manifest.isMember("dex_signatures"));
   EXPECT_GE(manifest["callerset_count"].asUInt(), 1u);
@@ -587,6 +592,34 @@ TEST_F(DexVtTest, emitsLineMapKeyHalves) {
   const auto* caller = find_method(cls, "LCallers;.caller");
   ASSERT_NE(caller, nullptr);
   EXPECT_FALSE(methods.at(show(caller)).isMember("dex_method_idx"));
+}
+
+// A method DexOutput sized gets its encoded instruction count beside its code
+// item size; one it did not size gets neither.
+TEST_F(DexVtTest, emitsInstructionCountBesideCodeItemSize) {
+  auto* cls = create_caller_class();
+  auto stores = make_stores(cls);
+  auto conf = make_config();
+  auto tmp = redex::make_tmp_dir("dexvt_emit_insns%%%%%%%%");
+  conf.set_outdir(tmp.path);
+
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  const auto* callee = find_method(cls, "LCallers;.callee");
+  const auto* caller = find_method(cls, "LCallers;.caller");
+  ASSERT_NE(callee, nullptr);
+  ASSERT_NE(caller, nullptr);
+  enhanced_dex_stats_t totals;
+  totals.method_size[callee] = 18;
+  totals.method_insns_size[callee] = 1;
+  exporter.emit(conf, totals);
+
+  auto [manifest, methods] = read_emitted(tmp.path);
+  EXPECT_EQ(manifest["schema_version"].asInt(), 11);
+  EXPECT_EQ(methods.at(show(callee))["code_item_size"].asUInt(), 18u);
+  EXPECT_EQ(methods.at(show(callee))["dex_insns_size"].asUInt(), 1u);
+  EXPECT_FALSE(methods.at(show(caller)).isMember("code_item_size"));
+  EXPECT_FALSE(methods.at(show(caller)).isMember("dex_insns_size"));
 }
 
 // Every method of one dex has the same signature. If they disagree, emit()

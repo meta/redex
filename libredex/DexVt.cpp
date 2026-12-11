@@ -679,15 +679,16 @@ void Exporter::emit(ConfigFiles& conf,
   manifest["record"] = "manifest";
   // This is the on-disk EXPORT format version, independent of the derived
   // SQLite catalog's `sqlite._USER_VERSION` -- the two count separately and are
-  // expected to differ (see facebook/dexvt/ARCHITECTURE.md). v10 adds
-  // per-method `dex_method_idx` and the manifest's `dex_signatures` (the line
-  // maps' method key); v9 adds per-method `loops` and `block_loop`; v8 carries
-  // block_offsets for every block with code, entry block included, so a block's
-  // three levels slice to the same region; v7 and v6 carry them for a narrower
-  // set of blocks; v5 adds kind:"class" records (super + interfaces); v4
-  // interns caller lists into callersets.tsv, referenced per method via
-  // caller_set.
-  manifest["schema_version"] = 10;
+  // expected to differ (see facebook/dexvt/ARCHITECTURE.md). v11 adds
+  // per-method `dex_insns_size`, the encoded instruction count beside
+  // `code_item_size`; v10 adds per-method `dex_method_idx` and the manifest's
+  // `dex_signatures` (the line maps' method key); v9 adds per-method `loops`
+  // and `block_loop`; v8 carries block_offsets for every block with code, entry
+  // block included, so a block's three levels slice to the same region; v7 and
+  // v6 carry them for a narrower set of blocks; v5 adds kind:"class" records
+  // (super + interfaces); v4 interns caller lists into callersets.tsv,
+  // referenced per method via caller_set.
+  manifest["schema_version"] = 11;
   manifest["method_count"] = static_cast<Json::UInt64>(m_records.size());
   manifest["field_count"] = static_cast<Json::UInt64>(m_fields.size());
   manifest["class_count"] = static_cast<Json::UInt64>(m_classes.size());
@@ -762,6 +763,10 @@ void Exporter::emit(ConfigFiles& conf,
     if (auto it = output_totals.method_size.find(method);
         it != output_totals.method_size.end()) {
       r["code_item_size"] = static_cast<Json::UInt64>(it->second);
+    }
+    if (auto it = output_totals.method_insns_size.find(method);
+        it != output_totals.method_insns_size.end()) {
+      r["dex_insns_size"] = static_cast<Json::UInt>(it->second);
     }
     if (!rec.disasm.empty()) {
       r["disasm"] = rec.disasm;

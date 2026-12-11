@@ -940,6 +940,34 @@ TEST_F(OptimizeEnumsTest, substituteSkipsCallSitesWithoutSourceBlocks) {
   EXPECT_EQ(sb->get_appear100(0), 30.0f);
 }
 
+// A substitute none of whose call sites has a source block has no profile data,
+// so it gets no source blocks rather than made-up hot ones.
+TEST_F(OptimizeEnumsTest, substituteOfUnprofiledCallSitesHasNoSourceBlocks) {
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  auto store = create_enum_store();
+  add_name_callers(&store, {""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  EXPECT_EQ(generated_method_source_block("redex$OE$name"), nullptr);
+}
+
+// With `disable_violation_fixes`, such a substitute gets a count of 1 in every
+// interaction, as before.
+TEST_F(OptimizeEnumsTest, substituteOfUnprofiledCallSitesIsHotWithoutFixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  g_redex->set_sb_interaction_index({{"ColdStart", 0}});
+  auto store = create_enum_store();
+  add_name_callers(&store, {""});
+  DexStoresVector stores({std::move(store)});
+  run_optimize_enums(stores);
+  const auto* sb = generated_method_source_block("redex$OE$name");
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 1u);
+  EXPECT_EQ(sb->get_val(0), 1.0f);
+  EXPECT_EQ(sb->get_appear100(0), 1.0f);
+}
+
 // An enum with an instance kept only in its values array is not boxed, and the
 // pass records why.
 TEST_F(OptimizeEnumsTest, unstoredConstantKeepsEnum) {

@@ -1824,53 +1824,44 @@ class EnumTransformer final {
   }
 
   /**
-   * Give a created helper method the combined source block of its call sites,
-   * or hot source blocks when none of them has a source block. With counts,
-   * each block then takes its share of the calls
-   * (`source_blocks::apportion::among_paths`).
+   * Give a created helper method the combined source block of its call sites.
+   * When none of them has a source block, the method gets none either: it has
+   * no profile data, like the code that calls it. With counts, each block then
+   * takes its share of the calls (`source_blocks::apportion::among_paths`).
    */
   void insert_callsite_source_blocks(DexMethod* created_method,
                                      const CallSiteSourceBlocks& callsite_sbs) {
-    if (callsite_sbs.empty()) {
-      // If no call site has a source block, try to insert a hot source block
-      // instead
-      size_t interaction_size = 0;
-      if (g_redex != nullptr) {
-        interaction_size = g_redex->num_sb_interaction_indices();
-      }
-
-      if (interaction_size == 0) {
-        return;
-      }
+    std::vector<SourceBlock*> sbs;
+    sbs.reserve(callsite_sbs.size());
+    for (const auto& sb : callsite_sbs) {
+      sbs.push_back(sb.get());
+    }
+    if (!g_redex->disable_violation_fixes) {
+      // Distinct candidate methods' source blocks accumulate into the one
+      // substitute method, so their counts sum (appear100 maxes).
+      source_blocks::insert_source_blocks_summing_call_sites(created_method,
+                                                             sbs);
+    } else if (!sbs.empty()) {
+      // With `disable_violation_fixes`, as before these fixes: the max of the
+      // call sites' counts, ...
+      source_blocks::insert_synthetic_source_blocks_in_method(
+          created_method, [&]() {
+            return source_blocks::clone_as_synthetic(sbs.front(),
+                                                     created_method, sbs);
+          });
+    } else if (g_redex->num_sb_interaction_indices() > 0) {
+      // ... or a count of 1 in every interaction when none of them has a
+      // source block.
+      const size_t interaction_size = g_redex->num_sb_interaction_indices();
       source_blocks::insert_synthetic_source_blocks_in_method(
           created_method, [created_method, interaction_size]() {
             std::vector<SourceBlock::Val> hot_values(interaction_size,
                                                      SourceBlock::Val(1, 1));
-
             return std::make_unique<SourceBlock>(
                 &created_method->get_deobfuscated_name(),
                 SourceBlock::kSyntheticId,
                 hot_values);
           });
-    } else {
-      std::vector<SourceBlock*> sbs;
-      sbs.reserve(callsite_sbs.size());
-      for (const auto& sb : callsite_sbs) {
-        sbs.push_back(sb.get());
-      }
-      if (g_redex->disable_violation_fixes) {
-        // As before the call sites' counts were summed: their max.
-        source_blocks::insert_synthetic_source_blocks_in_method(
-            created_method, [&]() {
-              return source_blocks::clone_as_synthetic(sbs.front(),
-                                                       created_method, sbs);
-            });
-      } else {
-        // Distinct candidate methods' source blocks accumulate into the one
-        // substitute method, so their counts sum (appear100 maxes).
-        source_blocks::insert_source_blocks_summing_call_sites(created_method,
-                                                               sbs);
-      }
     }
     if (g_redex->preserve_count_integrity) {
       source_blocks::apportion::among_paths(created_method);

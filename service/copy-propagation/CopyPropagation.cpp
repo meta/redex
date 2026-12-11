@@ -533,7 +533,7 @@ Stats CopyPropagation::run(const Scope& scope) {
     return result;
   };
 
-  auto stats = walk::parallel::methods<Stats>(
+  auto stats = walk::parallel::methods_individually<Stats>(
       scope,
       [&](DexMethod* m) {
         IRCode* code = m->get_code();

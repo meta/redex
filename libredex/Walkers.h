@@ -8,6 +8,7 @@
 #pragma once
 
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,7 @@
 class walk {
  private:
   static constexpr bool all_methods(DexMethod*) { return true; }
+  static constexpr bool all_fields(DexField*) { return true; }
 
  public:
   // This is a "static class". Disallow construction.
@@ -208,6 +210,34 @@ class walk {
   }
 
  private:
+  // The members of `classes` that `filter` accepts, listed class by class in
+  // the order `classes` gives them, each class's direct members before its
+  // virtual ones (methods), or its instance fields before its static ones
+  // (fields).
+  template <class Classes, typename FilterFn>
+  static std::vector<DexMethod*> matching_methods(const Classes& classes,
+                                                  const FilterFn& filter) {
+    std::vector<DexMethod*> result;
+    walk::methods(UnorderedIterable(classes), [&](DexMethod* method) {
+      if (filter(method)) {
+        result.push_back(method);
+      }
+    });
+    return result;
+  }
+
+  template <class Classes, typename FilterFn>
+  static std::vector<DexField*> matching_fields(const Classes& classes,
+                                                const FilterFn& filter) {
+    std::vector<DexField*> result;
+    walk::fields(UnorderedIterable(classes), [&](DexField* field) {
+      if (filter(field)) {
+        result.push_back(field);
+      }
+    });
+    return result;
+  }
+
   /* The iterate_* methods take a single dexclass and call the walker on the
    * elements requested. The reason that these are done on a class level is so
    * that we can share code with the `parallel::` methods.
@@ -393,14 +423,31 @@ class walk {
   // `workqueue_reduce_with_reducer`, which these overloads use. A
   // `Reduce` that violates either makes the walk's result depend on the host's
   // core count and on thread timing.
+  //
+  // The overloads whose walker returns an `Accumulator` combine each returned
+  // value into the worker's accumulator with one `Reduce` instance, so that
+  // instance is called from several threads at once.
   template <class T>
   using plus_assign = redex_parallel::plus_assign<T>;
+
+  // Which reducing protocol a walker of the `*_individually` walks follows.
+  // A walker that takes a `Member*` and an `Accumulator*` updates the
+  // accumulator; any other walker that returns an `Accumulator` for a
+  // `Member*` has its results combined with `Reduce`.
+  template <typename WalkerFn, class Member, class Accumulator>
+  static constexpr bool kTakesAccumulator =
+      std::is_invocable_v<const WalkerFn&, Member*, Accumulator*>;
+  template <typename WalkerFn, class Member, class Accumulator>
+  static constexpr bool kReturnsAccumulator =
+      !kTakesAccumulator<WalkerFn, Member, Accumulator> &&
+      std::is_invocable_r_v<Accumulator, const WalkerFn&, Member*>;
 
  public:
   /**
    * The parallel:: methods have very similar signatures (and names) to their
    * sequential counterparts.
-   * The unit of parallelization is a DexClass. The reason is that we don't want
+   * The unit of parallelization is a DexClass, except in the `*_individually`
+   * walks, where it is one method or field. The reason is that we don't want
    * to create too many tasks on the WorkQueue, paying the overhead for each.
    */
   class parallel {
@@ -543,6 +590,211 @@ class walk {
           classes,
           num_threads,
           std::move(init));
+    }
+
+    // The `*_individually` walks are like `methods` and `fields`, but each
+    // method or field, not its class, is one unit of work. They first list
+    // the members of `classes` that `filter` accepts (all of them without a
+    // filter), class by class, then process the list in parallel, in no
+    // particular order, so members of one class can run at the same time. Use
+    // them when a few members dominate the cost and may share a class;
+    // `methods` and `fields` pay for fewer, larger units of work.
+    //   FilterFn should accept a `DexMethod*` (`DexField*`) and return a bool.
+    //   WalkerFn should accept a `DexMethod*` (`DexField*`). The reducing
+    //   walks take one of two kinds of walker: one that also takes an
+    //   `Accumulator*` and updates it, or one that returns an `Accumulator`,
+    //   which the walk combines with `Reduce`. A walker that can be called both
+    //   ways counts as the first kind.
+    template <class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexMethod*> &&
+                      std::is_invocable_v<const WalkerFn&, DexMethod*>,
+                  int> = 0>
+    static void methods_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      workqueue_run<DexMethod*>(
+          [&walker](DexMethod* member) {
+            TraceContext context(member);
+            walker(member);
+          },
+          matching_methods(classes, filter),
+          num_threads);
+    }
+
+    template <class Classes,
+              typename WalkerFn,
+              std::enable_if_t<std::is_invocable_v<const WalkerFn&, DexMethod*>,
+                               int> = 0>
+    static void methods_individually(
+        const Classes& classes,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      methods_individually(classes, all_methods, walker, num_threads);
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexMethod*> &&
+                      kTakesAccumulator<WalkerFn, DexMethod, Accumulator>,
+                  int> = 0>
+    static Accumulator methods_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return workqueue_reduce<DexMethod*, Accumulator, Reduce>(
+          [&walker](DexMethod* member, Accumulator& acc) {
+            TraceContext context(member);
+            walker(member, &acc);
+          },
+          matching_methods(classes, filter),
+          num_threads,
+          std::move(init));
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexMethod*> &&
+                      kReturnsAccumulator<WalkerFn, DexMethod, Accumulator>,
+                  int> = 0>
+    static Accumulator methods_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return workqueue_reduce_with_reducer<DexMethod*, Accumulator, Reduce>(
+          [&walker](DexMethod* member, Accumulator& acc, Reduce& reduce) {
+            TraceContext context(member);
+            reduce(walker(member), &acc);
+          },
+          matching_methods(classes, filter),
+          num_threads,
+          std::move(init));
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename WalkerFn,
+              std::enable_if_t<
+                  kTakesAccumulator<WalkerFn, DexMethod, Accumulator> ||
+                      kReturnsAccumulator<WalkerFn, DexMethod, Accumulator>,
+                  int> = 0>
+    static Accumulator methods_individually(
+        const Classes& classes,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return methods_individually<Accumulator, Reduce>(
+          classes, all_methods, walker, num_threads, std::move(init));
+    }
+
+    template <class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexField*> &&
+                      std::is_invocable_v<const WalkerFn&, DexField*>,
+                  int> = 0>
+    static void fields_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      workqueue_run<DexField*>([&walker](DexField* member) { walker(member); },
+                               matching_fields(classes, filter),
+                               num_threads);
+    }
+
+    template <class Classes,
+              typename WalkerFn,
+              std::enable_if_t<std::is_invocable_v<const WalkerFn&, DexField*>,
+                               int> = 0>
+    static void fields_individually(
+        const Classes& classes,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads()) {
+      fields_individually(classes, all_fields, walker, num_threads);
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexField*> &&
+                      kTakesAccumulator<WalkerFn, DexField, Accumulator>,
+                  int> = 0>
+    static Accumulator fields_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return workqueue_reduce<DexField*, Accumulator, Reduce>(
+          [&walker](DexField* member, Accumulator& acc) {
+            walker(member, &acc);
+          },
+          matching_fields(classes, filter),
+          num_threads,
+          std::move(init));
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename FilterFn,
+              typename WalkerFn,
+              std::enable_if_t<
+                  std::is_invocable_r_v<bool, const FilterFn&, DexField*> &&
+                      kReturnsAccumulator<WalkerFn, DexField, Accumulator>,
+                  int> = 0>
+    static Accumulator fields_individually(
+        const Classes& classes,
+        const FilterFn& filter,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return workqueue_reduce_with_reducer<DexField*, Accumulator, Reduce>(
+          [&walker](DexField* member, Accumulator& acc, Reduce& reduce) {
+            reduce(walker(member), &acc);
+          },
+          matching_fields(classes, filter),
+          num_threads,
+          std::move(init));
+    }
+
+    template <class Accumulator,
+              class Reduce = plus_assign<Accumulator>,
+              class Classes,
+              typename WalkerFn,
+              std::enable_if_t<
+                  kTakesAccumulator<WalkerFn, DexField, Accumulator> ||
+                      kReturnsAccumulator<WalkerFn, DexField, Accumulator>,
+                  int> = 0>
+    static Accumulator fields_individually(
+        const Classes& classes,
+        const WalkerFn& walker,
+        size_t num_threads = redex_parallel::default_num_threads(),
+        Accumulator init = Accumulator()) {
+      return fields_individually<Accumulator, Reduce>(
+          classes, all_fields, walker, num_threads, std::move(init));
     }
 
     // Call `walker` on all code (of methods approved by `filter`) in `classes`

@@ -171,6 +171,8 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
   EXPECT_EQ(counts.at(2), 8.0f);
 }
 
+namespace {
+
 // With count-preserving source blocks, forwarding a branch past a block takes
 // from that block only the executions the moved edge brought. The entry block
 // `:head` also runs once per call, which no edge carries: of its 5
@@ -194,12 +196,9 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
 //     }
 //   }
 //
-// minus the leading `nop` that Redex drops on load.
-TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
-  g_redex->preserve_count_integrity = true;
-  ScopeGuard restore_count_integrity{
-      []() { g_redex->preserve_count_integrity = false; }};
-
+// minus the leading `nop` that Redex drops on load. Returns the entry block's
+// value afterwards.
+SourceBlock::Val entry_after_forwarding_back_edge_past_calls() {
   auto code = assembler::ircode_from_string(R"(
     (
      (:head)
@@ -226,18 +225,42 @@ TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
     )
   )");
 
-  do_const_prop(code.get(), cp::ConstantPrimitiveAnalyzer(),
-                cp::Transform::Config(), ConstPropMode::OnlyForwardTargets);
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
 
   code->build_cfg();
-  const auto& cfg = code->cfg();
-  ASSERT_TRUE(cfg.entry_block()->preds().empty()) << SHOW(cfg);
-  const auto* head = source_blocks::get_first_source_block(cfg.entry_block());
-  ASSERT_NE(head, nullptr);
-  EXPECT_EQ(head->id, 0);
-  auto value = head->get_at(0);
+  always_assert(code->cfg().entry_block()->preds().empty());
+  const auto* head =
+      source_blocks::get_first_source_block(code->cfg().entry_block());
+  always_assert(head != nullptr && head->id == 0);
+  return head->get_at(0);
+}
+
+} // namespace
+
+TEST_F(ConstantPropagationTest, ForwardingKeepsEntryBlockCallCount) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore_count_integrity{
+      []() { g_redex->preserve_count_integrity = false; }};
+  auto value = entry_after_forwarding_back_edge_past_calls();
   ASSERT_TRUE(value);
-  EXPECT_EQ(value->val, 2) << SHOW(cfg);
+  EXPECT_EQ(value->val, 2);
+}
+
+// With `disable_violation_fixes` set, redex-all clears
+// `preserve_count_integrity`, so forwarding the back edge apportions no count:
+// the entry block is bounded by its predecessors like any other block, and with
+// none left it reads as never run.
+TEST_F(ConstantPropagationTest,
+       ForwardingDropsEntryBlockCallCountWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  g_redex->preserve_count_integrity = false;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto value = entry_after_forwarding_back_edge_past_calls();
+  ASSERT_TRUE(value);
+  EXPECT_EQ(value->val, 0);
+  EXPECT_EQ(value->appear100, 0);
 }
 
 namespace {

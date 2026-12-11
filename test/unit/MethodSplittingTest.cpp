@@ -24,6 +24,7 @@
 #include "SplittableClosures.h"
 
 #include "ConfigFiles.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "Debug.h"
 #include "DeterministicContainers.h"
@@ -2375,6 +2376,45 @@ TEST_F(MethodSplitterTest,
                   std::optional<float>{i == 0 ? 10.0f : 20.0f});
       }
     }
+  }
+}
+
+// With `disable_violation_fixes` set, the split's copies of the blocks it
+// shares with the host keep the host's values in every interaction, also where
+// the cold path has only an unknown value or zeros.
+TEST_F(MethodSplitterTest, SharedCopiesKeepHostValuesWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto [cls, method] = create("(I)I", shared_copy_fixture());
+  method->get_code()->build_cfg();
+  auto* head = profile_block(method, 3);
+  auto* private_block = profile_block(method, 5);
+  auto* join = profile_block(method, 4);
+  auto* tail = profile_block(method, 6);
+  ASSERT_NE(head, nullptr);
+  ASSERT_NE(private_block, nullptr);
+  ASSERT_NE(join, nullptr);
+  ASSERT_NE(tail, nullptr);
+  replace_test_profile(head, {{0, 0}, {0, 0}});
+  replace_test_profile(private_block, {{0, 0}, {0, 0}});
+  replace_test_profile(join, {{10, 80}, {20, 81}});
+  replace_test_profile(tail, {{30, 90}, {40, 91}});
+  auto* head_sb = source_blocks::get_first_source_block(head);
+  head_sb->next = std::make_unique<SourceBlock>(
+      head_sb->src, 50,
+      std::vector<SourceBlock::Val>{SourceBlock::Val::none(), {0, 0}});
+  auto* split = make_source_block_copy(cls, method, {head});
+  ASSERT_NE(split, nullptr);
+  auto* copy_join = profile_block(split, 4);
+  auto* copy_tail = profile_block(split, 6);
+  ASSERT_NE(copy_join, nullptr);
+  ASSERT_NE(copy_tail, nullptr);
+  for (size_t i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(source_blocks::get_first_source_block(copy_join)->get_val(i),
+              std::optional<float>{i == 0 ? 10.0f : 20.0f});
+    EXPECT_EQ(source_blocks::get_first_source_block(copy_tail)->get_val(i),
+              std::optional<float>{i == 0 ? 30.0f : 40.0f});
   }
 }
 

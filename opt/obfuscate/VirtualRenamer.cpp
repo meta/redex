@@ -373,7 +373,9 @@ int VirtualRenamer::rename_virtual_scopes(const DexType* type, int& seed) {
   auto* const cls = type_class(type);
   TRACE(OBFUSCATE, 5, "Attempting to rename %s", SHOW(type));
   // object or external classes are not renamable, move
-  // to the children
+  // to the children. Relies on L25: a framework method the SDK does not
+  // declare starts no scope, so a method of this class that overrides only
+  // such a method starts its own scope here and may be renamed.
   if (cls != nullptr && !cls->is_external()) {
     auto scopes_copy = vscopes.at(type);
     std::sort(scopes_copy.begin(), scopes_copy.end(),

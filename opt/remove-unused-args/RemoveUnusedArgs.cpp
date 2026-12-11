@@ -184,7 +184,9 @@ void RemoveArgs::compute_reordered_protos(const mog::Graph& override_graph) {
             // We can't change the signature of an overriding method when the
             // overridden method is external, or when an interface defines a
             // method whose only implementation is one that is inherited from
-            // an external base class.
+            // an external base class. Relies on L25: a framework method the
+            // SDK does not declare is absent from the override graph, so it
+            // does not stop this proto from being reordered.
             record_fixed_proto(caller_proto, 0);
           }
         }
@@ -577,7 +579,9 @@ void RemoveArgs::gather_updated_entries(
         // First iteration, perform some basic checks for whether we can edit
         // this method.
         for (const auto* m : UnorderedIterable(kvp->second)) {
-          // If we can't edit, just skip
+          // If we can't edit, just skip. Relies on L25: a framework method the
+          // SDK does not declare is absent from the override graph, so it is
+          // not in this group and does not stop the change.
           if (!can_change_signature(m) ||
               has_any_annotation(m, no_devirtualize_annos) ||
               has_any_parameter_annotation(m)) {

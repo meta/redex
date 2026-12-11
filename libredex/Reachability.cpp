@@ -301,6 +301,8 @@ void RootSetMarker::record_is_seed(Seed* seed) {
 
 /*
  * Mark as seeds all methods that override or implement an external method.
+ * Relies on L25: a method that overrides only a framework method the SDK does
+ * not declare overrides no external method, so it is not seeded here.
  */
 void RootSetMarker::mark_external_method_overriders() {
   UnorderedSet<const DexMethod*> visited;

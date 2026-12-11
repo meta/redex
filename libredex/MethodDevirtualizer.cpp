@@ -147,6 +147,9 @@ std::vector<DexMethod*> get_devirtualizable_vmethods(
     const UnorderedSet<DexType*>& do_not_devirt_anno) {
   std::vector<DexMethod*> ret;
   const auto& override_graph = mog::build_graph(scope);
+  // Relies on L25: a framework method the SDK does not declare is absent from
+  // the override graph, so a method that overrides only such a method, and
+  // that nothing overrides, is a non-true virtual and may become static.
   auto vmethods = mog::get_non_true_virtuals(*override_graph, scope);
   auto targets_set = UnorderedSet<DexClass*>(targets.begin(), targets.end());
 

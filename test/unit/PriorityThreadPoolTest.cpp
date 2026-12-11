@@ -187,6 +187,55 @@ TEST(PriorityThreadPoolTest, waitReturnsOnlyAfterPostedWorkFinished) {
   }
 }
 
+// Destroying a work item may post more work, so `wait` must not return before
+// a work item has been destroyed. `wait` starts once the work item's
+// destructor has begun, and the destructor gives an early `wait` time to
+// return.
+TEST(PriorityThreadPoolTest, waitReturnsOnlyAfterFinishedWorkIsDestroyed) {
+  std::atomic<bool> destroying{false};
+  std::atomic<bool> waited{false};
+  std::atomic<bool> waited_during_destruction{false};
+  std::atomic<bool> ran{false};
+  PriorityThreadPool pool(1);
+  auto post_when_destroyed = [&](int* p) {
+    destroying = true;
+    delete p;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!waited.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    waited_during_destruction = waited.load();
+    pool.post(0, [&ran] { ran = true; });
+  };
+  // Only the work item owns the pointer, so destroying it calls the deleter.
+  pool.post(0, [p = std::shared_ptr<int>(new int(0), post_when_destroyed)] {});
+  while (!destroying.load()) {
+    std::this_thread::yield();
+  }
+  pool.wait();
+  waited = true;
+  EXPECT_TRUE(ran.load());
+  pool.join();
+  EXPECT_FALSE(waited_during_destruction.load());
+}
+
+// `join` with new work allowed also waits for work that a work item's
+// destructor posts; the destructor gives an early `join` time to return.
+TEST(PriorityThreadPoolTest, joinRunsWorkPostedByAWorkItemsDestructor) {
+  std::atomic<bool> ran{false};
+  PriorityThreadPool pool(1);
+  auto post_when_destroyed = [&](int* p) {
+    delete p;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    pool.post(0, [&ran] { ran = true; });
+  };
+  // Only the work item owns the pointer, so destroying it calls the deleter.
+  pool.post(0, [p = std::shared_ptr<int>(new int(0), post_when_destroyed)] {});
+  pool.join();
+  EXPECT_TRUE(ran.load());
+}
+
 // Threads other than the workers post concurrently with each other.
 TEST(PriorityThreadPoolTest, concurrentExternalPosters) {
   constexpr size_t kPosters = 8;

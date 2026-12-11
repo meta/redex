@@ -11,6 +11,8 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <vector>
@@ -30,9 +32,9 @@
  *
  * Work items run without the pool mutex held, so a running item may `post`
  * more items until `join(false)` begins; `wait` returns only once no item is
- * pending or running, which includes items posted that way. An item's
- * callable is destroyed after the item counts as done, so its destructor
- * must not `post`: `wait` may already have returned.
+ * pending or running, which includes items posted that way. A work item is
+ * destroyed before it counts as done, so its destructor may `post` too, under
+ * the same rule.
  *
  * A work item must not throw. An exception escaping one ends that worker's
  * loop with the item still counted as running, so `wait` and `join` never
@@ -44,6 +46,11 @@
  */
 class PriorityThreadPool {
  private:
+  // A work item lives on the heap, so that the queues move only pointers.
+  // With libc++, moving a small `std::function` copies the callable and leaves
+  // the source live, so moving the function itself would leave a copy to be
+  // destroyed under the pool mutex, or after the work item is uncounted.
+  using WorkItem = std::unique_ptr<std::function<void()>>;
   std::vector<boost::thread> m_pool;
   size_t m_threads{0};
   // The following data structures are guarded by this mutex.
@@ -52,7 +59,7 @@ class PriorityThreadPool {
   std::condition_variable m_work_condition;
   std::condition_variable m_done_condition;
   std::condition_variable m_not_running_condition;
-  std::map<int, std::queue<std::function<void()>>> m_pending_work_items;
+  std::map<int, std::queue<WorkItem>> m_pending_work_items;
   std::atomic<size_t> m_running_work_items{0};
   std::chrono::duration<double> m_waited_time{0};
   bool m_shutdown{false};
@@ -117,9 +124,12 @@ class PriorityThreadPool {
   // Post a work item with a priority. This method is thread safe.
   void post(int priority, std::function<void()> f) {
     always_assert(m_threads > 0);
+    auto item = std::make_unique<std::function<void()>>(std::move(f));
+    // The move may have left a live copy in `f`; see `WorkItem`.
+    f = nullptr;
     std::unique_lock<std::mutex> lock{m_mutex};
     always_assert(!m_shutdown);
-    m_pending_work_items[priority].push(std::move(f));
+    m_pending_work_items[priority].push(std::move(item));
     m_work_condition.notify_one();
   }
 
@@ -171,7 +181,7 @@ class PriorityThreadPool {
     };
 
     for (bool first = true;; first = false) {
-      auto highest_priority_f = [&]() -> std::function<void()> {
+      auto highest_priority_f = [&]() -> WorkItem {
         std::unique_lock<std::mutex> lock{m_mutex};
 
         // Notify when *all* work is done, i.e. nothing is running or pending.
@@ -211,13 +221,15 @@ class PriorityThreadPool {
 
       // Run!
       try {
-        highest_priority_f();
+        (*highest_priority_f)();
       } catch (std::exception& e) {
         redex_workqueue_impl::redex_queue_exception_handler(e);
         not_running();
         throw;
       }
-
+      // Destroying the work item may post more work, which must be pending
+      // before this work item stops counting as running.
+      highest_priority_f = nullptr;
       --m_running_work_items;
     }
   }

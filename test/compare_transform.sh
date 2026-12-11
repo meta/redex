@@ -19,10 +19,34 @@ then
   IGNORE_RENAME=true
 fi
 
-# The script requires dexdump.
+# The script requires dexdump, and perl to ignore renaming.
 command -v dexdump >/dev/null 2>&1 || { echo "Dexdump not found!" ; exit 2; }
+if [ $IGNORE_RENAME == true ]
+then
+  command -v perl >/dev/null 2>&1 || { echo "Perl not found!" ; exit 2; }
+fi
 
 TEMPDIR=`mktemp -d 2>/dev/null || mktemp -d -t 'extractdexdump'`
+
+# Renamed classes may be in any one-letter package from S to Z. With
+# --ignore-rename, a renamed name in a letter other than X becomes the same name
+# in X, so that it gets the same treatment as the corresponding X name in
+# strip_cruft. A renamed name has one to five base-62 digits and is either a
+# descriptor such as LT/0Ab; (also after array dimensions or primitive types in
+# a signature) or a dotted name such as T.0Ab (also before a member, as in
+# "T.0Ab.run:"). A match must not be part of a longer class name, whose
+# characters include every non-ASCII byte. In "S.foo:", S is the class and foo a
+# member, so a dotted name followed by ':' is no match. Text without such a name
+# in another letter passes through unchanged.
+function map_renamed_letters_to_x() {
+    if [ $IGNORE_RENAME == true ]
+    then
+        perl -pe 's{(?<![A-Za-z0-9_\$/\x80-\xff-])([ZBSCIJFDV\[]*)L[S-WYZ]/([0-9A-Za-z]{1,5});}{${1}LX/${2};}g;
+            s{(?<![A-Za-z0-9_\$./\x80-\xff-])[S-WYZ]\.([0-9A-Za-z]{1,5})(?=$|[^A-Za-z0-9_\$./:\x80-\xff-]|\.[^.\s:]+:)}{X.${1}}g'
+    else
+        cat
+    fi
+}
 
 function strip_cruft() {
     local GET_DUMP_CMD="$1"
@@ -46,6 +70,7 @@ function strip_cruft() {
         sed 's/string@[0-9a-f]*/string@/' | \
         sed 's/method@[0-9a-f]*/method@/' | \
         sed 's/field@[0-9a-f]*/field@/' | \
+        map_renamed_letters_to_x | \
         sed "$RENAME_CLASS" | \
         sed "$RENAME_CLASS_DEFINITION" | \
         sed 's/0x[0-9a-f]* line=[0-9]*//' | \

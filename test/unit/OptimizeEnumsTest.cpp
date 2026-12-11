@@ -13,11 +13,13 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
 
 #include "ControlFlow.h"
+#include "CppUtil.h"
 #include "Creators.h"
 #include "DexCallSite.h"
 #include "DexStore.h"
@@ -6249,16 +6251,24 @@ TEST_F(OptimizeEnumsTest, instanceParameterObservationUsesArgumentIndex) {
 }
 
 // Runs OptimizeEnumsPass, configured by `options`, on `store` and returns the
-// metrics it reports.
+// metrics it reports. If `inspect` is set, it runs right after
+// OptimizeEnumsPass, as a pass of its own, while every CFG is still built.
 UnorderedMap<std::string, int64_t> run_optimize_enums(
-    DexStore store, const Json::Value& options = Json::objectValue) {
+    DexStore store,
+    const Json::Value& options = Json::objectValue,
+    std::function<void()> inspect = nullptr) {
   DexStoresVector stores({std::move(store)});
   optimize_enums::OptimizeEnumsPass pass;
+  std::vector<Pass*> passes{&pass};
+  std::optional<CallbackPass> inspect_pass;
+  if (inspect) {
+    passes.push_back(&inspect_pass.emplace(std::move(inspect)));
+  }
   Json::Value conf_obj;
   conf_obj["OptimizeEnumsPass"] = options;
   ConfigFiles conf(conf_obj);
   conf.parse_global_config();
-  PassManager manager({&pass}, conf, RedexOptions{});
+  PassManager manager(passes, conf, RedexOptions{});
   manager.run_passes(stores, conf);
   for (const auto& info : manager.get_pass_info()) {
     if (info.pass == &pass) {
@@ -9737,4 +9747,96 @@ TEST_F(OptimizeEnumsTest, paramComparedWithNullFromHelperIsSafe) {
     )
   )"});
   EXPECT_TRUE(is_safe(summaries, "LFoo;.pass:(Ljava/lang/Object;)V", 0));
+}
+
+class OptimizeEnumsAllocationSourceBlocksTest
+    : public OptimizeEnumsTest,
+      public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(SourceBlockFixes,
+                         OptimizeEnumsAllocationSourceBlocksTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Disabled" : "Enabled";
+                         });
+
+// Boxing `Outer`, whose field `d` gets a computed value, keeps `d` in an array
+// that a new entry block of `<clinit>` allocates. That block runs exactly when
+// the old entry block starts, so it gets that block's counts.
+//
+//   enum Outer {
+//     A(Helper.compute());
+//     final double d;
+//     Outer(double d) { this.d = d; }
+//   }
+TEST_P(OptimizeEnumsAllocationSourceBlocksTest,
+       storedFieldArraysAllocationGetsClinitEntryCounts) {
+  const auto previous = g_redex->disable_violation_fixes;
+  ScopeGuard restore{
+      [previous]() { g_redex->disable_violation_fixes = previous; }};
+  g_redex->disable_violation_fixes = GetParam();
+  auto store = create_enum_store();
+  add_helper(store, "D", "(const-wide v0 1) (return-wide v0)");
+  build_outer(store, "LOuter;.d:D", R"(
+    (method (private constructor) "LOuter;.<init>:(Ljava/lang/String;ID)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (load-param-wide v3)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (iput-wide v3 v0 "LOuter;.d:D")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.<clinit>:()V"
+      ((.src_block "LOuter;.<clinit>:()V" 0 (1.0 100.0))
+       (invoke-static () "LHelper;.compute:()D")
+       (move-result-wide v6)
+       (const-string "A")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (new-instance "LOuter;")
+       (move-result-pseudo-object v3)
+       (invoke-direct (v3 v1 v2 v6) "LOuter;.<init>:(Ljava/lang/String;ID)V")
+       (sput-object v3 "LOuter;.A:LOuter;")
+       (const v4 1)
+       (new-array v4 "[LOuter;")
+       (move-result-pseudo-object v4)
+       (aput-object v3 v4 v2)
+       (sput-object v4 "LOuter;.$VALUES:[LOuter;")
+       (return-void)))
+  )",
+              R"(
+    (method (public static) "LOuter;.read:()D"
+      ((sget-object "LOuter;.A:LOuter;")
+       (move-result-pseudo-object v0)
+       (iget-wide v0 "LOuter;.d:D")
+       (move-result-pseudo-wide v0)
+       (return-wide v0)))
+  )");
+  auto* outer = type_class(DexType::get_type("LOuter;"));
+  bool inspected = false;
+  run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_computed_fields", true),
+      [&]() {
+        inspected = true;
+        ASSERT_EQ(outer->get_super_class(), type::java_lang_Object());
+        ASSERT_NE(outer->get_clinit(), nullptr);
+        auto& cfg = outer->get_clinit()->get_code()->cfg();
+        ASSERT_THAT(outer_sfield_types(), Contains("[D"));
+        ASSERT_GT(cfg.blocks().size(), 1u);
+        for (auto* block : cfg.blocks()) {
+          auto* sb = source_blocks::get_first_source_block(block);
+          if (block == cfg.entry_block() && GetParam()) {
+            EXPECT_EQ(sb, nullptr) << show(cfg);
+            continue;
+          }
+          ASSERT_NE(sb, nullptr)
+              << "B" << block->id() << " has no source block:\n"
+              << show(cfg);
+          ASSERT_EQ(sb->vals_size, 1u);
+          EXPECT_EQ(sb->get_at(0), SourceBlock::Val(1, 100)) << show(cfg);
+        }
+      });
+  EXPECT_TRUE(inspected);
 }

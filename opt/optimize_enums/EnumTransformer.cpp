@@ -2273,6 +2273,15 @@ class EnumTransformer final {
     for (auto* insn : allocations) {
       allocation_block->push_back(insn);
     }
+    // Every run of <clinit> runs the new block and then the old entry block, so
+    // the new block gets the counts of the old entry block's first source
+    // block.
+    auto* entry_sb = source_blocks::get_first_source_block(cfg.entry_block());
+    if (entry_sb != nullptr && !g_redex->disable_violation_fixes) {
+      allocation_block->insert_before(
+          allocation_block->get_first_insn(),
+          source_blocks::clone_as_synthetic(entry_sb, clinit));
+    }
     cfg.add_edge(allocation_block, cfg.entry_block(), cfg::EDGE_GOTO);
     cfg.set_entry_block(allocation_block);
     cfg.recompute_registers_size();

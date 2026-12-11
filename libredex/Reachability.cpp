@@ -2411,8 +2411,13 @@ size_t sweep_annotation_elements(DexStoresVector& stores,
 
 void reanimate_zombie_methods(const ReachableAspects& reachable_aspects) {
   for (auto* m : reachable_aspects.zombie_methods) {
-    auto& cfg = m->get_code()->cfg();
-    remove_uninstantiables_impl::replace_all_with_unreachable_throw(cfg);
+    // A native zombie has no body to replace. It stays as it is: its
+    // declaration alone implements the inherited abstract method for its
+    // class.
+    if (auto* code = m->get_code()) {
+      remove_uninstantiables_impl::replace_all_with_unreachable_throw(
+          code->cfg());
+    }
     m->clear_annotations();
     m->release_param_anno();
   }

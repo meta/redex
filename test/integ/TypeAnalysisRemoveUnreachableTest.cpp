@@ -302,3 +302,30 @@ TEST_F(TypeAnalysisRemoveUnreachableTest, TypeAnalysisRMUTest7) {
   ASSERT_TRUE(find_class(*classes, "LBase7;"));
   ASSERT_TRUE(find_vmethod(*classes, "LGreeter7;", "I", "greet", {}));
 }
+
+TEST_F(TypeAnalysisRemoveUnreachableTest,
+       NativeOverrideKeptForInstantiableClass) {
+  // Native8 is directly instantiable, so it keeps an override of the abstract
+  // foo() that Base8 declares, even though nothing calls it; that override is
+  // native, so it has no body to replace with a throw.
+  const auto& dexen = stores[0].get_dexen();
+  auto pg_config = process_and_get_proguard_config(dexen, R"(
+    -keepclasseswithmembers public class TypeAnalysisRemoveUnreachableTest {
+      public void typeAnalysisRMUTest8();
+    }
+  )");
+
+  ASSERT_TRUE(pg_config->ok);
+  ASSERT_EQ(pg_config->keep_rules.size(), 1);
+
+  run_passes({{new GlobalTypeAnalysisPass(),
+               new TypeAnalysisAwareRemoveUnreachablePass()}},
+             std::move(pg_config));
+  auto* native_cls = find_class(*classes, "LNative8;");
+  ASSERT_TRUE(native_cls);
+  EXPECT_FALSE(is_abstract(native_cls));
+  auto* native_foo = find_vmethod(*classes, "LNative8;", "V", "foo", {});
+  ASSERT_TRUE(native_foo);
+  EXPECT_TRUE(is_native(native_foo));
+  EXPECT_TRUE(find_vmethod(*classes, "LSub8;", "V", "foo", {}));
+}

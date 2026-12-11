@@ -59,6 +59,17 @@ class Sub4 extends Intermediate4 {
   }
 }
 
+abstract class Base8 {
+  abstract void foo();
+}
+class Native8 extends Base8 {
+  native void foo();
+}
+class Sub8 extends Base8 {
+  void foo() {
+  }
+}
+
 class Dead {}
 class Base5 {
   void foo() { new Dead(); }
@@ -95,5 +106,11 @@ public class TypeAnalysisRemoveUnreachableTest {
     Base5 b = new Base5(); // Base5 is directly instantiated
     b = new Sub5();
     b.foo(); // Invokes Sub5.foo(). Sub4.foo() is not instance-callable.
+  }
+
+  public void typeAnalysisRMUTest8() {
+    new Native8(); // its native foo() is the only override it has
+    Base8 b = new Sub8();
+    b.foo();
   }
 }

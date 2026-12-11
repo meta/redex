@@ -8,9 +8,9 @@
 #include <algorithm>
 #include <atomic>
 #include <iterator>
-#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ClassChecker.h"
@@ -125,12 +125,12 @@ struct compare_name_and_proto {
 using NamedMethodMap =
     std::map<NameAndProto, const DexMethod*, compare_name_and_proto>;
 
-template <typename Collection>
-bool has_colliding_methods(const DexClass* cls,
-                           const NamedMethodMap& final_methods,
-                           const DexClass* child_cls,
-                           Collection* failures) {
-  bool result{false};
+// Adds to `failures` the virtual methods of `child_cls` that override one of
+// `cls`'s `final_methods`.
+void collect_colliding_methods(const DexClass* cls,
+                               const NamedMethodMap& final_methods,
+                               const DexClass* child_cls,
+                               std::vector<const DexMethod*>* failures) {
   for (const auto& v : child_cls->get_vmethods()) {
     NameAndProto np(v);
     auto search = final_methods.find(np);
@@ -140,12 +140,10 @@ bool has_colliding_methods(const DexClass* cls,
       const auto* super_method = search->second;
       if (is_public(super_method) || is_protected(super_method) ||
           type::same_package(cls->get_type(), child_cls->get_type())) {
-        result = true;
-        failures->insert(v);
+        failures->push_back(v);
       }
     }
   }
-  return result;
 }
 
 // The type and, if it has a definition, where that comes from.
@@ -367,8 +365,10 @@ void ClassChecker::run(const Scope& scope) {
     m_good = false;
     return;
   }
-  std::mutex finals_mutex;
-  std::unordered_map<const DexClass*, NamedMethodMap> class_to_final_methods;
+  // Each class's final virtual methods, collected per class so that the
+  // parallel walk takes no lock per method.
+  InsertOnlyConcurrentMap<const DexClass*, NamedMethodMap>
+      class_to_final_methods;
   auto hierarchy = build_type_hierarchy(scope);
   UnorderedSet<const DexType*> internal_types;
   walk::classes(scope,
@@ -409,12 +409,14 @@ void ClassChecker::run(const Scope& scope) {
         }
       }
       if (!is_interface(cls)) {
+        NamedMethodMap final_methods;
         for (auto* m : cls->get_vmethods()) {
           if (is_final(m)) {
-            std::lock_guard<std::mutex> lock(finals_mutex);
-            NameAndProto np(m);
-            class_to_final_methods[cls].emplace(np, m);
+            final_methods.emplace(NameAndProto(m), m);
           }
+        }
+        if (!final_methods.empty()) {
+          class_to_final_methods.emplace(cls, std::move(final_methods));
         }
       }
       if (m_external_check) {
@@ -451,15 +453,29 @@ void ClassChecker::run(const Scope& scope) {
     });
   });
   Timer::scope("ClassChecker_hierarchy_traverse", [&] {
-    for (auto&& [cls, final_methods] : class_to_final_methods) {
+    using Entry = std::pair<const DexClass* const, NamedMethodMap>;
+    std::vector<const Entry*> entries;
+    entries.reserve(class_to_final_methods.size());
+    for (const auto& entry : UnorderedIterable(class_to_final_methods)) {
+      entries.push_back(&entry);
+    }
+    // Each entry gets its own slot, and the failures are recorded in entry
+    // order after the join, so that their order in `m_failed_methods` does not
+    // depend on how this traversal is scheduled.
+    std::vector<std::vector<const DexMethod*>> failures(entries.size());
+    workqueue_run_for<size_t>(0, entries.size(), [&](size_t i) {
+      const auto& [cls, final_methods] = *entries[i];
       auto child_types = get_all_children(hierarchy, cls->get_type());
       for (const auto& child_type : child_types) {
         auto* child_cls = type_class(child_type);
         always_assert(child_cls != nullptr);
-        if (has_colliding_methods(cls, final_methods, child_cls,
-                                  &m_failed_methods)) {
-          m_good = false;
-        }
+        collect_colliding_methods(cls, final_methods, child_cls, &failures[i]);
+      }
+    });
+    for (const auto& entry_failures : failures) {
+      for (const auto* method : entry_failures) {
+        m_good = false;
+        m_failed_methods.insert(method);
       }
     }
   });

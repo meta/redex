@@ -10,9 +10,10 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
-#include <queue>
+#include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <sparta/Exceptions.h>
 
@@ -46,6 +47,17 @@ class AsyncRunner {
 // sufficient number of threads is going be to created to enable running all
 // in-flight async runs concurrently. Destruction of the thread pool waits for
 // all async work to finish, and joins all threads.
+//
+// An async run goes to the thread that became idle most recently, so repeated
+// small batches of work keep reusing the same few threads. A pool grows to the
+// largest number of async runs ever in flight at once, e.g. one thread per
+// worker of each level of nested work queues.
+//
+// One non-worker thread calls `join()` at a time. No other non-worker may use
+// the pool while it is being joined. Running tasks may submit more work during
+// an explicit `join()`. If tasks can still call into the pool, join it before
+// starting destruction; otherwise its destructor waits for the outstanding
+// work.
 template <class Thread = std::thread>
 class ThreadPool : public AsyncRunner {
  public:
@@ -66,16 +78,18 @@ class ThreadPool : public AsyncRunner {
   void join() {
     {
       std::unique_lock<std::mutex> lock(m_mutex);
-      m_all_waiting_cv.wait(lock,
-                            [&]() { return m_waiting == m_threads.size(); });
+      m_all_waiting_cv.wait(
+          lock, [&]() { return m_idle.size() == m_threads.size(); });
       m_joining = true;
+      for (auto* idle : m_idle) {
+        idle->cv.notify_one();
+      }
+      m_idle.clear();
     }
-    m_pending_or_joining_cv.notify_all();
     for (auto& thread : m_threads) {
       thread.join();
     }
     m_threads.clear();
-    m_waiting = 0;
     auto exception = std::exchange(m_exception, nullptr);
     m_joining = false;
     if (exception) {
@@ -92,18 +106,29 @@ class ThreadPool : public AsyncRunner {
   ThreadPool& operator=(ThreadPool&&) = delete;
 
  protected:
+  // Number of threads waiting for work.
+  size_t num_idle() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_idle.size();
+  }
+
   void run_async_bound(std::function<void()> bound_f) override {
-    {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      SPARTA_RUNTIME_CHECK(!m_joining, internal_error());
-      if (m_waiting == 0) {
-        m_threads.push_back(create_thread(std::move(bound_f)));
-        return;
-      }
-      --m_waiting;
-      m_pending.push(std::move(bound_f));
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SPARTA_RUNTIME_CHECK(!m_joining, internal_error());
+    if (m_idle.empty()) {
+      // Every thread can be idle at once; reserving here keeps `run` from
+      // allocating when its thread becomes idle.
+      m_idle.reserve(m_threads.size() + 1);
+      m_threads.push_back(create_thread(std::move(bound_f)));
+      return;
     }
-    m_pending_or_joining_cv.notify_one();
+    Idle* idle = m_idle.back();
+    idle->work = std::move(bound_f);
+    m_idle.pop_back();
+    // Notify under the lock: `idle` lives in the frame of the thread it
+    // wakes. Once the lock is released, that thread can run the work and,
+    // when the pool is joined, return and destroy `idle`.
+    idle->cv.notify_one();
   }
 
   virtual Thread create_thread(std::function<void()> bound_f) {
@@ -111,6 +136,7 @@ class ThreadPool : public AsyncRunner {
   }
 
   void run(std::function<void()> func) {
+    Idle idle;
     while (true) {
       try {
         func();
@@ -122,30 +148,35 @@ class ThreadPool : public AsyncRunner {
       func = nullptr;
       {
         std::unique_lock<std::mutex> lock(m_mutex);
-        if (++m_waiting == m_threads.size()) {
+        m_idle.push_back(&idle);
+        if (m_idle.size() == m_threads.size()) {
           m_all_waiting_cv.notify_one();
         }
-        m_pending_or_joining_cv.wait(
-            lock, [&]() { return !m_pending.empty() || m_joining; });
-        if (m_joining) {
+        idle.cv.wait(lock, [&]() { return idle.work || m_joining; });
+        if (!idle.work) {
           return;
         }
-        func = std::move(m_pending.front());
-        m_pending.pop();
+        func = std::move(*idle.work);
+        idle.work.reset();
       }
     }
   }
 
  private:
+  // A thread waiting for work: `run_async_bound` hands it `work`.
+  struct Idle {
+    std::condition_variable cv;
+    std::optional<std::function<void()>> work;
+  };
+
   std::mutex m_exception_mutex;
   std::exception_ptr m_exception;
 
-  std::condition_variable m_pending_or_joining_cv;
   std::condition_variable m_all_waiting_cv;
   std::mutex m_mutex;
   std::vector<Thread> m_threads;
-  size_t m_waiting{0};
-  std::queue<std::function<void()>> m_pending;
+  // The waiting threads, the one that became idle last at the back.
+  std::vector<Idle*> m_idle;
   bool m_joining{false};
 };
 

@@ -10,10 +10,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <random>
+#include <thread>
 
 constexpr unsigned int NUM = 1000;
+
+// Exposes how many threads wait for work, so a test can wait until they do.
+class IdleCountingThreadPool : public sparta::ThreadPool<> {
+ public:
+  using sparta::ThreadPool<>::num_idle;
+};
 
 //==========
 // Test for correctness
@@ -62,6 +71,47 @@ TEST(ThreadPoolTest, ThreadPool) {
     thread_pool.join();
     ASSERT_TRUE(thread_pool.empty());
   }
+}
+
+// Two runs in flight at once start two threads. Once both are idle, a new run
+// goes to the one that became idle last.
+TEST(ThreadPoolTest, runGoesToTheThreadThatBecameIdleLast) {
+  IdleCountingThreadPool thread_pool;
+  std::mutex mutex;
+  std::condition_variable condition_variable;
+  size_t released{0};
+  auto wait_until_released = [&](size_t n) {
+    std::unique_lock<std::mutex> unique_lock(mutex);
+    condition_variable.wait(unique_lock, [&]() { return released >= n; });
+  };
+  auto release = [&](size_t n) {
+    {
+      std::lock_guard<std::mutex> lock_guard(mutex);
+      released = n;
+    }
+    condition_variable.notify_all();
+    while (thread_pool.num_idle() < n) {
+      std::this_thread::yield();
+    }
+  };
+  std::thread::id first;
+  std::thread::id second;
+  std::thread::id third;
+  thread_pool.run_async([&]() {
+    first = std::this_thread::get_id();
+    wait_until_released(1);
+  });
+  thread_pool.run_async([&]() {
+    second = std::this_thread::get_id();
+    wait_until_released(2);
+  });
+  EXPECT_EQ(2, thread_pool.size());
+  release(1);
+  release(2);
+  thread_pool.run_async([&]() { third = std::this_thread::get_id(); });
+  thread_pool.join();
+  EXPECT_NE(first, second);
+  EXPECT_EQ(second, third);
 }
 
 TEST(ThreadPoolTest, exceptionPropagation) {

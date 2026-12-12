@@ -1441,6 +1441,43 @@ UnorderedSet<cfg::Block*> reachable_from(
   return seen;
 }
 
+// Scales `kept`, and every block reachable from it but from none of
+// `dead_targets` whose inflow comes only from those blocks, by `factors`, one
+// per interaction. A block is raised no higher than `branch_vals`, its
+// branch's count, unless it already reads more
+void raise_kept_region(cfg::Block* kept,
+                       const std::vector<cfg::Block*>& dead_targets,
+                       const std::vector<double>& factors,
+                       const std::vector<double>& branch_vals) {
+  // The blocks reachable from `kept` but from no dead target, minus those
+  // with inflow from elsewhere, until nothing changes
+  auto rejoined = reachable_from(dead_targets);
+  auto region = reachable_from({kept});
+  unordered_erase_if(region, [&](auto* b) { return rejoined.contains(b); });
+  for (bool changed = true; changed;) {
+    changed = unordered_erase_if(region, [&](auto* b) {
+                return b != kept &&
+                       std::any_of(
+                           b->preds().begin(), b->preds().end(),
+                           [&](auto* e) { return !region.contains(e->src()); });
+              }) != 0;
+  }
+  for (auto* b : UnorderedIterable(region)) {
+    source_blocks::foreach_source_block(b, [&](auto* sb) {
+      for (size_t i = 0; i < factors.size(); ++i) {
+        const auto val = sb->get_val(i);
+        if (factors[i] == 1.0 || !val || *val <= 0.0f) {
+          continue;
+        }
+        const double scaled =
+            std::min(*val * factors[i],
+                     std::max(static_cast<double>(*val), branch_vals[i]));
+        scale_val(sb, i, scaled / *val);
+      }
+    });
+  }
+}
+
 } // namespace
 
 void move_counts_of_deleted_edges(
@@ -1502,34 +1539,51 @@ void move_counts_of_deleted_edges(
     if (!any_factor) {
       continue;
     }
-    // The blocks reachable from `kept` but from no deleted edge, minus those
-    // with inflow from elsewhere, until nothing changes
-    auto rejoined = reachable_from(dead_targets);
-    auto region = reachable_from({kept});
-    unordered_erase_if(region, [&](auto* b) { return rejoined.contains(b); });
-    for (bool changed = true; changed;) {
-      changed =
-          unordered_erase_if(region, [&](auto* b) {
-            return b != kept && std::any_of(b->preds().begin(),
-                                            b->preds().end(), [&](auto* e) {
-                                              return !region.contains(e->src());
-                                            });
-          }) != 0;
+    raise_kept_region(kept, dead_targets, factors, branch_vals);
+  }
+}
+
+void move_counts_off_edge_into_cold_block(cfg::Edge* edge) {
+  auto* branch = edge->src();
+  auto* cold = edge->target();
+  cfg::Block* kept = nullptr;
+  for (auto* e : branch->succs()) {
+    if ((e->type() != cfg::EDGE_GOTO && e->type() != cfg::EDGE_BRANCH) ||
+        e->target() == cold) {
+      continue;
     }
-    for (auto* b : UnorderedIterable(region)) {
-      source_blocks::foreach_source_block(b, [&](auto* sb) {
-        for (size_t i = 0; i < factors.size(); ++i) {
-          const auto val = sb->get_val(i);
-          if (factors[i] == 1.0 || !val || *val <= 0.0f) {
-            continue;
-          }
-          const double scaled =
-              std::min(*val * factors[i],
-                       std::max(static_cast<double>(*val), branch_vals[i]));
-          scale_val(sb, i, scaled / *val);
-        }
-      });
+    if (kept != nullptr && kept != e->target()) {
+      return;
     }
+    kept = e->target();
+  }
+  if (kept == nullptr ||
+      std::any_of(kept->preds().begin(), kept->preds().end(),
+                  [&](auto* e) { return e->src() != branch; })) {
+    return;
+  }
+  auto* cold_sb = source_blocks::get_first_source_block(cold);
+  auto* branch_sb = source_blocks::get_last_source_block(branch);
+  auto* kept_sb = source_blocks::get_first_source_block(kept);
+  if (cold_sb == nullptr || branch_sb == nullptr || kept_sb == nullptr) {
+    return;
+  }
+  std::vector<double> factors(kept_sb->vals_size, 1.0);
+  std::vector<double> branch_vals(kept_sb->vals_size, 0.0);
+  bool any_factor = false;
+  for (size_t i = 0; i < factors.size(); ++i) {
+    auto cold_val = cold_sb->get_val(i);
+    auto branch_val = branch_sb->get_val(i);
+    auto kept_val = kept_sb->get_val(i);
+    if (cold_val && *cold_val == 0.0f && branch_val && kept_val &&
+        *kept_val > 0 && *branch_val > *kept_val) {
+      factors[i] = static_cast<double>(*branch_val) / *kept_val;
+      branch_vals[i] = *branch_val;
+      any_factor = true;
+    }
+  }
+  if (any_factor) {
+    raise_kept_region(kept, {cold}, factors, branch_vals);
   }
 }
 

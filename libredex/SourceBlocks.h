@@ -928,6 +928,19 @@ void move_counts_of_deleted_edges(
     const std::vector<std::tuple<cfg::Block*, cfg::Block*, cfg::EdgeType>>&
         adds);
 
+// For `edge`, after a transform pointed it at a block that the profile shows
+// never ran in some interactions: in those it carried nothing, so its source
+// sent its whole count to its other successors. When the source has one other
+// successor, reached only from it, that successor and the blocks whose inflow
+// comes only from it are scaled up in those interactions, as
+// `move_counts_of_deleted_edges` does for a deleted edge. Constant propagation
+// does this when it forwards a branch past blocks whose outcome it knows to a
+// block that never ran: the counts of the branch's successors were split
+// between them while the branch reached a block that did run. The values must
+// be execution counts, so callers apply it only under
+// `preserve_count_integrity`.
+void move_counts_off_edge_into_cold_block(cfg::Edge* edge);
+
 } // namespace apportion
 
 class SourceBlockConsistencyCheck;

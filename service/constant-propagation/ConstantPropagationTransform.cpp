@@ -1401,6 +1401,34 @@ double flow_into(const cfg::Block* src,
   return std::clamp(out - elsewhere, 0.0, out);
 }
 
+// What `b`'s predecessors can still send it in interaction `i`: the sum of
+// `flow_into` over its predecessor blocks, each counted once, an upper bound on
+// its inflow. Negative where that is unknown: for the entry block, which also
+// runs once per call of the method, and where a predecessor reaches `b` by an
+// exception or has no value
+double remaining_inflow(const cfg::Block* b, size_t i) {
+  if (b == b->cfg().entry_block()) {
+    return -1.0;
+  }
+  double sum = 0.0;
+  UnorderedSet<const cfg::Block*> seen;
+  for (const cfg::Edge* pe : b->preds()) {
+    if (pe->type() != cfg::EDGE_GOTO && pe->type() != cfg::EDGE_BRANCH) {
+      return -1.0;
+    }
+    const auto* pred = pe->src();
+    if (!seen.insert(pred).second) {
+      continue;
+    }
+    const auto* pred_sb = source_blocks::get_last_source_block(pred);
+    if (pred_sb == nullptr || !pred_sb->get_val(i)) {
+      return -1.0;
+    }
+    sum += flow_into(pred, pred_sb, b, i);
+  }
+  return sum;
+}
+
 } // namespace
 
 void Transform::forward_targets(
@@ -1576,6 +1604,8 @@ void Transform::forward_targets(
     // `flow_into`). Estimate, not exact: what a predecessor sends is only
     // known exactly when each of its other successors is reached only from it,
     // so this can over-shed. It cannot go negative -- shares are in [0,1].
+    // Interactions in which the new target never ran are handled after the
+    // retarget instead (`edge_was_cold`).
     const bool preserve_counts = g_redex->preserve_count_integrity;
     std::vector<double> departed_abs;
     if (preserve_counts && !unconditional_targets.empty()) {
@@ -1627,6 +1657,23 @@ void Transform::forward_targets(
     // Found (last) successor where no assigned reg is live -- forward to
     // there
     cfg.set_edge_target(succ_edge, new_target);
+    // In an interaction in which `new_target` never ran, no execution took the
+    // edge: they all went to `block`'s other successors, and nothing departs
+    // from the blocks the edge skips. Their counts still hold the share an
+    // estimate gave the edge, so each is bounded instead by what its remaining
+    // predecessors can send it, once `block`'s other successor holds `block`'s
+    // count
+    std::vector<bool> edge_was_cold(departed_abs.size(), false);
+    if (preserve_counts && !g_redex->disable_violation_fixes) {
+      source_blocks::apportion::move_counts_off_edge_into_cold_block(succ_edge);
+      if (auto* new_target_sb =
+              source_blocks::get_first_source_block(new_target)) {
+        for (size_t i = 0; i < edge_was_cold.size(); ++i) {
+          const auto val = new_target_sb->get_val(i);
+          edge_was_cold[i] = val && *val == 0.0f;
+        }
+      }
+    }
 
     // When we apply this transformation, some blocks might have predecessors
     // removed In this case, the block's source block values should at most be
@@ -1660,7 +1707,13 @@ void Transform::forward_targets(
             for (const double departed : departed_abs) {
               const double v =
                   t_sb != nullptr ? t_sb->get_val(slot).value_or(0.0f) : 0.0;
-              leaving.push_back(v > 0.0 ? std::min(1.0, departed / v) : 0.0);
+              if (edge_was_cold[slot]) {
+                const double bound = remaining_inflow(target, slot);
+                leaving.push_back(bound >= 0.0 && v > bound ? (v - bound) / v
+                                                            : 0.0);
+              } else {
+                leaving.push_back(v > 0.0 ? std::min(1.0, departed / v) : 0.0);
+              }
               ++slot;
             }
             source_blocks::apportion::shrink_by_departed(target, leaving);

@@ -513,6 +513,176 @@ TEST_F(ConstantPropagationTest, ForwardedBranchTakesOnlyItsOwnCount) {
   EXPECT_LE(counts.at(3), counts.at(2));
 }
 
+namespace {
+
+// An index check, as `SimpleArrayMap.keyAt` has it: the entry sets v1 to 0 and
+// branches to `:join` for a negative index, and otherwise goes on to `:ok`,
+// which sets v1 to 1; `:join` throws for v1 == 0. Both successors of the entry
+// ran, so the counts split its 10 runs evenly between them, although the
+// throwing block never ran. On the edge from the entry, v1 is 0, so forwarding
+// sends that edge straight to `:throw`. Returns the values of `:ok` and `:ret`
+// afterwards.
+std::pair<float, float> ok_and_ret_after_forwarding_into_cold_block() {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (.src_block "LFoo;.bar:(I)V" 0 (10 100))
+     (const v1 0)
+     (if-ltz v0 :join)
+     (:ok)
+     (.src_block "LFoo;.bar:(I)V" 1 (5 100))
+     (invoke-static () "LFoo;.a:()V")
+     (const v1 1)
+     (:join)
+     (.src_block "LFoo;.bar:(I)V" 2 (10 100))
+     (if-nez v1 :ret)
+     (:throw)
+     (.src_block "LFoo;.bar:(I)V" 3 (0 0))
+     (const v2 0)
+     (throw v2)
+     (:ret)
+     (.src_block "LFoo;.bar:(I)V" 4 (10 100))
+     (return-void)
+    )
+  )");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  // The entry's branch now leads to the throwing block itself
+  auto* entry = cfg.entry_block();
+  always_assert(entry->branchingness() == opcode::BRANCH_IF);
+  auto* taken = cfg.get_succ_edge_of_type(entry, cfg::EDGE_BRANCH)->target();
+  const auto* taken_sb = source_blocks::get_first_source_block(taken);
+  always_assert(taken_sb != nullptr && taken_sb->id == 3);
+  const auto* ok = find_source_block(cfg, 1);
+  const auto* ret = find_source_block(cfg, 4);
+  always_assert(ok != nullptr && ret != nullptr);
+  return {ok->get_val(0).value_or(-1.0f), ret->get_val(0).value_or(-1.0f)};
+}
+
+} // namespace
+
+// The branch's edge now leads to a block that never ran, so it carried none of
+// the entry's runs: all 10 went to `:ok`, and from it to `:ret`, which `:ok`
+// alone now reaches.
+TEST_F(ConstantPropagationTest, ForwardedBranchIntoColdBlockLeavesItsRunsOnOk) {
+  auto [ok, ret] = ok_and_ret_after_forwarding_into_cold_block();
+  EXPECT_EQ(ok, 10.0f);
+  EXPECT_EQ(ret, 10.0f);
+}
+
+// With `disable_violation_fixes` set, `:ok` keeps its half, as before
+TEST_F(ConstantPropagationTest,
+       ForwardedBranchIntoColdBlockKeepsCountsWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto [ok, ret] = ok_and_ret_after_forwarding_into_cold_block();
+  EXPECT_EQ(ok, 5.0f);
+  EXPECT_EQ(ret, 10.0f);
+}
+
+namespace {
+
+// Runs constant propagation's forwarding with count-preserving source blocks
+// and returns each source block's value in the first interaction, by id
+std::map<uint32_t, float> counts_after_forwarding(const std::string& ir) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto code = assembler::ircode_from_string(ir);
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+  code->build_cfg();
+  std::map<uint32_t, float> counts;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      counts[sb->id] = sb->get_val(0).value_or(-1.0f);
+    }
+  }
+  return counts;
+}
+
+} // namespace
+
+// The entry's branch reaches `:join` with v1 == 0, so forwarding sends it to
+// `:throw`, which never ran: the entry's 10 runs all went to `:b1`, and `:b1`
+// alone, which sets v1 by a call, still enters `:join`. Before the forwarding,
+// the counts said that the branch and `:b1` brought `:join` 5 each; now `:b1`
+// brings all 10, so `:join` keeps its 10, which is what `:ret` reads too.
+TEST_F(ConstantPropagationTest,
+       ForwardedBranchIntoColdBlockKeepsWhatTheOtherSuccessorBrings) {
+  auto counts = counts_after_forwarding(R"(
+    (
+     (load-param v0)
+     (.src_block "LFoo;.bar:(I)V" 0 (10 100))
+     (const v1 0)
+     (if-ltz v0 :join)
+     (:b1)
+     (.src_block "LFoo;.bar:(I)V" 1 (5 100))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v1)
+     (:join)
+     (.src_block "LFoo;.bar:(I)V" 2 (10 100))
+     (if-nez v1 :ret)
+     (:throw)
+     (.src_block "LFoo;.bar:(I)V" 3 (0 0))
+     (const v2 0)
+     (throw v2)
+     (:ret)
+     (.src_block "LFoo;.bar:(I)V" 4 (10 100))
+     (return-void)
+    )
+  )");
+  EXPECT_EQ(counts.at(1), 10.0f);
+  EXPECT_EQ(counts.at(2), 10.0f);
+  EXPECT_EQ(counts.at(4), 10.0f);
+}
+
+// `:b`'s branch reaches `:join` with v1 == 0 and is forwarded to `:throw`,
+// which never ran, so `:b`'s other successor `:k` gets `:b`'s 5. `:join` keeps
+// only `:x`, which can send it no more than its own 5.
+TEST_F(ConstantPropagationTest,
+       ForwardedBranchIntoColdBlockBoundsSkippedBlockByRemainingInflow) {
+  auto counts = counts_after_forwarding(R"(
+    (
+     (load-param v0)
+     (load-param v3)
+     (.src_block "LFoo;.bar:(II)V" 0 (10 100))
+     (if-eqz v3 :x)
+     (:b)
+     (.src_block "LFoo;.bar:(II)V" 1 (5 100))
+     (const v1 0)
+     (if-ltz v0 :join)
+     (:k)
+     (.src_block "LFoo;.bar:(II)V" 2 (2.5 100))
+     (invoke-static () "LFoo;.k:()V")
+     (return-void)
+     (:x)
+     (.src_block "LFoo;.bar:(II)V" 3 (5 100))
+     (invoke-static () "LFoo;.c:()I")
+     (move-result v1)
+     (:join)
+     (.src_block "LFoo;.bar:(II)V" 4 (7.5 100))
+     (if-nez v1 :ret)
+     (:throw)
+     (.src_block "LFoo;.bar:(II)V" 5 (0 0))
+     (const v2 0)
+     (throw v2)
+     (:ret)
+     (.src_block "LFoo;.bar:(II)V" 6 (7.5 100))
+     (return-void)
+    )
+  )");
+  EXPECT_EQ(counts.at(2), 5.0f);
+  EXPECT_EQ(counts.at(4), 5.0f);
+}
+
 // A method handle call has no callee to resolve. The analyzers that model
 // particular callees must leave it alone, and its result is unknown.
 TEST_F(ConstantPropagationTest, MethodHandleCallWithBoxedAnalyzers) {

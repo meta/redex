@@ -455,9 +455,14 @@ void WorkQueue<Input, Executor>::run_in_parallel(const Worker& worker,
       }
     };
 
-    for (size_t i = 0; i < num_runners; ++i) {
-      m_async_runner->run_async(func, i);
-    }
+    // Runs that have started read this frame's state until they finish, so
+    // a runner that fails to start one more ends the process, as failing to
+    // start a second `std::thread` below does.
+    [&]() noexcept {
+      for (size_t i = 0; i < num_runners; ++i) {
+        m_async_runner->run_async(func, i);
+      }
+    }();
 
     // Wait for all spawned async runs to finish.
     std::unique_lock<std::mutex> lock(mutex);

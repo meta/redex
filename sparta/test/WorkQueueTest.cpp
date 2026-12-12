@@ -13,6 +13,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <random>
+#include <stdexcept>
 
 constexpr unsigned int NUM_INTS = 1000;
 
@@ -28,6 +29,20 @@ class CountingInlineRunner final : public sparta::AsyncRunner {
 
  private:
   size_t m_runs{0};
+};
+
+// Runs the first worker inline and fails to start the second.
+class FailingSecondRunner final : public sparta::AsyncRunner {
+ protected:
+  void run_async_bound(std::function<void()> function) override {
+    if (m_started++ == 1) {
+      throw std::runtime_error("cannot start another worker");
+    }
+    function();
+  }
+
+ private:
+  size_t m_started{0};
 };
 
 //==========
@@ -230,6 +245,24 @@ TEST(WorkQueueTest, exceptionPropagation) { exceptionPropagation(); }
 TEST(WorkQueueTest, exceptionPropagationThreadPool) {
   sparta::ThreadPool<> thread_pool;
   exceptionPropagation(&thread_pool);
+}
+
+// A worker that started before the runner failed still reads the work
+// queue's state, so `run_all` ends the process instead of returning.
+// Platforms without death tests, such as iOS, only log a warning.
+TEST(WorkQueueDeathTest, runnerFailingToStartAWorkerTerminates) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_DEATH_IF_SUPPORTED(
+      {
+        FailingSecondRunner runner;
+        auto wq = sparta::work_queue<int>([](int) {}, /* num_threads */ 2,
+                                          /* push_tasks_while_running */ false,
+                                          &runner);
+        wq.add_item(0);
+        wq.add_item(1);
+        wq.run_all();
+      },
+      "cannot start another worker");
 }
 
 TEST(WorkQueueTest, multipleExceptions) {

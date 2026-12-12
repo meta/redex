@@ -12,6 +12,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 
 #include <sparta/Exceptions.h>
 
@@ -59,8 +60,9 @@ class ThreadPool : public AsyncRunner {
   // Returns true if there are no spawned unjoined threads.
   bool empty() { return size() == 0; }
 
-  // Wait for all async work to finish. Any async work exception will be
-  // rethrown here. All threads are joined.
+  // Wait for all async work to finish. All threads are joined. If async work
+  // threw since the last join, one of those exceptions is rethrown here, once:
+  // a later join, such as the destructor's, does not rethrow it again.
   void join() {
     {
       std::unique_lock<std::mutex> lock(m_mutex);
@@ -74,7 +76,7 @@ class ThreadPool : public AsyncRunner {
     }
     m_threads.clear();
     m_waiting = 0;
-    auto exception = std::move(m_exception);
+    auto exception = std::exchange(m_exception, nullptr);
     m_joining = false;
     if (exception) {
       std::rethrow_exception(exception);

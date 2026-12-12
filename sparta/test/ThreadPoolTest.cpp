@@ -80,3 +80,14 @@ TEST(ThreadPoolTest, multipleExceptions) {
 
   ASSERT_THROW(thread_pool.join(), std::logic_error);
 }
+
+TEST(ThreadPoolTest, joinRethrowsOnce) {
+  sparta::ThreadPool<> thread_pool;
+  thread_pool.run_async([]() { throw std::logic_error("exception!"); });
+
+  ASSERT_THROW(thread_pool.join(), std::logic_error);
+  // Neither the next join nor the destructor's may rethrow that exception; from
+  // the destructor, that would terminate the process.
+  thread_pool.run_async([]() {});
+  ASSERT_NO_THROW(thread_pool.join());
+}

@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -52,13 +53,12 @@
  * item is destroyed before it counts as done, so its destructor may `post`
  * too, under the same rule.
  *
- * A work item must not throw. An exception escaping one ends that worker's
- * loop with the item still counted as unfinished, so `wait` and `join` never
- * return. On threads this pool starts itself, the exception then terminates
- * the process; a redex_thread_pool::ThreadPool instance stores it for its
- * own join. Under redex-all on Linux, a failed assertion on a worker thread
- * terminates the process instead of throwing (set_abort_if_not_this_thread
- * in DebugUtils.h).
+ * A work item must not throw. An exception escaping one terminates the
+ * process, whether the worker runs on a thread this pool starts itself or on
+ * one of a redex_thread_pool::ThreadPool. So does failing to start a worker.
+ * Under redex-all on Linux, a failed assertion on a worker thread terminates
+ * the process before it throws (set_abort_if_not_this_thread in
+ * DebugUtils.h).
  */
 class PriorityThreadPool {
  private:
@@ -143,21 +143,7 @@ class PriorityThreadPool {
       m_running = num_threads;
     }
 
-    sparta::AsyncRunner* async_runner =
-        redex_thread_pool::ThreadPool::get_instance();
-    if (async_runner != nullptr) {
-      for (size_t i = 0; i < num_threads; ++i) {
-        async_runner->run_async([this, i]() { this->run(i); });
-      }
-      return;
-    }
-
-    boost::thread::attributes attrs;
-    attrs.set_stack_size(static_cast<size_t>(8 * 1024 * 1024)); // 8MB stack.
-
-    for (size_t i = 0; i < num_threads; ++i) {
-      m_pool.emplace_back(attrs, [this, i]() { this->run(i); });
-    }
+    start_workers(num_threads);
   }
 
   // Post a work item with a priority. This method is thread safe. Once it has
@@ -388,19 +374,50 @@ class PriorityThreadPool {
         return;
       }
 
-      // Run! An exception leaves the work item counted as unfinished; see the
-      // contract at the top.
-      try {
-        (*f)();
-      } catch (std::exception& e) {
-        redex_workqueue_impl::redex_queue_exception_handler(e);
-        not_running();
-        throw;
-      }
+      run_work_item(*f);
       // Destroying the work item may post more work, which must be counted
       // before this work item is uncounted.
       f = nullptr;
       finish_work_item();
+    }
+  }
+
+  // Workers that have started use this pool until it is joined, so failing to
+  // start one more must not let the constructor unwind and destroy the pool.
+  void start_workers(size_t num_threads) noexcept {
+    try {
+      sparta::AsyncRunner* async_runner =
+          redex_thread_pool::ThreadPool::get_instance();
+      if (async_runner != nullptr) {
+        for (size_t i = 0; i < num_threads; ++i) {
+          async_runner->run_async([this, i]() { this->run(i); });
+        }
+        return;
+      }
+
+      boost::thread::attributes attrs;
+      attrs.set_stack_size(static_cast<size_t>(8 * 1024 * 1024)); // 8MB stack.
+
+      for (size_t i = 0; i < num_threads; ++i) {
+        m_pool.emplace_back(attrs, [this, i]() { this->run(i); });
+      }
+    } catch (std::exception& e) {
+      redex_workqueue_impl::redex_queue_exception_handler(e);
+      std::terminate();
+    }
+  }
+
+  // A redex_thread_pool::ThreadPool would store an exception that escapes a
+  // worker for its own join and leave the item counted as unfinished, so
+  // `wait` and `join` would never return. Exceptions that do not derive from
+  // std::exception leave this noexcept function too and terminate just the
+  // same.
+  static void run_work_item(const std::function<void()>& f) noexcept {
+    try {
+      f();
+    } catch (std::exception& e) {
+      redex_workqueue_impl::redex_queue_exception_handler(e);
+      std::terminate();
     }
   }
 };

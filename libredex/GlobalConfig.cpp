@@ -935,6 +935,12 @@ void GlobalConfig::bind_config() {
        "and some pass results. Use it to diagnose Redex failures; the "
        "extra checks can slow the run.");
   bind("insert_remarks", false, bool_param);
+  bind("use_thread_pool", false, bool_param,
+       "Runs the workers of Redex's work queues and priority thread pools "
+       "on one pool of reused threads, instead of starting and joining new "
+       "threads each time. The pool grows to the largest number of workers "
+       "running at once and keeps those threads until Redex exits. It has "
+       "no effect when Redex runs on macOS.");
   // Enabled for ease of testing, apps expected to opt-out
   bind("enable_bleeding_edge_app_bundle_support", true, bool_param);
   bind("no_devirtualize_annos", {}, string_vector_param,

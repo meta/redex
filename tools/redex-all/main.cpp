@@ -2165,6 +2165,14 @@ int main(int argc, char* argv[]) {
     constant_propagation::enable_param_exit_value_summary =
         args.config.get("enable_param_exit_value_summary", false).asBool();
 
+    // Never use the shared pool on macOS: Redex crashed there sporadically
+    // while it used the pool, and the cause was never found.
+#ifndef __APPLE__
+    if (args.config.get("use_thread_pool", false).asBool()) {
+      redex_thread_pool::ThreadPool::create();
+    }
+#endif
+
     // For convenience.
     g_redex->instrument_mode = args.redex_options.instrument_pass_enabled;
     if (g_redex->instrument_mode) {

@@ -10,12 +10,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -26,6 +28,23 @@
 #include "RedexException.h"
 
 constexpr unsigned int NUM_INTS = 1000;
+
+TEST(WorkQueueTest, CacheAlignedVectorKeepsAccumulatorsAligned) {
+  struct AccumulatorBase {
+    int base_value{0};
+  };
+  struct Accumulator : AccumulatorBase {
+    int value{0};
+  };
+  static_assert(!std::is_standard_layout_v<Accumulator>);
+
+  std::vector<CacheAligned<Accumulator>> slots(16, Accumulator{});
+  for (auto& slot : slots) {
+    Accumulator& acc = slot;
+    EXPECT_EQ(0u, reinterpret_cast<std::uintptr_t>(&slot) % CACHE_LINE_SIZE);
+    EXPECT_EQ(0u, reinterpret_cast<std::uintptr_t>(&acc) % CACHE_LINE_SIZE);
+  }
+}
 
 TEST(WorkQueueTest, DefaultNumThreadsPrefersAffinity) {
   EXPECT_EQ(16, redex_parallel::impl::default_num_threads(16, 32));

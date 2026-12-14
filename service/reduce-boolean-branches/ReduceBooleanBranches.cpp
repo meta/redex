@@ -28,6 +28,12 @@
  * - "!b" is encoded as "b xor 1"
  * - ?: is encoded a branching diamond pattern
  *
+ * In an instrumented build, a diamond stays when either arm holds a source
+ * block that is not synthetic: the reduction takes the branch's path off both
+ * arms, and InstrumentPass records which arm ran only through the arms' source
+ * blocks. It lists no synthetic source block in the instrumentation metadata,
+ * so an arm holding only those records nothing.
+ *
  * Relies on L20: a boolean is 0 or 1.
  */
 
@@ -36,11 +42,21 @@
 #include "CFGMutation.h"
 #include "Debug.h"
 #include "ReachingDefinitions.h"
+#include "RedexContext.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "Trace.h"
 #include "TypeUtil.h"
 
 namespace {
+bool has_non_synthetic_source_block(const cfg::Block* b) {
+  bool found = false;
+  source_blocks::foreach_source_block(b, [&](const SourceBlock* sb) {
+    found = found || sb->id != SourceBlock::kSyntheticId;
+  });
+  return found;
+}
+
 enum class AnalysisResult {
   None = 0,
   Boolean = 1,
@@ -280,6 +296,12 @@ bool ReduceBooleanBranches::reduce_diamonds() {
     auto branch_literal = branch_const_insn->get_literal();
     if ((goto_literal | branch_literal) != 1 ||
         (goto_literal & branch_literal) != 0) {
+      continue;
+    }
+
+    if (g_redex->instrument_mode &&
+        (has_non_synthetic_source_block(goto_target) ||
+         has_non_synthetic_source_block(branch_target))) {
       continue;
     }
 

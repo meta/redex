@@ -9,6 +9,7 @@
 
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 #include "ReduceBooleanBranches.h"
 
@@ -167,6 +168,73 @@ TEST_F(ReduceBooleanBranchesTest, object_negative_diamond) {
     )
   )";
   test(code_str, expected_str, 0, 1, 0);
+}
+
+const auto* kObjectDiamondWithSourceBlocks = R"(
+  (
+    (sget-object "LFoo;.bar:LBar;")
+    (move-result-pseudo-object v0)
+    (.src_block "LFoo;.m:()Z" 0 (1.0 1.0))
+    (if-nez v0 :a)
+    (.src_block "LFoo;.m:()Z" 1 (0.0 0.0))
+    (const v0 0)
+    (:b)
+    (.src_block "LFoo;.m:()Z" 3 (1.0 1.0))
+    (return v0)
+    (:a)
+    (.src_block "LFoo;.m:()Z" 2 (1.0 1.0))
+    (const v0 1)
+    (goto :b)
+  )
+)";
+
+TEST_F(ReduceBooleanBranchesTest,
+       instrumented_build_keeps_arms_with_source_blocks) {
+  g_redex->instrument_mode = true;
+  test(kObjectDiamondWithSourceBlocks, kObjectDiamondWithSourceBlocks, 0, 0, 0);
+  g_redex->instrument_mode = false;
+}
+
+const auto* kReducedObjectDiamond = R"(
+  (
+    (sget-object "LFoo;.bar:LBar;")
+    (move-result-pseudo-object v0)
+    (.src_block "LFoo;.m:()Z" 0 (1.0 1.0))
+    (instance-of v0 "Ljava/lang/Object;")
+    (move-result-pseudo v0)
+    (.src_block "LFoo;.m:()Z" 4294967295 (1.0 1.0))
+    (.src_block "LFoo;.m:()Z" 3 (1.0 1.0))
+    (return v0)
+  )
+)";
+
+TEST_F(ReduceBooleanBranchesTest,
+       release_build_reduces_arms_with_source_blocks) {
+  test(kObjectDiamondWithSourceBlocks, kReducedObjectDiamond, 0, 1, 0);
+}
+
+TEST_F(ReduceBooleanBranchesTest,
+       instrumented_build_reduces_arms_with_only_synthetic_source_blocks) {
+  const auto* code_str = R"(
+    (
+      (sget-object "LFoo;.bar:LBar;")
+      (move-result-pseudo-object v0)
+      (.src_block "LFoo;.m:()Z" 0 (1.0 1.0))
+      (if-nez v0 :a)
+      (.src_block "LFoo;.m:()Z" 4294967295 (0.0 0.0))
+      (const v0 0)
+      (:b)
+      (.src_block "LFoo;.m:()Z" 3 (1.0 1.0))
+      (return v0)
+      (:a)
+      (.src_block "LFoo;.m:()Z" 4294967295 (1.0 1.0))
+      (const v0 1)
+      (goto :b)
+    )
+  )";
+  g_redex->instrument_mode = true;
+  test(code_str, kReducedObjectDiamond, 0, 1, 0);
+  g_redex->instrument_mode = false;
 }
 
 // Exercises L20: `(b ^ 1) == 0` equals `b != 0` only if b is 0 or 1.

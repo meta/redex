@@ -673,8 +673,7 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
   shrinker::Shrinker shrinker(stores, scope, init_classes_with_side_effects,
                               conf, shrinker_config, min_sdk);
 
-  ConcurrentMap<DexClass*, std::vector<DexMethod*>>
-      specialized_methods_by_class;
+  InsertOnlyConcurrentMap<const DexMethod*, DexMethod*> cold_copies;
   auto is_candidate = [&](DexMethod* method) {
     auto* cls = type_class(method->get_class());
     for (auto& str : m_config.blocklist) {
@@ -708,27 +707,24 @@ void HotColdMethodSpecializingPass::run_pass(DexStoresVector& stores,
               SHOW(method->get_code()->cfg()),
               SHOW(cold_copy->get_code()->cfg()));
 
-        specialized_methods_by_class.update(
-            type_class(method->get_class()),
-            [cold_copy](DexClass*, std::vector<DexMethod*>& methods, bool) {
-              methods.push_back(cold_copy);
-            });
+        cold_copies.emplace(method, cold_copy);
         return local_stats;
       });
 
-  // Add specialized methods to their owning classes. `add_method` keeps a
-  // class's methods sorted, so the order of the cold copies does not matter.
-  UnorderedBag<DexClass*> classes;
-  for (auto& p : UnorderedIterable(specialized_methods_by_class)) {
-    classes.insert(p.first);
-  }
-  workqueue_run<DexClass*>(
-      [&](DexClass* cls) {
-        for (auto* method : specialized_methods_by_class.at_unsafe(cls)) {
-          cls->add_method(method);
-        }
-      },
-      classes);
+  // Each class gets its cold copies in the order of the methods they were split
+  // from, so that its method list, which later passes walk, is the same in
+  // every run. The order matters: `add_method` finds a place by binary search,
+  // which gives the same list whatever the order of insertion only when the
+  // list is sorted, and a method renamed with `DexMethodRef::change` keeps its
+  // place in an otherwise sorted list.
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    for (auto* method : cls->get_all_methods()) {
+      const auto* cold_copy = cold_copies.get(method);
+      if (cold_copy != nullptr) {
+        cls->add_method(*cold_copy);
+      }
+    }
+  });
 
   TRACE(HCMS,
         1,

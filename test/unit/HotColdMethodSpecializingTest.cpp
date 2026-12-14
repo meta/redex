@@ -24,6 +24,7 @@
 #include "DexUtil.h"
 #include "IRAssembler.h"
 #include "InitClassesWithSideEffects.h"
+#include "PassManager.h"
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "Resolver.h"
@@ -1185,4 +1186,91 @@ TEST_F(HotColdMethodSpecializingTest, ColdThrowPathIsSplitOff) {
   HotColdMethodSpecializingPass::analyze_and_specialize(
       defaultConfig(), /* iteration */ 42, naming, method, &cold_copy);
   ASSERT_NE(cold_copy, nullptr);
+}
+
+namespace {
+
+// The code of `<cls>.<name>(int)`, with a hot path and a cold path long enough
+// to pass the pass's default size check.
+std::string make_split_code(const std::string& cls, const std::string& name) {
+  const auto method = cls + "." + name + ":(I)I";
+  std::string code = "((load-param v0)\n";
+  code += "(.src_block \"" + method + "\" 1 (0.5 0.5))\n";
+  code += "(if-nez v0 :cold)\n";
+  code += "(.src_block \"" + method + "\" 2 (0.5 0.5))\n";
+  code += "(return v0)\n";
+  code += "(:cold)\n";
+  code += "(.src_block \"" + method + "\" 3 (0 0))\n";
+  for (int i = 0; i < 40; i++) {
+    code += "(add-int v0 v0 v0)\n";
+  }
+  code += "(return v0))";
+  return code;
+}
+
+std::vector<std::string> get_dmethod_names(const DexClass* cls) {
+  std::vector<std::string> names;
+  for (const auto* method : cls->get_dmethods()) {
+    names.push_back(method->get_name()->str_copy());
+  }
+  return names;
+}
+
+} // namespace
+
+// `DexMethodRef::change` renames a method in place, so a pass that renames
+// methods leaves its class's method list out of order: here `m0`, ..., `m7`
+// become `h`, ..., `a`. Where a cold copy lands in such a list depends on the
+// cold copies added to it before. All classes below have the same methods,
+// which the pass splits in parallel, one method per unit of work, so they end
+// up with the same method list only if the pass adds every class's cold copies
+// in an order that does not depend on the order in which the analyses finish.
+TEST_F(HotColdMethodSpecializingTest,
+       MethodListDoesNotDependOnTheOrderOfAnalyses) {
+  constexpr size_t kClasses = 16;
+  constexpr size_t kMethods = 8;
+  Scope scope;
+  for (size_t c = 0; c < kClasses; c++) {
+    const auto cls_name = "LSameMethods" + std::to_string(c) + ";";
+    ClassCreator creator(DexType::make_type(cls_name));
+    creator.set_super(type::java_lang_Object());
+    std::vector<DexMethod*> methods;
+    for (size_t i = 0; i < kMethods; i++) {
+      const auto name = "m" + std::to_string(i);
+      auto code =
+          assembler::ircode_from_string(make_split_code(cls_name, name));
+      auto* method =
+          DexMethod::make_method(cls_name + "." + name + ":(I)I")
+              ->make_concrete(ACC_PUBLIC | ACC_STATIC, std::move(code),
+                              /* is_virtual */ false);
+      creator.add_method(method);
+      methods.push_back(method);
+    }
+    scope.push_back(creator.create());
+    for (size_t i = 0; i < kMethods; i++) {
+      const std::string new_name(1, static_cast<char>('a' + kMethods - 1 - i));
+      methods[i]->change(
+          DexMethodSpec(nullptr, DexString::make_string(new_name), nullptr),
+          /* rename_on_collision */ false);
+      methods[i]->set_deobfuscated_name(show(methods[i]));
+      methods[i]->get_code()->build_cfg();
+    }
+  }
+  ASSERT_EQ(get_dmethod_names(scope.front()),
+            (std::vector<std::string>{"h", "g", "f", "e", "d", "c", "b", "a"}));
+  DexStore store("classes");
+  store.add_classes(scope);
+  DexStoresVector stores{store};
+  HotColdMethodSpecializingPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+
+  manager.run_passes(stores, conf);
+
+  const auto expected = get_dmethod_names(scope.front());
+  EXPECT_EQ(expected.size(), 2 * kMethods);
+  for (const auto* cls : scope) {
+    EXPECT_EQ(get_dmethod_names(cls), expected) << SHOW(cls);
+  }
 }

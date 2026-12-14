@@ -700,6 +700,106 @@ TEST_F(InterproceduralConstantPropagationTest, constantArgument) {
   EXPECT_CODE_EQ(m2->get_code(), expected_code2.get());
 }
 
+// baz(x, y) is only called with x == 1 or x == 2. Its second branch tests a
+// value that is 0 when y != 0 and x when y == 0. Once x is known to be
+// non-zero, each edge into the merge decides that branch, which only the
+// interprocedural analysis knows and no constant in the code says.
+// `forward_targets` retargets both edges past it.
+TEST_F(InterproceduralConstantPropagationTest, forwardTargetsWithArgument) {
+  // Runs the pass on a new class `cls` and returns its `baz`.
+  auto run = [&](bool forward_targets, const std::string& cls) {
+    Scope scope;
+    ClassCreator creator(DexType::make_type(cls));
+    creator.set_super(type::java_lang_Object());
+    auto* bar = assembler::method_from_string(R"(
+      (method (public) ")" + cls + R"(.bar:(I)V"
+       (
+        (load-param-object v0)
+        (load-param v1)
+        (const v2 1)
+        (invoke-direct (v0 v2 v1) ")" + cls + R"(.baz:(II)I")
+        (const v2 2)
+        (invoke-direct (v0 v2 v1) ")" + cls + R"(.baz:(II)I")
+        (return-void)
+       )
+      )
+    )");
+    bar->rstate.set_root();
+    creator.add_method(bar);
+    bar->get_code()->build_cfg();
+    auto* baz = assembler::method_from_string(R"(
+      (method (private) ")" + cls + R"(.baz:(II)I"
+       (
+        (load-param-object v0)
+        (load-param v1)
+        (load-param v2)
+        (if-eqz v2 :L1)
+        (const v3 0)
+        (goto :L2)
+        (:L1)
+        (move v3 v1)
+        (:L2)
+        (if-eqz v3 :L3)
+        (const v4 7)
+        (return v4)
+        (:L3)
+        (const v4 8)
+        (return v4)
+       )
+      )
+    )");
+    creator.add_method(baz);
+    baz->get_code()->build_cfg();
+    scope.push_back(creator.create());
+
+    InterproceduralConstantPropagationPass::Config config;
+    config.transform.forward_targets = forward_targets;
+    InterproceduralConstantPropagationPass(config).run(
+        make_simple_stores(scope), conf);
+    baz->get_code()->clear_cfg();
+    return baz;
+  };
+
+  auto* unforwarded = run(/* forward_targets */ false, "LFoo;");
+  auto expected_unforwarded = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (load-param v2)
+      (if-eqz v2 :L1)
+      (const v3 0)
+      (:L2)
+      (if-eqz v3 :L3)
+      (const v4 7)
+      (return v4)
+      (:L1)
+      (move v3 v1)
+      (goto :L2)
+      (:L3)
+      (const v4 8)
+      (return v4)
+    )
+  )");
+  EXPECT_CODE_EQ(unforwarded->get_code(), expected_unforwarded.get());
+
+  // y == 0 returns 7, y != 0 returns 8, as before.
+  auto* forwarded = run(/* forward_targets */ true, "LBar;");
+  auto expected_forwarded = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (load-param v2)
+      (if-eqz v2 :L0)
+      (const v4 8)
+      (return v4)
+      (:L0)
+      (const v4 7)
+      (return v4)
+    )
+  )");
+  EXPECT_CODE_EQ(forwarded->get_code(), expected_forwarded.get());
+}
+
 TEST_F(InterproceduralConstantPropagationTest, constantArgumentClass) {
   // Let bar() be the only method calling baz(...)V, passing it a constant
   // argument. baz() should be optimized for that constant argument,

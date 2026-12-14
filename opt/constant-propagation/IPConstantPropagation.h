@@ -51,8 +51,8 @@ class PassImpl : public Pass {
     // With `enable_param_exit_value_summary`, the analysis narrows a call's
     // argument registers by what the callee does with each parameter, which
     // the `areEqual` swap does not allow (see
-    // `Transform::Config::swap_kotlin_areequal`). Branch forwarding is left to
-    // ConstantPropagationPass.
+    // `Transform::Config::swap_kotlin_areequal`). Branch forwarding runs only
+    // with the forward_targets option.
     Transform::Config transform = [] {
       Transform::Config config;
       config.swap_kotlin_areequal = false;
@@ -130,6 +130,14 @@ program resolves to (JLS 3.10.5):
          "surviving target and replace a switch with one reachable target "
          "by an unconditional jump. Turning this off skips that pruning, "
          "but does not disable conditional-branch pruning.");
+    bind("forward_targets",
+         false,
+         m_config.transform.forward_targets,
+         "Forwards branch targets after the other rewrites, as "
+         "ConstantPropagationPass does: an edge into a block whose branch "
+         "the interprocedural analysis decides on that edge goes straight "
+         "to the decided successor. ConstantPropagationPass later forwards "
+         "only the branches its own analysis decides.");
     bind("include_virtuals", false, m_config.include_virtuals);
     bind("use_multiple_callee_callgraph",
          false,

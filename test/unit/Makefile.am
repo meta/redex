@@ -131,6 +131,7 @@ check_PROGRAMS = \
     instruction_sequence_outliner_test \
     instrument_test \
     int_type_patcher_test \
+    interdex_reshuffle_test \
     interprocedural_constant_propagation_test \
     ipcp_stringbuilder_append_chain_test \
     intraprocedural_constant_propagation_test \
@@ -571,6 +572,8 @@ int_type_patcher_test_SOURCES = IntTypePatcherTest.cpp
 instruction_sequence_outliner_test_SOURCES = InstructionSequenceOutlinerTest.cpp ScopeHelper.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 instrument_test_SOURCES = InstrumentTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+
+interdex_reshuffle_test_SOURCES = InterDexReshuffleTest.cpp
 
 interprocedural_constant_propagation_test_SOURCES = constant-propagation/IPConstantPropagationTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 

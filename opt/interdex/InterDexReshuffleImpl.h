@@ -98,6 +98,8 @@ class MoveGains {
       const std::vector<DexStructure>& dexen,
       const std::vector<UnorderedMap<const DexString*, size_t>>& dexen_strings,
       const UnorderedSet<size_t>& dynamically_dead_dexes,
+      const UnorderedSet<size_t>& dexes_with_pinned_dead_classes,
+      const UnorderedSet<const DexClass*>& hot_classes,
       const UnorderedMap<DexClass*, struct MergingInfo>& class_to_merging_info,
       const UnorderedMap<MergerIndex, size_t>& num_field_defs,
       const bool mergeability_aware,
@@ -110,6 +112,8 @@ class MoveGains {
         m_dexen(dexen),
         m_dexen_strings(dexen_strings),
         m_dynamically_dead_dexes(dynamically_dead_dexes),
+        m_dexes_with_pinned_dead_classes(dexes_with_pinned_dead_classes),
+        m_hot_classes(hot_classes),
         m_class_to_merging_info(class_to_merging_info),
         m_num_field_defs(num_field_defs),
         m_mergeability_aware(mergeability_aware),
@@ -131,6 +135,11 @@ class MoveGains {
            ++dex_index) {
         if (m_dynamically_dead_dexes.count(dex_index) != 0) {
           // m_dynamically_dead_dexes should not be involved during reshuffle.
+          continue;
+        }
+
+        if (m_dexes_with_pinned_dead_classes.count(dex_index) != 0 &&
+            m_hot_classes.count(cls) != 0) {
           continue;
         }
 
@@ -404,6 +413,8 @@ class MoveGains {
   const std::vector<DexStructure>& m_dexen;
   const std::vector<UnorderedMap<const DexString*, size_t>>& m_dexen_strings;
   const UnorderedSet<size_t>& m_dynamically_dead_dexes;
+  const UnorderedSet<size_t>& m_dexes_with_pinned_dead_classes;
+  const UnorderedSet<const DexClass*>& m_hot_classes;
 
   // Class merging related data.
   const UnorderedMap<DexClass*, struct MergingInfo>& m_class_to_merging_info;
@@ -450,6 +461,23 @@ class InterDexReshuffleImpl {
   init_classes::InitClassesWithSideEffects m_init_classes_with_side_effects;
   DexClassesVector& m_dexen;
   const UnorderedSet<size_t>& m_dynamically_dead_dexes;
+  // While the dynamically dead classes stay in their dexes (see `can_move`),
+  // the dexes outside `m_dynamically_dead_dexes` that hold one of them, such as
+  // the dexes CleanupDynamicallyDeadPass repacks them into in last_dexes_only
+  // mode. Other classes may move into these dexes, except the
+  // `m_hot_classes`: the classes such a dex holds are not expected to load, and
+  // a class that does would make the class loader search the dex at runtime.
+  UnorderedSet<size_t> m_dexes_with_pinned_dead_classes;
+  // Empty unless `m_dexes_with_pinned_dead_classes` is not; then the classes
+  // that the profiles show load: every perf-sensitive class, every class with a
+  // positive frequency in some interaction of the class frequencies
+  // (`ConfigFiles::get_class_frequencies`), every class whose code runs (a
+  // source block in one of its methods has a positive value), every class that
+  // code which runs loads (the class an instruction names or whose field or
+  // method it refers to), and, because ART loads a class's superclass and
+  // interfaces with it, every class of the app these extend or implement,
+  // transitively.
+  UnorderedSet<const DexClass*> m_hot_classes;
   std::optional<class_merging::Model*> m_merging_model;
   size_t m_linear_alloc_limit;
   DexesStructure m_dexes_structure;

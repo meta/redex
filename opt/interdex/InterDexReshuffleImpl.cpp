@@ -6,11 +6,17 @@
  */
 
 #include "InterDexReshuffleImpl.h"
+#include "ConcurrentContainers.h"
 #include "Debug.h"
+#include "DexStoreUtil.h"
+#include "IRInstruction.h"
+#include "IROpcode.h"
 #include "InterDexPassMetrics.h"
 #include "Model.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 #include "Trace.h"
+#include "TypeUtil.h"
 
 #include <algorithm>
 #include <string>
@@ -36,6 +42,110 @@ void populate_reshufflable_classes_types(
     }
   }
 }
+
+namespace {
+
+// The classes that running `insn` loads: the class it names, as new-instance,
+// const-class, check-cast and instance-of do, the class of the field or method
+// it refers to, and every class a method handle, method type or call site it
+// refers to names.
+void gather_loaded_types(const IRInstruction* insn,
+                         std::vector<const DexType*>& types) {
+  switch (opcode::ref(insn->opcode())) {
+  case opcode::Ref::Type:
+    types.push_back(insn->get_type());
+    break;
+  case opcode::Ref::Field:
+    types.push_back(insn->get_field()->get_class());
+    break;
+  case opcode::Ref::Method:
+    types.push_back(insn->get_method()->get_class());
+    break;
+  case opcode::Ref::SignaturePolymorphic:
+  case opcode::Ref::CallSite:
+  case opcode::Ref::MethodHandle:
+  case opcode::Ref::Proto:
+    insn->gather_types(types);
+    break;
+  case opcode::Ref::None:
+  case opcode::Ref::Literal:
+  case opcode::Ref::String:
+  case opcode::Ref::Data:
+    break;
+  }
+}
+
+// See `InterDexReshuffleImpl::m_hot_classes`. An instruction is hot when the
+// last source block before it in its block has a positive value in some
+// interaction. Code before a block's first source block counts as not shown to
+// run, as `source_blocks::is_hot` counts a block without one: Redex requires
+// every block to carry a source block, and a block without one is a bug in the
+// pass that made it, fixed there rather than in its consumers.
+UnorderedSet<const DexClass*> collect_hot_classes(
+    const DexClasses& scope,
+    const UnorderedMap<const DexString*, std::vector<uint8_t>>& class_freqs) {
+  InsertOnlyConcurrentSet<const DexType*> seeds;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    if (cls->is_perf_sensitive()) {
+      seeds.insert(cls->get_type());
+    }
+    auto freqs = class_freqs.find(cls->get_type()->get_name());
+    if (freqs != class_freqs.end() &&
+        std::any_of(freqs->second.begin(), freqs->second.end(),
+                    [](uint8_t freq) { return freq > 0; })) {
+      seeds.insert(cls->get_type());
+    }
+    std::vector<const DexType*> types;
+    for (auto* method : cls->get_all_methods()) {
+      auto* code = method->get_code();
+      if (code == nullptr) {
+        continue;
+      }
+      for (auto* block : code->cfg().blocks()) {
+        bool hot = false;
+        for (const auto& mie : *block) {
+          if (mie.type == MFLOW_SOURCE_BLOCK) {
+            hot = source_blocks::has_source_block_positive_val(
+                mie.src_block.get());
+            if (hot) {
+              seeds.insert(cls->get_type());
+            }
+          } else if (hot && mie.type == MFLOW_OPCODE) {
+            gather_loaded_types(mie.insn, types);
+          }
+        }
+      }
+    }
+    for (const auto* type : types) {
+      seeds.insert(type::get_element_type_if_array(type));
+    }
+  });
+
+  UnorderedSet<const DexClass*> hot;
+  std::vector<const DexClass*> work;
+  auto add = [&](const DexType* type) {
+    const auto* cls = type_class(type);
+    if (cls != nullptr && !cls->is_external() && hot.insert(cls).second) {
+      work.push_back(cls);
+    }
+  };
+  for (const auto* type : UnorderedIterable(seeds)) {
+    add(type);
+  }
+  while (!work.empty()) {
+    const auto* cls = work.back();
+    work.pop_back();
+    if (cls->get_super_class() != nullptr) {
+      add(cls->get_super_class());
+    }
+    for (const auto* intf : *cls->get_interfaces()) {
+      add(intf);
+    }
+  }
+  return hot;
+}
+
+} // namespace
 
 bool is_reshufflable_class(
     const DexClass* cls,
@@ -108,6 +218,28 @@ InterDexReshuffleImpl::InterDexReshuffleImpl(
       m_class_dex_indices.emplace(cls, dex_index);
     }
   }
+  if (!m_dynamically_dead_dexes.empty()) {
+    for (size_t dex_index = m_first_dex_index; dex_index < dexen.size();
+         dex_index++) {
+      if (m_dynamically_dead_dexes.count(dex_index) != 0) {
+        continue;
+      }
+      const auto& dex = dexen.at(dex_index);
+      if (std::any_of(dex.begin(), dex.end(), [](auto* cls) {
+            return cls->is_dynamically_dead() && !is_canary(cls);
+          })) {
+        m_dexes_with_pinned_dead_classes.insert(dex_index);
+      }
+    }
+  }
+  if (!m_dexes_with_pinned_dead_classes.empty()) {
+    m_hot_classes =
+        collect_hot_classes(original_scope, conf.get_class_frequencies());
+  }
+  m_mgr.incr_metric("num_dexes_with_pinned_dead_classes",
+                    m_dexes_with_pinned_dead_classes.size());
+  m_mgr.incr_metric("num_hot_classes", m_hot_classes.size());
+
   walk::parallel::classes(classes, [&](DexClass* cls) {
     always_assert(m_class_refs.count(cls));
     auto& refs = m_class_refs.at(cls);
@@ -277,8 +409,9 @@ void InterDexReshuffleImpl::compute_plan() {
   MoveGains move_gains(
       m_first_dex_index, m_movable_classes, m_class_dex_indices, m_class_refs,
       m_mutable_dexen, m_mutable_dexen_strings, m_dynamically_dead_dexes,
-      m_class_to_merging_info, m_num_field_defs, m_mergeability_aware,
-      m_config.deduped_weight, m_config.other_weight);
+      m_dexes_with_pinned_dead_classes, m_hot_classes, m_class_to_merging_info,
+      m_num_field_defs, m_mergeability_aware, m_config.deduped_weight,
+      m_config.other_weight);
   size_t batches{0};
   size_t total_moves{0};
   size_t max_move_gains{0};
@@ -369,11 +502,12 @@ bool InterDexReshuffleImpl::compute_dex_removal_plan() {
     class_dex_indices.emplace(cls, removal_dex);
   }
 
-  MoveGains move_gains(m_first_dex_index, movable_classes, class_dex_indices,
-                       m_class_refs, m_mutable_dexen, m_mutable_dexen_strings,
-                       m_dynamically_dead_dexes, m_class_to_merging_info,
-                       m_num_field_defs, m_mergeability_aware,
-                       m_config.deduped_weight, m_config.other_weight);
+  MoveGains move_gains(
+      m_first_dex_index, movable_classes, class_dex_indices, m_class_refs,
+      m_mutable_dexen, m_mutable_dexen_strings, m_dynamically_dead_dexes,
+      m_dexes_with_pinned_dead_classes, m_hot_classes, m_class_to_merging_info,
+      m_num_field_defs, m_mergeability_aware, m_config.deduped_weight,
+      m_config.other_weight);
   size_t max_move_gains{0};
 
   size_t max_batch = movable_classes.size();

@@ -49,7 +49,10 @@ class InterDexReshufflePass : public Pass {
     return "After `InterDexPass`, moves classes between secondary dexes in "
            "the main store to reduce duplicate references. It only makes "
            "moves that fit the destination dex and only runs if "
-           "`InterDexPass` enabled `minimize_cross_dex_refs`.";
+           "`InterDexPass` enabled `minimize_cross_dex_refs`. While "
+           "`InterDexPass` keeps the dynamically dead classes in their dexes "
+           "(`reorder_dynamically_dead_classes`), it moves no class that the "
+           "profiles show loading into a dex that holds one of them.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

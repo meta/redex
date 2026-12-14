@@ -1836,7 +1836,7 @@ bool Transform::has_problematic_return(cfg::ControlFlowGraph& cfg,
             }
             auto& type_environments = ti->get_type_environments();
             auto& type_environment = type_environments.at(def);
-            auto dex_type = type_environment.get_dex_type(def->src(1));
+            auto dex_type = type_environment.get_dex_type(def->src(0));
             if (dex_type && type::is_array(*dex_type) &&
                 is_problematic_return_type(
                     type::make_array_component_type(*dex_type), def)) {

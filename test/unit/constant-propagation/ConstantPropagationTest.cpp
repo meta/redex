@@ -2793,6 +2793,44 @@ TEST_F(ConstantPropagationTest, NoForwardingWithUnavailableMethodHandleResult) {
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
 
+// The same holds for an element read from an array whose element class is
+// missing from the input.
+TEST_F(ConstantPropagationTest, NoForwardingWithUnavailableArrayElement) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (.try_start a)
+      (const v5 0)
+      (aget-object v0 v5)
+      (move-result-pseudo-object v2)
+      (.try_end a)
+      (if-eqz v1 :L1)
+      (const v3 1)
+      (goto :L2)
+      (:L1)
+      (const v3 0)
+      (:L2)
+      (if-eqz v3 :L3)
+      (const v4 0)
+      (:L3)
+      (return-object v2)
+      (.catch (a))
+      (const v2 0)
+      (return-object v2)
+    )
+  )");
+  auto expected_code = std::make_unique<IRCode>(*code);
+  // Only the round trip through the CFG.
+  expected_code->build_cfg();
+  expected_code->clear_cfg();
+
+  forward_targets_in_static_method(code.get(),
+                                   "([LUnavailable;I)LUnavailable;");
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
 // The same holds for a value returned by invoke-custom.
 TEST_F(ConstantPropagationTest, NoForwardingWithUnavailableCallSiteResult) {
   auto code = assembler::ircode_from_string(R"(

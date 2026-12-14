@@ -275,9 +275,12 @@ cp::WholeProgramState analyze_and_simplify_clinits(
         // remove those sputs.
         cp::Transform::Config transform_config;
         transform_config.class_under_init = cls->get_type();
+        // ConstantPropagationPass does the areEqual swap and branch forwarding.
+        transform_config.swap_kotlin_areequal = false;
+        transform_config.forward_targets = false;
         cp::Transform(transform_config, null_check_methods)
-            .legacy_apply_constants_and_prune_unreachable(
-                intra_cp, wps, cfg, xstores, cls->get_type());
+            .apply(intra_cp, wps, cfg, xstores, /* is_static */ true,
+                   cls->get_type(), clinit->get_proto());
         // Delete the instructions rendered dead by the removal of those sputs.
         LocalDce(&init_classes_with_side_effects, pure_methods)
             .dce(cfg, /* normalize_new_instances */ true, is_static(clinit),
@@ -400,9 +403,12 @@ cp::WholeProgramState analyze_and_simplify_inits(
       // Remove redundant iputs in inits
       cp::Transform::Config transform_config;
       transform_config.constructor_fields = &constructor_fields;
+      // ConstantPropagationPass does the areEqual swap and branch forwarding.
+      transform_config.swap_kotlin_areequal = false;
+      transform_config.forward_targets = false;
       cp::Transform(transform_config, null_check_methods)
-          .legacy_apply_constants_and_prune_unreachable(
-              intra_cp, wps, cfg, xstores, cls->get_type());
+          .apply(intra_cp, wps, cfg, xstores, /* is_static */ false,
+                 cls->get_type(), ctor->get_proto());
       // Delete the instructions rendered dead by the removal of those iputs.
       LocalDce(&init_classes_with_side_effects, pure_methods)
           .dce(cfg, /* normalize_new_instances */ true, is_static(ctor),

@@ -48,7 +48,17 @@ class PassImpl : public Pass {
     bool merge_adjacent_constant_appends{false};
     bool replace_constant_stringbuilder_tostring_with_const_string{false};
 
-    Transform::Config transform;
+    // With `enable_param_exit_value_summary`, the analysis narrows a call's
+    // argument registers by what the callee does with each parameter, which
+    // the `areEqual` swap does not allow (see
+    // `Transform::Config::swap_kotlin_areequal`). Branch forwarding is left to
+    // ConstantPropagationPass.
+    Transform::Config transform = [] {
+      Transform::Config config;
+      config.swap_kotlin_areequal = false;
+      config.forward_targets = false;
+      return config;
+    }();
     RuntimeAssertTransform::Config runtime_assert;
   };
 

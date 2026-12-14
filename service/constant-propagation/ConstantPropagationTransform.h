@@ -47,6 +47,8 @@ bool can_add_type_ref(const XStoreRefs* xstores,
  */
 bool is_known_non_null(const ConstantValue& val);
 
+struct TransformTestHelper;
+
 /**
  * Optimize the given code by:
  *   - removing dead branches
@@ -75,6 +77,19 @@ class Transform final {
     const UnorderedSet<DexMethodRef*>* pure_methods{nullptr};
     // Set when the code is rewritten after InterDex; see `can_add_type_ref`.
     const XDexMethodRefs* x_dex_refs{nullptr};
+    // Swap the arguments of a call to Kotlin's `Intrinsics.areEqual` when only
+    // the second is known non-null and both have a symmetric `equals`, so the
+    // call can become a call to `equals` on it. The other rewrites replay the
+    // analysis over the swapped call, where facts about each parameter would
+    // land on the other argument. So this needs an analysis that does not
+    // narrow a call's argument registers by what the callee does with each
+    // parameter, as interprocedural constant propagation does with
+    // `enable_param_exit_value_summary`.
+    bool swap_kotlin_areequal{true};
+    // Forward branch targets after the other rewrites: an edge into a block
+    // whose branch the analysis decides on that edge goes straight to the
+    // decided successor, past the blocks in between.
+    bool forward_targets{true};
     Config() {}
   };
 
@@ -126,34 +141,35 @@ class Transform final {
                       "The constructor fields name the class under init");
   }
 
-  // Apply all available transformations on cfg
-  // May run cfg.calculate_exit_block as a side-effect.
+  /*
+   * Rewrite `cfg`, the code of a method of `declaring_type` with prototype
+   * `proto`, with what `fp_iter`, a fixpoint over `cfg`, knows, in this order:
+   *   - swap the arguments of `Intrinsics.areEqual` calls, if
+   *     `Config::swap_kotlin_areequal`;
+   *   - the rewrites listed above the class, which also remove the edges
+   *     the analysis finds infeasible;
+   *   - forward branch targets, if `Config::forward_targets`.
+   *
+   * Branch forwarding does not run in instrumentation mode, which needs the
+   * source blocks of the blocks it skips tracked exactly. It also does not
+   * run in a method
+   * with a catch block that may return a value of a class that is not part
+   * of the app, or of one of another store than `declaring_type`'s
+   * (`xstores`; without it, no class is of another store): such a return
+   * near a try region triggers an Android verifier bug.
+   *
+   * `declaring_type` and `proto` may be null only for code that belongs to
+   * no method, with `Config::swap_kotlin_areequal` off.
+   *
+   * May run cfg.calculate_exit_block as a side-effect.
+   */
   void apply(const intraprocedural::FixpointIterator& fp_iter,
              const WholeProgramState& wps,
              cfg::ControlFlowGraph& cfg,
              const XStoreRefs* xstores,
              bool is_static,
              DexType* declaring_type,
-             DexProto*);
-
-  // Apply transformations on cfg; don't call directly, prefer calling
-  // `apply` instead.
-  void legacy_apply_constants_and_prune_unreachable(
-      const intraprocedural::FixpointIterator&,
-      const WholeProgramState&,
-      cfg::ControlFlowGraph&,
-      const XStoreRefs*,
-      const DexType*);
-
-  // Apply targets-forwarding transformations on cfg; don't call
-  // directly, prefer calling `apply` instead.
-  // Runs cfg.calculate_exit_block as a side-effect.
-  void legacy_apply_forward_targets(const intraprocedural::FixpointIterator&,
-                                    cfg::ControlFlowGraph&,
-                                    bool is_static,
-                                    DexType* declaring_type,
-                                    DexProto*,
-                                    const XStoreRefs*);
+             DexProto* proto);
 
   const Stats& get_stats() const { return m_stats; }
 
@@ -165,6 +181,26 @@ class Transform final {
    * all done, the apply_changes() method does the actual modifications.
    */
   void apply_changes(cfg::ControlFlowGraph&);
+
+  // Unit tests run branch forwarding alone.
+  friend struct TransformTestHelper;
+
+  // The rewrites listed above the class; the second step of `apply`.
+  void apply_constants_and_prune_unreachable(
+      const intraprocedural::FixpointIterator&,
+      const WholeProgramState&,
+      cfg::ControlFlowGraph&,
+      const XStoreRefs*,
+      const DexType*);
+
+  // Branch forwarding; the last step of `apply`. Runs
+  // cfg.calculate_exit_block as a side-effect.
+  void apply_forward_targets(const intraprocedural::FixpointIterator&,
+                             cfg::ControlFlowGraph&,
+                             bool is_static,
+                             DexType* declaring_type,
+                             DexProto*,
+                             const XStoreRefs*);
 
   void simplify_instruction(const ConstantEnvironment&,
                             const WholeProgramState& wps,

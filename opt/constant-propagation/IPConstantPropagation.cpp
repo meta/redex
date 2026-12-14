@@ -431,12 +431,9 @@ void PassImpl::optimize(
           config.pure_methods = &pure_methods;
           config.x_dex_refs = x_dex_refs;
           Transform tf(config, null_check_methods);
-          tf.legacy_apply_constants_and_prune_unreachable(
-              ipa->fp_iter,
-              fp_iter.get_whole_program_state(),
-              code.cfg(),
-              &xstores,
-              method->get_class());
+          tf.apply(ipa->fp_iter, fp_iter.get_whole_program_state(), code.cfg(),
+                   &xstores, is_static(method), method->get_class(),
+                   method->get_proto());
           // If configured, plug in IPCP state to do additional transforms
           // (API unwrapping to primitives for known ObjectWithImmutAttr
           // instances).

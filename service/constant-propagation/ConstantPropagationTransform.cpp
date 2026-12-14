@@ -1299,23 +1299,25 @@ void Transform::apply(const intraprocedural::FixpointIterator& fp_iter,
                       bool is_static,
                       DexType* declaring_type,
                       DexProto* proto) {
-  swap_kotlin_areequal(fp_iter, cfg, is_static, declaring_type, proto);
-  legacy_apply_constants_and_prune_unreachable(fp_iter, wps, cfg, xstores,
-                                               declaring_type);
-  if ((xstores != nullptr) && !g_redex->instrument_mode) {
+  if (m_config.swap_kotlin_areequal) {
+    swap_kotlin_areequal(fp_iter, cfg, is_static, declaring_type, proto);
+  }
+  apply_constants_and_prune_unreachable(fp_iter, wps, cfg, xstores,
+                                        declaring_type);
+  if (m_config.forward_targets && !g_redex->instrument_mode) {
     m_stats.unreachable_instructions_removed += cfg.simplify();
     fp_iter.clear_switch_succ_cache();
-    // legacy_apply_constants_and_prune_unreachable creates some new blocks that
-    // fp_iter isn't aware of. As turns out, legacy_apply_forward_targets
-    // doesn't care, and will still do the right thing.
-    legacy_apply_forward_targets(fp_iter, cfg, is_static, declaring_type, proto,
-                                 xstores);
+    // apply_constants_and_prune_unreachable creates some new blocks that
+    // fp_iter isn't aware of. As turns out, apply_forward_targets doesn't
+    // care, and will still do the right thing.
+    apply_forward_targets(fp_iter, cfg, is_static, declaring_type, proto,
+                          xstores);
     m_stats.unreachable_instructions_removed +=
         cfg.remove_unreachable_blocks().first;
   }
 }
 
-void Transform::legacy_apply_constants_and_prune_unreachable(
+void Transform::apply_constants_and_prune_unreachable(
     const intraprocedural::FixpointIterator& intra_cp,
     const WholeProgramState& wps,
     cfg::ControlFlowGraph& cfg,
@@ -1775,7 +1777,6 @@ bool Transform::has_problematic_return(cfg::ControlFlowGraph& cfg,
 
   // For all return instructions, check whether the reaching definitions are of
   // a type that's unavailable/external, or defined in a different store.
-  auto declaring_class_idx = xstores->get_store_idx(declaring_type);
   auto is_problematic_return_type = [&](const DexType* t, IRInstruction* insn) {
     t = type::make_element_type_if_array(t);
     if (type_class_internal(t) == nullptr) {
@@ -1788,6 +1789,7 @@ bool Transform::has_problematic_return(cfg::ControlFlowGraph& cfg,
     if (xstores == nullptr) {
       return false;
     }
+    auto declaring_class_idx = xstores->get_store_idx(declaring_type);
     auto t_idx = xstores->get_store_idx(t);
     if (t_idx == declaring_class_idx) {
       return false;
@@ -1853,7 +1855,7 @@ bool Transform::has_problematic_return(cfg::ControlFlowGraph& cfg,
   return false;
 }
 
-void Transform::legacy_apply_forward_targets(
+void Transform::apply_forward_targets(
     const intraprocedural::FixpointIterator& intra_cp,
     cfg::ControlFlowGraph& cfg,
     bool is_static,

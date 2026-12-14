@@ -16,6 +16,20 @@
 
 namespace cp = constant_propagation;
 
+namespace constant_propagation {
+// Runs the steps of `Transform::apply` on their own.
+struct TransformTestHelper {
+  static void apply_forward_targets(Transform& tf,
+                                    const intraprocedural::FixpointIterator& fp,
+                                    cfg::ControlFlowGraph& cfg,
+                                    DexType* declaring_type,
+                                    const XStoreRefs* xstores) {
+    tf.apply_forward_targets(fp, cfg, /* is_static */ false, declaring_type,
+                             /* proto */ nullptr, xstores);
+  }
+};
+} // namespace constant_propagation
+
 enum class ConstPropMode {
   OnlyForwardTargets,
   DontForwardTargets,
@@ -23,6 +37,10 @@ enum class ConstPropMode {
 };
 
 struct ConstantPropagationTest : public RedexTest {
+  // Runs the transform on `code` as code of no method. The
+  // `Intrinsics.areEqual` swap needs a method prototype, so it is off.
+  // `mode`, not `transform_config.forward_targets`, decides whether branches
+  // are forwarded; `OnlyForwardTargets` runs branch forwarding alone.
   static void do_const_prop(
       IRCode* code,
       const std::function<void(const IRInstruction*, ConstantEnvironment*)>&
@@ -30,38 +48,23 @@ struct ConstantPropagationTest : public RedexTest {
       const cp::Transform::Config& transform_config = cp::Transform::Config(),
       ConstPropMode mode = ConstPropMode::DontForwardTargets,
       const XStoreRefs* xstores = nullptr,
-      const DexType* declaring_type = nullptr) {
+      DexType* declaring_type = nullptr) {
     code->build_cfg();
     cp::NullCheckMethods state;
     cp::intraprocedural::FixpointIterator intra_cp(
         code->cfg(), insn_analyzer,
         cp::intraprocedural::make_default_no_throw_analyzer(&state));
     intra_cp.run(ConstantEnvironment());
-    cp::Transform tf(transform_config, state);
-    auto constants_and_prune_unreachable = [&]() {
-      tf.legacy_apply_constants_and_prune_unreachable(
-          intra_cp, cp::WholeProgramState(), code->cfg(), xstores,
-          declaring_type);
-    };
-    auto forward_target = [&]() {
-      tf.legacy_apply_forward_targets(intra_cp, code->cfg(), false, nullptr,
-                                      nullptr, nullptr);
-    };
-    switch (mode) {
-    case ConstPropMode::OnlyForwardTargets:
-      forward_target();
-      break;
-    case ConstPropMode::DontForwardTargets:
-      constants_and_prune_unreachable();
-      break;
-    case ConstPropMode::All:
-      constants_and_prune_unreachable();
-      code->cfg().simplify();
-      intra_cp.clear_switch_succ_cache();
-      forward_target();
-      break;
-    default:
-      not_reached();
+    auto config = transform_config;
+    config.swap_kotlin_areequal = false;
+    config.forward_targets = mode == ConstPropMode::All;
+    cp::Transform tf(config, state);
+    if (mode == ConstPropMode::OnlyForwardTargets) {
+      cp::TransformTestHelper::apply_forward_targets(tf, intra_cp, code->cfg(),
+                                                     declaring_type, xstores);
+    } else {
+      tf.apply(intra_cp, cp::WholeProgramState(), code->cfg(), xstores,
+               /* is_static */ false, declaring_type, /* proto */ nullptr);
     }
     code->clear_cfg();
   }

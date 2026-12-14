@@ -1011,9 +1011,12 @@ TEST_F(ConstantPropagationTest, BranchWithBothSuccessorsInfeasible) {
             cp::intraprocedural::make_default_no_throw_analyzer(
                 &null_check_methods));
         intra_cp.run(ConstantEnvironment());
-        cp::Transform tf(cp::Transform::Config(), null_check_methods);
-        tf.legacy_apply_constants_and_prune_unreachable(
-            intra_cp, cp::WholeProgramState(), code->cfg(), nullptr, nullptr);
+        cp::Transform::Config config;
+        config.swap_kotlin_areequal = false;
+        config.forward_targets = false;
+        cp::Transform tf(config, null_check_methods);
+        tf.apply(intra_cp, cp::WholeProgramState(), code->cfg(), nullptr,
+                 /* is_static */ false, nullptr, nullptr);
         return tf.get_stats();
       };
 
@@ -2730,8 +2733,8 @@ TEST_F(ConstantPropagationTest, CheckNotNullEnablesNullCheckElimination) {
 
 namespace {
 
-// Applies branch forwarding to `code` as the body of the static method
-// `LFoo;.bar` with prototype `proto`.
+// Applies the transform, branch forwarding included, to `code` as the body of
+// the static method `LFoo;.bar` with prototype `proto`.
 void forward_targets_in_static_method(IRCode* code, std::string_view proto) {
   auto* foo = DexType::make_type("LFoo;");
   ClassCreator creator(foo);
@@ -2748,8 +2751,8 @@ void forward_targets_in_static_method(IRCode* code, std::string_view proto) {
       cp::intraprocedural::make_default_no_throw_analyzer(&state));
   intra_cp.run(ConstantEnvironment());
   cp::Transform tf(cp::Transform::Config(), state);
-  tf.legacy_apply_forward_targets(intra_cp, code->cfg(), /* is_static */ true,
-                                  foo, DexProto::make_proto(proto), &xstores);
+  tf.apply(intra_cp, cp::WholeProgramState(), code->cfg(), &xstores,
+           /* is_static */ true, foo, DexProto::make_proto(proto));
   code->clear_cfg();
 }
 

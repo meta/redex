@@ -484,7 +484,4 @@ EscapeSummary get_escape_summary(const FixpointIterator& fp_iter,
 /* Whether a method is virtual but not final, or in a final class. */
 bool may_be_overridden(const DexMethod*);
 
-// Whether a given method ref is a method called "clone" defined on an array.
-bool is_array_clone(const DexMethodRef*);
-
 } // namespace local_pointers

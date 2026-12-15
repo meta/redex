@@ -15,6 +15,7 @@
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "DexUtil.h"
+#include "MethodUtil.h"
 #include "OptionalIO.h"
 #include "PassManager.h"
 #include "Resolver.h"
@@ -166,9 +167,8 @@ bool is_array_clone(IRInstruction* insn) {
   }
   redex_assert(insn->has_method());
   auto* mref = insn->get_method();
-  auto* type = mref->get_class();
-  return type::is_array(type) && mref->get_name()->str() == "clone" &&
-         !type::is_primitive(type::make_array_element_type(type));
+  return method::is_array_clone(mref) &&
+         !type::is_primitive(type::make_array_element_type(mref->get_class()));
 }
 
 void try_desuperify(const DexMethod* caller,

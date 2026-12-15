@@ -203,6 +203,20 @@ bool is_argless_init(const DexMethodRef* method) {
   return is_init(method) && method->get_proto()->get_args()->empty();
 }
 
+bool is_array_clone(const DexMethodRef* method) {
+  return type::is_array(method->get_class()) &&
+         signatures_match(method, java_lang_Objects_clone());
+}
+
+const DexType* get_param_type(bool is_static,
+                              const DexMethodRef* method,
+                              ParamIndex index) {
+  if (!is_static && index-- == 0) {
+    return method->get_class();
+  }
+  return method->get_proto()->get_args()->at(index);
+}
+
 bool is_trivial_clinit(const IRCode& code) {
   if (!code.cfg_built()) {
     auto ii = InstructionIterable(code);

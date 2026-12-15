@@ -12,6 +12,7 @@
 #include "Debug.h"
 #include "DexUtil.h"
 #include "KotlinNullCheckMethods.h"
+#include "MethodUtil.h"
 #include "Show.h"
 #include "Trace.h"
 #include "Walkers.h"
@@ -248,7 +249,7 @@ InvokeToSummaryMap build_summary_map(const SummaryMap& summary_map,
       if (it != summary_map.end()) {
         callee_summary.join_with(it->second);
       } else if (callee == nullptr &&
-                 ptrs::is_array_clone(invoke_insn->get_method())) {
+                 method::is_array_clone(invoke_insn->get_method())) {
         // The array clone method doesn't have any effects, and doesn't modify
         // any parameters; but may read heap locations (the elements of the
         // array it clones).

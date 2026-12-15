@@ -35,6 +35,21 @@ bool is_clinit(const DexMethodRef* method);
 bool is_argless_init(const DexMethodRef* method);
 
 /**
+ * Whether `method` is a method reference on an array type, of any element type,
+ * that names `clone`, takes no parameters and returns `Object`
+ * (`()Ljava/lang/Object;`). `Object.clone()` itself does not match.
+ */
+bool is_array_clone(const DexMethodRef* method);
+
+/**
+ * The declared type of parameter `index` of a call of `method`; when
+ * `is_static` is false, parameter 0 is the receiver, typed as `method`'s class.
+ */
+const DexType* get_param_type(bool is_static,
+                              const DexMethodRef* method,
+                              ParamIndex index);
+
+/**
  * Whether the method is a ctor or static ctor.
  */
 inline bool is_any_init(const DexMethodRef* method) {

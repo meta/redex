@@ -49,16 +49,6 @@ void patch_move_result_to_move(IRInstruction* move_result_inst, reg_t reg) {
   move_result_inst->set_src(0, reg);
 }
 
-const DexType* get_param_type(bool is_static,
-                              const DexMethodRef* method,
-                              ParamIndex param_index) {
-  if (!is_static && param_index-- == 0) {
-    return method->get_class();
-  }
-  const auto* args = method->get_proto()->get_args();
-  return args->at(param_index);
-}
-
 using namespace ir_analyzer;
 
 using ParamDomain = sparta::ConstantAbstractDomain<ParamIndex>;
@@ -488,8 +478,8 @@ void ResultPropagation::patch(PassManager& mgr, cfg::ControlFlowGraph& cfg) {
       // register flowing into the invoke instruction was defined, and what
       // its statically known type is.
       const auto is_static = primary_insn->opcode() == OPCODE_INVOKE_STATIC;
-      const auto* const param_type =
-          get_param_type(is_static, primary_insn->get_method(), *param_index);
+      const auto* const param_type = method::get_param_type(
+          is_static, primary_insn->get_method(), *param_index);
       auto* const rtype = primary_insn->get_method()->get_proto()->get_rtype();
       if (!type::check_cast(param_type, rtype)) {
         ++m_stats.unverifiable_move_results;

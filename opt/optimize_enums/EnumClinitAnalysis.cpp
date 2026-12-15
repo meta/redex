@@ -20,7 +20,6 @@
 #include "EnumUpcastAnalysis.h"
 #include "IROpcode.h"
 #include "KotlinNullCheckMethods.h"
-#include "LocalPointersAnalysis.h"
 #include "LoopInfo.h"
 #include "MethodUtil.h"
 #include "Purity.h"
@@ -466,7 +465,7 @@ bool ConstantReadSummaries::add_callees(
     return false;
   }
   // An array's `clone()` has no definition and runs no app code.
-  if (local_pointers::is_array_clone(ref)) {
+  if (method::is_array_clone(ref)) {
     return true;
   }
   // A call that does not dispatch runs exactly the method its reference names,

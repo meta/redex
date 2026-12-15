@@ -12,6 +12,7 @@
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "FrameworkApi.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "Show.h"
 #include "TypeUtil.h"
@@ -31,18 +32,13 @@ bool is_type_defined(const DexType* type) {
 /*
  * See array clone logic in ResolveRefsPass.
  */
-bool is_array_clone(const DexMethodRef* mref) {
-  auto* type = mref->get_class();
-  if ((type == nullptr) || !type::is_array(type) ||
-      type::is_primitive(type::make_array_element_type(type))) {
-    return false;
-  }
-  return mref->get_name()->str() == "clone" &&
-         show(mref->get_proto()) == "()Ljava/lang/Object;";
+bool is_object_array_clone(const DexMethodRef* mref) {
+  return method::is_array_clone(mref) &&
+         !type::is_primitive(type::make_array_element_type(mref->get_class()));
 }
 
 bool is_resolvable(const DexMethodRef* mref) {
-  if (is_array_clone(mref)) {
+  if (is_object_array_clone(mref)) {
     return false;
   }
   // TODO: resolve pure ref ctor.

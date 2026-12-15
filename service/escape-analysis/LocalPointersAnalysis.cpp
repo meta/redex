@@ -463,7 +463,7 @@ std::pair<std::unique_ptr<FixpointIterator>, EscapeSummary> analyze_method(
       if (it != summary_map.end()) {
         callee_summary.join_with(it->second);
       } else if (callee == nullptr &&
-                 is_array_clone(invoke_insn->get_method())) {
+                 method::is_array_clone(invoke_insn->get_method())) {
         // The array clone method doesn't escape or return any parameters; it
         // returns a new array.
         callee_summary.join_with(EscapeSummary(ParamSet{FRESH_RETURN}, {}));
@@ -554,7 +554,7 @@ call_graph::CallSites EscapeCallGraphStrategy::get_callsites(
     }
     auto* callee = resolve_callee(insn, method);
     if (callee == nullptr) {
-      if (is_array_clone(insn->get_method())) {
+      if (method::is_array_clone(insn->get_method())) {
         // `analyze_scope` gives array clones their summary itself.
         callsites.emplace_back(/* callee */ nullptr, insn);
       }
@@ -848,11 +848,6 @@ void EscapeSummary::join_with(const EscapeSummary& other) {
 bool may_be_overridden(const DexMethod* method) {
   return method->is_virtual() && !is_final(method) &&
          !is_final(type_class(method->get_class()));
-}
-
-bool is_array_clone(const DexMethodRef* mref) {
-  return type::is_array(mref->get_class()) &&
-         mref->get_name()->str() == "clone";
 }
 
 } // namespace local_pointers

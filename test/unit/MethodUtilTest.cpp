@@ -796,3 +796,24 @@ TEST_F(MethodUtilTest, enum_utils_values_is_clinit_benign) {
   EXPECT_FALSE(method::is_clinit_invoked_method_benign(
       DexMethod::make_method("Lredex/$EnumUtils;.values:()V")));
 }
+
+TEST_F(MethodUtilTest, is_array_clone) {
+  EXPECT_TRUE(method::is_array_clone(
+      DexMethod::make_method("[I.clone:()Ljava/lang/Object;")));
+  EXPECT_TRUE(method::is_array_clone(DexMethod::make_method(
+      "[Ljava/lang/String;.clone:()Ljava/lang/Object;")));
+  EXPECT_FALSE(method::is_array_clone(
+      DexMethod::make_method("Ljava/lang/Object;.clone:()Ljava/lang/Object;")));
+  EXPECT_FALSE(method::is_array_clone(
+      DexMethod::make_method("[I.clone:(I)Ljava/lang/Object;")));
+}
+
+TEST_F(MethodUtilTest, get_param_type) {
+  auto* method = DexMethod::make_method("LFoo;.bar:(IJ)V");
+  EXPECT_EQ(method::get_param_type(/* is_static */ false, method, 0),
+            DexType::make_type("LFoo;"));
+  EXPECT_EQ(method::get_param_type(/* is_static */ false, method, 2),
+            type::_long());
+  EXPECT_EQ(method::get_param_type(/* is_static */ true, method, 0),
+            type::_int());
+}

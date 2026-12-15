@@ -622,10 +622,12 @@ Result check_structure(DexMethod* method,
   for (cfg::Block* block : cfg.blocks()) {
     bool has_seen_non_load_param_opcode{false};
     auto ii = InstructionIterable(block);
-    for (auto it = ii.begin(); it != ii.end(); it++) {
+    // Advanced with `it` rather than converted from it, as a conversion scans
+    // the whole block when ControlFlowGraph::s_DEBUG is set.
+    auto cfg_it = block->to_cfg_instruction_iterator(ii.begin());
+    for (auto it = ii.begin(); it != ii.end(); ++it, ++cfg_it) {
       auto* insn = it->insn;
       auto op = insn->opcode();
-      auto cfg_it = block->to_cfg_instruction_iterator(it);
       if ((block != entry_block || has_seen_non_load_param_opcode) &&
           opcode::is_a_load_param(op)) {
         return Result::make_error("Encountered " + show(*it) +

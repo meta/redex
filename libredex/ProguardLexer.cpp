@@ -574,10 +574,6 @@ std::vector<Token> lex(const std::string_view& in) {
   auto add_token_data = [&](TokenType type, const std::string_view& data) {
     tokens.emplace_back(type, line, data);
   };
-  auto add_token_line_data =
-      [&](TokenType type, size_t t_line, const std::string_view& data) {
-        tokens.emplace_back(type, t_line, data);
-      };
 
   std::string_view data = in;
   while (!data.empty()) {
@@ -678,7 +674,7 @@ std::vector<Token> lex(const std::string_view& in) {
           add_token(it->second);
           auto paths = read_paths(data, &line);
           for (auto& path : paths) {
-            add_token_line_data(TokenType::filepath, path.second, path.first);
+            tokens.emplace_back(TokenType::filepath, path.second, path.first);
           }
           continue;
         }

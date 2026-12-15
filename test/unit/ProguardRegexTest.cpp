@@ -275,9 +275,4 @@ TEST(ProguardRegexTest, types) {
     auto descriptor = proguard_parser::convert_wildcard_type(proguard_regex);
     EXPECT_EQ("Lalpha/**/beta;", descriptor);
   }
-  {
-    std::string_view proguard_regex = "alpha.**.beta";
-    auto descriptor = proguard_parser::convert_wildcard_type(proguard_regex);
-    EXPECT_EQ("Lalpha/**/beta;", descriptor);
-  }
 }

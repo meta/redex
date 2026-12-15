@@ -83,7 +83,7 @@ struct TokenIndex {
                                   uint32_t lines) {
     redex_assert(i != v.end());
 
-    uint32_t this_line = i->line;
+    size_t this_line = i->line;
     // Lines are 1-based, so clamp instead of underflowing near the top of the
     // file, which would otherwise wrap around to a huge lower bound.
     size_t min_line = this_line > lines ? this_line - lines : 0;
@@ -829,14 +829,7 @@ enum class Target {
 };
 
 template <TokenType kk>
-struct KeepSpecDesc {
-  // static TokenType token_type;
-  // static Target spec_set;
-  // static bool mark_classes;
-  // static bool mark_conditionally;
-  // static bool allowshrinking;
-  // static bool allow_return;
-};
+struct KeepSpecDesc;
 
 KeepSpecSet* get_spec_set(Target spec_set, ProguardConfiguration* pg_config) {
   switch (spec_set) {
@@ -854,7 +847,6 @@ KeepSpecSet* get_spec_set(Target spec_set, ProguardConfiguration* pg_config) {
 
 template <>
 struct KeepSpecDesc<TokenType::keep> {
-  constexpr static TokenType token_type{TokenType::keep};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{true};
   constexpr static bool mark_conditionally{false};
@@ -864,7 +856,6 @@ struct KeepSpecDesc<TokenType::keep> {
 
 template <>
 struct KeepSpecDesc<TokenType::keepclassmembers> {
-  constexpr static TokenType token_type{TokenType::keepclassmembers};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{false};
@@ -874,7 +865,6 @@ struct KeepSpecDesc<TokenType::keepclassmembers> {
 
 template <>
 struct KeepSpecDesc<TokenType::keepclasseswithmembers> {
-  constexpr static TokenType token_type{TokenType::keepclasseswithmembers};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{true};
@@ -884,7 +874,6 @@ struct KeepSpecDesc<TokenType::keepclasseswithmembers> {
 
 template <>
 struct KeepSpecDesc<TokenType::keepnames> {
-  constexpr static TokenType token_type{TokenType::keepnames};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{true};
   constexpr static bool mark_conditionally{false};
@@ -894,7 +883,6 @@ struct KeepSpecDesc<TokenType::keepnames> {
 
 template <>
 struct KeepSpecDesc<TokenType::keepclassmembernames> {
-  constexpr static TokenType token_type{TokenType::keepclassmembernames};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{false};
@@ -904,7 +892,6 @@ struct KeepSpecDesc<TokenType::keepclassmembernames> {
 
 template <>
 struct KeepSpecDesc<TokenType::keepclasseswithmembernames> {
-  constexpr static TokenType token_type{TokenType::keepclasseswithmembernames};
   constexpr static Target spec_set{Target::Keep};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{true};
@@ -914,7 +901,6 @@ struct KeepSpecDesc<TokenType::keepclasseswithmembernames> {
 
 template <>
 struct KeepSpecDesc<TokenType::assumenosideeffects> {
-  constexpr static TokenType token_type{TokenType::assumenosideeffects};
   constexpr static Target spec_set{Target::AssumeNoSideEffects};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{false};
@@ -924,7 +910,6 @@ struct KeepSpecDesc<TokenType::assumenosideeffects> {
 
 template <>
 struct KeepSpecDesc<TokenType::assumevalues> {
-  constexpr static TokenType token_type{TokenType::assumevalues};
   constexpr static Target spec_set{Target::AssumeValues};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{false};
@@ -934,7 +919,6 @@ struct KeepSpecDesc<TokenType::assumevalues> {
 
 template <>
 struct KeepSpecDesc<TokenType::whyareyoukeeping> {
-  constexpr static TokenType token_type{TokenType::whyareyoukeeping};
   constexpr static Target spec_set{Target::WhyAreYouKeeping};
   constexpr static bool mark_classes{false};
   constexpr static bool mark_conditionally{false};
@@ -950,8 +934,6 @@ bool parse_keep(TokenIndex& idx,
                 const std::string& filename,
                 uint32_t line) {
   using namespace keep_spec_desc;
-  redex_assert(kk == KeepSpecDesc<kk>::token_type);
-
   return parse_keep(idx, get_spec_set(KeepSpecDesc<kk>::spec_set, pg_config),
                     KeepSpecDesc<kk>::mark_classes,
                     KeepSpecDesc<kk>::mark_conditionally,

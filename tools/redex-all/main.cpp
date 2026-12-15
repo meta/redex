@@ -1286,7 +1286,8 @@ void process_proguard_rules(
     bool dump_proguard_lens,
     const keep_rules::proguard_parser::Stats& parser_stats,
     const keep_rules::proguard_parser::Diagnostics& parser_diagnostics,
-    size_t blocklisted_rules) {
+    size_t blocklisted_rules,
+    Json::Value& stats) {
   bool keep_all_annotation_classes;
   conf.get_json_config().get("keep_all_annotation_classes", true,
                              keep_all_annotation_classes);
@@ -1300,6 +1301,12 @@ void process_proguard_rules(
   auto proguard_rule_recorder =
       process_proguard_rules(conf.get_proguard_map(), scope, external_classes,
                              pg_config, keep_all_annotation_classes);
+  stats["proguard"]["conditional_effects"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_effects;
+  stats["proguard"]["conditional_class_scans"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_class_scans;
+  stats["proguard"]["conditional_binding_limit_rules"] =
+      (Json::UInt64)proguard_rule_recorder.conditional_binding_limit_rules;
   if (record_used_rules) {
     proguard_rule_recorder.record_accessed_rules(
         conf.metafile("redex-used-proguard-rules.txt"),
@@ -1507,7 +1514,8 @@ void redex_frontend(ConfigFiles& conf, /* input */
 
   auto ignore_no_keep_rules =
       args.config.get("ignore_no_keep_rules", false).asBool();
-  if (pg_config.keep_rules.empty() && !ignore_no_keep_rules) {
+  if (pg_config.keep_rules.empty() && pg_config.conditional_rules.empty() &&
+      !ignore_no_keep_rules) {
     std::cerr << "error: No ProGuard keep rules provided. Redex optimizations "
                  "will not preserve semantics without accurate keep rules."
               << '\n';
@@ -1597,15 +1605,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
     init_reachable_classes(scope, ReachableClassesConfig(json_config));
   });
   Timer::scope("Processing proguard rules", [&] {
-    process_proguard_rules(conf,
-                           stores,
-                           scope,
-                           external_classes,
-                           pg_config,
-                           dump_proguard_lens,
-                           parser_stats,
-                           parser_diagnostics,
-                           blocklisted_rules);
+    process_proguard_rules(conf, stores, scope, external_classes, pg_config,
+                           dump_proguard_lens, parser_stats, parser_diagnostics,
+                           blocklisted_rules, stats);
   });
 
   TRACE(NATIVE, 2, "Blanket native classes: %zu",
@@ -2215,6 +2217,7 @@ int main(int argc, char* argv[]) {
     {
       // We cannot use GlobalConfig here, it is too early.
       ProguardConfig pg_conf = load_early_pg_config(conf);
+      pg_config->evaluate_if_rules = pg_conf.evaluate_if_rules;
       if (!pg_conf.frozen_basedirectory.empty()) {
         pg_config->basedirectory = pg_conf.frozen_basedirectory;
         pg_config->frozen_basedirectory = true;

@@ -20,6 +20,7 @@
 #include "ProguardMap.h"
 #include "ProguardMatcher.h"
 #include "ProguardParser.h"
+#include "ProguardPrintConfiguration.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "Show.h"
@@ -782,7 +783,6 @@ TEST_F(CompiledConditionalTest,
       auto effect = rule.keep_template().resolve(binding.captures);
       descriptors.push_back(
           effect->class_spec.methodSpecifications.front().descriptor);
-      config.keep_rules.emplace(std::move(effect));
     }
   }
   EXPECT_EQ((std::vector<std::string>{"(I)V", "([Ljava/lang/String;)V",
@@ -984,4 +984,477 @@ TEST_F(CompiledConditionalTest, TemplatesPreserveEmptyMethodArguments) {
       config.conditional_rules.front().keep_template().resolve({"int"});
   ASSERT_EQ(1, effect->class_spec.methodSpecifications.size());
   EXPECT_EQ("()I", effect->class_spec.methodSpecifications.front().descriptor);
+}
+
+TEST_F(CompiledConditionalTest,
+       BindingOverflowConservativelyKeepsWithoutCrash) {
+  auto* cls = create_class("Lbig/M;");
+  auto* target = create_class("Lbig/KfSomething;");
+  auto* unrelated = create_class("Lother/Unrelated;");
+  for (size_t i = 0; i < 1100; ++i) {
+    field(cls, "Lbig/M;.f" + std::to_string(i) + ":I");
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class big.* { static int f*; } -keep class big.Kf<2>");
+  ASSERT_EQ(
+      0, proguard_parser::parse(input, &config, "overflow.pro").parse_errors);
+  ::testing::internal::CaptureStderr();
+  auto recorder = process_proguard_rules(
+      ProguardMap(), {cls, target, unrelated}, {}, config, false);
+  auto diagnostic = ::testing::internal::GetCapturedStderr();
+  EXPECT_EQ(1, recorder.conditional_binding_limit_rules);
+  EXPECT_NE(std::string::npos, diagnostic.find("overflow.pro:1"));
+  EXPECT_TRUE(root(target));
+  EXPECT_FALSE(root(unrelated));
+}
+
+TEST_F(CompiledConditionalTest, UnusedAndConstantCapturesDoNotHitBindingLimit) {
+  auto* cls = create_class("Lbig/M;");
+  auto* target = create_class("Lbig/Target;");
+  for (size_t i = 0; i < 1100; ++i) {
+    field(cls, "Lbig/M;.f" + std::to_string(i) + ":I");
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class big.* { static int f*; } -keep class big.Target "
+      "-if class big.* { static int f*; } -keep class big.<1>");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  auto recorder =
+      process_proguard_rules(ProguardMap(), {cls, target}, {}, config, false);
+  EXPECT_EQ(0, recorder.conditional_binding_limit_rules);
+  EXPECT_TRUE(root(target));
+  EXPECT_TRUE(root(cls));
+}
+
+TEST_F(CompiledConditionalTest,
+       FiredConstantEffectsAreDeduplicatedWithProvenance) {
+  auto* trigger = create_class("Lp/Trigger;");
+  auto* target = create_class("Lp/Target;");
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Trigger -keep class p.Target "
+      "-if class p.Trigger -keep class p.Target "
+      "-if class p.Absent -keep class p.Target");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  auto recorder = process_proguard_rules(ProguardMap(), {trigger, target}, {},
+                                         config, false);
+  EXPECT_EQ(1, recorder.conditional_effects);
+  EXPECT_EQ(2, recorder.used_keep_rules.size());
+  EXPECT_EQ(1, recorder.unused_keep_rules.size());
+  EXPECT_TRUE(root(target));
+  EXPECT_FALSE(root(trigger));
+}
+
+TEST_F(CompiledConditionalTest, ConditionalDescriptorClassesKeepArrayElements) {
+  const std::vector<std::string> rules{
+      std::string("-if class p.Holder* ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class "
+          "p.Holder<1> " +
+          "{ native <methods>; }",
+      std::string("-if class p.Trigger* ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class "
+          "p.Holder<1> " +
+          "{ native <methods>; }",
+      std::string("-if class p.Trigger* ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class "
+          "p.Holder<1>* " +
+          "{ native <methods>; }",
+      std::string("-if class p.Holder* { native *** bind(...); } ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class "
+          "p.Holder<1> " +
+          "{ native <2> bind(...); }",
+      std::string("-if class p.Holder* { native *** bind(***); } ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class p.** " +
+          "{ native <2> bind(<3>); }",
+      std::string("-if class p.Holder* { native *** bind(...); } ") +
+          "-keepclasseswithmembernames,includedescriptorclasses class p.** " +
+          "{ native <2> bind(...); }",
+      std::string("-if class p.Holder* { native *** bind(...); } ") +
+          "-keepclassmembernames,includedescriptorclasses class p.** " +
+          "{ native <2> bind(...); }",
+      std::string("-if class ** ") +
+          "-keepclassmembers,includedescriptorclasses class <1> " +
+          "{ native <methods>; }"};
+  for (size_t i = 0; i < rules.size(); ++i) {
+    SCOPED_TRACE(rules[i]);
+    auto suffix = std::to_string(i);
+    auto* trigger = create_class("Lp/Trigger" + suffix + ";");
+    auto* peer = create_class("Lp/Peer" + suffix + ";");
+    auto* other = create_class("Lp/Other" + suffix + ";");
+    auto* unused = create_class("Lp/Unused" + suffix + ";");
+    ClassCreator creator{DexType::make_type("Lp/Holder" + suffix + ";")};
+    creator.set_super(type::java_lang_Object());
+    auto* bind =
+        DexMethod::make_method("Lp/Holder" + suffix + ";.bind:([Lp/Peer" +
+                               suffix + ";)[[Lp/Other" + suffix + ";")
+            ->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true);
+    creator.add_method(bind);
+    auto* holder = creator.create();
+    Scope scope{trigger, peer, other, holder, unused};
+    ProguardMap map;
+    apply_deobfuscated_names({scope}, map);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(rules[i]);
+    ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+    ASSERT_EQ(1, config.conditional_rules.size());
+    auto recorder = process_proguard_rules(map, scope, {}, config, false);
+    if (i >= 4 && i < 7) {
+      EXPECT_EQ(1, recorder.conditional_class_scans);
+      const auto& rule = config.conditional_rules.front();
+      const auto [bindings, exceeded] = rule.condition().match(index_of(scope));
+      EXPECT_FALSE(exceeded);
+      ASSERT_EQ(1, bindings.size());
+      EXPECT_EQ(i == 4,
+                rule.keep_template().bind_member_types(bindings).has_value());
+    }
+    if (i == 7) {
+      const auto& rule = config.conditional_rules.front();
+      const auto capture = rule.condition().class_capture();
+      ASSERT_TRUE(capture.has_value());
+      EXPECT_TRUE(rule.keep_template().targets_matched_classes(*capture));
+      EXPECT_EQ(0, recorder.conditional_class_scans);
+      EXPECT_TRUE(can_delete(holder));
+    }
+    EXPECT_EQ(i >= 6, can_rename(holder));
+    EXPECT_FALSE(can_rename(bind));
+    EXPECT_FALSE(can_rename(peer));
+    EXPECT_FALSE(can_rename(other));
+    EXPECT_TRUE(can_rename(unused));
+  }
+}
+
+TEST_F(CompiledConditionalTest, GateOffMatchesLegacyKeepRulesAndSeeds) {
+  auto* target = create_class("Lp/Target;");
+  method(target, "Lp/Target;.run:()V");
+  field(target, "Lp/Target;.field:I");
+  auto* named = create_class("Lp/Named;");
+  auto* with = create_class("Lp/With;");
+  field(with, "Lp/With;.value:I");
+  Scope scope{target, named, with};
+  ProguardConfiguration gated;
+  std::istringstream input(
+      "-if class Missing -keep class p.Target { void run(); } "
+      "-keepnames class p.Named "
+      "-if class Missing -keepclasseswithmembers class p.With { int value; } "
+      "-if broken condition -keepclassmembers class p.Target { int field; } "
+      "-if class ** -keep class <1>");
+  auto stats = proguard_parser::parse(input, &gated);
+  EXPECT_FALSE(gated.evaluate_if_rules);
+  EXPECT_EQ(4, stats.skipped_if_rules);
+  EXPECT_EQ(0, stats.parse_errors);
+  EXPECT_TRUE(gated.conditional_rules.empty());
+  ProguardConfiguration baseline;
+  std::istringstream old(
+      "-keep class p.Target { void run(); } -keepnames class p.Named "
+      "-keepclasseswithmembers class p.With { int value; } "
+      "-keepclassmembers class p.Target { int field; } -keep class <1>");
+  proguard_parser::parse(old, &baseline);
+  ASSERT_EQ(baseline.keep_rules.size(), gated.keep_rules.size());
+  auto strings = [](const auto& rules) {
+    std::vector<std::string> result;
+    for (auto* rule : rules) {
+      result.push_back(show_keep(*rule, false));
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+  };
+  EXPECT_EQ(strings(baseline.keep_rules), strings(gated.keep_rules));
+  auto seeds = [&]() {
+    std::vector<std::string> result;
+    auto record = [&](auto* member) {
+      result.push_back(
+          show(member) + ":" + std::to_string(root(member)) + ":" +
+          std::to_string(impl::KeepState::has_keep(member)) + ":" +
+          std::to_string(impl::KeepState::allowshrinking(member)) + ":" +
+          std::to_string(impl::KeepState::allowobfuscation(member)));
+    };
+    for (auto* cls : scope) {
+      record(cls);
+      for (auto* f : cls->get_sfields()) {
+        record(f);
+      }
+      for (auto* m : cls->get_dmethods()) {
+        record(m);
+      }
+    }
+    return result;
+  };
+  auto base_recorder =
+      process_proguard_rules(ProguardMap(), scope, {}, baseline, false);
+  auto expected = seeds();
+  for (auto* cls : scope) {
+    cls->rstate = ReferencedState(RefStateType::ClassState);
+    for (auto* f : cls->get_sfields()) {
+      f->rstate = ReferencedState(RefStateType::FieldState);
+    }
+    for (auto* m : cls->get_dmethods()) {
+      m->rstate = ReferencedState(RefStateType::MethodState);
+    }
+  }
+  auto recorder =
+      process_proguard_rules(ProguardMap(), scope, {}, gated, false);
+  EXPECT_EQ(expected, seeds());
+  EXPECT_EQ(strings(UnorderedIterable(base_recorder.used_keep_rules)),
+            strings(UnorderedIterable(recorder.used_keep_rules)));
+  EXPECT_EQ(strings(UnorderedIterable(base_recorder.unused_keep_rules)),
+            strings(UnorderedIterable(recorder.unused_keep_rules)));
+  EXPECT_EQ(0, recorder.conditional_effects);
+}
+
+TEST_F(CompiledConditionalTest, EnabledGateUsesDeadTriggerPresence) {
+  auto* dead = create_class("Lp/Dead;");
+  auto* target = create_class("Lp/Target;");
+  auto* absent_target = create_class("Lp/AbsentTarget;");
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Dead -keep class p.Target "
+      "-if class p.Missing -keep class p.AbsentTarget");
+  auto stats = proguard_parser::parse(input, &config);
+  ASSERT_EQ(0, stats.parse_errors);
+  EXPECT_EQ(0, stats.skipped_if_rules);
+  auto recorder = process_proguard_rules(
+      ProguardMap(), {dead, target, absent_target}, {}, config, false);
+  EXPECT_FALSE(root(dead));
+  EXPECT_TRUE(root(target));
+  EXPECT_FALSE(root(absent_target));
+  EXPECT_EQ(1, recorder.conditional_effects);
+  EXPECT_EQ(1, recorder.used_keep_rules.size());
+  EXPECT_EQ(1, recorder.unused_keep_rules.size());
+}
+
+TEST_F(CompiledConditionalTest, IdentityConsequentHasOneEffectForLargeScope) {
+  Scope scope;
+  for (size_t i = 0; i < 5000; ++i) {
+    scope.push_back(create_class("Lp/C" + std::to_string(i) + ";"));
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input("-if class * -keep class <1>");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  auto recorder =
+      process_proguard_rules(ProguardMap(), scope, {}, config, false);
+  EXPECT_EQ(1, recorder.conditional_effects);
+  EXPECT_EQ(0, recorder.conditional_class_scans);
+  EXPECT_EQ(1, recorder.used_keep_rules.size());
+  for (auto* cls : scope) {
+    EXPECT_TRUE(root(cls));
+  }
+}
+
+TEST_F(CompiledConditionalTest, WildcardConsequentsShareOneClassScan) {
+  Scope scope;
+  for (size_t i = 0; i < 5000; ++i) {
+    auto suffix = std::to_string(i);
+    scope.push_back(create_class("Lp/Trigger" + suffix + ";"));
+    scope.push_back(create_class("Lp/K" + suffix + "$Inner;"));
+  }
+  scope.push_back(create_class("Lp/KMissing$Inner;"));
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input("-if class p.Trigger* -keep class p.K<1>$*");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  auto recorder =
+      process_proguard_rules(ProguardMap(), scope, {}, config, false);
+  EXPECT_EQ(1, recorder.conditional_effects);
+  EXPECT_EQ(1, recorder.conditional_class_scans);
+  for (size_t i = 0; i < scope.size(); ++i) {
+    ASSERT_EQ(i % 2 != 0, root(scope[i])) << i;
+  }
+}
+
+TEST_F(CompiledConditionalTest,
+       BoundClassFiltersAgreeWithOrdinaryClassMatching) {
+  std::vector<std::vector<NameSpec>> filters{
+      {{"p.K*$*", false}},
+      {{"p.*", false}},
+      {{"*", false}},
+      {{"**", false}},
+      {{"p.KBad*", true}, {"p.K**", false}},
+      {{"p.K**", false}, {"p.KBad*", true}},
+      {{"p.K?", false}},
+      {{"p.Ka", false}, {"q.**", false}},
+      {{"p.**", false}},
+      {{"p.**[]", false}},
+      {{"p.**[][]", false}},
+      {{"***", false}},
+      {{"p.KBad$*", true}, {"p.**", false}},
+      {{"p.**", false}, {"p.KBad$*", true}},
+      {{"p.K?", false}, {"q.**", false}}};
+  conditional::BoundClassNames matcher(filters);
+  for (const auto& name :
+       {"Lp/Ka;", "Lp/Kb;", "Lp/KBad$X;", "Lp/KK$X;", "Lq/Deep/Type;",
+        "LOther;", "Lp/K$Nested;", "Lp/KBad$Nested;", "Lp/deep/K;", "[Lp/K;",
+        "[[Lp/deep/K;", "Lq/K;"}) {
+    auto* cls = create_class(name);
+    std::vector<size_t> expected;
+    for (size_t i = 0; i < filters.size(); ++i) {
+      auto spec = create_spec(create_class_spec(filters[i]));
+      if (keep_rules::testing::matches(*spec, cls)) {
+        expected.push_back(i);
+      }
+    }
+    EXPECT_EQ(expected, matcher.match(name)) << name;
+  }
+}
+
+TEST_F(CompiledConditionalTest, WildcardMemberTypesUseOneEffectAndScan) {
+  Scope scope;
+  std::vector<DexField*> kept;
+  std::vector<DexField*> excluded;
+  for (size_t i = 0; i < 5000; ++i) {
+    auto suffix = std::to_string(i);
+    auto descriptor = "Lp/debug/C" + suffix + ";";
+    scope.push_back(create_class(descriptor));
+    auto owner = "Lp/User" + suffix + ";";
+    auto* cls = create_class(owner);
+    scope.push_back(cls);
+    kept.push_back(field(cls, owner + ".value:" + descriptor));
+    excluded.push_back(field(cls, owner + ".other:I"));
+  }
+  for (size_t i = 0; i < 50000; ++i) {
+    scope.push_back(create_class("Lp/Unrelated" + std::to_string(i) + ";"));
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.debug.** "
+      "-keepclassmembers class * { p.debug.<1> *; }");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  auto recorder =
+      process_proguard_rules(ProguardMap(), scope, {}, config, false);
+  EXPECT_EQ(1, recorder.conditional_effects);
+  EXPECT_EQ(1, recorder.conditional_class_scans);
+  EXPECT_TRUE(recorder.unused_keep_rules.empty());
+  for (auto* member : kept) {
+    EXPECT_TRUE(impl::KeepState::has_keep(member));
+  }
+  for (auto* member : excluded) {
+    EXPECT_FALSE(impl::KeepState::has_keep(member));
+  }
+  for (auto* cls : scope) {
+    EXPECT_FALSE(root(cls));
+  }
+
+  ProguardConfiguration unused;
+  unused.evaluate_if_rules = true;
+  std::istringstream missing(
+      "-if class p.debug.** "
+      "-keepclassmembers class p.Absent<1>$* { int value; }");
+  ASSERT_EQ(0, proguard_parser::parse(missing, &unused).parse_errors);
+  auto unused_recorder = process_proguard_rules(
+      ProguardMap(), {scope[0], scope[1]}, {}, unused, false);
+  EXPECT_EQ(1, unused_recorder.conditional_effects);
+  EXPECT_EQ(1, unused_recorder.conditional_class_scans);
+  EXPECT_TRUE(unused_recorder.used_keep_rules.empty());
+  EXPECT_EQ(1, unused_recorder.unused_keep_rules.size());
+}
+
+TEST_F(CompiledConditionalTest, EmptyConsequentArgumentsExcludeOverloads) {
+  const std::vector<std::string> consequents{
+      "-keepclassmembers class p.Target<1> { <2> f(); }",
+      "-keepclassmembers class p.Target** { <2> f(); }",
+      "-keepclassmembers class p.Target** { int f(); }"};
+  for (size_t i = 0; i < consequents.size(); ++i) {
+    SCOPED_TRACE(consequents[i]);
+    auto suffix = std::to_string(i);
+    auto* trigger = create_class("Lp/Trigger" + suffix + ";");
+    method(trigger, "Lp/Trigger" + suffix + ";.source:()I");
+    auto* target = create_class("Lp/Target" + suffix + ";");
+    auto* zero = method(target, "Lp/Target" + suffix + ";.f:()I");
+    auto* one = method(target, "Lp/Target" + suffix + ";.f:(I)I");
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(
+        std::string("-if class p.Trigger* { % source(); } ") + consequents[i]);
+    ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+    process_proguard_rules(ProguardMap(), {trigger, target}, {}, config, false);
+    EXPECT_FALSE(can_rename(zero));
+    EXPECT_TRUE(can_rename(one));
+  }
+}
+
+TEST_F(CompiledConditionalTest,
+       ConditionalDescriptorClassesExcludeMemberOwner) {
+  const std::vector<std::string> rules{
+      std::string("-if class p.Holder* ") +
+          "-keepclassmembers,includedescriptorclasses class " +
+          "p.Holder<1> { *** f(...); *** value; }",
+      std::string("-if class p.Trigger* ") +
+          "-keepclassmembers,includedescriptorclasses class " +
+          "p.Holder<1> { *** f(...); *** value; }",
+      std::string("-if class p.Trigger* ") +
+          "-keepclassmembers,includedescriptorclasses class " +
+          "p.Holder<1>* { *** f(...); *** value; }",
+      std::string("-if class p.Holder* { *** f(***); } ") +
+          "-keepclassmembers,includedescriptorclasses class p.** " +
+          "{ <2> f(<3>); }",
+      std::string("-if class ** ") +
+          "-keepclassmembers,includedescriptorclasses class <1> " +
+          "{ *** f(...); *** value; }"};
+  for (size_t i = 0; i < rules.size(); ++i) {
+    SCOPED_TRACE(rules[i]);
+    const auto suffix = std::to_string(i);
+    auto* trigger = create_class("Lp/Trigger" + suffix + ";");
+    auto* holder = create_class("Lp/Holder" + suffix + ";");
+    auto* argument = create_class("Lp/Argument" + suffix + ";");
+    auto* result = create_class("Lp/Result" + suffix + ";");
+    auto* kept_method =
+        method(holder, "Lp/Holder" + suffix + ";.f:([Lp/Argument" + suffix +
+                           ";)[[Lp/Result" + suffix + ";");
+    auto* kept_field = field(
+        holder, "Lp/Holder" + suffix + ";.value:[Lp/Result" + suffix + ";");
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(rules[i]);
+    ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+    auto recorder = process_proguard_rules(
+        ProguardMap(), {trigger, holder, argument, result}, {}, config, false);
+    if (i == 4) {
+      const auto& rule = config.conditional_rules.front();
+      const auto capture = rule.condition().class_capture();
+      ASSERT_TRUE(capture.has_value());
+      EXPECT_TRUE(rule.keep_template().targets_matched_classes(*capture));
+      EXPECT_EQ(0, recorder.conditional_class_scans);
+    }
+    EXPECT_TRUE(root(kept_method));
+    EXPECT_EQ(i != 3, root(kept_field));
+    EXPECT_TRUE(root(argument));
+    EXPECT_TRUE(root(result));
+    EXPECT_TRUE(can_delete(holder));
+    EXPECT_TRUE(can_rename(holder));
+  }
+}
+
+TEST_F(CompiledConditionalTest,
+       ParallelConditionalEffectsKeepSuperclassMembers) {
+  const std::string base_name = "Lp/Base;";
+  auto* base = create_class(base_name);
+  std::vector<DexField*> fields;
+  fields.reserve(64);
+  for (size_t i = 0; i < 64; ++i) {
+    fields.push_back(
+        field(base, base_name + ".value" + std::to_string(i) + ":I"));
+  }
+  Scope scope{base};
+  scope.reserve(5001);
+  for (size_t i = 0; i < 5000; ++i) {
+    scope.push_back(
+        create_class("Lp/Sub" + std::to_string(i) + ";", base_name));
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Sub* -keep,allowshrinking class p.Sub<1> { int *; } "
+      "-if class p.Sub* -keep class p.Sub<1> { int *; }");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  process_proguard_rules(ProguardMap(), scope, {}, config, false);
+  for (const auto* kept : fields) {
+    EXPECT_FALSE(can_delete(kept));
+  }
 }

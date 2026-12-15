@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <sstream>
 
 #include "ClassHierarchy.h"
@@ -18,6 +19,7 @@
 #include "DeterministicContainers.h"
 #include "DexAnnotation.h"
 #include "DexUtil.h"
+#include "ProguardConditional.h"
 #include "ProguardMatcher.h"
 #include "ProguardPrintConfiguration.h"
 #include "ProguardRegex.h"
@@ -324,6 +326,17 @@ class ClassLocks {
   std::array<std::mutex, LOCKS> m_locks;
 };
 
+struct ResolvedEffectHash {
+  size_t operator()(const KeepSpec* spec) const {
+    return hash_resolved_keep_effect(*spec);
+  }
+};
+struct ResolvedEffectEqual {
+  bool operator()(const KeepSpec* lhs, const KeepSpec* rhs) const {
+    return resolved_keep_effect_equal(*lhs, *rhs);
+  }
+};
+
 /*
  * This class contains the logic for matching against a single keep rule.
  */
@@ -332,9 +345,13 @@ class KeepRuleMatcher {
   KeepRuleMatcher(RuleType rule_type,
                   const KeepSpec& keep_rule,
                   RegexMap& regex_map,
-                  ClassLocks& class_locks)
+                  ClassLocks& class_locks,
+                  const KeepSpec* origin = nullptr,
+                  const conditional::BoundMemberTypes* bound_types = nullptr)
       : m_rule_type(rule_type),
         m_keep_rule(keep_rule),
+        m_origin((origin != nullptr) ? origin : &keep_rule),
+        m_bound_types(bound_types),
         m_regex_map(regex_map),
         m_class_locks(class_locks) {}
 
@@ -427,6 +444,8 @@ class KeepRuleMatcher {
   size_t m_class_matches{0};
   RuleType m_rule_type;
   const KeepSpec& m_keep_rule;
+  const KeepSpec* m_origin;
+  const conditional::BoundMemberTypes* m_bound_types;
   RegexMap& m_regex_map;
   ClassLocks& m_class_locks;
   // The classes that `includedescriptorclasses` names in the descriptors of
@@ -463,6 +482,20 @@ class ProguardMatcher {
                     KeepSpecSet::iterator keep_rules_end,
                     RuleType rule_type,
                     bool process_external = false);
+  template <typename Select>
+  void apply_effects(
+      const std::vector<std::unique_ptr<KeepSpec>>& effects,
+      const Scope& scope,
+      const Select& select,
+      const KeepSpec* origin,
+      const conditional::BoundMemberTypes* bound_types = nullptr);
+  void apply_effects_to_names(
+      const std::vector<std::unique_ptr<KeepSpec>>& effects,
+      const std::vector<std::vector<ClassSpecification::ClassNameSpec>>& names,
+      const std::vector<size_t>& groups,
+      const KeepSpec* origin);
+  void process_conditional_rules(const ProguardConfiguration& pg_config,
+                                 std::vector<KeepSpec*>& main_keeps);
 
   DexClass* find_single_class(const std::string& descriptor) const;
 
@@ -474,6 +507,8 @@ class ProguardMatcher {
   const Scope& m_external_classes;
   ClassHierarchy m_hierarchy;
   ProguardRuleRecorder m_recorder;
+  UnorderedMap<const KeepSpec*, std::vector<const KeepSpec*>>
+      m_conditional_origins;
   MatchingStringsCache m_matching_strings_cache;
 };
 
@@ -590,6 +625,16 @@ bool KeepRuleMatcher::field_level_match(
     const MemberSpecification& fieldSpecification,
     const DexField* field,
     const boost::regex& fieldname_regex) {
+  if ((m_bound_types != nullptr) && !m_bound_types->method &&
+      &fieldSpecification == &m_keep_rule.class_spec.fieldSpecifications.at(
+                                 m_bound_types->index)) {
+    const auto& signature = field->get_deobfuscated_name();
+    auto colon = signature.find(':');
+    if (colon == std::string::npos ||
+        (m_bound_types->descriptors.count(signature.substr(colon + 1)) == 0u)) {
+      return false;
+    }
+  }
   // Check for annotation guards.
   if (!(fieldSpecification.annotationType.empty())) {
     if (!has_annotation(field, fieldSpecification.annotationType)) {
@@ -648,6 +693,18 @@ bool KeepRuleMatcher::method_level_match(
     const MemberSpecification& methodSpecification,
     const DexMethod* method,
     const boost::regex& method_regex) {
+  if ((m_bound_types != nullptr) && m_bound_types->method &&
+      &methodSpecification == &m_keep_rule.class_spec.methodSpecifications.at(
+                                  m_bound_types->index)) {
+    auto signature = method->get_deobfuscated_name().str();
+    auto colon = signature.find(':');
+    if (colon == std::string_view::npos ||
+        (m_bound_types->descriptors.count(
+             std::string(signature.substr(colon + 1))) == 0u)) {
+      return false;
+    }
+  }
+
   // Check to see if the method match is guarded by an annotation match.
   if (!(methodSpecification.annotationType.empty())) {
     if (!has_annotation(method, methodSpecification.annotationType)) {
@@ -814,7 +871,7 @@ void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
     auto lock = m_class_locks.lock(cls);
     bool could_delete = can_delete(cls);
     apply_keep_modifiers(m_keep_rule, cls);
-    impl::KeepState::set_has_keep(cls, &m_keep_rule);
+    impl::KeepState::set_has_keep(cls, m_origin);
     if (m_rule_type == RuleType::KEEP_NATIVE) {
       if (could_delete && !can_delete(cls)) {
         g_redex->blanket_native_root_classes.insert(cls);
@@ -851,7 +908,7 @@ void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
 void KeepRuleMatcher::keep_descriptor_classes() {
   for (auto* cls : m_descriptor_classes) {
     auto lock = m_class_locks.lock(cls);
-    impl::KeepState::set_has_keep(cls, &m_keep_rule);
+    impl::KeepState::set_has_keep(cls, m_origin);
     if (cls->rstate.report_whyareyoukeeping()) {
       TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(cls),
             show_keep(m_keep_rule).c_str());
@@ -905,7 +962,7 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
     break;
   case RuleType::KEEP:
   case RuleType::KEEP_NATIVE: {
-    impl::KeepState::set_has_keep(member, &m_keep_rule);
+    impl::KeepState::set_has_keep(member, m_origin);
     ++m_member_matches;
     if (member->rstate.report_whyareyoukeeping()) {
       TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(member),
@@ -1092,6 +1149,228 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
   wq.run_all();
 }
 
+template <typename Select>
+void ProguardMatcher::apply_effects(
+    const std::vector<std::unique_ptr<KeepSpec>>& effects,
+    const Scope& scope,
+    const Select& select,
+    const KeepSpec* origin,
+    const conditional::BoundMemberTypes* bound_types) {
+  Timer timer("Process keep for conditional effects");
+  ClassLocks class_locks;
+  constexpr size_t CHUNK = 4096;
+  auto scan = [&](size_t chunk) {
+    RegexMap regex_map;
+    std::vector<std::unique_ptr<ClassMatcher>> class_matchers(effects.size());
+    std::vector<std::unique_ptr<KeepRuleMatcher>> rule_matchers(effects.size());
+    auto apply = [&](DexClass* cls, size_t group) {
+      if (!class_matchers[group]) {
+        class_matchers[group] = std::make_unique<ClassMatcher>(
+            *effects[group], &m_matching_strings_cache);
+        rule_matchers[group] = std::make_unique<KeepRuleMatcher>(
+            RuleType::KEEP, *effects[group], regex_map, class_locks, origin,
+            bound_types);
+      }
+      if (class_matchers[group]->match(cls)) {
+        rule_matchers[group]->keep_processor(cls);
+      }
+    };
+    for (size_t i = chunk * CHUNK;
+         i < std::min((chunk + 1) * CHUNK, scope.size());
+         ++i) {
+      if (!scope[i]->is_external()) {
+        select(scope[i], apply);
+      }
+    }
+    for (const auto& matcher : rule_matchers) {
+      if (matcher) {
+        classify_rules(*matcher, RuleType::KEEP, origin);
+      }
+    }
+  };
+  auto chunks = (scope.size() + CHUNK - 1) / CHUNK;
+  if (chunks < 2) {
+    if (chunks != 0u) {
+      scan(0);
+    }
+  } else {
+    workqueue_run_for<size_t>(0, chunks, scan);
+  }
+}
+
+void ProguardMatcher::apply_effects_to_names(
+    const std::vector<std::unique_ptr<KeepSpec>>& effects,
+    const std::vector<std::vector<ClassSpecification::ClassNameSpec>>& names,
+    const std::vector<size_t>& groups,
+    const KeepSpec* origin) {
+  bool concrete =
+      std::all_of(names.begin(), names.end(), [](const auto& filters) {
+        return std::all_of(
+            filters.begin(), filters.end(), [](const auto& name) {
+              return !name.negated && !classname_contains_wildcard(name.name);
+            });
+      });
+  if (!concrete) {
+    conditional::BoundClassNames matcher(names);
+    ++m_recorder.conditional_class_scans;
+    apply_effects(
+        effects, m_classes,
+        [&](DexClass* cls, const auto& apply) {
+          std::set<size_t> applied;
+          for (auto binding :
+               matcher.match(cls->get_deobfuscated_name().str())) {
+            if (applied.insert(groups[binding]).second) {
+              apply(cls, groups[binding]);
+            }
+          }
+        },
+        origin);
+    return;
+  }
+  UnorderedMap<DexClass*, std::vector<size_t>> targets;
+  Scope scope;
+  for (size_t i = 0; i < names.size(); ++i) {
+    for (const auto& name : names[i]) {
+      auto* cls = find_single_class(name.name);
+      if (cls == nullptr) {
+        continue;
+      }
+      auto& selected = targets[cls];
+      if (selected.empty()) {
+        scope.push_back(cls);
+      }
+      if (std::find(selected.begin(), selected.end(), groups[i]) ==
+          selected.end()) {
+        selected.push_back(groups[i]);
+      }
+    }
+  }
+  apply_effects(
+      effects, scope,
+      [&](DexClass* cls, const auto& apply) {
+        for (auto group : targets.at(cls)) {
+          apply(cls, group);
+        }
+      },
+      origin);
+}
+
+void ProguardMatcher::process_conditional_rules(
+    const ProguardConfiguration& pg_config,
+    std::vector<KeepSpec*>& main_keeps) {
+  if (!pg_config.evaluate_if_rules || pg_config.conditional_rules.empty()) {
+    return;
+  }
+  Timer timer("Process conditional keep rules");
+  conditional::ClassIndex index{
+      m_classes,
+      [&](const std::string& descriptor) -> const DexType* {
+        auto* type = DexType::get_type(m_pg_map.translate_class(descriptor));
+        return type ? type : DexType::get_type(descriptor);
+      },
+      [&](const DexType* parent) {
+        Scope children;
+        for (const auto* type : get_all_children(m_hierarchy, parent)) {
+          auto* cls = type_class(type);
+          if (cls && !cls->is_external()) {
+            children.push_back(cls);
+          }
+        }
+        return children;
+      }};
+  UnorderedSet<KeepSpec*, ResolvedEffectHash, ResolvedEffectEqual> fired;
+  // Activation uses presence in the input scope, including dead triggers.
+  // Bindings use R8 source numbering and external type names; ... has no index.
+  for (const auto& rule : pg_config.conditional_rules) {
+    const auto* origin = rule.keep_spec.get();
+    auto [bindings, exceeded] =
+        rule.condition().match(index, rule.keep_template().constant(),
+                               &rule.keep_template().used_captures());
+    std::vector<std::unique_ptr<KeepSpec>> effects;
+    auto every = [](DexClass* cls, const auto& apply) { apply(cls, 0); };
+    auto class_capture = rule.condition().class_capture();
+    if (exceeded) {
+      ++m_recorder.conditional_binding_limit_rules;
+      std::cerr << "Warning: conditional ProGuard binding limit exceeded at "
+                << rule.keep_spec->source_filename << ':'
+                << rule.keep_spec->source_line
+                << "; applying conservative keep: "
+                << show_keep(*rule.keep_spec) << '\n';
+      effects.push_back(rule.keep_template().conservative());
+      auto names =
+          std::exchange(effects[0]->class_spec.classNames, {{"*", false}});
+      apply_effects_to_names(effects, {names}, {0}, origin);
+    } else if (bindings.empty()) {
+      m_recorder.unused_keep_rules.insert(origin);
+      continue;
+    } else if (rule.keep_template().constant()) {
+      auto [effect, inserted] = fired.insert(rule.keep_spec.get());
+      if (inserted) {
+        main_keeps.push_back(*effect);
+        ++m_recorder.conditional_effects;
+      }
+      m_conditional_origins[*effect].push_back(origin);
+      continue;
+    } else if (class_capture &&
+               rule.keep_template().targets_matched_classes(*class_capture)) {
+      effects.push_back(
+          rule.keep_template().resolve(bindings.front().captures));
+      effects[0]->class_spec.classNames = {{"*", false}};
+      Scope targets;
+      targets.reserve(bindings.size());
+      for (const auto& binding : bindings) {
+        targets.push_back(binding.cls);
+      }
+      apply_effects(effects, targets, every, origin);
+    } else if (auto bound_types =
+                   rule.keep_template().bind_member_types(bindings)) {
+      effects.push_back(
+          rule.keep_template().resolve(bindings.front().captures));
+      auto& spec = effects[0]->class_spec;
+      if (bound_types->method) {
+        spec.methodSpecifications[bound_types->index].descriptor = "(...)***";
+      } else {
+        spec.fieldSpecifications[bound_types->index].descriptor = "***";
+      }
+      ++m_recorder.conditional_class_scans;
+      apply_effects(effects, m_classes, every, origin, &*bound_types);
+    } else {
+      std::vector<std::vector<ClassSpecification::ClassNameSpec>> names;
+      std::vector<size_t> groups;
+      UnorderedMap<const KeepSpec*, size_t, ResolvedEffectHash,
+                   ResolvedEffectEqual>
+          group_of;
+      std::set<conditional::Captures> seen;
+      bool class_only = rule.keep_template().class_only_substitution();
+      for (const auto& binding : bindings) {
+        if (!seen.insert(binding.captures).second) {
+          continue;
+        }
+        auto filters = rule.keep_template().class_names(binding.captures);
+        size_t group = 0;
+        if (!class_only || effects.empty()) {
+          auto effect = rule.keep_template().resolve(binding.captures);
+          effect->class_spec.classNames = {{"*", false}};
+          auto [it, inserted] = group_of.emplace(effect.get(), effects.size());
+          group = it->second;
+          if (inserted) {
+            effects.push_back(std::move(effect));
+          }
+        }
+        names.push_back(std::move(filters));
+        groups.push_back(group);
+      }
+      apply_effects_to_names(effects, names, groups, origin);
+    }
+    m_recorder.conditional_effects += effects.size();
+    if (m_recorder.used_keep_rules.count(origin) != 0u) {
+      m_recorder.unused_keep_rules.erase(origin);
+    } else {
+      m_recorder.unused_keep_rules.insert(origin);
+    }
+  }
+}
+
 void ProguardMatcher::process_proguard_rules(
     const ProguardConfiguration& pg_config) {
   // Now process each of the different kinds of rules as well
@@ -1103,8 +1382,21 @@ void ProguardMatcher::process_proguard_rules(
   auto keep_rules_native_begin =
       pg_config.keep_rules_native_begin.value_or(pg_config.keep_rules.end());
 
-  process_keep(pg_config.keep_rules.begin(), keep_rules_native_begin,
-               RuleType::KEEP);
+  std::vector<KeepSpec*> main_keeps(pg_config.keep_rules.begin(),
+                                    keep_rules_native_begin);
+  process_conditional_rules(pg_config, main_keeps);
+  process_keep(main_keeps.begin(), main_keeps.end(), RuleType::KEEP);
+  for (const auto& [effect, origins] :
+       UnorderedIterable(m_conditional_origins)) {
+    for (const auto* origin : origins) {
+      if (m_recorder.used_keep_rules.count(effect) != 0u) {
+        m_recorder.used_keep_rules.insert(origin);
+        m_recorder.unused_keep_rules.erase(origin);
+      } else {
+        m_recorder.unused_keep_rules.insert(origin);
+      }
+    }
+  }
 
   process_keep(keep_rules_native_begin,
                pg_config.keep_rules.end(),

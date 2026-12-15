@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "ProguardConfiguration.h"
@@ -69,6 +70,12 @@ class CompiledCondition {
   std::unique_ptr<Impl> m_impl;
 };
 
+struct BoundMemberTypes {
+  size_t index;
+  bool method;
+  UnorderedSet<std::string> descriptors;
+};
+
 class CompiledKeepTemplate {
  public:
   CompiledKeepTemplate(const KeepSpec& spec, size_t capture_count);
@@ -80,6 +87,24 @@ class CompiledKeepTemplate {
   const std::string& error() const;
   const std::vector<bool>& used_captures() const;
   std::unique_ptr<KeepSpec> resolve(const Captures& captures) const;
+  std::optional<BoundMemberTypes> bind_member_types(
+      const std::vector<Binding>& bindings) const;
+  std::vector<ClassSpecification::ClassNameSpec> class_names(
+      const Captures& captures) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+// A shared wildcard trie for all bound class filters. Match returns the indices
+// of bound filters whose first matching name is positive.
+class BoundClassNames {
+ public:
+  explicit BoundClassNames(
+      const std::vector<std::vector<ClassSpecification::ClassNameSpec>>& names);
+  ~BoundClassNames();
+  std::vector<size_t> match(std::string_view descriptor) const;
 
  private:
   struct Impl;

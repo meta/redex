@@ -154,6 +154,7 @@ struct ProguardConfig : public Configurable {
 
   std::vector<std::string> blocklist;
   bool disable_default_blocklist{false};
+  bool evaluate_if_rules{false};
   bool fail_on_unknown_commands{true};
   std::string frozen_basedirectory;
 };

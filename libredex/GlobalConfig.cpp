@@ -420,6 +420,9 @@ void MethodSimilarityOrderingConfig::bind_config() {
 }
 
 void ProguardConfig::bind_config() {
+  bind("evaluate_if_rules", evaluate_if_rules, evaluate_if_rules,
+       "Evaluate -if conditions by class/member presence. Disabled by default; "
+       "when disabled, following keep rules remain unconditional.");
   bind("blocklist", blocklist, blocklist,
        "Removes input keep rules matching the class, member, and "
        "modifier specifications in this ProGuard rule text. Matching "
@@ -436,8 +439,8 @@ void ProguardConfig::bind_config() {
        fail_on_unknown_commands,
        "Fails on stray text where a ProGuard command is expected, such "
        "as a class specification with no `-keep` command. Unrecognized "
-       "options and unsupported commands such as `-if` are skipped "
-       "instead.");
+       "options and unsupported commands, and `-if` unless "
+       "`proguard.evaluate_if_rules` is set, are skipped instead.");
   bind("frozen_basedirectory", frozen_basedirectory, frozen_basedirectory,
        "When set, ignore -basedirectory directives in the proguard "
        "configuration file and use the given value instead.");

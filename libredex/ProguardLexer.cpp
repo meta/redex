@@ -282,6 +282,8 @@ std::string Token::show() const {
     return "-keepclassmembernames";
   case TokenType::keepclasseswithmembernames:
     return "-keepclasseswithmembernames";
+  case TokenType::ifToken:
+    return "-if";
   case TokenType::printseeds:
     return "-printseeds ";
 
@@ -413,6 +415,7 @@ bool Token::is_command() const {
   case TokenType::keepnames:
   case TokenType::keepclassmembernames:
   case TokenType::keepclasseswithmembernames:
+  case TokenType::ifToken:
   case TokenType::printseeds:
     return true;
 
@@ -507,6 +510,7 @@ std::vector<Token> lex(const std::string_view& in) {
       {"keepnames", TokenType::keepnames},
       {"keepclassmembernames", TokenType::keepclassmembernames},
       {"keepclasseswithmembernames", TokenType::keepclasseswithmembernames},
+      {"if", TokenType::ifToken},
 
       // Shrinking Options
       {"dontshrink", TokenType::dontshrink},

@@ -46,7 +46,7 @@ TEST(ProguardLexerTest, assortment) {
       "-libraryjars /alpha/zetaя.pro\n"
       "-keepdirectories mydir/**\n"
       "-keep -keepclassmembernames -keepnames -keepnames "
-      "-keepclasseswithmembernames\n"
+      "-keepclasseswithmembernames -if\n"
       "-printseeds seedsfile.txt\n"
       "includedescriptorclasses allowshrinking allowoptimization "
       "allowobfuscation\n"
@@ -118,6 +118,7 @@ TEST(ProguardLexerTest, assortment) {
       {13, TokenType::keepnames},
       {13, TokenType::keepnames},
       {13, TokenType::keepclasseswithmembernames},
+      {13, TokenType::ifToken},
       {14, TokenType::printseeds},
       {14, TokenType::filepath},
       {15, TokenType::includedescriptorclasses_token},
@@ -168,4 +169,5 @@ TEST(ProguardLexerTest, assortment) {
   for (auto i = expected.size(); i < tokens.size(); ++i) {
     EXPECT_TRUE(false) << "Unexpected token " << tokens[i].show();
   }
+  EXPECT_EQ(lex("-if")[0].show(), "-if");
 }

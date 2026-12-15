@@ -85,6 +85,7 @@ enum class TokenType {
   keepnames,
   keepclassmembernames,
   keepclasseswithmembernames,
+  ifToken,
   printseeds,
 
   // Keep Option Modifiers

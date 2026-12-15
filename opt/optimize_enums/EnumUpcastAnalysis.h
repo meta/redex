@@ -114,6 +114,19 @@ class EnumFixpointIterator final
   const DexType* OBJECT_TYPE = type::java_lang_Object();
 };
 
+/**
+ * Whether boxing may change the result of `instance-of test` on a value of
+ * `type`, a candidate enum or an array of one. Boxing replaces an enum
+ * constant with an `Integer`, and an enum array with an `Integer` array of the
+ * same rank. Returns true when the two give different results for `test`, or
+ * when a class or interface needed to decide either result is missing from the
+ * input. For example, `Number` and `Enum` tell an enum constant from an
+ * `Integer`, while `Object`, `Comparable` and `String` do not. For a
+ * one-dimensional enum array, only its `Integer[]` replacement passes a
+ * `Number[]` test; neither array passes a `Number` test.
+ */
+bool boxing_may_change_instance_of(const DexType* type, const DexType* test);
+
 void reject_unsafe_enums(
     const std::vector<DexClass*>& classes,
     Config* config,

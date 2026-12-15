@@ -550,6 +550,36 @@ Json::Value pass_option(const std::string& name, bool value) {
   return options;
 }
 
+// Boxing replaces a `Bar` constant with an `Integer`, and a `Bar[]` with an
+// `Integer[]`. `boxing_may_change_instance_of` says whether that may change
+// the result of a type test: false means the old and the new value both pass
+// it or both fail it.
+TEST_F(OptimizeEnumsTest, boxingMayChangeInstanceOfWhereEnumAndIntegerDiffer) {
+  auto store = create_enum_store();
+  const auto* bar = DexType::get_type("LBar;");
+  const auto* bars = type::make_array_type(bar);
+  const auto changes = [](const DexType* type, const char* test) {
+    return optimize_enums::boxing_may_change_instance_of(
+        type, DexType::make_type(test));
+  };
+  // A `Bar` constant and its `Integer` replacement both pass these tests.
+  EXPECT_FALSE(changes(bar, "Ljava/lang/Object;"));
+  EXPECT_FALSE(changes(bar, "Ljava/lang/Comparable;"));
+  EXPECT_FALSE(changes(bar, "Ljava/io/Serializable;"));
+  // Exactly one of the two passes each of these tests.
+  EXPECT_TRUE(changes(bar, "Ljava/lang/Number;"));
+  EXPECT_TRUE(changes(bar, "Ljava/lang/Integer;"));
+  EXPECT_TRUE(changes(bar, "Ljava/lang/Enum;"));
+  EXPECT_TRUE(changes(bar, "LBar;"));
+  // Arrays: every array is an `Object` and `Serializable`, and arrays of the
+  // same rank compare by their element types.
+  EXPECT_FALSE(changes(bars, "Ljava/lang/Object;"));
+  EXPECT_FALSE(changes(bars, "Ljava/io/Serializable;"));
+  EXPECT_FALSE(changes(bars, "[Ljava/lang/Object;"));
+  EXPECT_TRUE(changes(bars, "[Ljava/lang/Number;"));
+  EXPECT_FALSE(changes(bars, "[I"));
+}
+
 TEST_F(OptimizeEnumsTest, analyzeRConstMembers) {
   DexStoresVector stores({create_enum_store()});
   auto scope = build_class_scope(stores);

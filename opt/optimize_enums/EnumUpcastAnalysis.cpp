@@ -77,29 +77,6 @@ UnorderedSet<const DexType*> discard_primitives(const EnumTypes& types) {
   return res;
 }
 
-// Boxing replaces a value of the candidate enum, or array of them, `type` with
-// an Integer, or an Integer array. Whether `instance-of test` holds changes
-// only where the two disagree on it, e.g. for `Number` or `Enum` but not
-// `Object`, `Comparable` or `String`.
-bool boxing_may_change_instance_of(const DexType* type, const DexType* test) {
-  while (type::is_array(type)) {
-    if (!type::is_array(test)) {
-      // Both arrays are instances of `Object`, `Cloneable` and `Serializable`,
-      // and of nothing else that is not an array.
-      return false;
-    }
-    type = type::make_array_component_type(type);
-    test = type::make_array_component_type(test);
-  }
-  if (type::is_primitive(test)) {
-    return false;
-  }
-  auto as_enum = type::is_instance_of_if_known(type, test);
-  auto as_integer =
-      type::is_instance_of_if_known(type::java_lang_Integer(), test);
-  return !as_enum || !as_integer || *as_enum != *as_integer;
-}
-
 // Whether a value of `type` may be an Integer, which boxing may make identical
 // to a boxed enum constant: for `Object` or `Number`, not for `String` or an
 // app class. Any interface may, since the verifier does not check interface
@@ -998,6 +975,25 @@ bool is_static_method_on_enum_class(const DexMethodRef* ref) {
 } // namespace
 
 namespace optimize_enums {
+
+bool boxing_may_change_instance_of(const DexType* type, const DexType* test) {
+  while (type::is_array(type)) {
+    if (!type::is_array(test)) {
+      // Both arrays are instances of `Object`, `Cloneable` and `Serializable`,
+      // and of nothing else that is not an array.
+      return false;
+    }
+    type = type::make_array_component_type(type);
+    test = type::make_array_component_type(test);
+  }
+  if (type::is_primitive(test)) {
+    return false;
+  }
+  auto as_enum = type::is_instance_of_if_known(type, test);
+  auto as_integer =
+      type::is_instance_of_if_known(type::java_lang_Integer(), test);
+  return !as_enum || !as_integer || *as_enum != *as_integer;
+}
 
 /**
  * Analyze all the instructions that may involve object or type and handle

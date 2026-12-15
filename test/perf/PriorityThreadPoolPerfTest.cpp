@@ -34,6 +34,7 @@ namespace {
 
 // Busy work the optimizer cannot remove.
 void burn(size_t iterations) {
+  // NOLINTNEXTLINE(facebook-hte-Volatile): optimization barrier for benchmark
   volatile size_t sink = 0;
   for (size_t i = 0; i < iterations; ++i) {
     sink = sink + i;

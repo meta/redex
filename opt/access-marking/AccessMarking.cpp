@@ -14,6 +14,7 @@
 #include "FieldOpTracker.h"
 #include "IRCode.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "ReachableClasses.h"
 #include "Resolver.h"
@@ -139,10 +140,22 @@ ConcurrentSet<DexMethod*> find_private_methods(
               method_handle == nullptr
                   ? resolve_method(method_ref, opcode_to_search(opcode), caller)
                   : resolve_method_handle(method_handle, caller);
+          if (callee == nullptr) {
+            return;
+          }
           // A same-class handle may still name a private method: from ART 8.0
           // on, a private method behind an invoke-instance or invoke-interface
           // handle is called directly, whatever the receiver's class.
-          if (callee == nullptr || callee->get_class() == caller->get_class()) {
+          //
+          // Do not make a method private if a call or method handle in
+          // `no_optimizations` code resolves to it, even in the method's own
+          // class. A virtual or interface call to a private method does not
+          // link, and the mark forbids `fix_call_sites_private` from turning
+          // such a call into an `invoke-direct`. The check also covers static
+          // calls, direct calls and method handles in marked code, which would
+          // need no such change.
+          if (callee->get_class() == caller->get_class() &&
+              method::is_optimizable(caller)) {
             return;
           }
           candidates.erase(callee);
@@ -154,6 +167,8 @@ ConcurrentSet<DexMethod*> find_private_methods(
 
 void fix_call_sites_private(const std::vector<DexClass*>& scope,
                             const ConcurrentSet<DexMethod*>& privates) {
+  // `find_private_methods` leaves every method that code marked
+  // `no_optimizations` calls out of `privates`, so such code stays unchanged.
   walk::parallel::code(scope, [&](DexMethod* caller, IRCode& code) {
     always_assert(code.cfg_built());
     auto& cfg = code.cfg();

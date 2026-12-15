@@ -376,8 +376,23 @@ class MultipleCalleeBaseStrategy : public SingleCalleeStrategy {
 
 class CompleteCallGraphStrategy : public MultipleCalleeBaseStrategy {
  public:
-  explicit CompleteCallGraphStrategy(const method_override_graph::Graph&,
-                                     const Scope& scope);
+  // Which no-argument constructors the complete call graph makes roots.
+  enum class ArglessConstructors {
+    // All of them, in case reflection instantiates their class.
+    // RemoveUnreachablePass keeps them in reachable classes by default for the
+    // same reason.
+    kAll,
+    // Only those that another rule makes roots, as for any other method: a
+    // keep rule that forbids deleting the constructor, or a method handle that
+    // may call it. Code that instantiates a class by reflection needs such a
+    // keep rule (website/docs/fb/faq/specbreaker.md, L07 and L08).
+    kRoots,
+  };
+
+  explicit CompleteCallGraphStrategy(
+      const method_override_graph::Graph&,
+      const Scope& scope,
+      ArglessConstructors argless_constructors = ArglessConstructors::kAll);
   CallSites get_callsites(const DexMethod* method) const override;
   RootAndDynamic get_roots() const override;
 
@@ -396,6 +411,9 @@ class CompleteCallGraphStrategy : public MultipleCalleeBaseStrategy {
 
   using MultipleCalleeBaseStrategy::
       get_ordered_overriding_methods_with_code_or_native;
+
+ private:
+  ArglessConstructors m_argless_constructors;
 };
 
 /*

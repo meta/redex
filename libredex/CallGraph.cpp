@@ -295,8 +295,11 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
 }
 
 CompleteCallGraphStrategy::CompleteCallGraphStrategy(
-    const mog::Graph& method_override_graph, const Scope& scope)
-    : MultipleCalleeBaseStrategy(method_override_graph, scope) {}
+    const mog::Graph& method_override_graph,
+    const Scope& scope,
+    ArglessConstructors argless_constructors)
+    : MultipleCalleeBaseStrategy(method_override_graph, scope),
+      m_argless_constructors(argless_constructors) {}
 
 std::vector<CompleteCallGraphStrategy::InvokeTarget>
 CompleteCallGraphStrategy::get_invoke_targets(const DexMethod* method) const {
@@ -360,7 +363,8 @@ RootAndDynamic CompleteCallGraphStrategy::get_roots() const {
   walk::methods(m_scope, [&](DexMethod* method) {
     const bool is_method_handle_callee = method_handle_pins.is_callee(method);
     if (root(method) || is_method_handle_callee || method::is_clinit(method) ||
-        method::is_argless_init(method)) {
+        (m_argless_constructors == ArglessConstructors::kAll &&
+         method::is_argless_init(method))) {
       roots.insert(method);
     }
     if (!root(method) && !is_method_handle_callee &&

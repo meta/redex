@@ -545,3 +545,18 @@ TEST_F(CallGraphTest, test_single_callee_graph_links_call_of_non_true_virtual) {
   EXPECT_THAT(get_callees(graph, calls_value),
               ::testing::UnorderedElementsAre(value));
 }
+
+TEST_F(CallGraphTest,
+       test_kRoots_does_not_root_constructors_just_for_having_no_arguments) {
+  using Strategy = call_graph::CompleteCallGraphStrategy;
+  auto all = Strategy(*method_override_graph, scope).get_roots().roots;
+  auto roots_only = Strategy(*method_override_graph, scope,
+                             Strategy::ArglessConstructors::kRoots)
+                        .get_roots()
+                        .roots;
+  // No keep rule makes Extended's constructor a root, so only `kAll` counts
+  // it among the call graph's roots.
+  EXPECT_TRUE(all.count(extended_init));
+  EXPECT_FALSE(roots_only.count(extended_init));
+  EXPECT_TRUE(roots_only.count(clinit));
+}

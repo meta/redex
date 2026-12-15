@@ -65,6 +65,7 @@
   FOR_EACH(java_lang_Object_finalize, "Ljava/lang/Object;.finalize:()V")      \
   FOR_EACH(java_lang_Object_equals,                                           \
            "Ljava/lang/Object;.equals:(Ljava/lang/Object;)Z")                 \
+  FOR_EACH(java_lang_Object_hashCode, "Ljava/lang/Object;.hashCode:()I")      \
   FOR_EACH(java_lang_Enum_ctor,                                               \
            "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")                  \
   FOR_EACH(java_lang_Enum_ordinal, "Ljava/lang/Enum;.ordinal:()I")            \
@@ -76,6 +77,8 @@
   FOR_EACH(java_lang_Enum_hashCode, "Ljava/lang/Enum;.hashCode:()I")          \
   FOR_EACH(java_lang_Enum_toString,                                           \
            "Ljava/lang/Enum;.toString:()Ljava/lang/String;")                  \
+  FOR_EACH(java_lang_Comparable_compareTo,                                    \
+           "Ljava/lang/Comparable;.compareTo:(Ljava/lang/Object;)I")          \
   FOR_EACH(java_lang_Integer_valueOf,                                         \
            "Ljava/lang/Integer;.valueOf:(I)Ljava/lang/Integer;")              \
   FOR_EACH(java_lang_Integer_intValue, "Ljava/lang/Integer;.intValue:()I")    \

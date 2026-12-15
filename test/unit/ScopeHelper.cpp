@@ -40,152 +40,51 @@ DexClass* create_java_lang_object() {
   // public final java.lang.Object.wait(J)V
   // public final native java.lang.Object.wait(JI)V
 
-  // required sigs
+  // Loading the well-known methods may already have created a pure ref for
+  // one of these methods. `DexClass::add_method` accepts only a definition,
+  // so a pure ref becomes an external method definition first.
+  const auto add_method = [&](const char* name, DexProto* proto,
+                              DexAccessFlags access) {
+    auto* method = DexMethod::make_method_downcast(
+        obj_t, DexString::make_string(name), proto);
+    if (!method->is_concrete() && !method->is_external()) {
+      method->set_access(access);
+      method->set_virtual(true);
+      method->set_external();
+    }
+    obj_cls->add_method(method);
+  };
+
   auto* void_args = DexTypeList::make_type_list({});
-  auto* void_object = DexProto::make_proto(type::java_lang_Object(), void_args);
-  auto* object_bool = DexProto::make_proto(
-      type::_boolean(),
-      DexTypeList::make_type_list({type::java_lang_Object()}));
   auto* void_void = DexProto::make_proto(type::_void(), void_args);
-  auto* void_class = DexProto::make_proto(type::java_lang_Class(), void_args);
-  auto* void_int = DexProto::make_proto(type::_int(), void_args);
-  auto* void_string = DexProto::make_proto(type::java_lang_String(), void_args);
-  auto* long_void = DexProto::make_proto(
-      type::_void(), DexTypeList::make_type_list({type::_long()}));
-  auto* long_int_void = DexProto::make_proto(
-      type::_void(),
-      DexTypeList::make_type_list({type::_long(), type::_int()}));
-
-  // required names
-  const auto* clone = DexString::make_string("clone");
-  const auto* equals = DexString::make_string("equals");
-  const auto* finalize = DexString::make_string("finalize");
-  const auto* getClass = DexString::make_string("getClass");
-  const auto* hashCode = DexString::make_string("hashCode");
-  const auto* notify = DexString::make_string("notify");
-  const auto* notifyAll = DexString::make_string("notifyAll");
-  const auto* toString = DexString::make_string("toString");
-  const auto* wait = DexString::make_string("wait");
-
-  // protected java.lang.Object.clone()Ljava/lang/Object;
-  auto* method = dynamic_cast<DexMethod*>(
-      DexMethod::make_method(obj_t, clone, void_object));
-  method->set_access(ACC_PROTECTED);
-  method->set_virtual(true);
-  method->set_external();
-  obj_cls->add_method(method);
-
-  // public java.lang.Object.equals(Ljava/lang/Object;)Z
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::make_method(obj_t, equals, object_bool));
-  method->set_access(ACC_PUBLIC);
-  method->set_virtual(true);
-  method->set_external();
-  obj_cls->add_method(method);
-
-  // protected java.lang.Object.finalize()V
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::make_method(obj_t, finalize, void_void));
-  method->set_access(ACC_PROTECTED);
-  method->set_virtual(true);
-  method->set_external();
-  obj_cls->add_method(method);
-
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::get_method(obj_t, getClass, void_class));
-  if (method == nullptr) {
-    // public final native java.lang.Object.getClass()Ljava/lang/Class;
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, getClass, void_class));
-    method->set_access(ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::get_method(obj_t, hashCode, void_int));
-  if (method == nullptr) {
-    // public native java.lang.Object.hashCode()I
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, hashCode, void_int));
-    method->set_access(ACC_PUBLIC | ACC_NATIVE);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method =
-      dynamic_cast<DexMethod*>(DexMethod::get_method(obj_t, notify, void_void));
-  if (method == nullptr) {
-    // public final native java.lang.Object.notify()V
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, notify, void_void));
-    method->set_access(ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::get_method(obj_t, notifyAll, void_void));
-  if (method == nullptr) {
-    // public final native java.lang.Object.notifyAll()V
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, notifyAll, void_void));
-    method->set_access(ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::get_method(obj_t, toString, void_string));
-  if (method == nullptr) {
-    // public java.lang.Object.toString()Ljava/lang/String;
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, toString, void_string));
-    method->set_access(ACC_PUBLIC);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method =
-      dynamic_cast<DexMethod*>(DexMethod::get_method(obj_t, wait, void_void));
-  if (method == nullptr) {
-    // public final java.lang.Object.wait()V
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, wait, void_void));
-    method->set_access(ACC_PUBLIC | ACC_FINAL);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method =
-      dynamic_cast<DexMethod*>(DexMethod::get_method(obj_t, wait, long_void));
-  if (method == nullptr) {
-    // public final java.lang.Object.wait(J)V
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, wait, long_void));
-    method->set_access(ACC_PUBLIC | ACC_FINAL);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
-
-  method = dynamic_cast<DexMethod*>(
-      DexMethod::get_method(obj_t, wait, long_int_void));
-  if (method == nullptr) {
-    // public final native java.lang.Object.wait(JI)V
-    method = dynamic_cast<DexMethod*>(
-        DexMethod::make_method(obj_t, wait, long_int_void));
-    method->set_access(ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
-    method->set_virtual(true);
-    method->set_external();
-  }
-  obj_cls->add_method(method);
+  add_method("clone", DexProto::make_proto(type::java_lang_Object(), void_args),
+             ACC_PROTECTED);
+  add_method("equals",
+             DexProto::make_proto(
+                 type::_boolean(),
+                 DexTypeList::make_type_list({type::java_lang_Object()})),
+             ACC_PUBLIC);
+  add_method("finalize", void_void, ACC_PROTECTED);
+  add_method("getClass",
+             DexProto::make_proto(type::java_lang_Class(), void_args),
+             ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
+  add_method("hashCode", DexProto::make_proto(type::_int(), void_args),
+             ACC_PUBLIC | ACC_NATIVE);
+  add_method("notify", void_void, ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
+  add_method("notifyAll", void_void, ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
+  add_method("toString",
+             DexProto::make_proto(type::java_lang_String(), void_args),
+             ACC_PUBLIC);
+  add_method("wait", void_void, ACC_PUBLIC | ACC_FINAL);
+  add_method("wait",
+             DexProto::make_proto(type::_void(),
+                                  DexTypeList::make_type_list({type::_long()})),
+             ACC_PUBLIC | ACC_FINAL);
+  add_method("wait",
+             DexProto::make_proto(
+                 type::_void(),
+                 DexTypeList::make_type_list({type::_long(), type::_int()})),
+             ACC_PUBLIC | ACC_FINAL | ACC_NATIVE);
 
   return obj_cls;
 }

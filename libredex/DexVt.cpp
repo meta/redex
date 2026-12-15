@@ -16,7 +16,6 @@
 #include <unordered_map>
 
 #include <boost/io/quoted.hpp>
-#include <boost/locale/encoding_utf.hpp>
 #include <json/value.h>
 #include <json/writer.h>
 #include <memory>
@@ -57,20 +56,7 @@ namespace {
 // Descriptors are interned MUTF-8, while JsonCpp accepts UTF-8. Decode before
 // serialization so supplementary identifiers retain their catalog join key.
 std::string json_descriptor(const std::string& value) {
-  std::string result;
-  const char* ptr = value.c_str();
-  while (*ptr != '\0') {
-    char32_t cp = mutf8_next_code_point(ptr);
-    if (cp >= 0xd800 && cp <= 0xdbff) {
-      always_assert_log(*ptr != '\0', "Unpaired surrogate in descriptor");
-      const auto low = mutf8_next_code_point(ptr);
-      always_assert_log(low >= 0xdc00 && low <= 0xdfff,
-                        "Invalid surrogate in descriptor");
-      cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
-    }
-    result += boost::locale::conv::utf_to_utf<char>(&cp, &cp + 1);
-  }
-  return result;
+  return mutf8_to_utf8(value);
 }
 
 // The deobfuscated method name is fully-qualified ("Lclass;.name:proto"); strip

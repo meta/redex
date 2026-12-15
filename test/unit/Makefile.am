@@ -251,6 +251,7 @@ check_PROGRAMS = \
     rename_classes_v2_test \
     renamer_test \
     resolver_test \
+    resolve_absent_class_lookups_test \
     resolve_proguard_value_test \
     resource_inlining_test \
     resource_value_merging \
@@ -887,6 +888,7 @@ rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
 renamer_test_SOURCES = RenamerTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 
 resolver_test_SOURCES = ResolverTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+resolve_absent_class_lookups_test_SOURCES = ResolveAbsentClassLookupsTest.cpp ScopeHelper.cpp
 resolve_proguard_value_test_SOURCES = ResolveProguardAssumeValuesTest.cpp ScopeHelper.cpp
 
 resource_inlining_test_SOURCES = ResourceInliningTest.cpp ScopeHelper.cpp arsc/TestStructures.cpp

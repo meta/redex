@@ -535,6 +535,7 @@ libopt_la_SOURCES = \
 	opt/resolve-refs/ExternalRefsManglingPass.cpp \
 	opt/resolve-refs/SpecializeRtype.cpp \
 	opt/result-propagation/ResultPropagation.cpp \
+	opt/resolve-absent-class-lookups/ResolveAbsentClassLookups.cpp \
 	opt/resolve-proguard-values/ResolveProguardAssumeValues.cpp \
 	opt/resources-inlining-pass/ResourcesInliningPass.cpp \
 	opt/resource-value-merging-pass/ResourceValueMergingPass.cpp \

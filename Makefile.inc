@@ -83,6 +83,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/remove-unused-fields \
 	-I$(top_srcdir)/opt/renameclasses \
 	-I$(top_srcdir)/opt/reorder-interfaces \
+	-I$(top_srcdir)/opt/resolve-absent-class-lookups \
 	-I$(top_srcdir)/opt/resolve-proguard-values \
 	-I$(top_srcdir)/opt/resolve-refs \
 	-I$(top_srcdir)/opt/resources-inlining-pass \

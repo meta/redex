@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "Creators.h"
+#include "DexAnnotation.h"
 #include "DexClass.h"
+#include "ProguardConditional.h"
 #include "ProguardConfiguration.h"
 #include "ProguardMap.h"
 #include "ProguardMatcher.h"
@@ -21,6 +23,7 @@
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "Show.h"
+#include "TypeUtil.h"
 
 using namespace keep_rules;
 
@@ -452,4 +455,262 @@ TEST_F(ProguardMatcherTest,
   EXPECT_TRUE(root(ret_cls));
   EXPECT_TRUE(can_delete(a_cls));
   EXPECT_TRUE(can_rename(a_cls));
+}
+
+namespace {
+using conditional::Captures;
+using conditional::ClassIndex;
+using conditional::CompiledCondition;
+
+class CompiledConditionalTest : public ProguardMatcherTest {
+ public:
+  static ClassSpecification condition(const std::string& text) {
+    std::istringstream input(text + " -keep class Target");
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    auto stats = proguard_parser::parse(input, &config);
+    EXPECT_EQ(0, stats.parse_errors);
+    EXPECT_EQ(1, config.conditional_rules.size());
+    return config.conditional_rules.at(0).if_spec;
+  }
+
+  static DexField* field(DexClass* cls,
+                         const std::string& name,
+                         DexAccessFlags access = ACC_PUBLIC | ACC_STATIC) {
+    auto* result = DexField::make_field(name)->make_concrete(access);
+    result->set_deobfuscated_name(name);
+    cls->add_field(result);
+    return result;
+  }
+  static DexMethod* method(DexClass* cls, const std::string& name) {
+    auto* result =
+        DexMethod::make_method(name)->make_concrete(ACC_PUBLIC, false);
+    result->set_deobfuscated_name(name);
+    cls->add_method(result);
+    return result;
+  }
+  // Stands in for production's ProGuard-map and class-hierarchy lookups.
+  static ClassIndex index_of(const std::vector<DexClass*>& classes) {
+    return {classes,
+            [classes](const std::string& descriptor) -> const DexType* {
+              if (auto* type = DexType::get_type(descriptor)) {
+                return type;
+              }
+              for (auto* cls : classes) {
+                if (cls->get_deobfuscated_name_or_empty() == descriptor) {
+                  return cls->get_type();
+                }
+              }
+              return nullptr;
+            },
+            [classes](const DexType* parent) {
+              std::vector<DexClass*> result;
+              for (auto* cls : classes) {
+                if (cls->get_type() != parent &&
+                    type::check_cast(cls->get_type(), parent)) {
+                  result.push_back(cls);
+                }
+              }
+              return result;
+            }};
+  }
+  static std::vector<Captures> captures(const CompiledCondition& compiled,
+                                        const ClassIndex& index) {
+    std::vector<Captures> result;
+    for (const auto& binding : compiled.match(index).bindings) {
+      result.push_back(binding.captures);
+    }
+    return result;
+  }
+};
+} // namespace
+
+TEST_F(CompiledConditionalTest, LazyClassCaptures) {
+  auto* cls = create_class("Lp/A$B$C;");
+  CompiledCondition compiled(condition("-if class p.A**$*"));
+  EXPECT_EQ((std::vector<Captures>{{"", "B$C"}}),
+            captures(compiled, index_of({cls})));
+}
+
+TEST_F(CompiledConditionalTest, MultipleFieldWitnessesAndTypeBeforeName) {
+  auto* cls = create_class("Lp/M2;");
+  field(cls, "Lp/M2;.na:Lp/X2a;");
+  field(cls, "Lp/M2;.nb:Lp/X2b;");
+  CompiledCondition compiled(condition("-if class p.M2 { static p.X2* *; }"));
+  EXPECT_EQ((std::vector<Captures>{{"a", "na"}, {"b", "nb"}}),
+            captures(compiled, index_of({cls})));
+}
+
+TEST_F(CompiledConditionalTest, ReturnNameArgumentsAndMemberSourceOrder) {
+  auto* cls = create_class("Lp/M4;");
+  method(cls, "Lp/M4;.getThing:([Ljava/lang/String;I)I");
+  field(cls, "Lp/M4;.nmSuffix:Ljava/lang/String;");
+  CompiledCondition compiled(
+      condition("-if class p.M4 { % get*(***,%); java.lang.String nm*; }"));
+  EXPECT_EQ((std::vector<Captures>{
+                {"int", "Thing", "java.lang.String[]", "int", "Suffix"}}),
+            captures(compiled, index_of({cls})));
+  CompiledCondition ellipsis(
+      condition("-if class p.M4 { % getThing(...); java.lang.String nm*; }"));
+  EXPECT_EQ(2, ellipsis.capture_count());
+  EXPECT_EQ((std::vector<Captures>{{"int", "Suffix"}}),
+            captures(ellipsis, index_of({cls})));
+}
+
+TEST_F(CompiledConditionalTest, CandidateSelectionAndFullCondition) {
+  auto* root = create_class("Lp/Root;");
+  auto* child = create_class("Lp/Child;", "Lp/Root;");
+  auto* grandchild = create_class("Lp/Grandchild;", "Lp/Child;");
+  auto* unrelated = create_class("Lp/Unrelated;");
+  auto index = index_of({root, child, grandchild, unrelated});
+  auto exact = condition("-if class p.Child");
+  EXPECT_FALSE(CompiledCondition(exact).class_capture());
+  EXPECT_EQ((std::vector<DexClass*>{child}), index.candidates(exact));
+  auto derived = condition("-if class * extends p.Root");
+  EXPECT_EQ(2, index.candidates(derived).size());
+  EXPECT_EQ(2, CompiledCondition(derived).match(index).bindings.size());
+  auto guarded = condition("-if public class p.Child");
+  EXPECT_TRUE(CompiledCondition(guarded).match(index).bindings.empty());
+}
+
+TEST_F(CompiledConditionalTest, AnyMemberMeansFieldOrMethodAndDeduplicates) {
+  auto* only_method = create_class("Lp/OnlyMethod;");
+  method(only_method, "Lp/OnlyMethod;.run:()V");
+  auto* only_field = create_class("Lp/OnlyField;");
+  field(only_field, "Lp/OnlyField;.a:I");
+  field(only_field, "Lp/OnlyField;.b:I");
+  auto* empty = create_class("Lp/Empty;");
+  CompiledCondition compiled(condition("-if class * { *; }"));
+  EXPECT_EQ(std::optional<size_t>{0}, compiled.class_capture());
+  EXPECT_EQ(2, compiled.match(index_of({only_method, only_field, empty}))
+                   .bindings.size());
+  CompiledCondition static_member(condition("-if class * { static *; }"));
+  EXPECT_TRUE(static_member.match(index_of({only_method})).bindings.empty());
+  EXPECT_EQ(1, static_member.match(index_of({only_field})).bindings.size());
+}
+
+TEST_F(CompiledConditionalTest, DeobfuscatedNamesAndFailedWitnessIsolation) {
+  auto* cls = create_class("La;");
+  cls->set_deobfuscated_name("Lp/Original;");
+  auto* a = field(cls, "La;.a:I");
+  a->set_deobfuscated_name("Lp/Original;.wrong:Lp/XBad;");
+  auto* b = field(cls, "La;.b:I");
+  b->set_deobfuscated_name("Lp/Original;.goodName:Lp/XGood;");
+  CompiledCondition compiled(condition("-if class p.Original { p.X* good*; }"));
+  EXPECT_EQ((std::vector<Captures>{{"Good", "Name"}}),
+            captures(compiled, index_of({cls})));
+}
+
+TEST_F(CompiledConditionalTest, BindingLimitHasDiagnostic) {
+  auto* cls = create_class("Lp/Large;");
+  for (size_t i = 0; i < 1024; ++i) {
+    field(cls, "Lp/Large;.f" + std::to_string(i) + ":I");
+  }
+  CompiledCondition compiled(condition("-if class p.Large { int *; }"));
+  auto result = compiled.match(index_of({cls}));
+  EXPECT_EQ(1024, result.bindings.size());
+  EXPECT_FALSE(result.exceeded);
+  field(cls, "Lp/Large;.f1024:I");
+  result = compiled.match(index_of({cls}));
+  EXPECT_TRUE(result.bindings.empty());
+  EXPECT_TRUE(result.exceeded);
+  result = compiled.match(index_of({cls}), true);
+  EXPECT_EQ(1, result.bindings.size());
+  EXPECT_FALSE(result.exceeded);
+  std::vector<bool> unused(compiled.capture_count(), false);
+  result = compiled.match(index_of({cls}), false, &unused);
+  EXPECT_EQ(1, result.bindings.size());
+  EXPECT_FALSE(result.exceeded);
+}
+
+TEST_F(CompiledConditionalTest, AnnotationGuardsAndExternalHierarchy) {
+  auto* root = create_class("Lp/External;");
+  create_class("Lp/Bridge;", "Lp/External;");
+  auto* child = create_class("Lp/Child;", "Lp/Bridge;");
+  auto annotate = [](DexClass* cls, const std::string& name) {
+    auto set = std::make_unique<DexAnnotationSet>();
+    set->add_annotation(
+        std::make_unique<DexAnnotation>(DexType::make_type(name), DAV_RUNTIME));
+    EXPECT_TRUE(cls->attach_annotation_set(std::move(set)));
+  };
+  annotate(root, "Lp/ParentTag;");
+  annotate(child, "Lp/ChildTag;");
+  field(child, "Lp/Child;.value:I");
+  auto index = index_of({child});
+  auto spec =
+      condition("-if @p.Child* class * extends @p.Parent* p.External { *; }");
+  EXPECT_EQ((std::vector<DexClass*>{child}), index.candidates(spec));
+  EXPECT_EQ((std::vector<Captures>{{"Tag", "p.Child", "Tag"}}),
+            captures(CompiledCondition(spec), index));
+  CompiledCondition missing(condition("-if @p.Missing class p.Child"));
+  EXPECT_TRUE(missing.match(index).bindings.empty());
+}
+
+TEST_F(CompiledConditionalTest, AnyMemberSharesAnnotationCaptureIndex) {
+  auto* cls = create_class("Lp/Members;");
+  auto* member =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("Lp/Members;.run:()V"));
+  ASSERT_NE(nullptr, member);
+  auto set = std::make_unique<DexAnnotationSet>();
+  set->add_annotation(std::make_unique<DexAnnotation>(
+      DexType::make_type("Lp/TagOne;"), DAV_RUNTIME));
+  ASSERT_TRUE(member->attach_annotation_set(std::move(set)));
+  cls->add_method(member->make_concrete(ACC_PUBLIC, false));
+  CompiledCondition compiled(condition("-if class p.Members { @p.Tag* *; }"));
+  EXPECT_EQ(1, compiled.capture_count());
+  EXPECT_EQ((std::vector<Captures>{{"One"}}),
+            captures(compiled, index_of({cls})));
+}
+
+TEST_F(CompiledConditionalTest, DeobfuscatedAncestorName) {
+  auto* ancestor = create_class("Lx;");
+  ancestor->set_deobfuscated_name("Lp/OriginalAncestor;");
+  auto* cls = create_class("Lp/Child;", "Lx;");
+  CompiledCondition compiled(
+      condition("-if class * extends p.OriginalAncestor"));
+  auto result = compiled.match(index_of({cls, ancestor}));
+  ASSERT_EQ(1, result.bindings.size());
+  EXPECT_EQ(cls, result.bindings.front().cls);
+}
+
+TEST_F(CompiledConditionalTest, ParallelBindingLimitAndFirstWitness) {
+  std::vector<DexClass*> classes(8194);
+  for (size_t i = 0; i < classes.size(); ++i) {
+    classes[i] = create_class("Lp/Parallel" + std::to_string(i) + ";");
+  }
+  field(classes.at(4097), "Lp/Parallel4097;.a:I");
+  field(classes.at(4097), "Lp/Parallel4097;.b:I");
+  for (size_t i = 0; i < 1025; ++i) {
+    field(classes.at(8193), "Lp/Parallel8193;.f" + std::to_string(i) + ":I");
+  }
+  auto index = index_of(classes);
+  CompiledCondition compiled(condition("-if class * { int *; }"));
+  auto result = compiled.match(index);
+  EXPECT_TRUE(result.bindings.empty());
+  EXPECT_TRUE(result.exceeded);
+  result = compiled.match(index, true);
+  ASSERT_EQ(1, result.bindings.size());
+  EXPECT_EQ(classes.at(4097), result.bindings.front().cls);
+  EXPECT_FALSE(result.exceeded);
+  std::vector<bool> unused(compiled.capture_count(), false);
+  result = compiled.match(index, false, &unused);
+  EXPECT_EQ(2, result.bindings.size());
+  EXPECT_FALSE(result.exceeded);
+}
+
+TEST_F(CompiledConditionalTest, EmptyArgumentsOnlyMatchZeroArgumentMethods) {
+  auto* zero = create_class("Lp/ZeroArgs;");
+  method(zero, "Lp/ZeroArgs;.f:()V");
+  auto* one = create_class("Lp/OneArg;");
+  method(one, "Lp/OneArg;.f:(I)V");
+  auto index = index_of({zero, one});
+  CompiledCondition exact(condition("-if class p.* { void f(); }"));
+  auto matches = exact.match(index);
+  ASSERT_EQ(1, matches.bindings.size());
+  EXPECT_EQ(zero, matches.bindings.front().cls);
+  EXPECT_EQ((std::vector<Captures>{{"ZeroArgs"}}), captures(exact, index));
+  CompiledCondition any(condition("-if class p.* { void f(...); }"));
+  EXPECT_EQ(2, any.match(index).bindings.size());
+  CompiledCondition member(condition("-if class p.* { <methods>; }"));
+  EXPECT_EQ(2, member.match(index).bindings.size());
 }

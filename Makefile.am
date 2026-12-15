@@ -214,6 +214,7 @@ libredex_la_SOURCES = \
 	service/points-to-semantics/PointsToSemantics.cpp \
 	service/points-to-semantics/PointsToSemanticsUtils.cpp \
 	libredex/PrintSeeds.cpp \
+	libredex/ProguardConditional.cpp \
 	libredex/ProguardConfiguration.cpp \
 	libredex/ProguardLexer.cpp \
 	libredex/ProguardLineRange.cpp \

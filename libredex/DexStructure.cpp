@@ -7,6 +7,7 @@
 
 #include "DexStructure.h"
 
+#include <algorithm>
 #include <string_view>
 #include <vector>
 
@@ -87,6 +88,45 @@ size_t MethodRefRoom::left() const {
 
 void MethodRefRoom::add(size_t count) {
   always_assert_log(can_add(count), "%zu more method refs, %zu left", count,
+                    left());
+  m_used += count;
+}
+
+FieldRefRoom FieldRefRoom::for_dex(
+    const DexClasses& dex,
+    const init_classes::InitClassesWithSideEffects&
+        init_classes_with_side_effects,
+    size_t reserved_frefs) {
+  UnorderedSet<DexFieldRef*> field_refs;
+  std::vector<const DexType*> init_classes;
+  for (const auto* cls : dex) {
+    cls->gather_fields(field_refs);
+    cls->gather_init_classes(init_classes);
+  }
+  // Matches `DexStructure::resolve_init_classes`.
+  UnorderedSet<const DexType*> pending_init_class_fields;
+  for (const auto* type : init_classes) {
+    const auto* refined_type = init_classes_with_side_effects.refine(type);
+    if (refined_type == nullptr) {
+      continue;
+    }
+    const auto& sfields = type_class(refined_type)->get_sfields();
+    if (std::none_of(sfields.begin(), sfields.end(), [&](DexField* field) {
+          return field_refs.contains(field);
+        })) {
+      pending_init_class_fields.insert(refined_type);
+    }
+  }
+  return FieldRefRoom(field_refs.size() + pending_init_class_fields.size(),
+                      reserved_frefs);
+}
+
+size_t FieldRefRoom::left() const {
+  return m_used >= MAX_FIELD_REFS ? 0 : MAX_FIELD_REFS - m_used;
+}
+
+void FieldRefRoom::add(size_t count) {
+  always_assert_log(can_add(count), "%zu more field refs, %zu left", count,
                     left());
   m_used += count;
 }

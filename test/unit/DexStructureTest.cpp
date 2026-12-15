@@ -121,6 +121,79 @@ TEST_F(DexStructureTest, method_ref_room_for_dex) {
             kMaxMethodRefs - 2 - 5);
 }
 
+TEST_F(DexStructureTest, field_ref_room) {
+  // Held plus reserved field refs take at most 65,535 slots, one below the
+  // 16-bit index space.
+  EXPECT_EQ(FieldRefRoom(0, 0).left(), kMaxFieldRefs - 1);
+  EXPECT_EQ(FieldRefRoom(100, 20).left(), kMaxFieldRefs - 1 - 120);
+  EXPECT_TRUE(FieldRefRoom(kMaxFieldRefs - 2, 0).can_add());
+  EXPECT_FALSE(FieldRefRoom(kMaxFieldRefs - 2, 0).can_add(2));
+  EXPECT_FALSE(FieldRefRoom(kMaxFieldRefs - 2, 1).can_add());
+  EXPECT_FALSE(FieldRefRoom(kMaxFieldRefs - 1, 0).can_add());
+  EXPECT_TRUE(FieldRefRoom(kMaxFieldRefs - 1, 0).can_add(0));
+  EXPECT_EQ(FieldRefRoom(kMaxFieldRefs, 1).left(), 0);
+
+  FieldRefRoom room(kMaxFieldRefs - 4, 1);
+  room.add();
+  EXPECT_EQ(room.left(), 1);
+  room.add();
+  EXPECT_FALSE(room.can_add());
+  EXPECT_ANY_THROW(room.add());
+}
+
+TEST_F(DexStructureTest, field_ref_room_for_dex) {
+  // A dex's room counts each field it defines or references once.
+  auto* foo_cls = create_a_class("Lfoo;");
+  auto* m = DexMethod::make_method("Lfoo;.m:()V")
+                ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  m->set_code(assembler::ircode_from_string(R"((
+    (sget "Lbar;.f:I")
+    (move-result-pseudo v0)
+    (sget "Lbar;.f:I")
+    (move-result-pseudo v0)
+    (return-void)
+  ))"));
+  foo_cls->add_method(m);
+  Scope scope{foo_cls};
+  init_classes::InitClassesWithSideEffects init_classes(
+      scope, /* create_init_class_insns */ true);
+  EXPECT_EQ(FieldRefRoom::for_dex({foo_cls}, init_classes, 5).left(),
+            kMaxFieldRefs - 1 - 1 - 5);
+}
+
+TEST_F(DexStructureTest, field_ref_room_for_dex_counts_init_class_fields) {
+  // `Lfoo;` has a static initializer with side effects, so an init-class
+  // instruction for it stays, and lowering it reads a static field of `Lfoo;`.
+  auto* foo_cls = create_a_class("Lfoo;");
+  auto* f =
+      DexField::make_field("Lfoo;.f:I")->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  foo_cls->add_field(f);
+  auto* clinit = DexMethod::make_method("Lfoo;.<clinit>:()V")
+                     ->make_concrete(ACC_STATIC | ACC_CONSTRUCTOR, false);
+  clinit->set_code(assembler::ircode_from_string(R"((
+    (invoke-static () "Lexternal;.run:()V")
+    (return-void)
+  ))"));
+  foo_cls->add_method(clinit);
+  auto* bar_cls = create_a_class("Lbar;");
+  auto* m = DexMethod::make_method("Lbar;.m:()V")
+                ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  m->set_code(assembler::ircode_from_string(R"((
+    (init-class "Lfoo;")
+    (return-void)
+  ))"));
+  bar_cls->add_method(m);
+  Scope scope{foo_cls, bar_cls};
+  init_classes::InitClassesWithSideEffects init_classes(
+      scope, /* create_init_class_insns */ true);
+  // Alone, `Lbar;` needs one field ref of `Lfoo;` once lowered.
+  EXPECT_EQ(FieldRefRoom::for_dex({bar_cls}, init_classes, 0).left(),
+            kMaxFieldRefs - 1 - 1);
+  // With `Lfoo;`, whose field the dex holds already, it needs no more.
+  EXPECT_EQ(FieldRefRoom::for_dex({foo_cls, bar_cls}, init_classes, 0).left(),
+            kMaxFieldRefs - 1 - 1);
+}
+
 TEST_F(DexStructureTest, type_ref_room_for_dex) {
   // A dex's type refs must stay below the limit minus the reserved refs;
   // types the dex already refers to cost nothing.

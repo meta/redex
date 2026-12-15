@@ -9,6 +9,7 @@
 
 #include <variant>
 
+#include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "DexStore.h"
 #include "EnumClinitAnalysis.h"
@@ -23,6 +24,9 @@ struct Stats {
   size_t num_eliminated_kotlin_enum_classes{0};
   size_t num_erased_enum_objs{0};
   size_t num_int_objs{0};
+  // New definitions only, not existing methods that became static or changed
+  // signature. Method pointers remain valid after signature rewriting.
+  UnorderedSet<DexMethod*> created_methods;
 };
 
 /**

@@ -29,6 +29,7 @@
 #include "LiveRange.h"
 #include "LoopInfo.h"
 #include "MatchFlow.h"
+#include "MethodProfiles.h"
 #include "OptimizeEnumsAnalysis.h"
 #include "OptimizeEnumsUnmap.h"
 #include "OptimizeEnumsUnsafeType.h"
@@ -50,7 +51,9 @@
  *   tables (array) as static fields and a static initializer.
  *
  * 2. Try to replace enum objects with boxed Integer objects based on static
- * analysis results.
+ * analysis results. A profile can lack rows for the new helpers. Match its
+ * pending rows after signature rewriting, when they can name a new helper
+ * or a rewritten caller. Fill the helpers' remaining gaps from caller stats.
  *
  * The pass may run more than once in a pipeline. A later run checks the code
  * as the passes in between left it, with the same checks, and boxes the enums
@@ -471,6 +474,20 @@ class OptimizeEnums {
     }
 
     auto stats = optimize_enums::transform_enums(mgr, config, &m_stores);
+    size_t rows_added = 0;
+    if (!stats.created_methods.empty()) {
+      auto& profiles = conf.get_method_profiles();
+      if (profiles.is_initialized()) {
+        // The measured rows can name a new helper or a rewritten caller, so
+        // resolve them after boxing but before filling any missing rows.
+        profiles.process_unresolved_lines();
+        if (profiles.has_stats()) {
+          rows_added = profiles.derive_stats_from_callers(
+              build_class_scope(m_stores), stats.created_methods);
+        }
+      }
+    }
+    mgr.incr_metric("num_derived_method_profile_stats", rows_added);
     m_stats.num_enum_objs = stats.num_erased_enum_objs;
     m_stats.num_int_objs = stats.num_int_objs;
     m_stats.num_enum_classes = config.candidate_enums.size();

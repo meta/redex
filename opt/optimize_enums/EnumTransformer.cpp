@@ -177,6 +177,16 @@ struct EnumUtil {
 
   explicit EnumUtil(const Config& config) : m_config(config) {}
 
+  // Helpers are materialized serially outside the parallel call-site rewrite.
+  void add_created_method(DexClass* cls, DexMethod* method) {
+    cls->add_method(method);
+    m_created_methods.insert(method);
+  }
+
+  UnorderedSet<DexMethod*> take_created_methods() {
+    return std::move(m_created_methods);
+  }
+
   /**
    * A boxed enum's number of constants and a copy of the first source block of
    * its `<clinit>`, taken before the pass changes that method.
@@ -405,6 +415,8 @@ struct EnumUtil {
   }
 
  private:
+  UnorderedSet<DexMethod*> m_created_methods;
+
   /**
    * A holder class for the boxed values [first, first + count): one fN field
    * per value and a $VALUES array of the same objects, both filled in
@@ -561,7 +573,7 @@ struct EnumUtil {
         DexMethod::make_method(cls->get_type(), CLINIT_METHOD_STR, proto)
             ->make_concrete(ACC_STATIC | ACC_CONSTRUCTOR, false);
     method->set_code(std::make_unique<IRCode>());
-    cls->add_method(method);
+    add_created_method(cls, method);
     method->set_deobfuscated_name(show_deobfuscated(method));
     auto* code = method->get_code();
 
@@ -618,7 +630,7 @@ struct EnumUtil {
                             ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
     auto* integer_array_type = method->get_proto()->get_rtype();
     method->set_code(std::make_unique<IRCode>(method, 0));
-    cls->add_method(method);
+    add_created_method(cls, method);
     method->set_deobfuscated_name(show_deobfuscated(method));
     method->get_code()->build_cfg();
     auto& cfg = method->get_code()->cfg();
@@ -1833,6 +1845,10 @@ class EnumTransformer final {
     }
   }
 
+  UnorderedSet<DexMethod*> take_created_methods() {
+    return m_enum_util->take_created_methods();
+  }
+
   uint32_t get_int_objs_count() { return m_int_objs; }
   size_t get_enum_utils_holders_count() { return m_enum_util->m_num_holders; }
   uint32_t get_enum_objs_count() { return m_enum_objs; }
@@ -1961,7 +1977,7 @@ class EnumTransformer final {
     MethodCreator mc(ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(ref->get_class());
-    cls->add_method(method);
+    m_enum_util->add_created_method(cls, method);
     auto* code = method->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -2006,7 +2022,7 @@ class EnumTransformer final {
     MethodCreator mc(ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(ref->get_class());
-    cls->add_method(method);
+    m_enum_util->add_created_method(cls, method);
     auto* code = method->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -2067,7 +2083,7 @@ class EnumTransformer final {
     MethodCreator mc(ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(ref->get_class());
-    cls->add_method(method);
+    m_enum_util->add_created_method(cls, method);
     auto* code = method->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -2126,7 +2142,7 @@ class EnumTransformer final {
     MethodCreator mc(ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(ref->get_class());
-    cls->add_method(method);
+    m_enum_util->add_created_method(cls, method);
     auto* code = method->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -2185,7 +2201,7 @@ class EnumTransformer final {
     MethodCreator mc(method_ref, ACC_STATIC | ACC_PUBLIC);
     auto* method = mc.create();
     auto* cls = type_class(method_ref->get_class());
-    cls->add_method(method);
+    m_enum_util->add_created_method(cls, method);
     auto* code = method->get_code();
     code->build_cfg();
     auto& cfg = code->cfg();
@@ -2623,6 +2639,7 @@ Stats transform_enums(PassManager& mgr,
         stats.num_eliminated_kotlin_enum_classes);
   stats.num_erased_enum_objs = transformer.get_enum_objs_count();
   stats.num_int_objs = transformer.get_int_objs_count();
+  stats.created_methods = transformer.take_created_methods();
   mgr.incr_metric("num_enum_utils_holders",
                   transformer.get_enum_utils_holders_count());
   mgr.incr_metric("num_boxed_enums_with_clinit_side_effects",

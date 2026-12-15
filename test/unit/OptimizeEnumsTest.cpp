@@ -21,6 +21,7 @@
 #include <tuple>
 #include <vector>
 
+#include "BaselineProfile.h"
 #include "ControlFlow.h"
 #include "CppUtil.h"
 #include "Creators.h"
@@ -31,10 +32,12 @@
 #include "EnumConfig.h"
 #include "EnumTransformer.h"
 #include "EnumUpcastAnalysis.h"
+#include "GlobalConfig.h"
 #include "IRAssembler.h"
 #include "IRTypeChecker.h"
 #include "InlineEnumValues.h"
 #include "MethodOverrideGraph.h"
+#include "MethodProfiles.h"
 #include "OptimizeEnums.h"
 #include "OptimizeEnumsAnalysis.h"
 #include "OptimizeEnumsUnsafeType.h"
@@ -849,6 +852,296 @@ std::string read_unsafe_enums(const ConfigFiles& conf) {
   std::stringstream contents;
   contents << in.rdbuf();
   return contents.str();
+}
+
+DexMethod* add_profile_test_method(DexClass* cls, const std::string& code) {
+  auto* method = assembler::method_from_string(code);
+  method->get_code()->build_cfg();
+  cls->add_method(method);
+  return method;
+}
+
+// A helper that takes over enum calls runs where those calls ran: it is as hot
+// as the methods that made them, and stays cold if only cold methods did.
+TEST_F(OptimizeEnumsTest, helpersInheritCallersProfile) {
+  auto store = create_enum_store();
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* name_z = add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.strZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-static (v0) "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+
+  auto* get_z = add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.getZ:()I"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (iget v0 "LBar;.x:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  const method_profiles::Stats hot_stats{100.0, 10.0, 0.0, 21};
+  auto& profiles = conf.get_method_profiles();
+  profiles = method_profiles::MethodProfiles::initialize(
+      method_profiles::COLD_START, {{name_z, hot_stats}, {get_z, hot_stats}});
+  manager.run_passes(stores, conf);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  auto* string_valueof =
+      bar->find_method_from_simple_deobfuscated_name("redex$OE$String_valueOf");
+  ASSERT_NE(string_valueof, nullptr);
+  auto* get_x =
+      bar->find_method_from_simple_deobfuscated_name("redex$OE$get_x");
+  ASSERT_NE(get_x, nullptr);
+  const auto name_stats = conf.get_method_profiles().get_method_stat(
+      method_profiles::COLD_START, name);
+  ASSERT_TRUE(name_stats.has_value());
+  EXPECT_EQ(name_stats->appear_percent, hot_stats.appear_percent);
+  EXPECT_EQ(name_stats->call_count, hot_stats.call_count);
+  baseline_profiles::BaselineProfileConfig profile_config;
+  profile_config.interaction_configs[method_profiles::COLD_START] = {};
+  auto baseline = baseline_profiles::get_default_baseline_profile(
+      build_class_scope(stores), {{"default", profile_config}},
+      conf.get_method_profiles(),
+      /* coldstart_classes */ {},
+      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+  for (auto* helper : {name, get_x}) {
+    auto it = baseline.methods.find(helper);
+    ASSERT_NE(it, baseline.methods.end()) << show(helper);
+    EXPECT_TRUE(it->second.hot) << show(helper);
+  }
+  EXPECT_EQ(baseline.methods.count(string_valueof), 0u);
+}
+
+// A profile can name a caller by the name and signature it has after this
+// pass, with the enum replaced by Integer. That row resolves only once the pass
+// rewrote the signature, and the helper the caller now calls still inherits
+// from it.
+TEST_F(OptimizeEnumsTest, helpersInheritFromCallersUnderRewrittenSignatures) {
+  auto store = create_enum_store();
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* user_type = DexType::make_type("LProfileCaller;");
+  ClassCreator caller_class(user_type);
+  caller_class.set_super(type::java_lang_Object());
+  // A constructor's name does not change when its parameter is rewritten.
+  auto* caller = assembler::method_from_string(R"(
+    (method (public constructor) "LProfileCaller;.<init>:(LBar;)V"
+     (
+      (load-param-object v0)
+      (load-param-object v1)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (invoke-virtual (v1) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v1)
+      (return-void)
+     )
+    )
+  )");
+  caller->get_code()->build_cfg();
+  caller_class.add_method(caller);
+  auto* user_class = caller_class.create();
+  stores.front().add_classes({user_class});
+
+  auto tmp_dir = redex::make_tmp_dir("enum_profiles_test_%%%%%%%%");
+  const auto csv = tmp_dir.path + "/profile.csv";
+  {
+    std::ofstream out(csv);
+    out << "interaction,appear#\nmanual_hot,1\n"
+        << "index,name,appear100,appear#,avg_call,avg_order,avg_rank100,"
+           "min_api_level\n"
+        << "0,LProfileCaller;.<init>:(Ljava/lang/Integer;)V,100,1,10,0,0,21\n"
+        // Loading needs a row that resolves before the pass.
+        << "1,Ljava/lang/Enum;.ordinal:()I,100,1,10,0,0,21\n";
+  }
+  Json::Value conf_obj(Json::objectValue);
+  conf_obj["agg_method_stats_files"].append(csv);
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  manager.run_passes(stores, conf);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  auto baseline = baseline_profiles::get_default_baseline_profile(
+      build_class_scope(stores), {{"default", {}}}, conf.get_method_profiles(),
+      /* coldstart_classes */ {},
+      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+  auto it = baseline.methods.find(name);
+  ASSERT_NE(it, baseline.methods.end());
+  EXPECT_TRUE(it->second.hot);
+}
+
+// A helper that only another helper calls inherits through it: the
+// `String.valueOf(Object)` substitute calls the `name()` substitute, so both
+// are as hot as the method that called `String.valueOf`.
+TEST_F(OptimizeEnumsTest, helpersInheritThroughOtherHelpers) {
+  auto store = create_enum_store();
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* str_z = add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.strZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-static (v0) "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  const method_profiles::Stats hot_stats{100.0, 10.0, 0.0, 21};
+  auto& profiles = conf.get_method_profiles();
+  profiles = method_profiles::MethodProfiles::initialize("manual_hot",
+                                                         {{str_z, hot_stats}});
+  manager.run_passes(stores, conf);
+
+  auto* string_valueof =
+      bar->find_method_from_simple_deobfuscated_name("redex$OE$String_valueOf");
+  ASSERT_NE(string_valueof, nullptr);
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  auto baseline = baseline_profiles::get_default_baseline_profile(
+      build_class_scope(stores), {{"default", {}}}, conf.get_method_profiles(),
+      /* coldstart_classes */ {},
+      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+  for (const auto* helper : {string_valueof, name}) {
+    auto it = baseline.methods.find(helper);
+    ASSERT_NE(it, baseline.methods.end()) << show(helper);
+    EXPECT_TRUE(it->second.hot) << show(helper);
+  }
+}
+
+// A helper the profile names, because the profiled build had it, keeps its
+// measured stats rather than taking its callers'.
+TEST_F(OptimizeEnumsTest, helpersKeepTheirMeasuredStats) {
+  auto store = create_enum_store();
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+
+  auto tmp_dir = redex::make_tmp_dir("enum_profiles_test_%%%%%%%%");
+  const auto csv = tmp_dir.path + "/profile.csv";
+  {
+    std::ofstream out(csv);
+    out << "interaction,appear#\nmanual_hot,1\n"
+        << "index,name,appear100,appear#,avg_call,avg_order,avg_rank100,"
+           "min_api_level\n"
+        << "0,LBar;.nameZ:()Ljava/lang/String;,100,1,10,0,0,21\n"
+        << "1,LBar;.redex$OE$name:(Ljava/lang/Integer;)Ljava/lang/String;,50,1,"
+           "3,0,0,21\n";
+  }
+  Json::Value conf_obj(Json::objectValue);
+  conf_obj["agg_method_stats_files"].append(csv);
+  ConfigFiles conf(conf_obj);
+  conf.parse_global_config();
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  manager.run_passes(stores, conf);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  const auto stats =
+      conf.get_method_profiles().get_method_stat("manual_hot", name);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->appear_percent, 50);
+  EXPECT_EQ(stats->call_count, 3);
+}
+
+// A helper called by another helper and by an existing method sums the call
+// counts of both: the `name()` helper takes those of the `String.valueOf`
+// helper, which come from `strZ`, and those of `nameZ`.
+TEST_F(OptimizeEnumsTest, helpersSumCreatedAndExistingCallers) {
+  auto store = create_enum_store();
+  DexStoresVector stores({std::move(store)});
+  auto scope = build_class_scope(stores);
+  auto* bar = scope[0];
+  auto* str_z = add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.strZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-static (v0) "Ljava/lang/String;.valueOf:(Ljava/lang/Object;)Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  auto* name_z = add_profile_test_method(bar, R"(
+    (method (public static) "LBar;.nameZ:()Ljava/lang/String;"
+     (
+      (sget-object "LBar;.Z:LBar;")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0) "LBar;.name:()Ljava/lang/String;")
+      (move-result-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+
+  optimize_enums::OptimizeEnumsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles conf(Json::nullValue);
+  conf.parse_global_config();
+  auto& profiles = conf.get_method_profiles();
+  profiles = method_profiles::MethodProfiles::initialize(
+      "manual_hot", {{str_z, method_profiles::Stats{100.0, 10.0, 0.0, 21}},
+                     {name_z, method_profiles::Stats{40.0, 7.0, 0.0, 21}}});
+  manager.run_passes(stores, conf);
+
+  auto* name = bar->find_method_from_simple_deobfuscated_name("redex$OE$name");
+  ASSERT_NE(name, nullptr);
+  const auto stats =
+      conf.get_method_profiles().get_method_stat("manual_hot", name);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->appear_percent, 100);
+  EXPECT_EQ(stats->call_count, 17);
 }
 
 // With the `chain` style, the two consecutive source blocks before the

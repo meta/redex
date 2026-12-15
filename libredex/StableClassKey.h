@@ -11,9 +11,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#include "DeterministicContainers.h"
+#include "DexAccess.h"
+
+class DexClass;
+using Scope = std::vector<DexClass*>;
 
 /*
  * Stable names for compiler-numbered classes.
@@ -41,7 +49,7 @@
  *   recoded: from a dex, modified UTF-8, where a supplementary character is
  *   two 3-byte surrogates (UTF-8 spells it in 4 bytes); from a ProGuard map,
  *   the map's bytes.
- * - body: FNV-1a 64 of the class's canonical rendering.
+ * - body: FNV-1a 64 of the class's canonical rendering (below).
  * - kind: `d` D8-style synthetic, `k` Kotlin function or continuation, `a`
  *   anonymous, `o` other (`Kind`).
  * - site: FNV-1a 32 of the normalized name of the method the class's
@@ -59,6 +67,76 @@
  * edited class, a coarse one merges siblings. The five fields cost 86
  * characters per name.
  *
+ * Contract (the invariant every reader relies on): every field is computed only
+ * from the prefix and the canonical rendering, so two classes with the same
+ * prefix and the same rendering get byte-identical names, in any build, in any
+ * class, method or thread order. Readers group rows by `prefix#body`. For a
+ * fixed prefix, two classes that the renderer spells identically get the same
+ * remaining fields. Equal 64-bit body hashes stand for equal text unless the
+ * hash collides. Equal names do not mean identical code: the rendering leaves
+ * out what the rules below say, such as the prototype of another class's
+ * method, so two callbacks calling `Sink.put(false)` and `Sink.put(0)` render
+ * alike.
+ *
+ * Canonical rendering (`Renderer::render`), computed on the input as decoded,
+ * in linear (non-CFG) IR, with names as the input spells them (a CFG round
+ * trip lays code out anew):
+ * - Types by simple name; a primitive is `:` and its Java keyword (`:int`), the
+ *   class's own type `:SELF`, and a type whose name carries a compiler ordinal
+ *   `NUM:<simple prefix>`. Neither dex nor a ProGuard map lets a name contain
+ *   `:`, so no class name can collide with these, not even a Kotlin class named
+ *   `int` or a class named `SELF`. An array is its rank in `[` and its element
+ *   type rendered by these rules. A prototype lists its parameter types each
+ *   followed by `,`.
+ * - A method by simple owner and normalized name, a field by simple owner and
+ *   name. The owner is the class the reference names; the prototype or field
+ *   type is added only when that class is the rendered class itself. A member's
+ *   name comes from its resolved definition's deobfuscated simple name, so
+ *   obfuscated names that swap between builds do not matter; a reference
+ *   without a definition keeps its own name.
+ * - Normalized member names (`normalize_member_name`): a numbered synthetic
+ *   member (`lambda$f$N`, `$r8$lambda$...`, `...$lambda$N`, `...$lambda-N`,
+ *   `access$N`) ends in `#`. D8's `lambda$f$N$<owner>` and kotlinc's
+ *   `f$lambda$N$<part>` lose the suffix naming their own class, tried as the
+ *   dex or deobfuscated name, whole or simple, but only when what is left is
+ *   numbered. A Kotlin module suffix becomes `$MOD` only on a known instance
+ *   method: the definition decides, else the use (`invoke-static` or a static
+ *   method handle: static; `invoke-polymorphic` and annotation references:
+ *   unknown; any other invoke: instance). A `$default` helper follows the
+ *   method whose receiver, arguments and return type it forwards; an
+ *   `$annotations` helper follows the methods of its member's name; if those
+ *   differ in kind, the helper keeps its suffix. Every other name is kept as
+ *   spelled. `EnclosingMethod` names its method's declaration, not an inherited
+ *   method. Field names keep their numbers: kotlinc numbers the
+ *   `$EnumSwitchMapping$N` fields of a `$WhenMappings` class in the order it
+ *   compiles `when`s over different enums, so swapping two such `when`s changes
+ *   the rendering of each class that reads those fields.
+ * - Code: IR instructions, with `p<i>` for the i-th parameter (receiver first)
+ *   and `v<n>` for other registers, plus literals and every reference
+ *   (`invoke-polymorphic` also adds its call site's prototype). Strings render
+ *   as `s:<length>:<bytes>`, so no string can mimic other items. Branch,
+ *   switch, try and catch targets are ordinals over rendered instructions. A
+ *   conditional branch over a `goto` that nothing else targets renders as the
+ *   inverted branch to the `goto`'s target, the form D8 writes when the target
+ *   is in range. Positions, debug entries, source blocks and parameter loads
+ *   are left out.
+ * - Plumbing: when the class has a behavioral method (one with code that is
+ *   not a constructor or static initializer), constructors,
+ *   static initializers and field declarations are left out; accesses to the
+ *   class's own fields still name the field and its type.
+ * - `static-values 1` when some static field has a nonzero static value, else
+ *   `static-values 0`, even when field declarations are left out.
+ * - Origin: only `EnclosingMethod` (simple owner and normalized name),
+ *   `EnclosingClass` and `InnerClass`; never Kotlin `@Metadata` or any other
+ *   annotation.
+ * - Members and origin entries in sorted order of their rendered text.
+ *
+ * If a rule change alters a class's body hash, list rows written with the old
+ * name stop matching that class exactly. So change a rule only together with a
+ * re-measurement on build pairs.
+ *
+ * Twins: classes with the same prefix and rendering (identical lambdas in one
+ * method) share a name; a reader applies a row to all of them.
  */
 namespace stable_class_key {
 
@@ -174,5 +252,64 @@ struct StableName {
 
   friend bool operator==(const StableName&, const StableName&) = default;
 };
+
+// A class's canonical rendering and the facts its name is derived from.
+struct Rendering {
+  // The whole rendering; the body digest covers exactly these bytes. Origin
+  // lines come last, from `origin_offset` on.
+  std::string text;
+  size_t origin_offset{0};
+  // Normalized name of the `EnclosingMethod`, or empty.
+  std::string enclosing_name;
+  // Tokens of the rendering without origin: supertype, interfaces, fields,
+  // method signatures and one per rendered instruction (left-out instructions
+  // add none).
+  std::vector<std::string> sketch_tokens;
+  DexAccessFlags access{};
+  std::string super_name;
+  std::vector<std::string> interface_names;
+  bool has_inner_class{false};
+  bool inner_class_is_anonymous{false};
+};
+
+/*
+ * Renders classes of one scope. The constructor scans every class of `scope`
+ * once to decide what each class's rendering leaves out. A rendering is
+ * deterministic for fixed linear input, deobfuscated names and loaded
+ * definitions of app and external classes: references resolve through the
+ * loaded hierarchy, which can hold classes outside `scope`. Call before
+ * building a control-flow graph. The constructor and `render` reject code still
+ * in graph form; neither detects an instruction list reordered by an earlier
+ * graph round trip. Thread-safe after construction.
+ */
+class Renderer {
+ public:
+  explicit Renderer(const Scope& scope);
+  ~Renderer();
+  Renderer(const Renderer&) = delete;
+  Renderer& operator=(const Renderer&) = delete;
+
+  // Requires `cls` to be a class of the scope.
+  Rendering render(const DexClass* cls) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
+StableName derive(std::string_view prefix, const Rendering& rendering);
+
+// The prefix `compute` uses, taken from the deobfuscated class name if there is
+// one, else from the dex name.
+std::optional<std::string_view> class_prefix(const DexClass* cls);
+
+// The stable name of `cls`, or nullopt when its name carries no compiler
+// ordinal.
+std::optional<StableName> compute(const Renderer& renderer,
+                                  const DexClass* cls);
+
+// Stable names of every class of `scope` whose name carries a compiler
+// ordinal. Requires linear code.
+UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
 
 } // namespace stable_class_key

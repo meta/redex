@@ -8,8 +8,27 @@
 #include "StableClassKey.h"
 
 #include <algorithm>
+#include <limits>
+#include <memory>
+#include <utility>
 
+#include "ConcurrentContainers.h"
+#include "DexAccess.h"
+#include "DexAnnotation.h"
+#include "DexCallSite.h"
+#include "DexClass.h"
+#include "DexInstruction.h"
+#include "DexMethodHandle.h"
+#include "DexUtil.h"
+#include "IRCode.h"
+#include "IRInstruction.h"
+#include "IROpcode.h"
+#include "MethodUtil.h"
+#include "Resolver.h"
+#include "Show.h"
 #include "StableHash.h"
+#include "TypeUtil.h"
+#include "Walkers.h"
 
 namespace stable_class_key {
 
@@ -102,6 +121,222 @@ constexpr std::array<std::string_view, 7> MODULE_NAME_EXCLUSIONS = {
 // default-argument wrapper; `$annotations` carries a property's annotations.
 constexpr std::array<std::string_view, 2> KOTLIN_MEMBER_HELPERS = {
     "$default", "$annotations"};
+
+// Kotlin's function interfaces: `Function` or `SuspendFunction` followed by
+// digits (`Function0`, `SuspendFunction1`) or by the literal `N` (`FunctionN`).
+bool is_kotlin_function_interface(std::string_view simple) {
+  if (simple.starts_with("Suspend")) {
+    simple.remove_prefix(7);
+  }
+  if (!simple.starts_with("Function")) {
+    return false;
+  }
+  simple.remove_prefix(8);
+  if (simple == "N") {
+    return true;
+  }
+  return !simple.empty() && std::all_of(simple.begin(), simple.end(), is_digit);
+}
+
+// The deobfuscated name, else the name in the dex.
+std::string_view deobfuscated_name(const DexClass* cls) {
+  std::string_view name = cls->get_deobfuscated_name_or_empty();
+  return name.empty() ? cls->get_name()->str() : name;
+}
+
+std::string_view type_name(const DexType* type) {
+  const auto* cls = type_class(type);
+  return cls != nullptr ? deobfuscated_name(cls) : type->str();
+}
+
+// The internal name of `type` as `type_name` spells it, without `L` and `;`.
+std::string_view internal_name(const DexType* type) {
+  auto name = type_name(type);
+  if (name.size() >= 2 && name.front() == 'L' && name.back() == ';') {
+    return name.substr(1, name.size() - 2);
+  }
+  return name;
+}
+
+// The internal name of `type` in the dex, without `L` and `;`.
+std::string_view dex_internal_name(const DexType* type) {
+  auto name = type->str();
+  if (name.size() >= 2 && name.front() == 'L' && name.back() == ';') {
+    return name.substr(1, name.size() - 2);
+  }
+  return name;
+}
+
+template <typename Ref, typename Def>
+const Def* definition_of(const Ref* ref, const Def* resolved) {
+  return resolved != nullptr ? resolved : ref->as_def();
+}
+
+// The simple name the input gives a method or field: from the deobfuscated
+// name of its definition `def` (a ProGuard map's spelling, the dex's name
+// without one), else the reference's own name.
+template <typename Ref, typename Def>
+std::string input_member_name(const Ref* ref, const Def* def) {
+  return def != nullptr ? def->get_simple_deobfuscated_name() : ref->str_copy();
+}
+
+// The trailing owner spelling to strip from D8's `lambda$f$N$<owner>` or
+// kotlinc's multifile `f$lambda$N$<part>`, or empty if none applies. D8 and
+// kotlinc may run before or after obfuscation, so try the owner's dex and
+// deobfuscated names, each whole and simple. Keep only spellings that leave a
+// numbered name, and take the longest: for `p/Host$1$a` (`a` in the dex),
+// `lambda$f$0$p-Host$1$a` loses `$p-Host$1$a`, not just `$a`.
+std::string_view owner_suffix_spelling(std::string_view name,
+                                       const DexType* owner) {
+  std::string_view best;
+  auto simple = [](std::string_view internal) {
+    auto slash = internal.rfind('/');
+    return slash == std::string_view::npos ? internal
+                                           : internal.substr(slash + 1);
+  };
+  auto dex = dex_internal_name(owner);
+  auto input = internal_name(owner);
+  for (auto spelling : {dex, input, simple(dex), simple(input)}) {
+    auto stripped = without_owner_suffix(name, spelling);
+    if (spelling.size() > best.size() && stripped.size() < name.size() &&
+        numbered_member_head(stripped)) {
+      best = spelling;
+    }
+  }
+  return best;
+}
+
+// Whether `helper`, the prototype of kotlinc's static `<member>$default`,
+// belongs to the method `m`: its arguments are `m`'s receiver (for an
+// instance method), `m`'s arguments, one or more `int` masks and the
+// `Object` marker, and it returns what `m` returns.
+bool is_default_helper_of(const DexProto* helper, const DexMethod* m) {
+  if (helper->get_rtype() != m->get_proto()->get_rtype()) {
+    return false;
+  }
+  std::vector<const DexType*> expected;
+  if (!is_static(m)) {
+    expected.push_back(m->get_class());
+  }
+  for (const auto* arg : *m->get_proto()->get_args()) {
+    expected.push_back(arg);
+  }
+  const auto& args = *helper->get_args();
+  if (args.size() < expected.size() + 2 ||
+      args.at(args.size() - 1) != type::java_lang_Object()) {
+    return false;
+  }
+  for (size_t i = 0; i < args.size() - 1; ++i) {
+    if (i < expected.size() ? args.at(i) != expected[i]
+                            : args.at(i) != type::_int()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the declaration behind kotlinc's helper `<member><suffix>` is static
+// or instance. For `$default`, only methods of `owner` named `member` whose
+// prototype `helper` forwards match (`is_default_helper_of`); for
+// `$annotations`, every method of `owner` named `member` matches. Unknown when
+// none match, or when the matches differ in kind, as for the `$annotations` of
+// an `internal` member `f$core(I)` next to a lifted local `f$core(String)`.
+MethodKind helper_member_kind(const DexType* owner,
+                              std::string_view member,
+                              std::string_view suffix,
+                              const DexProto* helper) {
+  const auto* cls = type_class(owner);
+  if (cls == nullptr) {
+    return MethodKind::UNKNOWN;
+  }
+  std::optional<MethodKind> kind;
+  for (const auto* m : cls->get_all_methods()) {
+    if (m->get_simple_deobfuscated_name() != member ||
+        (suffix == "$default" && !is_default_helper_of(helper, m))) {
+      continue;
+    }
+    auto k = is_static(m) ? MethodKind::STATIC : MethodKind::INSTANCE;
+    if (kind && *kind != k) {
+      return MethodKind::UNKNOWN;
+    }
+    kind = k;
+  }
+  return kind.value_or(MethodKind::UNKNOWN);
+}
+
+// For an ordinary invoke without a resolved definition, infer static or
+// instance use from the opcode. `invoke-polymorphic` supplies no fallback kind.
+// Method handles use their own kind.
+MethodKind kind_of_invoke(IROpcode op) {
+  return opcode::is_invoke_static(op) ? MethodKind::STATIC
+                                      : MethodKind::INSTANCE;
+}
+
+// The normalized name (`normalize_member_name`) of a method, given its
+// reference and its definition (`definition_of`): the one place that spells
+// member names for declarations, references and `EnclosingMethod`. The
+// definition says whether the method is static; without one, `use` says it,
+// which may be unknown.
+std::string normalized_method_name(const DexMethodRef* ref,
+                                   const DexMethod* def,
+                                   MethodKind use = MethodKind::UNKNOWN) {
+  auto name = input_member_name(ref, def);
+  const auto* owner = def != nullptr ? def->get_class() : ref->get_class();
+  auto own = def == nullptr   ? use
+             : is_static(def) ? MethodKind::STATIC
+                              : MethodKind::INSTANCE;
+  return normalize_member_name(
+      name, owner_suffix_spelling(name, owner), [&](std::string_view n) {
+        if (n == name) {
+          return own;
+        }
+        // A helper `<n><suffix>`: its declaration decides whether the module
+        // suffix is replaced.
+        return helper_member_kind(owner, n,
+                                  std::string_view(name).substr(n.size()),
+                                  ref->get_proto());
+      });
+}
+
+// A string by its length and its bytes, so that no string reads as a sequence
+// of other rendered items.
+std::string quoted(const DexString* s) {
+  return std::to_string(s->size()) + ":" + s->str_copy();
+}
+
+std::string simple_name(std::string_view internal) {
+  auto slash = internal.rfind('/');
+  return std::string(
+      slash == std::string_view::npos ? internal : internal.substr(slash + 1));
+}
+
+// Facts about a class that decide what its rendering leaves out.
+struct ClassFacts {
+  // Has a method with code that is neither a constructor nor a static
+  // initializer.
+  bool behavioral{false};
+};
+
+void assert_linear(const IRCode* code, const DexClass* cls) {
+  always_assert_log(!code->cfg_built(),
+                    "Stable names are rendered from linear code: %s",
+                    SHOW(cls));
+}
+
+ClassFacts compute_facts(const DexClass* cls) {
+  ClassFacts facts;
+  for (const auto* method : cls->get_all_methods()) {
+    const auto* code = method->get_code();
+    if (code == nullptr) {
+      continue;
+    }
+    assert_linear(code, cls);
+    if (!method::is_any_init(method)) {
+      facts.behavioral = true;
+    }
+  }
+  return facts;
+}
 
 } // namespace
 
@@ -272,6 +507,659 @@ double StableName::similarity(const StableName& other) const {
     equal += sketch[j] == other.sketch[j] ? 1 : 0;
   }
   return static_cast<double>(equal) / SKETCH_SLOTS;
+}
+
+struct Renderer::Impl {
+  InsertOnlyConcurrentMap<const DexClass*, ClassFacts> facts;
+
+  const ClassFacts& facts_of(const DexClass* cls) const {
+    const auto* found = facts.get(cls);
+    always_assert_log(found != nullptr, "%s is not in the rendered scope",
+                      SHOW(cls));
+    return *found;
+  }
+};
+
+namespace {
+
+class ClassRenderer {
+ public:
+  ClassRenderer(const DexClass* cls, std::vector<std::string>* tokens)
+      : m_cls(cls), m_tokens(tokens) {}
+
+  // One `[` per array dimension, then the element type.
+  std::string type(const DexType* t) const {
+    auto rank = type::get_array_level(t);
+    std::string out(rank, '[');
+    // Null when the element type of an array type is not interned.
+    const auto* element = type::get_element_type_if_array(t);
+    // The class's own type and primitives start with `:` and a numbered type
+    // with `NUM:`, which no simple name contains (neither dex nor a ProGuard
+    // map lets a name contain `:`), so that no class's name reads as either.
+    if (element == m_cls->get_type()) {
+      return out + ":SELF";
+    }
+    auto name = element != nullptr ? type_name(element) : t->str().substr(rank);
+    if (name.size() == 1) {
+      auto keyword = java_names::primitive_desc_to_name(name.front());
+      always_assert_log(keyword, "Not a primitive descriptor: %s", SHOW(t));
+      return out + ":" + *keyword;
+    }
+    if (auto prefix = ordinal_prefix(name)) {
+      return out + "NUM:" + simple_name(*prefix);
+    }
+    if (name.size() >= 2 && name.front() == 'L' && name.back() == ';') {
+      return out + simple_name(name.substr(1, name.size() - 2));
+    }
+    return out.append(name);
+  }
+
+  std::string proto(const DexProto* p) const {
+    std::string out = "(";
+    for (const auto* arg : *p->get_args()) {
+      out += type(arg);
+      out += ",";
+    }
+    out += ")";
+    out += type(p->get_rtype());
+    return out;
+  }
+
+  // `resolved`: the definition the access resolves to, or nullptr. A field
+  // reference that names the rendered class also carries the field's type.
+  std::string field(const DexFieldRef* f, const DexField* resolved) const {
+    auto out = "f:" + type(f->get_class()) + "." +
+               input_member_name(f, definition_of(f, resolved));
+    if (f->get_class() == m_cls->get_type()) {
+      out += ":" + type(f->get_type());
+    }
+    return out;
+  }
+
+  // `resolved`: the definition the reference resolves to, or nullptr; `use`:
+  // how the reference is used (`normalized_method_name`). A method reference
+  // that names the rendered class also carries its prototype, even when a
+  // superclass declares the method.
+  std::string method(const DexMethodRef* m,
+                     const DexMethod* resolved,
+                     MethodKind use = MethodKind::UNKNOWN) const {
+    auto out = "m:" + type(m->get_class()) + "." +
+               normalized_method_name(m, definition_of(m, resolved), use);
+    if (m->get_class() == m_cls->get_type()) {
+      out += proto(m->get_proto());
+    }
+    return out;
+  }
+
+  std::string method_handle(const DexMethodHandle* h) const {
+    auto kind = h->type();
+    return "h:" + std::to_string(static_cast<int>(kind)) + ":" +
+           (DexMethodHandle::isInvokeType(kind)
+                ? method(h->methodref(),
+                         resolve_method_handle(h, m_caller),
+                         kind == METHOD_HANDLE_TYPE_INVOKE_STATIC
+                             ? MethodKind::STATIC
+                             : MethodKind::INSTANCE)
+                : field(h->fieldref(), resolve_field_handle(h)));
+  }
+
+  std::string value(const DexEncodedValue* v) const {
+    if (v == nullptr) {
+      return "-";
+    }
+    switch (v->evtype()) {
+    case DEVT_NULL:
+      return "null";
+    case DEVT_STRING:
+      return "s:" +
+             quoted(static_cast<const DexEncodedValueString*>(v)->string());
+    case DEVT_TYPE:
+      return "t:" + type(static_cast<const DexEncodedValueType*>(v)->type());
+    case DEVT_FIELD:
+    case DEVT_ENUM: {
+      const auto* f = static_cast<const DexEncodedValueField*>(v)->field();
+      return field(f, resolve_field(f, FieldSearch::Any));
+    }
+    case DEVT_METHOD: {
+      auto* m = static_cast<const DexEncodedValueMethod*>(v)->method();
+      return method(m, resolve_method(m, MethodSearch::Any));
+    }
+    case DEVT_METHOD_TYPE:
+      return "p:" +
+             proto(static_cast<const DexEncodedValueMethodType*>(v)->proto());
+    case DEVT_METHOD_HANDLE:
+      return method_handle(
+          static_cast<const DexEncodedValueMethodHandle*>(v)->methodhandle());
+    case DEVT_ARRAY: {
+      std::string out = "[";
+      for (const auto& e :
+           *static_cast<const DexEncodedValueArray*>(v)->evalues()) {
+        out += value(e.get());
+        out += ",";
+      }
+      return out + "]";
+    }
+    case DEVT_ANNOTATION: {
+      const auto* a = static_cast<const DexEncodedValueAnnotation*>(v);
+      return "@" + type(a->type()) + elements(a->annotations());
+    }
+    case DEVT_BYTE:
+    case DEVT_SHORT:
+    case DEVT_CHAR:
+    case DEVT_INT:
+    case DEVT_LONG:
+    case DEVT_FLOAT:
+    case DEVT_DOUBLE:
+    case DEVT_BOOLEAN:
+      return std::to_string(static_cast<int>(v->evtype())) + ":" +
+             std::to_string(v->value());
+    }
+    not_reached();
+  }
+
+  std::string elements(const EncodedAnnotations& elems) const {
+    std::vector<std::string> parts;
+    parts.reserve(elems.size());
+    for (const auto& e : elems) {
+      parts.push_back(e.string->str_copy() + "=" +
+                      value(e.encoded_value.get()));
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string out = "{";
+    for (const auto& p : parts) {
+      out += p;
+      out += ";";
+    }
+    return out + "}";
+  }
+
+  void token(std::string t) const {
+    if (m_tokens != nullptr) {
+      m_tokens->push_back(std::move(t));
+    }
+  }
+
+  std::string code(const IRCode* code) const {
+    assert_linear(code, m_cls);
+    // Every instruction except parameter loads, in order. A parameter's
+    // register renders as `p<i>` for the method's i-th parameter (the
+    // receiver first), so that which parameter an instruction reads does not
+    // depend on the frame size; other registers render as `v<n>`.
+    std::vector<const MethodItemEntry*> entries;
+    UnorderedMap<reg_t, size_t> parameters;
+    for (const auto& mie : InstructionIterable(*code)) {
+      if (opcode::is_a_load_param(mie.insn->opcode())) {
+        parameters.emplace(mie.insn->dest(), parameters.size());
+      } else {
+        entries.push_back(&mie);
+      }
+    }
+    auto reg = [&](reg_t r) {
+      auto it = parameters.find(r);
+      return it == parameters.end() ? "v" + std::to_string(r)
+                                    : "p" + std::to_string(it->second);
+    };
+    // Number branch targets by rendered instruction, not byte offset. A
+    // move-result-pseudo belongs to the preceding instruction and gets no
+    // number. `at` later adjusts the numbers for omitted `goto`s.
+    UnorderedMap<const MethodItemEntry*, size_t> branch_targets_single;
+    // Per switch: its case keys and their targets' ordinals.
+    UnorderedMap<const MethodItemEntry*,
+                 std::vector<std::pair<int32_t, size_t>>>
+        switch_cases;
+    UnorderedMap<const MethodItemEntry*, size_t> catch_ordinals;
+    struct TryRegion {
+      size_t start;
+      size_t end;
+      const MethodItemEntry* catches;
+    };
+    std::vector<TryRegion> tries;
+    std::vector<std::pair<size_t, const MethodItemEntry*>> open_tries;
+    size_t ordinal = 0;
+    auto counts = [&](const IRInstruction* insn) {
+      return !opcode::is_a_move_result_pseudo(insn->opcode());
+    };
+    for (const auto& mie : *code) {
+      switch (mie.type) {
+      case MFLOW_OPCODE:
+        if (!opcode::is_a_load_param(mie.insn->opcode()) && counts(mie.insn)) {
+          ++ordinal;
+        }
+        break;
+      case MFLOW_TARGET:
+        if (mie.target->type == BRANCH_MULTI) {
+          switch_cases[mie.target->src].emplace_back(mie.target->case_key,
+                                                     ordinal);
+        } else {
+          branch_targets_single[mie.target->src] = ordinal;
+        }
+        break;
+      case MFLOW_TRY:
+        if (mie.tentry->type == TRY_START) {
+          open_tries.emplace_back(ordinal, mie.tentry->catch_start);
+        } else if (!open_tries.empty()) {
+          tries.push_back(
+              {open_tries.back().first, ordinal, open_tries.back().second});
+          open_tries.pop_back();
+        }
+        break;
+      case MFLOW_CATCH:
+        catch_ordinals[&mie] = ordinal;
+        break;
+      case MFLOW_DEX_OPCODE:
+      case MFLOW_DEBUG:
+      case MFLOW_POSITION:
+      case MFLOW_SOURCE_BLOCK:
+      case MFLOW_REMARK:
+      case MFLOW_FALLTHROUGH:
+        break;
+      }
+    }
+
+    // When a wider instruction such as `const-string/jumbo` puts a branch
+    // target out of 16-bit range, D8 writes `if-eq A @k+2; goto B` at k. If
+    // nothing else targets that `goto`, the pair renders as `if-ne A @B`, the
+    // form D8 writes when B is in range. Ordinals count rendered instructions
+    // after the pairs are joined.
+    std::vector<const MethodItemEntry*> rendered;
+    for (const auto* entry : entries) {
+      if (counts(entry->insn)) {
+        rendered.push_back(entry);
+      }
+    }
+    UnorderedSet<size_t> targeted;
+    for (const auto& [_, ord] : UnorderedIterable(branch_targets_single)) {
+      targeted.insert(ord);
+    }
+    for (const auto& [_, cases] : UnorderedIterable(switch_cases)) {
+      for (const auto& [key, ord] : cases) {
+        targeted.insert(ord);
+      }
+    }
+    for (const auto& [_, ord] : UnorderedIterable(catch_ordinals)) {
+      targeted.insert(ord);
+    }
+    UnorderedSet<const MethodItemEntry*> joined_jumps;
+    std::vector<size_t> dropped;
+    UnorderedMap<const MethodItemEntry*, size_t> joined_target;
+    for (size_t k = 0; k + 1 < rendered.size(); ++k) {
+      const auto* branch = rendered[k];
+      const auto* jump = rendered[k + 1];
+      auto target = branch_targets_single.find(branch);
+      auto jump_target = branch_targets_single.find(jump);
+      if (!opcode::is_a_conditional_branch(branch->insn->opcode()) ||
+          jump->insn->opcode() != OPCODE_GOTO ||
+          target == branch_targets_single.end() || target->second != k + 2 ||
+          jump_target == branch_targets_single.end() ||
+          targeted.contains(k + 1) || joined_jumps.contains(branch)) {
+        continue;
+      }
+      joined_jumps.insert(jump);
+      joined_target[branch] = jump_target->second;
+      dropped.push_back(k + 1);
+    }
+    // What ordinal `ord` becomes after the jumps at `dropped` (ascending) are
+    // removed: each earlier dropped jump moves it down by one.
+    auto at = [&](size_t ord) {
+      return ord - static_cast<size_t>(
+                       std::lower_bound(dropped.begin(), dropped.end(), ord) -
+                       dropped.begin());
+    };
+
+    std::string out;
+    std::string line;
+    auto flush = [&]() {
+      if (!line.empty()) {
+        out += "  ";
+        out += line;
+        out += "\n";
+        line.clear();
+      }
+    };
+    for (const auto* entry : entries) {
+      const auto* insn = entry->insn;
+      auto op = insn->opcode();
+      if (opcode::is_a_move_result_pseudo(op)) {
+        line += " >" + reg(insn->dest());
+        continue;
+      }
+      if (joined_jumps.contains(entry)) {
+        continue;
+      }
+      flush();
+      auto joined = joined_target.find(entry);
+      if (joined != joined_target.end()) {
+        op = opcode::invert_conditional_branch(op);
+      }
+      auto name = show(op);
+      line = name;
+      if (insn->has_dest()) {
+        line += " " + reg(insn->dest());
+      }
+      for (size_t s = 0; s < insn->srcs_size(); ++s) {
+        line += " " + reg(insn->src(s));
+      }
+      if (insn->has_literal()) {
+        line += " #" + std::to_string(insn->get_literal());
+      }
+      std::string ref;
+      switch (opcode::ref(op)) {
+      case opcode::Ref::None:
+      case opcode::Ref::Literal:
+      case opcode::Ref::Data:
+        break;
+      case opcode::Ref::String:
+        ref = "s:" + quoted(insn->get_string());
+        token("str:" + insn->get_string()->str_copy());
+        break;
+      case opcode::Ref::Type:
+        ref = "t:" + type(insn->get_type());
+        break;
+      case opcode::Ref::Field: {
+        auto search = opcode::is_an_sfield_op(op)   ? FieldSearch::Static
+                      : opcode::is_an_ifield_op(op) ? FieldSearch::Instance
+                                                    : FieldSearch::Any;
+        ref =
+            field(insn->get_field(), resolve_field(insn->get_field(), search));
+        break;
+      }
+      case opcode::Ref::Method:
+        ref = method(insn->get_method(),
+                     resolve_invoke_method(insn, m_caller),
+                     kind_of_invoke(op));
+        break;
+      case opcode::Ref::Proto:
+        ref = "p:" + proto(insn->get_proto());
+        break;
+      case opcode::Ref::MethodHandle:
+        ref = method_handle(insn->get_methodhandle());
+        break;
+      case opcode::Ref::CallSite: {
+        const auto* cs = insn->get_callsite();
+        ref = "c:" + method_handle(cs->method_handle()) + ";" +
+              cs->method_name()->str_copy() + ";" + proto(cs->method_type()) +
+              ";";
+        for (const auto& arg : cs->args()) {
+          ref += value(arg.get());
+          ref += ",";
+        }
+        break;
+      }
+      case opcode::Ref::SignaturePolymorphic: {
+        const auto* sp = insn->get_signature_polymorphic();
+        ref = method(sp->method(),
+                     resolve_method(sp->method(), MethodSearch::Virtual)) +
+              ";p:" + proto(sp->callsite_proto());
+        break;
+      }
+      }
+      if (!ref.empty()) {
+        line += " ";
+        line += ref;
+        if (!insn->has_string()) {
+          token("ref:" + name + ":" + ref);
+        }
+      } else if (op == OPCODE_GOTO) {
+        token("goto");
+      } else {
+        token("op:" + name);
+      }
+      if (insn->has_data()) {
+        const auto* data = insn->get_data();
+        line += " d:";
+        for (size_t u = 0; u < data->data_size(); ++u) {
+          line += std::to_string(data->data()[u]);
+          line += ",";
+        }
+      }
+      if (op == OPCODE_SWITCH) {
+        std::vector<std::pair<int32_t, size_t>> cases;
+        auto it = switch_cases.find(entry);
+        if (it != switch_cases.end()) {
+          cases = it->second;
+        }
+        std::sort(cases.begin(), cases.end());
+        line += " [";
+        for (const auto& [key, ord] : cases) {
+          line += std::to_string(key) + ":" + std::to_string(at(ord)) + ",";
+        }
+        line += "]";
+      } else if (joined != joined_target.end()) {
+        line += " @" + std::to_string(at(joined->second));
+      } else if (opcode::is_branch(op)) {
+        auto it = branch_targets_single.find(entry);
+        line += " @" + (it == branch_targets_single.end()
+                            ? std::string("-")
+                            : std::to_string(at(it->second)));
+      }
+    }
+    flush();
+    for (const auto& region : tries) {
+      out += "  try " + std::to_string(at(region.start)) + " " +
+             std::to_string(at(region.end)) + " [";
+      for (const auto* c = region.catches; c != nullptr; c = c->centry->next) {
+        const auto* catch_type = c->centry->catch_type;
+        out +=
+            (catch_type == nullptr ? std::string("*") : type(catch_type)) + ":";
+        auto it = catch_ordinals.find(c);
+        out += it == catch_ordinals.end() ? std::string("-")
+                                          : std::to_string(at(it->second));
+        out += ",";
+      }
+      out += "]\n";
+    }
+    return out;
+  }
+
+  std::string member_name(const DexMethod* m) const {
+    return normalized_method_name(m, m);
+  }
+
+  std::string signature(const DexMethod* m) const {
+    return std::to_string(m->get_access()) + " " + member_name(m) + " " +
+           proto(m->get_proto());
+  }
+
+  std::string member(const DexMethod* m) const {
+    token("sig:" + member_name(m) + " " + proto(m->get_proto()));
+    std::string out = "method " + signature(m) + "\n";
+    if (const auto* c = m->get_code()) {
+      // Resolving `invoke-super` and method handles needs the calling method.
+      m_caller = m;
+      out += code(c);
+      m_caller = nullptr;
+    }
+    return out;
+  }
+
+ private:
+  const DexClass* m_cls;
+  std::vector<std::string>* m_tokens;
+  // The method whose code `member` renders.
+  mutable const DexMethod* m_caller{nullptr};
+};
+
+} // namespace
+
+Renderer::Renderer(const Scope& scope) : m_impl(std::make_unique<Impl>()) {
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    m_impl->facts.emplace(cls, compute_facts(cls));
+  });
+}
+
+Renderer::~Renderer() = default;
+
+Rendering Renderer::render(const DexClass* cls) const {
+  Rendering rendering;
+  const auto& facts = m_impl->facts_of(cls);
+  ClassRenderer r(cls, &rendering.sketch_tokens);
+  rendering.access = cls->get_access();
+  const auto* super = cls->get_super_class();
+  rendering.super_name = super == nullptr ? std::string() : r.type(super);
+  r.token("sup:" + rendering.super_name);
+  std::string& text = rendering.text;
+  text = "class " + std::to_string(cls->get_access()) + " " +
+         rendering.super_name + "\n";
+  for (const auto* intf : *cls->get_interfaces()) {
+    auto name = r.type(intf);
+    r.token("if:" + name);
+    text += "if " + name + "\n";
+    rendering.interface_names.push_back(std::move(name));
+  }
+  std::vector<std::string> fields;
+  if (!facts.behavioral) {
+    for (const auto* f : cls->get_all_fields()) {
+      auto line = std::to_string(f->get_access()) + " " +
+                  f->get_simple_deobfuscated_name() + " " +
+                  r.type(f->get_type());
+      r.token("fld:" + line);
+      fields.push_back("field " + line + "\n");
+    }
+  }
+  std::sort(fields.begin(), fields.end());
+  std::vector<std::string> methods;
+  for (const auto* m : cls->get_all_methods()) {
+    if (facts.behavioral && method::is_any_init(m)) {
+      continue;
+    }
+    methods.push_back(r.member(m));
+  }
+  std::sort(methods.begin(), methods.end());
+  for (const auto& f : fields) {
+    text += f;
+  }
+  for (const auto& m : methods) {
+    text += m;
+  }
+  bool static_values = std::any_of(cls->get_sfields().begin(),
+                                   cls->get_sfields().end(), [](auto* f) {
+                                     const auto* v = f->get_static_value();
+                                     return v != nullptr && !v->is_zero();
+                                   });
+  text += static_values ? "static-values 1\n" : "static-values 0\n";
+  rendering.origin_offset = text.size();
+
+  std::vector<std::string> origin;
+  if (const auto* annos = cls->get_anno_set()) {
+    for (const auto& anno : annos->get_annotations()) {
+      const auto* t = anno->type();
+      if (t == type::dalvik_annotation_EnclosingMethod()) {
+        for (const auto& e : anno->anno_elems()) {
+          if (e.encoded_value->evtype() != DEVT_METHOD) {
+            continue;
+          }
+          auto* m =
+              static_cast<const DexEncodedValueMethod*>(e.encoded_value.get())
+                  ->method();
+          // A declaration, not a call: inherited methods do not count.
+          rendering.enclosing_name = normalized_method_name(m, m->as_def());
+          origin.push_back(
+              "origin EnclosingMethod EM:" + r.type(m->get_class()) + "." +
+              rendering.enclosing_name + "\n");
+        }
+      } else if (t == type::dalvik_annotation_EnclosingClass() ||
+                 t == type::dalvik_annotation_InnerClass()) {
+        bool inner = t == type::dalvik_annotation_InnerClass();
+        if (inner) {
+          rendering.has_inner_class = true;
+          for (const auto& e : anno->anno_elems()) {
+            if (e.string->str() == "name" &&
+                e.encoded_value->evtype() == DEVT_NULL) {
+              rendering.inner_class_is_anonymous = true;
+            }
+          }
+        }
+        origin.push_back(std::string("origin ") +
+                         (inner ? "InnerClass " : "EnclosingClass ") +
+                         r.elements(anno->anno_elems()) + "\n");
+      }
+    }
+  }
+  std::sort(origin.begin(), origin.end());
+  for (const auto& o : origin) {
+    text += o;
+  }
+  return rendering;
+}
+
+StableName derive(std::string_view prefix, const Rendering& rendering) {
+  StableName name;
+  name.prefix = std::string(prefix);
+  name.body = stable_hash::fnv1a64(rendering.text);
+  name.host = stable_hash::fnv1a64(
+      std::string_view(rendering.text).substr(0, rendering.origin_offset));
+  name.site = stable_hash::fnv1a32(rendering.enclosing_name);
+
+  const auto& sup = rendering.super_name;
+  if (prefix.ends_with('$') ||
+      ((rendering.access & ACC_SYNTHETIC) != 0 && !rendering.has_inner_class)) {
+    name.kind = Kind::D8_LAMBDA;
+  } else if (sup == "Lambda" || sup.ends_with("SuspendLambda") ||
+             sup.find("Continuation") != std::string::npos ||
+             std::any_of(rendering.interface_names.begin(),
+                         rendering.interface_names.end(),
+                         [](const std::string& i) {
+                           return is_kotlin_function_interface(i);
+                         })) {
+    name.kind = Kind::KOTLIN;
+  } else if (rendering.inner_class_is_anonymous) {
+    name.kind = Kind::ANONYMOUS;
+  } else {
+    name.kind = Kind::OTHER;
+  }
+
+  // MinHash: each token's hash includes its occurrence number, so repeats count
+  // as a multiset. Slot j keeps the low 8 bits of the smallest salted mix over
+  // all token hashes. With no tokens, every slot is 0.
+  std::vector<uint64_t> hashes;
+  hashes.reserve(rendering.sketch_tokens.size());
+  UnorderedMap<std::string_view, uint32_t> occurrences;
+  for (const auto& t : rendering.sketch_tokens) {
+    uint32_t occurrence = occurrences[t]++;
+    hashes.push_back(stable_hash::Fnv1a64()
+                         .add(t)
+                         .add_byte(0)
+                         .add_le32(occurrence)
+                         .digest());
+  }
+  if (!hashes.empty()) {
+    for (size_t j = 0; j < SKETCH_SLOTS; ++j) {
+      uint64_t salt = static_cast<uint64_t>(j + 1) * 0x9E3779B97F4A7C15ULL;
+      uint64_t min = std::numeric_limits<uint64_t>::max();
+      for (auto h : hashes) {
+        min = std::min(min, stable_hash::splitmix64_mix(h ^ salt));
+      }
+      name.sketch[j] = static_cast<uint8_t>(min & 0xFF);
+    }
+  }
+  return name;
+}
+
+std::optional<std::string_view> class_prefix(const DexClass* cls) {
+  return ordinal_prefix(deobfuscated_name(cls));
+}
+
+std::optional<StableName> compute(const Renderer& renderer,
+                                  const DexClass* cls) {
+  auto prefix = class_prefix(cls);
+  if (!prefix) {
+    return std::nullopt;
+  }
+  return derive(*prefix, renderer.render(cls));
+}
+
+UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope) {
+  Renderer renderer(scope);
+  InsertOnlyConcurrentMap<const DexClass*, StableName> names;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    if (auto name = compute(renderer, cls)) {
+      names.emplace(cls, std::move(*name));
+    }
+  });
+  UnorderedMap<const DexClass*, StableName> result;
+  result.reserve(names.size());
+  insert_unordered_iterable(result, names);
+  return result;
 }
 
 } // namespace stable_class_key

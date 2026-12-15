@@ -94,7 +94,6 @@
 #include "ObjectEscapeAnalysisPlugin.h"
 #include "PassManager.h"
 #include "ReachingDefinitions.h"
-#include "RedexContext.h"
 #include "Show.h"
 #include "Thread.h"
 #include "Trace.h"
@@ -135,6 +134,10 @@ constexpr int64_t COST_NEW_INSTANCE = 20;
 
 // Minimum savings required to select a reduced method variant.
 constexpr int64_t SAVINGS_THRESHOLD = 0;
+
+// Maximum threads used to reduce root method variants. 0 uses
+// redex_parallel::default_num_threads().
+constexpr size_t REDUCE_MAX_THREADS = 0;
 
 using InlineAnchorsOfType =
     UnorderedMap<DexMethod*, UnorderedSet<IRInstruction*>>;
@@ -1801,11 +1804,11 @@ UnorderedMap<DexMethod*, std::vector<ReducedMethod>> compute_reduced_methods(
   ConcurrentMap<DexMethod*, std::vector<ReducedMethod>>
       concurrent_reduced_methods;
   CodeSizeCache code_size_cache;
-  // Computing root methods is very memory intensive, and "instrumented" builds
-  // are doubly so. We limit parallelism to limit maximum memory usage.
+  // Computing root methods is very memory intensive. We limit parallelism to
+  // limit maximum memory usage.
   size_t num_threads = redex_parallel::default_num_threads();
-  if (g_redex->instrument_mode && g_redex->slow_invariants_debug) {
-    num_threads = std::min<size_t>(num_threads, 16u);
+  if (config.reduce_max_threads != 0) {
+    num_threads = std::min(num_threads, config.reduce_max_threads);
   }
 
   {
@@ -2282,6 +2285,11 @@ void ObjectEscapeAnalysisPass::bind_config() {
        "accepts break-even rewrites; raise it to apply only clear size "
        "wins, or set it below zero to accept some growth in exchange for "
        "fewer allocations.");
+  bind("reduce_max_threads", REDUCE_MAX_THREADS, m_config.reduce_max_threads,
+       "Maximum threads used to reduce root method variants. Computing "
+       "root methods is very memory intensive; lowering this limits peak "
+       "memory usage at the cost of longer run time. The default of 0 "
+       "uses redex_parallel::default_num_threads().");
 }
 
 void ObjectEscapeAnalysisPass::run_pass(DexStoresVector& stores,

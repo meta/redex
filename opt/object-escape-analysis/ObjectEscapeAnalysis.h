@@ -20,6 +20,7 @@ struct ObjectEscapeConfig {
   int64_t cost_move_result;
   int64_t cost_new_instance;
   int64_t savings_threshold;
+  size_t reduce_max_threads;
 };
 
 class ObjectEscapeAnalysisPass : public Pass {

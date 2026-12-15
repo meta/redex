@@ -182,14 +182,41 @@ void write_classes_to_multiple_dexes(
     const DexWritingContext& context,
     const std::function<void(enhanced_dex_stats_t)>& consume_stats);
 
-// The class rename map, `redex-class-rename-map.txt` among the metafiles, has a
-// `<original name> -> <name in the output>:` line for each class of the dexes
-// Redex writes, followed by lines for its members. Every `redex-all` run that
-// optimizes an app writes it: writing the dexes appends their classes to it,
-// and a run that writes no dexes (`preserve_input_dexes`) calls this, so that
-// the map exists with no class in it. Build tools read the map from the output
-// directory; a missing map fails them.
-void write_empty_class_rename_map(const ConfigFiles& config_files);
+// `redex-class-rename-map.txt`, a metafile, describes the classes in the dexes
+// Redex writes or ships. Each class's entry starts with
+// `<original name> -> <name in the dex>:`, followed by lines for its members.
+// In an app build, the name on the right is the shipped name; with
+// `--stop-pass`, it is the name in the intermediate dex. When Redex knows no
+// original name, both sides have the name in the dex. Java
+// symbolication reads the map to deobfuscate stack traces, and build tools
+// read it from the output directory and fail when it is missing. Every
+// `redex-all` run that optimizes an app writes it. When Redex writes a dex
+// file, it appends that file's classes to the map, with each class's
+// deobfuscated name as its original name.
+//
+// A run that ships its input dexes unchanged (`preserve_input_dexes`) writes
+// no dexes, but its passes still run and may rename classes in memory. Such a
+// run calls this function before any pass runs. `classes` are the loaded
+// classes, in store and dex order, with their deobfuscated names already set.
+//
+// This replaces the map with one entry per class, in that order. It looks up
+// each class's shipped name on the right of `->` in the input ProGuard map
+// file:
+// - If the class is there, it gets that file's whole entry
+//   (`ProguardMap::read_class_entries`), and no member lines are added to
+//   it. Its method lines keep their line ranges, which can tell apart
+//   methods that ProGuard gave one name. The entry can also have text the
+//   dex writer never writes, such as the second line range of an inlined
+//   method (`1:1:void com.foo.Util.log():20:20 -> b`).
+// - Otherwise its entry is generated from the loaded class, with the shipped
+//   name on the right. On the left is the original name if known; an input
+//   map in Redex's own format (`use_new_rename_map`) can supply it.
+//   Otherwise the shipped name is on both sides. Generated method lines have
+//   no line ranges, because there is no output bytecode yet to read them
+//   from.
+// Aborts if the map cannot be written.
+void write_class_rename_map(const ConfigFiles& config_files,
+                            const Scope& classes);
 
 using cmp_dstring = bool (*)(const DexString*, const DexString*);
 using cmp_dtype = bool (*)(const DexType*, const DexType*);

@@ -1588,6 +1588,15 @@ void redex_frontend(ConfigFiles& conf, /* input */
   });
   DexStoreClassesIterator it(stores);
   Scope scope = build_class_scope(it);
+  // A run that ships its input dexes unchanged records their class names in
+  // the class rename map here, before a pass can rename a class in memory. A
+  // run that stops before a pass (`--stop-pass`) skips this, and the dex
+  // writer records the class names in the intermediate dexes it writes.
+  if (json_config.get("preserve_input_dexes", false) &&
+      args.stop_pass_idx == std::nullopt) {
+    Timer::scope("Writing class rename map of the input dexes",
+                 [&] { write_class_rename_map(conf, scope); });
+  }
   // From here on, Redex relies on the class hierarchy properties that the JVM
   // specification and ART guarantee.
   auto class_hierarchy_errors = check_class_hierarchy(scope);
@@ -1801,8 +1810,9 @@ void redex_backend(ConfigFiles& conf,
   bool should_preserve_input_dexes =
       conf.get_json_config().get("preserve_input_dexes", false);
   if (should_preserve_input_dexes) {
+    // redex_frontend already wrote the class rename map, with the names that
+    // the shipped input dexes use.
     TRACE(MAIN, 1, "Skipping writing output dexes as configured");
-    write_empty_class_rename_map(conf);
   } else {
     always_assert(!stores.empty());
     const auto& dex_magic = stores[0].get_dex_magic();

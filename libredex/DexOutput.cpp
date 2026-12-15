@@ -51,6 +51,7 @@
 #include "MethodSimilarityCompressionConsciousOrderer.h"
 #include "MethodSimilarityGreedyOrderer.h"
 #include "MethodUtil.h"
+#include "ProguardMap.h"
 #include "RedexOptions.h" // For DebugInfoKind
 #include "Resolver.h"
 #include "Sha1.h"
@@ -2868,11 +2869,9 @@ void write_invoke_mapping(const std::string& filename, DexClasses* classes) {
   }
 }
 
-void write_pg_mapping(const std::string& filename, DexClasses* classes) {
-  if (filename.empty()) {
-    return;
-  }
-
+// Writes the class rename map entry of `entry_cls`: its
+// `<original name> -> <name>:` line, then a line for each of its members.
+void write_pg_mapping_entry(std::ostream& os, DexClass* entry_cls) {
   auto deobf_class = [&](DexClass* cls) {
     if (cls != nullptr) {
       auto deobname = cls->get_deobfuscated_name_or_empty();
@@ -2976,29 +2975,36 @@ void write_pg_mapping(const std::string& filename, DexClasses* classes) {
     return show(field);
   };
 
-  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
+  auto deobf_cls = deobf_class(entry_cls);
+  os << java_names::internal_to_external(deobf_cls) << " -> "
+     << java_names::internal_to_external(entry_cls->get_type()->str()) << ":"
+     << "\n";
+  for (auto* field : entry_cls->get_ifields()) {
+    auto deobf = deobf_field(field);
+    os << "    " << deobf << " -> " << field->c_str() << "\n";
+  }
+  for (auto* field : entry_cls->get_sfields()) {
+    auto deobf = deobf_field(field);
+    os << "    " << deobf << " -> " << field->c_str() << "\n";
+  }
+  for (auto* meth : entry_cls->get_dmethods()) {
+    auto deobf = deobf_meth(meth);
+    os << "    " << deobf << " -> " << meth->c_str() << "\n";
+  }
+  for (auto* meth : entry_cls->get_vmethods()) {
+    auto deobf = deobf_meth(meth);
+    os << "    " << deobf << " -> " << meth->c_str() << "\n";
+  }
+}
 
+void write_pg_mapping(const std::string& filename, DexClasses* classes) {
+  if (filename.empty()) {
+    return;
+  }
+
+  std::ofstream ofs(filename.c_str(), std::ofstream::out | std::ofstream::app);
   for (auto* cls : *classes) {
-    auto deobf_cls = deobf_class(cls);
-    ofs << java_names::internal_to_external(deobf_cls) << " -> "
-        << java_names::internal_to_external(cls->get_type()->str()) << ":"
-        << "\n";
-    for (auto* field : cls->get_ifields()) {
-      auto deobf = deobf_field(field);
-      ofs << "    " << deobf << " -> " << field->c_str() << "\n";
-    }
-    for (auto* field : cls->get_sfields()) {
-      auto deobf = deobf_field(field);
-      ofs << "    " << deobf << " -> " << field->c_str() << "\n";
-    }
-    for (auto* meth : cls->get_dmethods()) {
-      auto deobf = deobf_meth(meth);
-      ofs << "    " << deobf << " -> " << meth->c_str() << "\n";
-    }
-    for (auto* meth : cls->get_vmethods()) {
-      auto deobf = deobf_meth(meth);
-      ofs << "    " << deobf << " -> " << meth->c_str() << "\n";
-    }
+    write_pg_mapping_entry(ofs, cls);
   }
 }
 
@@ -3090,10 +3096,23 @@ int check_class_order(DexClasses* dex) {
 
 } // namespace
 
-void write_empty_class_rename_map(const ConfigFiles& config_files) {
+void write_class_rename_map(const ConfigFiles& config_files,
+                            const Scope& classes) {
+  const auto proguard_entries =
+      config_files.get_proguard_map().read_class_entries();
+
   const auto filename = config_files.metafile(REDEX_PG_MAPPING);
   std::ofstream ofs(filename, std::ofstream::trunc);
-  always_assert_log(ofs.good(), "Cannot write %s", filename.c_str());
+  for (auto* cls : classes) {
+    auto it = proguard_entries.find(cls->get_type()->str_copy());
+    if (it != proguard_entries.end()) {
+      ofs << it->second;
+    } else {
+      write_pg_mapping_entry(ofs, cls);
+    }
+  }
+  ofs.close();
+  always_assert_log(!ofs.fail(), "Cannot write %s", filename.c_str());
 }
 
 void DexOutput::write_symbol_files() {

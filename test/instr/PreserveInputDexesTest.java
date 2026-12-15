@@ -8,7 +8,18 @@
 package com.facebook.redex.test.instr;
 
 public class PreserveInputDexesTest {
+  private int mCount;
+
   public static int answer() {
     return 42;
+  }
+
+  public int greet(int times) {
+    mCount += times;
+    return mCount;
+  }
+
+  public String greet(String name) {
+    return "hello " + name;
   }
 }

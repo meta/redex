@@ -466,7 +466,7 @@ TEST_F(SourceBlocksTest, scaling) {
   ASSERT_NE(hot_source_blocks_method, nullptr);
   insert_source_block_vals(
       hot_source_blocks_method,
-      SourceBlock::Val(/* value */ 1.0f, /* appear100 */ 0.0f));
+      SourceBlock::Val(/* value */ 1.0f, /* appear100 */ 100.0f));
   ASSERT_TRUE(has_any_source_block_positive_val(hot_source_blocks_method));
   ASSERT_TRUE(have_all_source_block_positive_val(hot_source_blocks_method));
 
@@ -479,7 +479,7 @@ TEST_F(SourceBlocksTest, scaling) {
   ASSERT_NE(hot_source_blocks_inlined_method, nullptr);
   insert_source_block_vals(
       hot_source_blocks_inlined_method,
-      SourceBlock::Val(/* value */ 1.0f, /* appear100 */ 0.0f));
+      SourceBlock::Val(/* value */ 1.0f, /* appear100 */ 100.0f));
   ASSERT_TRUE(
       has_any_source_block_positive_val(hot_source_blocks_inlined_method));
   ASSERT_TRUE(

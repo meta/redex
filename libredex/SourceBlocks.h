@@ -681,6 +681,53 @@ inline SourceBlock* get_last_source_block_if_after_throw(cfg::Block* b) {
 
 IRList::iterator find_first_block_insert_point(cfg::Block* b);
 
+// Caps `sb`'s recorded percentage of runs (`appear100`) at `bound` for
+// interaction `i`.
+//
+// For example, an inlined copy executes only in runs that reach its call site,
+// so its actual share of runs cannot exceed the call site's. A pass can also
+// bound a moved or copied block by an earlier source block's recorded
+// appear100. Every path to the new location must pass through the earlier block
+// first. Use this helper only if each run reaching the new location would also
+// have reached the original block; otherwise the original block's percentage
+// can be lower than the share of runs reaching the new location.
+//
+// A bound of 0 or less is treated as no runs reaching the bounding block, so it
+// also sets a known count in `sb` to 0. This happens even if `sb` already
+// records 0%, and even if `bound` is 0 only because a small percentage rounded
+// down. Pass the bounding block's appear100, not its count. After
+// InsertSourceBlocksPass applies `block_appear100_threshold`, that block can
+// record count 0 and appear100 0.3. With a 0.3% bound, the helper leaves `sb`'s
+// count unchanged. Passing the bounding block's count (0) instead would set a
+// known count in `sb` to 0.
+//
+// Nothing changes when `bound` is `std::nullopt`, when `sb`'s value in
+// interaction `i` is unknown, or when `i` is out of range
+// (`i >= sb->vals_size`).
+//
+// Redex assumes that, within an interaction, all source blocks measure their
+// percentages against the same set of profiled runs. If the original block's
+// percentage and the bounding block's percentage are both exact, the smaller
+// one is an upper bound on the share of runs that reach the new location. For
+// example, the runs that reached a 45.5% call site could all be among the runs
+// that reached an 85.5% branch. The two percentages alone cannot justify a
+// lower ceiling.
+inline void bound_appear100(SourceBlock* sb,
+                            size_t i,
+                            std::optional<float> bound) {
+  if (!bound || i >= sb->vals_size) {
+    return;
+  }
+  sb->apply_at(i, [&](auto& val) {
+    if (val && val->appear100 > *bound) {
+      val->appear100 = *bound;
+    }
+    if (val && *bound <= 0) {
+      val->val = 0;
+    }
+  });
+}
+
 namespace normalize {
 
 size_t num_interactions(const cfg::ControlFlowGraph& cfg,
@@ -773,6 +820,39 @@ inline void normalize(SourceBlock* dominating,
 // rounded separately: a few float ulps (one is 2^-23, about 1.2e-7, relative)
 constexpr double kRoundingRelEps = 1e-6;
 
+// Adjusts the profile of the copied body `cfg`. If `dominating` is supplied,
+// every path to the copy must pass through it first. With the percentage cap
+// enabled, a run reaching a copied block must also be one that would have
+// reached the original block. For inlining, `dominating` is the last source
+// block before the call in the same basic block. For inlining, `dominated` is
+// the first source block in the copied callee's entry block (the 3-argument
+// overload below supplies it). The source block `dominated` may belong to
+// `cfg`: normalization reads the counts it needs from that block before scaling
+// the copy.
+//
+// Per interaction:
+// - If `dominating` is absent or its value in this interaction is unknown,
+//   every copied value for the interaction becomes unknown.
+// - If `dominating` has count 0, every known copied count becomes 0. No count
+//   from `dominated` is needed.
+// - If `dominating` has a positive count, scaling needs a count from
+//   `dominated`. Without that source block or its value, every copied value in
+//   this interaction becomes unknown.
+// - If `dominating` has a positive count but `dominated` has count 0, the
+//   known copied counts become 0.
+// - With two positive counts, the scale factor is the count at `dominating`
+//   over the count at `dominated` (for inlining, call-site count over callee
+//   entry count). When that factor exceeds 1, behavior depends on two flags.
+//   With `disable_violation_fixes` on, the full factor is kept. With
+//   `disable_violation_fixes` off and `preserve_count_integrity` on, a positive
+//   count below `dominating`'s count grows by the factor, up to that limit;
+//   counts already at or above the limit stay unchanged. With both flags off, a
+//   factor that exceeds 1 by more than a rounding error becomes 1.
+//
+// When `dominating` is present and `disable_violation_fixes` is off,
+// `bound_appear100` runs after count scaling. It caps each copied source
+// block's appear100 at `dominating`'s appear100, and sets known copied counts
+// to 0 when that ceiling is 0 or less.
 inline void normalize(ControlFlowGraph& cfg,
                       SourceBlock* dominating,
                       SourceBlock* dominated,
@@ -821,14 +901,18 @@ inline void normalize(ControlFlowGraph& cfg,
       for (size_t i = 0; i != interactions; ++i) {
         if (raise_caps[i] < 0.0f) {
           normalize(sb, i, factors[i]);
-          continue;
+        } else {
+          sb->apply_at(i, [&](auto& val) {
+            if (val && val->val > 0.0f) {
+              const double cap = std::max(val->val, raise_caps[i]);
+              val->val =
+                  static_cast<float>(std::min(val->val * factors[i], cap));
+            }
+          });
         }
-        sb->apply_at(i, [&](auto& val) {
-          if (val && val->val > 0.0f) {
-            const double cap = std::max(val->val, raise_caps[i]);
-            val->val = static_cast<float>(std::min(val->val * factors[i], cap));
-          }
-        });
+        if (!g_redex->disable_violation_fixes && dominating != nullptr) {
+          bound_appear100(sb, i, dominating->get_appear100(i));
+        }
       }
     });
   }

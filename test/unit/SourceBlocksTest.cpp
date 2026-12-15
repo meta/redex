@@ -148,6 +148,61 @@ class SourceBlocksTest : public RedexTest {
     return std::vector<ProfileData>{std::make_pair(p, std::nullopt)};
   }
 
+  // Returns the caller's source blocks as text after inlining `bar` once with
+  // the supplied profiles. The copy still contains the callee's recursive call.
+  static std::string inline_bar_into_foo(
+      const std::vector<ProfileData>& foo_profile,
+      const std::vector<ProfileData>& bar_profile) {
+    auto* foo_method = create_method("LFoo");
+    auto* bar_method = create_method("LBar");
+
+    constexpr const char* kCode = R"(
+      (
+        (const v0 0)
+        (if-eqz v0 :true)
+        (goto :end)
+
+        (:true)
+        (invoke-static () "LBarX;.bar:()V")
+
+        (:end)
+        (return-void)
+      )
+    )";
+
+    foo_method->set_code(assembler::ircode_from_string(
+        replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
+    foo_method->get_code()->build_cfg();
+    auto& foo_cfg = foo_method->get_code()->cfg();
+    EXPECT_TRUE(insert_source_blocks(foo_method, &foo_cfg, foo_profile,
+                                     /*serialize=*/true)
+                    .profile_success);
+
+    bar_method->set_code(assembler::ircode_from_string(
+        replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
+    bar_method->get_code()->build_cfg();
+    auto& bar_cfg = bar_method->get_code()->cfg();
+    EXPECT_TRUE(insert_source_blocks(bar_method, &bar_cfg, bar_profile,
+                                     /*serialize=*/true)
+                    .profile_success);
+
+    IRInstruction* invoke_insn = nullptr;
+    for (auto& mie : cfg::InstructionIterable(foo_cfg)) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+        invoke_insn = mie.insn;
+        break;
+      }
+    }
+    EXPECT_NE(invoke_insn, nullptr);
+    if (invoke_insn == nullptr) {
+      return "";
+    }
+    EXPECT_TRUE(inliner::inline_with_cfg(foo_method, bar_method, invoke_insn,
+                                         /* needs_receiver_cast */ nullptr,
+                                         /* needs_init_class */ nullptr, 1));
+    return get_blocks_as_txt(foo_cfg.blocks());
+  }
+
  private:
   static std::atomic<size_t> s_counter;
 };
@@ -820,58 +875,11 @@ B4: LFoo;.bar:()V@3(123:456))";
 }
 
 TEST_F(SourceBlocksTest, inline_normalization) {
-  auto* foo_method = create_method("LFoo");
-  auto* bar_method = create_method("LBar");
-
-  constexpr const char* kCode = R"(
-    (
-      (const v0 0)
-      (if-eqz v0 :true)
-      (goto :end)
-
-      (:true)
-      (invoke-static () "LBarX;.bar:()I")
-
-      (:end)
-      (return-void)
-    )
-  )";
-
-  foo_method->set_code(assembler::ircode_from_string(
-      replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
-
-  foo_method->get_code()->build_cfg();
-  auto& foo_cfg = foo_method->get_code()->cfg();
-  auto foo_profile = single_profile("(1.0:0.1 g(0.6:0.2) b(0.5:0.3 g))");
-  auto res = insert_source_blocks(foo_method, &foo_cfg, foo_profile,
-                                  /*serialize=*/true);
-  EXPECT_TRUE(res.profile_success);
-
-  bar_method->set_code(assembler::ircode_from_string(
-      replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
-
-  bar_method->get_code()->build_cfg();
-  auto& bar_cfg = bar_method->get_code()->cfg();
-  auto bar_profile = single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))");
-  auto bar_res = insert_source_blocks(bar_method, &bar_cfg, bar_profile,
-                                      /*serialize=*/true);
-  EXPECT_TRUE(bar_res.profile_success);
-
-  IRInstruction* invoke_insn = nullptr;
-  for (auto& mie : cfg::InstructionIterable(foo_cfg)) {
-    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
-      invoke_insn = mie.insn;
-      break;
-    }
-  }
-  ASSERT_NE(invoke_insn, nullptr);
-  inliner::inline_with_cfg(foo_method, bar_method, invoke_insn,
-                           /* needs_receiver_cast */ nullptr,
-                           /* needs_init_class */ nullptr, 1);
-
   // Values of LBar; should be halved.
-
-  EXPECT_EQ(get_blocks_as_txt(foo_cfg.blocks()), R"(B0: LFoo;.bar:()V@0(1:0.1)
+  EXPECT_EQ(
+      inline_bar_into_foo(single_profile("(1.0:0.1 g(0.6:0.2) b(0.5:0.3 g))"),
+                          single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))")),
+      R"(B0: LFoo;.bar:()V@0(1:0.1)
 B2: LFoo;.bar:()V@2(0.5:0.3)
 B3: LFoo;.bar:()V@1(0.6:0.2)
 B4: LBar;.bar:()V@0(0.5:0.1)
@@ -1107,10 +1115,11 @@ TEST_F(SourceBlocksTest, normalize_cfg_clamps_factor_at_one) {
   const auto before = get_blocks_as_txt(bar_cfg.blocks());
 
   // Entry reads 1.0, so an unclamped factor would be 1000 and every block in
-  // the CFG would be multiplied by it.
+  // the CFG would be multiplied by it. No callee percentage exceeds the 0.3%
+  // ceiling, so the cap leaves all percentages unchanged.
   const auto* s = DexString::make_string("dominating");
   SourceBlock dominating(
-      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(1000, 0.1)});
+      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(1000, 0.3)});
   source_blocks::normalize::normalize(bar_cfg, &dominating,
                                       /*interactions=*/1);
 
@@ -1161,6 +1170,103 @@ TEST_F(SourceBlocksTest, normalize_cfg_raises_to_the_callsite_with_counts) {
   EXPECT_FLOAT_EQ(vals.at(1), 2.5f);
   EXPECT_FLOAT_EQ(vals.at(2), 5.0f);
   EXPECT_FLOAT_EQ(vals.at(3), 5.0f);
+}
+
+// The percentage cap still applies when `preserve_count_integrity` raises a
+// positive count toward the call site's count. Here the entry count rises from
+// 0.001 to 5, a factor of 5000. The call site's 30% cap applies even to the
+// block whose count stays 0: that block's percentage drops from 70% to 30%. The
+// block at 20% keeps its appear100 while its count rises to 5.
+TEST_F(SourceBlocksTest,
+       normalize_cfg_bounds_appear100_when_raising_with_counts) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+  auto* bar_method = create_method("LBar");
+  bar_method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LBar;.bar:()V" 0 (0.001 90))
+      (const v0 0)
+      (if-eqz v0 :true)
+      (.src_block "LBar;.bar:()V" 1 (0.0005 50))
+      (const v1 2)
+      (goto :end)
+
+      (:true)
+      (.src_block "LBar;.bar:()V" 2 (0 70))
+      (const v1 1)
+
+      (:end)
+      (.src_block "LBar;.bar:()V" 3 (0.001 20))
+      (return-void)
+    )
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(
+      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(5, 30)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
+
+  std::map<uint32_t, SourceBlock::Val> vals;
+  for (auto* b : bar_cfg.blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(b)) {
+      vals.emplace(sb->id, sb->get_at(0));
+    }
+  }
+  ASSERT_EQ(vals.size(), 4u);
+  EXPECT_FLOAT_EQ(vals.at(0)->val, 5.0f);
+  EXPECT_EQ(vals.at(0)->appear100, 30.0f);
+  EXPECT_FLOAT_EQ(vals.at(1)->val, 2.5f);
+  EXPECT_EQ(vals.at(1)->appear100, 30.0f);
+  EXPECT_EQ(vals.at(2)->val, 0.0f);
+  EXPECT_EQ(vals.at(2)->appear100, 30.0f);
+  EXPECT_FLOAT_EQ(vals.at(3)->val, 5.0f);
+  EXPECT_EQ(vals.at(3)->appear100, 20.0f);
+}
+
+// A bound of 0 sets a positive count to 0 even when the block's appear100 is
+// already 0 (interaction 4). Without a bound, the helper changes nothing. An
+// unknown value stays unknown.
+TEST_F(SourceBlocksTest, bound_appear100_lowers_appear100_to_the_bound) {
+  using Val = SourceBlock::Val;
+  const auto* s = DexString::make_string("bounded");
+  SourceBlock sb(s, 0,
+                 std::vector<Val>{Val(3, 80), Val(3, 20), Val(3, 40),
+                                  Val(3, 80), Val(3, 0), Val(3, 80),
+                                  Val::none()});
+  source_blocks::bound_appear100(&sb, 0, 40.0f);
+  source_blocks::bound_appear100(&sb, 1, 40.0f);
+  source_blocks::bound_appear100(&sb, 2, 40.0f);
+  source_blocks::bound_appear100(&sb, 3, 0.0f);
+  source_blocks::bound_appear100(&sb, 4, 0.0f);
+  source_blocks::bound_appear100(&sb, 5, std::nullopt);
+  source_blocks::bound_appear100(&sb, 6, 40.0f);
+  source_blocks::bound_appear100(&sb, 7, 40.0f);
+
+  ASSERT_EQ(sb.vals_size, 7u);
+  std::vector<Val> vals;
+  for (size_t i = 0; i != sb.vals_size; ++i) {
+    vals.push_back(sb.get_at(i));
+  }
+  EXPECT_EQ(vals,
+            (std::vector<Val>{Val(3, 40), Val(3, 20), Val(3, 40), Val(0, 0),
+                              Val(0, 0), Val(3, 80), Val::none()}));
+}
+
+// The call site records `(1 0)`. Despite the positive call-site count, the 0%
+// ceiling makes every known copied pair `(0 0)`. The copied entry drops from
+// 100% to 0%. Even the branch already at 0% loses its count of 0.5.
+TEST_F(SourceBlocksTest, inline_normalization_behind_a_callsite_in_no_run) {
+  EXPECT_EQ(inline_bar_into_foo(single_profile("(1.0:100 g(0.1:60) b(1:0 g))"),
+                                single_profile("(1:100 g(0.5:0) b(0.5:40 g))")),
+            R"(B0: LFoo;.bar:()V@0(1:100)
+B2: LFoo;.bar:()V@2(1:0)
+B3: LFoo;.bar:()V@1(0.1:60)
+B4: LBar;.bar:()V@0(0:0)
+B5: LBar;.bar:()V@2(0:0)
+B6: LBar;.bar:()V@1(0:0))");
 }
 
 namespace {
@@ -1267,68 +1373,127 @@ TEST_F(SourceBlocksTest, normalize_cfg_does_not_clamp_with_fixes_disabled) {
   EXPECT_FLOAT_EQ(entry_sb->get_val(0).value_or(-1.0f), 1000.0f);
 }
 
-// A zero factor must survive the floor: inlining a HOT callee into a COLD
-// caller has to leave the inlined blocks cold. `kMinPositiveCount` only lifts
-// values that are still positive after the scale, so `val * 0 == 0` is left
-// alone -- the floor can raise a small value, never resurrect a zeroed one.
-TEST_F(SourceBlocksTest, inline_normalization_cold_caller_stays_cold) {
-  auto* foo_method = create_method("LFoo");
+TEST_F(SourceBlocksTest, normalize_cfg_keeps_appear100_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
   auto* bar_method = create_method("LBar");
-
-  constexpr const char* kCode = R"(
+  bar_method->set_code(assembler::ircode_from_string(R"(
     (
       (const v0 0)
       (if-eqz v0 :true)
       (goto :end)
 
       (:true)
-      (invoke-static () "LBarX;.bar:()I")
+      (const v1 1)
 
       (:end)
       (return-void)
     )
-  )";
-
-  foo_method->set_code(assembler::ircode_from_string(
-      replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
-  foo_method->get_code()->build_cfg();
-  auto& foo_cfg = foo_method->get_code()->cfg();
-  // The block holding the invoke has val 0: a COLD callsite.
-  auto foo_profile = single_profile("(1.0:0.1 g(0.6:0.2) b(0:0.3 g))");
-  auto res = insert_source_blocks(foo_method, &foo_cfg, foo_profile,
+  )"));
+  bar_method->get_code()->build_cfg();
+  auto& bar_cfg = bar_method->get_code()->cfg();
+  auto bar_profile = single_profile("(1:100 g(0.6:85.5) b(0.4:40 g))");
+  auto res = insert_source_blocks(bar_method, &bar_cfg, bar_profile,
                                   /*serialize=*/true);
   EXPECT_TRUE(res.profile_success);
 
-  bar_method->set_code(assembler::ircode_from_string(
-      replace_all(kCode, "LBarX;", show(bar_method->get_class()))));
-  bar_method->get_code()->build_cfg();
-  auto& bar_cfg = bar_method->get_code()->cfg();
-  // The callee is HOT.
-  auto bar_profile = single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))");
-  auto bar_res = insert_source_blocks(bar_method, &bar_cfg, bar_profile,
-                                      /*serialize=*/true);
-  EXPECT_TRUE(bar_res.profile_success);
+  const auto* s = DexString::make_string("dominating");
+  SourceBlock dominating(
+      s, 0, std::vector<SourceBlock::Val>{SourceBlock::Val(0.5, 10)});
+  source_blocks::normalize::normalize(bar_cfg, &dominating,
+                                      /*interactions=*/1);
 
-  IRInstruction* invoke_insn = nullptr;
-  for (auto& mie : cfg::InstructionIterable(foo_cfg)) {
-    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
-      invoke_insn = mie.insn;
-      break;
-    }
+  std::vector<float> appear100s;
+  for (auto* b : bar_cfg.blocks()) {
+    source_blocks::foreach_source_block(b, [&](auto* sb) {
+      appear100s.push_back(sb->get_appear100(0).value_or(-1.0f));
+    });
   }
-  ASSERT_NE(invoke_insn, nullptr);
-  inliner::inline_with_cfg(foo_method, bar_method, invoke_insn,
-                           /* needs_receiver_cast */ nullptr,
-                           /* needs_init_class */ nullptr, 1);
+  std::sort(appear100s.begin(), appear100s.end());
+  EXPECT_EQ(appear100s, (std::vector<float>{40.0f, 85.5f, 100.0f}));
+}
 
-  // Every inlined LBar; block is 0, not kMinPositiveCount. appear100 is not
-  // scaled, so it is carried over untouched.
-  EXPECT_EQ(get_blocks_as_txt(foo_cfg.blocks()), R"(B0: LFoo;.bar:()V@0(1:0.1)
+// Inlining at a zero-count call site must set known copied counts to zero.
+// `kMinPositiveCount` protects a positive count from underflow only when the
+// factor is positive.
+TEST_F(SourceBlocksTest, inline_normalization_cold_caller_stays_cold) {
+  // Every inlined LBar; block has count 0, not kMinPositiveCount. The call
+  // site's 0.3% cap leaves the copies at 0.1%, 0.2% and 0.3%.
+  EXPECT_EQ(
+      inline_bar_into_foo(single_profile("(1.0:0.1 g(0.6:0.2) b(0:0.3 g))"),
+                          single_profile("(1:0.1 g(0.4:0.2) b(0.2:0.3 g))")),
+      R"(B0: LFoo;.bar:()V@0(1:0.1)
 B2: LFoo;.bar:()V@2(0:0.3)
 B3: LFoo;.bar:()V@1(0.6:0.2)
 B4: LBar;.bar:()V@0(0:0.1)
 B5: LBar;.bar:()V@2(0:0.3)
 B6: LBar;.bar:()V@1(0:0.2))");
+}
+
+// An inlined body runs only when its call site runs, so no inlined block may
+// appear in more profiled runs than the call site. Each interaction uses its
+// own call-site ceiling. In the first check, interaction 0 caps the 100% entry
+// and the 85.5% branch at 45.5%. The 40% branch keeps its percentage while its
+// count falls from 0.4 to 0.36. In interaction 1, the call site has count 0 but
+// a 0.3% ceiling, so all three copies record (0, 0.3).
+TEST_F(SourceBlocksTest, inline_normalization_bounds_appear100_by_callsite) {
+  g_redex->set_sb_interaction_index({{"Fake", 0}, {"Fake2", 1}});
+  auto inline_bar = [](const std::vector<std::string>& foo_profiles,
+                       const std::string& bar_entry = "1:100") {
+    std::vector<ProfileData> foo_profile;
+    std::vector<ProfileData> bar_profile;
+    for (const auto& p : foo_profiles) {
+      foo_profile.emplace_back(std::make_pair(p, std::nullopt));
+      bar_profile.emplace_back(std::make_pair(
+          "(" + bar_entry + " g(0.6:85.5) b(0.4:40 g))", std::nullopt));
+    }
+    return inline_bar_into_foo(foo_profile, bar_profile);
+  };
+
+  EXPECT_EQ(inline_bar({"(1.0:100 g(0.1:60) b(0.9:45.5 g))",
+                        "(1.0:100 g(1:100) b(0:0.3 g))"}),
+            R"(B0: LFoo;.bar:()V@0(1:100|1:100)
+B2: LFoo;.bar:()V@2(0.9:45.5|0:0.3)
+B3: LFoo;.bar:()V@1(0.1:60|1:100)
+B4: LBar;.bar:()V@0(0.9:45.5|0:0.3)
+B5: LBar;.bar:()V@2(0.36:40|0:0.3)
+B6: LBar;.bar:()V@1(0.54:45.5|0:0.3))");
+
+  // In interaction 1 the call site records `(0 0)`, so each of the three known
+  // copied values becomes `(0 0)`, not an unknown value.
+  EXPECT_EQ(inline_bar({"(1.0:100 g(0.1:60) b(0.9:45.5 g))",
+                        "(1.0:100 g(1:100) b(0:0 g))"}),
+            R"(B0: LFoo;.bar:()V@0(1:100|1:100)
+B2: LFoo;.bar:()V@2(0.9:45.5|0:0)
+B3: LFoo;.bar:()V@1(0.1:60|1:100)
+B4: LBar;.bar:()V@0(0.9:45.5|0:0)
+B5: LBar;.bar:()V@2(0.36:40|0:0)
+B6: LBar;.bar:()V@1(0.54:45.5|0:0))");
+
+  // In interaction 0 the call site's value is unknown, so scaling makes the
+  // inlined values unknown and there is nothing to cap. In interaction 1 the
+  // call site's 45.5% still caps the inlined body.
+  EXPECT_EQ(inline_bar({"(1.0:100 g(0.1:60) b(x g))",
+                        "(1.0:100 g(0.1:60) b(0.9:45.5 g))"}),
+            R"(B0: LFoo;.bar:()V@0(1:100|1:100)
+B2: LFoo;.bar:()V@2(x|0.9:45.5)
+B3: LFoo;.bar:()V@1(0.1:60|0.1:60)
+B4: LBar;.bar:()V@0(x|0.9:45.5)
+B5: LBar;.bar:()V@2(x|0.36:40)
+B6: LBar;.bar:()V@1(x|0.54:45.5))");
+
+  // When the call-site count is positive, scaling needs the callee entry count.
+  // If the callee entry count is unknown, the copied values become unknown
+  // before the cap runs.
+  EXPECT_EQ(inline_bar({"(1.0:100 g(0.1:60) b(0.9:45.5 g))",
+                        "(1.0:100 g(0.1:60) b(0.9:45.5 g))"},
+                       "x"),
+            R"(B0: LFoo;.bar:()V@0(1:100|1:100)
+B2: LFoo;.bar:()V@2(0.9:45.5|0.9:45.5)
+B3: LFoo;.bar:()V@1(0.1:60|0.1:60)
+B4: LBar;.bar:()V@0(x|x)
+B5: LBar;.bar:()V@2(x|x)
+B6: LBar;.bar:()V@1(x|x))");
 }
 
 // The post-scaling guard exists only to stop an underflow from turning a hot

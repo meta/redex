@@ -49,14 +49,6 @@
 #include "TypeUtil.h"
 
 namespace {
-bool has_non_synthetic_source_block(const cfg::Block* b) {
-  bool found = false;
-  source_blocks::foreach_source_block(b, [&](const SourceBlock* sb) {
-    found = found || sb->id != SourceBlock::kSyntheticId;
-  });
-  return found;
-}
-
 enum class AnalysisResult {
   None = 0,
   Boolean = 1,
@@ -300,8 +292,8 @@ bool ReduceBooleanBranches::reduce_diamonds() {
     }
 
     if (g_redex->instrument_mode &&
-        (has_non_synthetic_source_block(goto_target) ||
-         has_non_synthetic_source_block(branch_target))) {
+        (source_blocks::has_non_synthetic_source_block(goto_target) ||
+         source_blocks::has_non_synthetic_source_block(branch_target))) {
       continue;
     }
 

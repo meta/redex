@@ -186,6 +186,17 @@ std::vector<IRInstruction> get_insns_to_hoist(
     block_iters.push_back(succ_block->begin());
   }
 
+  // In an instrumented build, InstrumentPass records each successor by its
+  // source blocks. Hoisting a return leaves the successors unreachable, so
+  // their source blocks go away with them and no profile has a value for
+  // them. Synthetic source blocks are never recorded, so only the others stop
+  // the hoist
+  const bool keep_return =
+      g_redex->instrument_mode &&
+      std::any_of(succ_blocks.begin(), succ_blocks.end(), [](auto* b) {
+        return source_blocks::has_non_synthetic_source_block(b);
+      });
+
   // The main while loop here looks for common prefix instructions in
   // succ_blocks. The instruction can be hoist if it doesn't have a side effect
   // on the registers that relate to the branch taking decisions
@@ -231,7 +242,8 @@ std::vector<IRInstruction> get_insns_to_hoist(
       TRACE(BPH, 5, "Next common instruction: %s", SHOW(common_insn));
     }
 
-    if ((common_insn != nullptr) && is_insn_eligible(common_insn)) {
+    if ((common_insn != nullptr) && is_insn_eligible(common_insn) &&
+        !(keep_return && opcode::is_a_return(common_insn->opcode()))) {
       if (common_insn->has_move_result_any()) {
         // need to check, for all succ blocks, the associated move-result must:
         // 1. be in the same block

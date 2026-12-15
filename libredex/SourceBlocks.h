@@ -378,6 +378,17 @@ inline void foreach_source_block(const cfg::Block* b, const Fn& fn) {
   }
 }
 
+// Whether `b` holds a source block, chained ones included, that is not
+// synthetic. Only those carry an id InsertSourceBlocksPass handed out, which
+// the instrumentation metadata can map back to a profiled block
+inline bool has_non_synthetic_source_block(const cfg::Block* b) {
+  bool found = false;
+  foreach_source_block(b, [&](const SourceBlock* sb) {
+    found = found || sb->id != SourceBlock::kSyntheticId;
+  });
+  return found;
+}
+
 // Sets every primary SourceBlock entry's values across `cfg` to `val`.
 // Deliberately does not traverse SourceBlock::next chains: this helper
 // preserves the behavior of the hand-written clone-zeroing loops it replaces.

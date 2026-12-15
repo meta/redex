@@ -8,6 +8,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <map>
+#include <sstream>
 
 #include "BranchPrefixHoisting.h"
 #include "CppUtil.h"
@@ -72,6 +73,89 @@ void test(const std::string& code_str,
 // so they run exactly as often as it does -- one SourceBlock carrying the
 // parent's count. Copying every successor's verbatim annotated the prefix once
 // per arm, each copy claiming the whole of it.
+// Arms that end in the same return, with source blocks `arm_ids` (one per
+// arm). Runs branch prefix hoisting and returns how many instructions it
+// hoisted and whether the entry block ends in a return afterwards, that is,
+// whether the return was hoisted and the arms dropped with their source blocks
+std::pair<size_t, bool> hoist_same_return_arms(const std::string& name,
+                                               const std::string& arm_ids) {
+  DexType* type = DexType::make_type(DexString::make_string("L" + name + ";"));
+  auto* cls = create_class(type, type::java_lang_Object(), {}, ACC_PUBLIC);
+  auto* args = DexTypeList::make_type_list({type::_int()});
+  auto* proto = DexProto::make_proto(type::_void(), args);
+  auto* method =
+      DexMethod::make_method(type, DexString::make_string("test"), proto)
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  cls->add_method(method);
+  std::istringstream ids(arm_ids);
+  std::string id1;
+  std::string id2;
+  ids >> id1 >> id2;
+  const auto sb = [&](const std::string& id) {
+    return "(.src_block \"L" + name + ";.test:(I)V\" " + id + " (1.0 1.0))";
+  };
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      )" + sb("0") + R"(
+      (if-eqz v0 :true)
+      )" + sb(id1) + R"(
+      (const v1 1)
+      (return-void)
+      (:true)
+      )" + sb(id2) + R"(
+      (const v1 1)
+      (return-void)
+    )
+  )"));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  Lazy<const constant_uses::ConstantUses> constant_uses([&] {
+    return std::make_unique<const constant_uses::ConstantUses>(
+        cfg, method, /* force_type_inference */ true);
+  });
+  auto hoisted = branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses);
+  auto last = cfg.entry_block()->get_last_insn();
+  bool entry_returns = last != cfg.entry_block()->end() &&
+                       opcode::is_a_return(last->insn->opcode());
+  return {hoisted, entry_returns};
+}
+
+// An instrumented build records each arm by its source blocks. Hoisting the
+// shared return would leave the arms unreachable and drop their source blocks,
+// so only the `const` is hoisted and each arm keeps its return
+TEST_F(BranchPrefixHoistingTest,
+       instrumented_build_keeps_return_whose_arms_have_source_blocks) {
+  g_redex->instrument_mode = true;
+  ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+  auto [hoisted, entry_returns] =
+      hoist_same_return_arms("HoistRetInstr", "1 2");
+  EXPECT_EQ(hoisted, 1u);
+  EXPECT_FALSE(entry_returns);
+}
+
+TEST_F(BranchPrefixHoistingTest,
+       release_build_hoists_return_whose_arms_have_source_blocks) {
+  auto [hoisted, entry_returns] =
+      hoist_same_return_arms("HoistRetRelease", "1 2");
+  EXPECT_EQ(hoisted, 2u);
+  EXPECT_TRUE(entry_returns);
+}
+
+// Synthetic source blocks are never recorded, so they do not keep the return
+TEST_F(
+    BranchPrefixHoistingTest,
+    instrumented_build_hoists_return_whose_arms_have_only_synthetic_source_blocks) {
+  g_redex->instrument_mode = true;
+  ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+  auto synthetic = std::to_string(SourceBlock::kSyntheticId);
+  auto [hoisted, entry_returns] = hoist_same_return_arms(
+      "HoistRetInstrSynthetic", synthetic + " " + synthetic);
+  EXPECT_EQ(hoisted, 2u);
+  EXPECT_TRUE(entry_returns);
+}
+
 TEST_F(BranchPrefixHoistingTest, hoisted_prefix_carries_this_blocks_count) {
   g_redex->preserve_count_integrity = true;
   ScopeGuard restore_count_integrity{

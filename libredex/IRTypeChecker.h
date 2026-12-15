@@ -109,6 +109,19 @@ class IRTypeChecker final {
   }
 
   /*
+   * By default, run() records the type of every register before every
+   * instruction, for get_type(), get_dex_type() and operator<<. A checker that
+   * only needs the verdict can skip that, which makes run() cheaper; those
+   * three then must not be called.
+   */
+  IRTypeChecker& discard_types() {
+    if (!m_complete) {
+      m_keep_types = false;
+    }
+    return *this;
+  }
+
+  /*
    * The dex version of the input the code comes from
    * (RedexOptions::input_dex_version); dex 035 unless set. In input older than
    * dex 037 the invoke-super check rejects a call that names an interface the
@@ -183,6 +196,7 @@ class IRTypeChecker final {
 
  private:
   void check_completion() const;
+  void check_types_kept() const;
 
   std::string dump_annotated_cfg_reduced_impl(
       DexMethod* method, const IRInstruction* error_insn) const;
@@ -206,6 +220,7 @@ class IRTypeChecker final {
   bool m_verify_moves;
   bool m_check_no_overwrite_this;
   bool m_relaxed_init_check;
+  bool m_keep_types{true};
   bool m_good;
   std::string m_what;
   const IRInstruction* m_error_insn{nullptr};
@@ -218,7 +233,8 @@ std::ostream& operator<<(std::ostream& output, const IRTypeChecker& checker);
 
 /*
  * The checker that the build's own type checks (`ir_type_checker`, run by
- * PassManager) run on `method` under `config`. `validate_access` and
+ * PassManager) run on `method` under `config`. It discards its types (see
+ * `discard_types`). `validate_access` and
  * `check_no_overwrite_this` depend on when the check runs, not on `config`:
  * PassManager checks neither between passes. `config.input_dex_version` must
  * be the input's dex version.

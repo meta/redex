@@ -569,6 +569,20 @@ void TypeInference::run(bool is_static,
                         const DexType* declaring_type,
                         DexTypeList* args,
                         const ParamAnnotations* param_anno) {
+  run_fixpoint(is_static, declaring_type, args, param_anno);
+  populate_type_environments();
+}
+
+void TypeInference::run_without_type_environments(const DexMethod* dex_method) {
+  run_fixpoint(is_static(dex_method), dex_method->get_class(),
+               dex_method->get_proto()->get_args(),
+               dex_method->get_param_anno());
+}
+
+void TypeInference::run_fixpoint(bool is_static,
+                                 const DexType* declaring_type,
+                                 DexTypeList* args,
+                                 const ParamAnnotations* param_anno) {
   // We need to compute the initial environment by assigning the parameter
   // registers their correct types derived from the method's signature. The
   // IOPCODE_LOAD_PARAM_* instructions are pseudo-operations that are used to
@@ -644,7 +658,6 @@ void TypeInference::run(bool is_static,
     }
   }
   MonotonicFixpointIterator::run(init_state);
-  populate_type_environments();
 }
 
 const DexType* get_catch_type(const cfg::Edge* throw_edge) {

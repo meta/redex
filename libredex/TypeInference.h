@@ -336,6 +336,14 @@ class TypeInference final
            DexTypeList* args,
            const ParamAnnotations* param_anno = nullptr);
 
+  /*
+   * Like run(dex_method), but does not record the environment before each
+   * instruction in get_type_environments(). A client that visits each
+   * instruction once can instead replay each block from get_entry_state_at()
+   * with analyze_instruction(), which costs less.
+   */
+  void run_without_type_environments(const DexMethod* dex_method);
+
   void analyze_node(const cfg::GraphInterface::NodeId& node,
                     TypeEnvironment* current_state) const override {
     for (auto& mie : InstructionIterable(node)) {
@@ -371,6 +379,11 @@ class TypeInference final
   }
 
  private:
+  void run_fixpoint(bool is_static,
+                    const DexType* declaring_type,
+                    DexTypeList* args,
+                    const ParamAnnotations* param_anno);
+
   void populate_type_environments();
 
   const cfg::ControlFlowGraph& m_cfg;

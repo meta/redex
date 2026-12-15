@@ -1208,29 +1208,34 @@ void IRTypeChecker::run() {
   }
 
   m_type_inference = std::make_unique<TypeInference>(*cfg);
-  m_type_inference->run(m_dex_method);
+  if (m_keep_types || traceEnabled(TYPE, 9)) {
+    m_type_inference->run(m_dex_method);
+  } else {
+    m_type_inference->run_without_type_environments(m_dex_method);
+  }
 
   // Finally, we use the inferred types to type-check each instruction in the
-  // method. We stop at the first type error encountered.
-  auto& type_envs = m_type_inference->get_type_environments();
-  for (const MethodItemEntry& mie : InstructionIterable(*cfg)) {
-    IRInstruction* insn = mie.insn;
-    try {
-      auto it = type_envs.find(insn);
-      always_assert_log(it != type_envs.end(), "%s in:\n%s", SHOW(mie),
-                        SHOW(*cfg));
-      check_instruction(insn, &it->second);
-    } catch (const TypeCheckingException& e) {
-      m_good = false;
-      m_error_insn = insn;
-      std::ostringstream out;
-      out << "Type error in method "
-          << m_dex_method->get_deobfuscated_name_or_empty()
-          << " at instruction '" << SHOW(insn) << "' @ " << std::hex
-          << static_cast<const void*>(&mie) << " for " << e.what();
-      m_what = out.str();
-      m_complete = true;
-      return;
+  // method. We stop at the first type error encountered. Each block is replayed
+  // from its entry state, so this needs no recorded types.
+  for (cfg::Block* block : cfg->blocks()) {
+    auto current_state = m_type_inference->get_entry_state_at(block);
+    for (const MethodItemEntry& mie : InstructionIterable(block)) {
+      IRInstruction* insn = mie.insn;
+      try {
+        check_instruction(insn, &current_state);
+      } catch (const TypeCheckingException& e) {
+        m_good = false;
+        m_error_insn = insn;
+        std::ostringstream out;
+        out << "Type error in method "
+            << m_dex_method->get_deobfuscated_name_or_empty()
+            << " at instruction '" << SHOW(insn) << "' @ " << std::hex
+            << static_cast<const void*>(&mie) << " for " << e.what();
+        m_what = out.str();
+        m_complete = true;
+        return;
+      }
+      m_type_inference->analyze_instruction(insn, &current_state, block);
     }
   }
 
@@ -2030,6 +2035,7 @@ void IRTypeChecker::check_instruction(IRInstruction* insn,
 
 IRType IRTypeChecker::get_type(IRInstruction* insn, reg_t reg) const {
   check_completion();
+  check_types_kept();
   auto& type_envs = m_type_inference->get_type_environments();
   auto it = type_envs.find(insn);
   if (it == type_envs.end()) {
@@ -2043,6 +2049,7 @@ IRType IRTypeChecker::get_type(IRInstruction* insn, reg_t reg) const {
 std::optional<const DexType*> IRTypeChecker::get_dex_type(IRInstruction* insn,
                                                           reg_t reg) const {
   check_completion();
+  check_types_kept();
   auto& type_envs = m_type_inference->get_type_environments();
   auto it = type_envs.find(insn);
   if (it == type_envs.end()) {
@@ -2054,6 +2061,7 @@ std::optional<const DexType*> IRTypeChecker::get_dex_type(IRInstruction* insn,
 }
 
 std::ostream& operator<<(std::ostream& output, const IRTypeChecker& checker) {
+  checker.check_types_kept();
   checker.m_type_inference->print(output);
   return output;
 }
@@ -2062,6 +2070,13 @@ void IRTypeChecker::check_completion() const {
   always_assert_log(
       m_complete,
       "The type checker did not run on method %s.\n",
+      m_dex_method->get_deobfuscated_name_or_empty_copy().c_str());
+}
+
+void IRTypeChecker::check_types_kept() const {
+  always_assert_log(
+      m_keep_types,
+      "The type checker discarded the types of method %s.\n",
       m_dex_method->get_deobfuscated_name_or_empty_copy().c_str());
 }
 
@@ -2190,6 +2205,7 @@ IRTypeChecker make_ir_type_checker(DexMethod* method,
                                    bool check_no_overwrite_this) {
   IRTypeChecker checker(method, validate_access, config.validate_invoke_super);
   checker.set_input_dex_version(config.input_dex_version);
+  checker.discard_types();
   if (config.verify_moves) {
     checker.verify_moves();
   }

@@ -191,8 +191,7 @@ bool OptimizeEnumsAnalysis::collect_ordinals(
   bool are_all_ordinals_determined = true;
   for (DexField* sfield : m_cls->get_sfields()) {
     if (sfield->get_type() != m_cls->get_type() ||
-        !check_required_access_flags(optimize_enums::enum_field_access(),
-                                     sfield->get_access())) {
+        !optimize_enums::is_enum_constant(sfield)) {
       continue;
     }
 

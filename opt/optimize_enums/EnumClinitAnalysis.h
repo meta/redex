@@ -24,6 +24,11 @@ namespace optimize_enums {
  */
 DexAccessFlags enum_field_access();
 
+// Whether `field`, which must not be null, has the static and enum access
+// flags that mark one of an enum's constants. It does not check the field's
+// class or type.
+bool is_enum_constant(const DexField* field);
+
 /**
  * Enum synthetic $VALUES field's access flag.
  */

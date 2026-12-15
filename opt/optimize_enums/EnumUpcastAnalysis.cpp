@@ -122,8 +122,7 @@ bool is_static_field_on_enum_class(const DexFieldRef* fref) {
 
 bool is_enum_constant_field(const DexFieldRef* field_ref) {
   return is_static_field_on_enum_class(field_ref) &&
-         check_required_access_flags(enum_field_access(),
-                                     field_ref->as_def()->get_access());
+         is_enum_constant(field_ref->as_def());
 }
 
 /**

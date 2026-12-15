@@ -253,14 +253,13 @@ bool validate_result(const DexClass* cls,
   std::vector<bool> ordinals(constants.size(), false);
   size_t synth_values_field_cnt = 0;
 
-  auto enum_field_access = optimize_enums::enum_field_access();
   auto values_access = optimize_enums::synth_access();
 
   for (auto* enum_sfield : cls->get_sfields()) {
     auto access = enum_sfield->get_access();
     auto it = constants.find(enum_sfield);
     if (it != constants.end()) {
-      if (!check_required_access_flags(enum_field_access, access)) {
+      if (!optimize_enums::is_enum_constant(enum_sfield)) {
         TRACE(ENUM, 2, "\tUnexpected access %x on %s", access,
               SHOW(enum_sfield));
         return false;
@@ -273,7 +272,7 @@ bool validate_result(const DexClass* cls,
       }
       ordinals[ordinal] = true;
     } else {
-      if (check_required_access_flags(enum_field_access, access)) {
+      if (optimize_enums::is_enum_constant(enum_sfield)) {
         TRACE(ENUM, 2, "\tEnum value %s is missing in the result",
               SHOW(enum_sfield));
         return false;
@@ -318,8 +317,7 @@ bool calls_method_handle(const DexMethod* method) {
 
 bool is_constant_of(const DexClass* cls, const DexField* field) {
   return field != nullptr && field->get_class() == cls->get_type() &&
-         check_required_access_flags(optimize_enums::enum_field_access(),
-                                     field->get_access());
+         optimize_enums::is_enum_constant(field);
 }
 
 // Whether `<clinit>` has assigned `field` on every path to the state `env`.
@@ -433,6 +431,10 @@ bool initializer_may_read_unassigned_constant(
 namespace optimize_enums {
 
 DexAccessFlags enum_field_access() { return ACC_STATIC | ACC_ENUM; }
+
+bool is_enum_constant(const DexField* field) {
+  return check_required_access_flags(enum_field_access(), field->get_access());
+}
 
 DexAccessFlags synth_access() { return ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC; }
 
@@ -780,8 +782,7 @@ EnumAttributes analyze_enum_clinit(const DexClass* cls,
   for (const auto& pair : return_env.get_field_environment().bindings()) {
     const auto* enum_sfield = pair.first;
     if (enum_sfield->get_class() != cls->get_type() ||
-        !check_required_access_flags(optimize_enums::enum_field_access(),
-                                     enum_sfield->get_access())) {
+        !optimize_enums::is_enum_constant(enum_sfield)) {
       continue;
     }
     auto heap_ptr = pair.second.maybe_get<AbstractHeapPointer>();

@@ -10,6 +10,7 @@
 #include <boost/functional/hash.hpp>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -102,6 +103,9 @@ struct SubtypeMaps;
  *   caller, which an invoke-super needs;
  * - a lookup through another class, such as an inferred receiver type:
  *   `resolve_method(cls, name, proto, search)`;
+ * - a virtual-call lookup from the class of the receiver, without the class
+ *   the call names, that gives no answer where package-private access may
+ *   prevent an override: `resolve_virtual_target(cls, name, proto)`;
  * - every method a call may run: `PossibleCallTargets`;
  * - the methods a pass must not re-sign:
  *   `method::gather_possible_targets_of_unknown_calls`;
@@ -453,6 +457,28 @@ inline DexMethod* resolve_virtual(const DexClass* cls,
                                   const DexProto* proto) {
   return resolve_method(cls, name, proto, MethodSearch::Virtual);
 }
+
+/**
+ * Looks up the method that a virtual call of `name` with `proto` runs on an
+ * instance of `cls`, without knowing which class the call names. Except in
+ * the package-private case below, the optional holds what
+ * `resolve_virtual(cls, name, proto)` returns. That can be `nullptr` when no
+ * method matches or the input does not determine the target (see the top of
+ * this file).
+ *
+ * Returns `std::nullopt`, as a precaution, when `cls` and its superclasses
+ * declare virtual methods of that name and prototype in more than one runtime
+ * package and at least one of them is package-private. A runtime package is a
+ * package name and a class loader; a class of the app and an external class
+ * are taken to have different loaders. For example, in `q.C extends p.B`,
+ * `q.C.m` does not override package-private `p.B.m`, so on a `q.C`, a call
+ * that names `p.B.m` runs `p.B.m`, and a call that names `q.C.m` runs `q.C.m`.
+ * The check sees only the classes Redex has: a superclass missing from the
+ * input could declare a package-private method that changes the target.
+ */
+std::optional<DexMethod*> resolve_virtual_target(const DexClass* cls,
+                                                 const DexString* name,
+                                                 const DexProto* proto);
 
 /**
  * A Super search through `cls` from `caller` (see the top of this file): an

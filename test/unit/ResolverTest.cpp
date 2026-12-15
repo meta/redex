@@ -1584,3 +1584,51 @@ TEST_F(ResolverTest, FindClassChainVmethodIgnoresInterfaces) {
   EXPECT_EQ(find_class_chain_vmethod(d, name, DexProto::make_proto("()V")),
             nullptr);
 }
+
+namespace {
+
+// Class `name` extends `super` and declares `m()` with `access`. The class is
+// public so a subclass in another package can extend it.
+DexClass* make_class_with_m(const char* name,
+                            const DexType* super,
+                            DexAccessFlags access) {
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(const_cast<DexType*>(super));
+  creator.set_access(ACC_PUBLIC);
+  creator.add_method(DexMethod::make_method(std::string(name) + ".m:()V")
+                         ->make_concrete(access, /* is_virtual */ true));
+  return creator.create();
+}
+
+} // namespace
+
+// `q.C.m` does not override package-private `p.B.m`. On the same `q.C`
+// receiver, calls that name those two methods run different methods.
+TEST_F(ResolverTest,
+       ResolveVirtualTargetDeclinesWhenPackagesPreventAnOverride) {
+  create_object_class();
+  auto* base =
+      make_class_with_m("Lp/B;", type::java_lang_Object(), DexAccessFlags(0));
+  auto* child = make_class_with_m("Lq/C;", base->get_type(), ACC_PUBLIC);
+  const auto* name = DexString::make_string("m");
+  const auto* proto =
+      DexProto::make_proto(type::_void(), DexTypeList::make_type_list({}));
+
+  EXPECT_EQ(resolve_virtual(child, name, proto), m_of("Lq/C;"));
+  EXPECT_FALSE(resolve_virtual_target(child, name, proto).has_value());
+}
+
+// In the same package, `p.D.m` overrides package-private `p.B.m`.
+TEST_F(ResolverTest, ResolveVirtualTargetReturnsSamePackageOverride) {
+  create_object_class();
+  auto* base =
+      make_class_with_m("Lp/B;", type::java_lang_Object(), DexAccessFlags(0));
+  auto* child = make_class_with_m("Lp/D;", base->get_type(), ACC_PUBLIC);
+  const auto* name = DexString::make_string("m");
+  const auto* proto =
+      DexProto::make_proto(type::_void(), DexTypeList::make_type_list({}));
+
+  EXPECT_EQ(resolve_virtual_target(child, name, proto), m_of("Lp/D;"));
+  EXPECT_EQ(resolve_virtual_target(child, DexString::make_string("n"), proto),
+            std::optional<DexMethod*>(nullptr));
+}

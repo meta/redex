@@ -593,6 +593,17 @@ NonvirtualHandleTargets resolve_nonvirtual_handle_targets(
 
 } // namespace
 
+std::optional<DexMethod*> resolve_virtual_target(const DexClass* cls,
+                                                 const DexString* name,
+                                                 const DexProto* proto) {
+  std::vector<DexMethod*> declared;
+  append_declared_vmethods(cls, name, proto, declared);
+  if (slots_may_differ_from_names(declared)) {
+    return std::nullopt;
+  }
+  return resolve_virtual(cls, name, proto);
+}
+
 DexMethod* resolve_method_handle(const DexMethodHandle* method_handle,
                                  const DexMethod* caller) {
   auto opcode = method_handle_opcode(method_handle);

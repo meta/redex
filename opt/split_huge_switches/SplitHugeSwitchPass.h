@@ -36,6 +36,7 @@ class SplitHugeSwitchPass : public Pass {
     // For each new method, mapping back to the original method.
     std::vector<std::pair<DexMethod*, DexMethod*>> orig_methods;
 
+    uint32_t no_optimizations = 0;
     uint32_t constructor = 0;
     uint32_t non_simple_chain = 0;
     uint32_t split_sources = 0;

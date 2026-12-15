@@ -467,3 +467,14 @@ TEST_F(SplitHugeSwitchTest, NoSplitExactThreshold) {
                   {pair("", SRC)});
   EXPECT_TRUE(res);
 }
+
+TEST_F(SplitHugeSwitchTest, NoOptimizationsNotSplit) {
+  auto* m = create("(I)V", SRC);
+  m->rstate.set_no_optimizations();
+  auto stats = SplitHugeSwitchPass::run(m, m->get_code(), 30, 0,
+                                        method_profiles::MethodProfiles(), 0.0);
+  EXPECT_EQ(stats.new_methods.size(), 0u);
+  auto expected = assembler::ircode_from_string(SRC);
+  EXPECT_EQ(assembler::to_string(m->get_code()),
+            assembler::to_string(expected.get()));
+}

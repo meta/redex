@@ -445,6 +445,7 @@ struct AnalysisData {
 
   DexMethod* m{nullptr};
   bool no_code{false};
+  bool no_optimizations{false};
   bool under_code_units_threshold{false};
   bool no_switch{false};
   bool no_large_switch{false};
@@ -467,6 +468,11 @@ Stats analysis_data_to_stats(const AnalysisData& data, DexMethod* m) {
   Stats ret{};
 
   if (data.no_code) {
+    return ret;
+  }
+
+  if (data.no_optimizations) {
+    ret.no_optimizations = 1;
     return ret;
   }
 
@@ -525,6 +531,12 @@ AnalysisData analyze(DexMethod* m,
     return data;
   }
   data.no_code = false;
+
+  if (!method::is_optimizable(m)) {
+    data.no_optimizations = true;
+    return data;
+  }
+  data.no_optimizations = false;
 
   auto size = code->estimate_code_units();
   if (size <= code_units_threshold) {
@@ -788,6 +800,7 @@ Stats run_split_dexes(DexStoresVector& stores,
 } // namespace
 
 Stats& Stats::operator+=(const Stats& rhs) {
+  no_optimizations += rhs.no_optimizations;
   constructor += rhs.constructor;
   non_simple_chain += rhs.non_simple_chain;
   split_sources += rhs.split_sources;
@@ -903,6 +916,7 @@ void SplitHugeSwitchPass::run_pass(DexStoresVector& stores,
   mgr.set_metric("large_methods", stats.large_methods_set.size());
   mgr.set_metric("switch_methods", stats.switch_methods_set.size());
   mgr.set_metric("large_switches", stats.large_switches_set.size());
+  mgr.set_metric("no_optimizations", stats.no_optimizations);
   mgr.set_metric("constructor", stats.constructor);
   mgr.set_metric("non_simple_chain", stats.non_simple_chain);
   mgr.set_metric("split_sources", candidates.size());

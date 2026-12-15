@@ -56,6 +56,35 @@ class MethodRefRoom {
   size_t m_used;
 };
 
+// The room a dex has for more field references. The refs the dex holds plus
+// those reserved for passes that run later may take at most 65,535 slots, one
+// below the 16-bit field index space, the bound `DexLimitsInfo` applies. A dex
+// that is already at or over that bound has no room.
+class FieldRefRoom {
+ public:
+  FieldRefRoom(size_t field_refs, size_t reserved_frefs)
+      : m_used(field_refs + reserved_frefs) {}
+
+  // The room of `dex`. It counts the fields the dex defines or references.
+  // Lowering an init-class instruction reads a static field of the class it
+  // initializes. So it also counts one slot for each distinct class that
+  // `InitClassesWithSideEffects::refine` returns for the dex's init-class
+  // instructions, unless the dex already holds a static field of that class.
+  static FieldRefRoom for_dex(const DexClasses& dex,
+                              const init_classes::InitClassesWithSideEffects&
+                                  init_classes_with_side_effects,
+                              size_t reserved_frefs);
+
+  [[nodiscard]] size_t left() const;
+
+  [[nodiscard]] bool can_add(size_t count = 1) const { return count <= left(); }
+
+  void add(size_t count = 1);
+
+ private:
+  size_t m_used;
+};
+
 // The room a dex has for more type references: the types its classes refer
 // to plus the refined types of their init classes, which InterDex gathers too.
 // The count must stay below the type index limit for `min_sdk` minus the room

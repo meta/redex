@@ -20,6 +20,10 @@
 #include "DexAccess.h"
 
 namespace keep_rules {
+namespace conditional {
+class CompiledCondition;
+class CompiledKeepTemplate;
+} // namespace conditional
 
 // To hold the value in -assumenosideeffects with value.
 struct AssumeReturnValue {
@@ -124,13 +128,20 @@ size_t hash_value(const KeepSpec&);
 struct ConditionalKeepSpec {
   ClassSpecification if_spec;
   std::unique_ptr<KeepSpec> keep_spec;
+  const conditional::CompiledCondition& condition() const;
+  const conditional::CompiledKeepTemplate& keep_template() const;
 
   ConditionalKeepSpec(ClassSpecification condition,
                       std::unique_ptr<KeepSpec> consequent);
-  ConditionalKeepSpec(ConditionalKeepSpec&&) = default;
-  ConditionalKeepSpec& operator=(ConditionalKeepSpec&&) = default;
+  ~ConditionalKeepSpec();
+  ConditionalKeepSpec(ConditionalKeepSpec&&) noexcept;
+  ConditionalKeepSpec& operator=(ConditionalKeepSpec&&) noexcept;
   ConditionalKeepSpec(const ConditionalKeepSpec&) = delete;
   ConditionalKeepSpec& operator=(const ConditionalKeepSpec&) = delete;
+
+ private:
+  std::unique_ptr<const conditional::CompiledCondition> m_compiled_condition;
+  std::unique_ptr<const conditional::CompiledKeepTemplate> m_compiled_keep;
 };
 
 // These APIs accept conditional keep-family rules without assumed returns.

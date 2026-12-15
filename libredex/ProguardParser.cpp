@@ -15,6 +15,7 @@
 
 #include "Debug.h"
 #include "Macros.h"
+#include "ProguardConditional.h"
 #include "ProguardLexer.h"
 #include "ProguardParser.h"
 #include "ProguardRegex.h"
@@ -1274,8 +1275,15 @@ void parse(const std::vector<Token>& vec,
           continue;
         }
 
-        pg_config->conditional_rules.emplace_back(std::move(*if_spec),
-                                                  std::move(keep_spec));
+        ConditionalKeepSpec rule(std::move(*if_spec), std::move(keep_spec));
+        if (!rule.keep_template().error().empty()) {
+          std::cerr << "Error parsing -if at " << filename << ':' << line
+                    << ": " << rule.keep_template().error() << '\n';
+          ++stats.parse_errors;
+          ++stats.skipped_if_rules;
+        } else {
+          pg_config->conditional_rules.push_back(std::move(rule));
+        }
         continue;
       }
       ++stats.skipped_if_rules;

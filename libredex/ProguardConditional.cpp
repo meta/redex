@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <optional>
 #include <set>
 
@@ -436,6 +437,279 @@ MatchResult CompiledCondition::match(
     }
   }
   return {std::move(result)};
+}
+
+namespace {
+struct Template {
+  struct Part {
+    std::string literal;
+    size_t capture;
+  };
+  std::vector<Part> parts;
+  std::string tail;
+
+  Template(const std::string& text,
+           size_t count,
+           std::string& error,
+           std::vector<bool>& used) {
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '<' || i + 1 == text.size() || text[i + 1] < '0' ||
+          text[i + 1] > '9') {
+        continue;
+      }
+      auto end = text.find('>', i + 1);
+      size_t index = 0;
+      auto parsed = std::from_chars(
+          text.data() + i + 1,
+          text.data() + (end == std::string::npos ? text.size() : end), index);
+      if (end == std::string::npos || parsed.ec != std::errc{} ||
+          parsed.ptr != text.data() + end || index == 0 || index > count) {
+        error = "Invalid conditional ProGuard backreference: " +
+                text.substr(i, end == std::string::npos ? end : end - i + 1);
+        tail = text;
+        return;
+      }
+      used.at(index - 1) = true;
+      parts.push_back({text.substr(start, i - start), index - 1});
+      i = end;
+      start = end + 1;
+    }
+    tail = text.substr(start);
+  }
+
+  bool constant() const { return parts.empty(); }
+  std::string render(const Captures& captures) const {
+    std::string result;
+    for (const auto& part : parts) {
+      result += part.literal;
+      result += captures.at(part.capture);
+    }
+    result += tail;
+    return result;
+  }
+};
+
+struct DescriptorTemplate {
+  std::vector<Template> types;
+  bool method;
+  DescriptorTemplate(const std::string& descriptor,
+                     size_t count,
+                     std::string& error,
+                     std::vector<bool>& used)
+      : method(!descriptor.empty() && descriptor.front() == '(') {
+    for (size_t i = 0; i < descriptor.size();) {
+      if (descriptor[i] == '(' || descriptor[i] == ')') {
+        ++i;
+        continue;
+      }
+      size_t start = i;
+      while (i < descriptor.size() && descriptor[i] == '[') {
+        ++i;
+      }
+      if (i == descriptor.size()) {
+        error = "Invalid conditional member descriptor";
+        return;
+      }
+      if (descriptor[i] == 'L') {
+        auto end = descriptor.find(';', i);
+        if (end == std::string::npos) {
+          error = "Invalid conditional member descriptor";
+          return;
+        }
+        i = end + 1;
+      } else if (descriptor.compare(i, 3, "***") == 0 ||
+                 descriptor.compare(i, 3, "...") == 0) {
+        i += 3;
+      } else {
+        ++i;
+      }
+      types.emplace_back(proguard_parser::external_type_name(
+                             descriptor.substr(start, i - start)),
+                         count, error, used);
+    }
+  }
+  bool constant() const {
+    return std::all_of(types.begin(), types.end(),
+                       [](const auto& type) { return type.constant(); });
+  }
+  std::string render(const Captures& captures) const {
+    if (types.empty()) {
+      return "";
+    }
+    auto descriptor = [&](size_t i) {
+      return proguard_parser::convert_wildcard_type(types[i].render(captures));
+    };
+    if (!method) {
+      return descriptor(0);
+    }
+    std::string result = "(";
+    for (size_t i = 0; i + 1 < types.size(); ++i) {
+      result += descriptor(i);
+    }
+    return result + ")" + descriptor(types.size() - 1);
+  }
+};
+
+struct MemberTemplate {
+  Template annotation;
+  Template name;
+  DescriptorTemplate descriptor;
+  MemberTemplate(const MemberSpecification& spec,
+                 size_t count,
+                 std::string& error,
+                 std::vector<bool>& used)
+      : annotation(spec.annotationType, count, error, used),
+        name(spec.name, count, error, used),
+        descriptor(spec.descriptor, count, error, used) {}
+  bool constant() const {
+    return annotation.constant() && name.constant() && descriptor.constant();
+  }
+  void render(MemberSpecification& result, const Captures& captures) const {
+    result.annotationType = annotation.render(captures);
+    std::replace(result.annotationType.begin(), result.annotationType.end(),
+                 '.', '/');
+    result.name = name.render(captures);
+    result.descriptor = descriptor.render(captures);
+  }
+};
+
+std::unique_ptr<KeepSpec> copy_keep(const KeepSpec& source) {
+  auto result = std::make_unique<KeepSpec>();
+  result->includedescriptorclasses = source.includedescriptorclasses;
+  result->allowshrinking = source.allowshrinking;
+  result->allowoptimization = source.allowoptimization;
+  result->allowobfuscation = source.allowobfuscation;
+  result->mark_classes = source.mark_classes;
+  result->mark_conditionally = source.mark_conditionally;
+  result->class_spec = source.class_spec;
+  result->source_filename = source.source_filename;
+  result->source_line = source.source_line;
+  return result;
+}
+} // namespace
+
+struct CompiledKeepTemplate::Impl {
+  std::unique_ptr<KeepSpec> source;
+  std::string error;
+  std::vector<bool> used;
+  Template annotation;
+  std::vector<Template> names;
+  Template extends_annotation;
+  Template extends_name;
+  std::vector<MemberTemplate> fields;
+  std::vector<MemberTemplate> methods;
+  Impl(const KeepSpec& spec, size_t count)
+      : source(copy_keep(spec)),
+        used(count, false),
+        annotation(spec.class_spec.annotationType, count, error, used),
+        extends_annotation(
+            spec.class_spec.extendsAnnotationType, count, error, used),
+        extends_name(spec.class_spec.extendsClassName, count, error, used) {
+    for (const auto& name : spec.class_spec.classNames) {
+      names.emplace_back(name.name, count, error, used);
+    }
+    for (const auto& field : spec.class_spec.fieldSpecifications) {
+      fields.emplace_back(field, count, error, used);
+    }
+    for (const auto& method : spec.class_spec.methodSpecifications) {
+      methods.emplace_back(method, count, error, used);
+    }
+  }
+};
+CompiledKeepTemplate::CompiledKeepTemplate(const KeepSpec& spec, size_t count)
+    : m_impl(std::make_unique<Impl>(spec, count)) {}
+CompiledKeepTemplate::~CompiledKeepTemplate() = default;
+std::unique_ptr<KeepSpec> CompiledKeepTemplate::conservative() const {
+  auto result = copy_keep(*m_impl->source);
+  auto& spec = result->class_spec;
+  const Captures stars(m_impl->used.size(), "**"), star(stars.size(), "*");
+  if (!m_impl->annotation.constant()) {
+    spec.annotationType.clear();
+  }
+  if (!m_impl->extends_annotation.constant()) {
+    spec.extendsAnnotationType.clear();
+  }
+  if (!m_impl->extends_name.constant()) {
+    spec.extendsClassName.clear();
+    spec.extendsAnnotationType.clear();
+  }
+  spec.classNames.clear();
+  for (size_t i = 0; i < m_impl->names.size(); ++i) {
+    bool negated = m_impl->source->class_spec.classNames[i].negated;
+    if (!negated || m_impl->names[i].constant()) {
+      spec.classNames.emplace_back(m_impl->names[i].render(stars), negated);
+    }
+  }
+  if (spec.classNames.empty()) {
+    spec.classNames = {{"**", false}};
+  }
+  auto widen = [&](auto& specs, const auto& templates, bool method) {
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto& value = templates[i];
+      if (!value.annotation.constant()) {
+        specs[i].annotationType.clear();
+      }
+      specs[i].name = value.name.render(star);
+      if (!value.descriptor.constant()) {
+        specs[i].descriptor = method ? "(...)***" : "***";
+      }
+    }
+  };
+  widen(spec.fieldSpecifications, m_impl->fields, false);
+  widen(spec.methodSpecifications, m_impl->methods, true);
+  return result;
+}
+
+const std::string& CompiledKeepTemplate::error() const { return m_impl->error; }
+const std::vector<bool>& CompiledKeepTemplate::used_captures() const {
+  return m_impl->used;
+}
+
+std::unique_ptr<KeepSpec> CompiledKeepTemplate::resolve(
+    const Captures& captures) const {
+  always_assert(m_impl->error.empty() &&
+                captures.size() == m_impl->used.size());
+  auto result = copy_keep(*m_impl->source);
+  auto& spec = result->class_spec;
+  spec.annotationType = m_impl->annotation.render(captures);
+  std::replace(spec.annotationType.begin(), spec.annotationType.end(), '.',
+               '/');
+  for (size_t i = 0; i < spec.classNames.size(); ++i) {
+    spec.classNames[i].name = m_impl->names[i].render(captures);
+  }
+  spec.extendsAnnotationType = m_impl->extends_annotation.render(captures);
+  std::replace(spec.extendsAnnotationType.begin(),
+               spec.extendsAnnotationType.end(), '.', '/');
+  spec.extendsClassName = m_impl->extends_name.render(captures);
+  for (size_t i = 0; i < spec.fieldSpecifications.size(); ++i) {
+    m_impl->fields[i].render(spec.fieldSpecifications[i], captures);
+  }
+  for (size_t i = 0; i < spec.methodSpecifications.size(); ++i) {
+    m_impl->methods[i].render(spec.methodSpecifications[i], captures);
+  }
+  return result;
+}
+bool CompiledKeepTemplate::class_only_substitution() const {
+  auto constant = [](const auto& member) { return member.constant(); };
+  return m_impl->annotation.constant() &&
+         m_impl->extends_annotation.constant() &&
+         m_impl->extends_name.constant() &&
+         std::all_of(m_impl->fields.begin(), m_impl->fields.end(), constant) &&
+         std::all_of(m_impl->methods.begin(), m_impl->methods.end(), constant);
+}
+
+bool CompiledKeepTemplate::constant() const {
+  return class_only_substitution() &&
+         std::all_of(m_impl->names.begin(), m_impl->names.end(),
+                     [](const auto& name) { return name.constant(); });
+}
+
+bool CompiledKeepTemplate::targets_matched_classes(size_t capture) const {
+  const auto& names = m_impl->source->class_spec.classNames;
+  return class_only_substitution() && names.size() == 1 &&
+         !names.front().negated &&
+         names.front().name == "<" + std::to_string(capture + 1) + ">";
 }
 
 } // namespace keep_rules::conditional

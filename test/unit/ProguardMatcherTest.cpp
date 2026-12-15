@@ -714,3 +714,274 @@ TEST_F(CompiledConditionalTest, EmptyArgumentsOnlyMatchZeroArgumentMethods) {
   CompiledCondition member(condition("-if class p.* { <methods>; }"));
   EXPECT_EQ(2, member.match(index).bindings.size());
 }
+
+TEST_F(CompiledConditionalTest, UpstreamFixturesResolveEveryExpectedClass) {
+  auto* nested = create_class("Lp/A$B$C;");
+  auto* fields = create_class("Lp/M2;");
+  field(fields, "Lp/M2;.a:Lp/X2a;");
+  field(fields, "Lp/M2;.b:Lp/X2b;");
+  auto* members = create_class("Lp/M4;");
+  method(members, "Lp/M4;.get4:(I)I");
+  field(members, "Lp/M4;.nmSuffix:Ljava/lang/String;");
+  auto index = index_of({nested, fields, members});
+  struct Case {
+    std::string rules;
+    std::vector<std::string> expected;
+  };
+  for (const auto& test : std::vector<Case>{
+           {"-if class p.A**$* -keep class p.K<2>", {"p.KB$C"}},
+           {"-if class p.M2 { static p.X2* *; } -keep class p.K2<1>",
+            {"p.K2a", "p.K2b"}},
+           {"-if class p.M2 { static p.X2* *; } -keep class p.K2<2>",
+            {"p.K2a", "p.K2b"}},
+           {"-if class p.M4 { % get4(...); } -keep class p.K4<1>", {"p.K4int"}},
+           {"-if class p.M4 { % get4(...); java.lang.String nm*; } "
+            "-keep class p.K4C<2>",
+            {"p.K4CSuffix"}}}) {
+    SCOPED_TRACE(test.rules);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(test.rules);
+    auto stats = proguard_parser::parse(input, &config);
+    ASSERT_EQ(0, stats.parse_errors);
+    ASSERT_EQ(1, config.conditional_rules.size());
+    const auto& rule = config.conditional_rules.front();
+    std::vector<std::string> actual;
+    for (const auto& binding : rule.condition().match(index).bindings) {
+      auto effect = rule.keep_template().resolve(binding.captures);
+      actual.push_back(effect->class_spec.classNames.front().name);
+    }
+    EXPECT_EQ(test.expected, actual);
+  }
+}
+
+TEST_F(CompiledConditionalTest,
+       TypedSubstitutionKeepsPrimitiveAndArrayMethods) {
+  auto* source = create_class("Lp/Source;");
+  field(source, "Lp/Source;.number:I");
+  field(source, "Lp/Source;.strings:[Ljava/lang/String;");
+  auto* target = create_class("Lp/Target;");
+  auto* set = method(target, "Lp/Target;.set:(I)V");
+  auto* set_array = method(target, "Lp/Target;.set:([Ljava/lang/String;)V");
+  auto* put = method(target, "Lp/Target;.put:([Ljava/lang/String;)V");
+  auto* wrong = method(target, "Lp/Target;.set:(Ljava/lang/String;)V");
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Source { *** *; } "
+      "-keepclassmembers class p.Target { void set(<1>); } "
+      "-if class p.Source { *** strings; } "
+      "-keepclassmembers class p.Target { void put(<1>); }");
+  auto stats = proguard_parser::parse(input, &config);
+  ASSERT_EQ(0, stats.parse_errors);
+  ASSERT_EQ(2, config.conditional_rules.size());
+  auto index = index_of({source, target});
+  std::vector<std::string> descriptors;
+  for (const auto& rule : config.conditional_rules) {
+    for (const auto& binding : rule.condition().match(index).bindings) {
+      auto effect = rule.keep_template().resolve(binding.captures);
+      descriptors.push_back(
+          effect->class_spec.methodSpecifications.front().descriptor);
+      config.keep_rules.emplace(std::move(effect));
+    }
+  }
+  EXPECT_EQ((std::vector<std::string>{"(I)V", "([Ljava/lang/String;)V",
+                                      "([Ljava/lang/String;)V"}),
+            descriptors);
+  process_proguard_rules(ProguardMap(), {source, target}, {}, config, false);
+  EXPECT_TRUE(impl::KeepState::has_keep(set));
+  EXPECT_TRUE(impl::KeepState::has_keep(set_array));
+  EXPECT_TRUE(impl::KeepState::has_keep(put));
+  EXPECT_FALSE(impl::KeepState::has_keep(wrong));
+  EXPECT_FALSE(impl::KeepState::has_keep(target));
+}
+
+TEST_F(CompiledConditionalTest,
+       CompiledTemplatesPreserveFlavorAndRenderAllParts) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Source* "
+      "-keepclasseswithmembernames,allowoptimization,includedescriptorclasses "
+      "@p.<1> class p.Target<1>,!p.Excluded<1> extends @p.<1> p.Base<1> "
+      "{ @p.<1> <1>[] field<1>; <1> method<1>(<1>[],<1>); void <init>(); "
+      "*** get<1>(%[],...); }");
+  auto stats = proguard_parser::parse(input, &config, "template.pro");
+  ASSERT_EQ(0, stats.parse_errors);
+  ASSERT_EQ(1, config.conditional_rules.size());
+  auto effect =
+      config.conditional_rules.front().keep_template().resolve({"int"});
+  const auto& spec = effect->class_spec;
+  EXPECT_EQ("Lp/int;", spec.annotationType);
+  EXPECT_EQ((std::vector<NameSpec>{NameSpec("p.Targetint", false),
+                                   NameSpec("p.Excludedint", true)}),
+            spec.classNames);
+  EXPECT_EQ("Lp/int;", spec.extendsAnnotationType);
+  EXPECT_EQ("p.Baseint", spec.extendsClassName);
+  ASSERT_EQ(1, spec.fieldSpecifications.size());
+  EXPECT_EQ("[I", spec.fieldSpecifications.front().descriptor);
+  EXPECT_EQ("fieldint", spec.fieldSpecifications.front().name);
+  EXPECT_EQ("Lp/int;", spec.fieldSpecifications.front().annotationType);
+  ASSERT_EQ(3, spec.methodSpecifications.size());
+  EXPECT_EQ("([%...)***", spec.methodSpecifications[1].descriptor);
+  EXPECT_EQ("<init>", spec.methodSpecifications.front().name);
+  EXPECT_EQ("()V", spec.methodSpecifications.front().descriptor);
+  EXPECT_EQ("([II)I", spec.methodSpecifications.back().descriptor);
+  EXPECT_EQ("methodint", spec.methodSpecifications.back().name);
+  EXPECT_TRUE(effect->mark_conditionally);
+  EXPECT_TRUE(effect->allowshrinking);
+  EXPECT_TRUE(effect->allowoptimization);
+  EXPECT_TRUE(effect->includedescriptorclasses);
+  EXPECT_EQ("template.pro", effect->source_filename);
+  auto second = config.conditional_rules.front().keep_template().resolve(
+      {"java.lang.String[]"});
+  EXPECT_EQ("[[Ljava/lang/String;",
+            second->class_spec.fieldSpecifications.front().descriptor);
+}
+
+TEST_F(CompiledConditionalTest, TemplatesValidateMultiDigitReferencesOnce) {
+  KeepSpec spec;
+  spec.source_line = 1;
+  spec.class_spec.classNames.emplace_back("p.K<12>$<1>$<12>", false);
+  conditional::CompiledKeepTemplate compiled(spec, 12);
+  Captures values(12, "unused");
+  values[0] = "first";
+  values[11] = "last";
+  EXPECT_EQ("p.Klast$first$last",
+            compiled.resolve(values)->class_spec.classNames.front().name);
+  std::vector<bool> used(12, false);
+  used[0] = used[11] = true;
+  EXPECT_EQ(used, compiled.used_captures());
+  spec.class_spec.classNames.front().name = "p.Modified";
+  EXPECT_EQ("p.Klast$first$last",
+            compiled.resolve(values)->class_spec.classNames.front().name);
+}
+
+TEST_F(CompiledConditionalTest,
+       InvalidReferencesAreParseErrorsAndParsingContinues) {
+  for (const auto& consequent :
+       {"-keep class p.K<2>", "-keep class p.K<0>",
+        "-keep class p.K<9999999999999999999999999999999999999>",
+        "-keep class p.Target { <2> field; }",
+        "-keep class p.Target { void method(<2>); }",
+        "-keep class p.Target { @p.Tag<2> int field; }"}) {
+    SCOPED_TRACE(consequent);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(std::string("-if class p.Source* ") + consequent +
+                             " -keep class p.Unconditional");
+    auto stats = proguard_parser::parse(input, &config);
+    EXPECT_EQ(1, stats.parse_errors);
+    EXPECT_EQ(1, stats.skipped_if_rules);
+    EXPECT_FALSE(config.ok);
+    EXPECT_TRUE(config.conditional_rules.empty());
+    ASSERT_EQ(1, config.keep_rules.size());
+    EXPECT_EQ("p.Unconditional",
+              config.keep_rules.elements()
+                  .front()
+                  ->class_spec.classNames.front()
+                  .name);
+  }
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.M4 { % get4(...); java.lang.String nm*; } "
+      "-keep class p.K4D<3>");
+  EXPECT_EQ(1, proguard_parser::parse(input, &config).parse_errors);
+  EXPECT_FALSE(config.ok);
+  EXPECT_TRUE(config.conditional_rules.empty());
+}
+
+TEST_F(CompiledConditionalTest, ConservativeTemplatePreservesLiteralNames) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class big.* { static int f*; } "
+      "-keep class big.Kf<2> { int value<2>; void get<2>(); }");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  ASSERT_EQ(1, config.conditional_rules.size());
+  auto widened =
+      config.conditional_rules.front().keep_template().conservative();
+  ASSERT_EQ(1, widened->class_spec.classNames.size());
+  EXPECT_EQ("big.Kf**", widened->class_spec.classNames[0].name);
+  EXPECT_EQ("value*", widened->class_spec.fieldSpecifications[0].name);
+  EXPECT_EQ("get*", widened->class_spec.methodSpecifications[0].name);
+}
+
+TEST_F(CompiledConditionalTest, ConservativeGuardsAndNegativeNames) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Source* "
+      "-keep @p.<1> class p.K<1>Tail,!p.Excluded<1>,!p.Fixed "
+      "extends @p.Fixed p.Base<1> "
+      "{ @p.<1> <1> value<1>Tail; @p.Fixed void method<1>(); }");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  const auto& compiled = config.conditional_rules.front().keep_template();
+  auto wide = compiled.conservative();
+  const auto& spec = wide->class_spec;
+  EXPECT_EQ((std::vector<NameSpec>{{"p.K**Tail", false}, {"p.Fixed", true}}),
+            spec.classNames);
+  EXPECT_TRUE(spec.annotationType.empty());
+  EXPECT_TRUE(spec.extendsAnnotationType.empty());
+  EXPECT_TRUE(spec.extendsClassName.empty());
+  EXPECT_TRUE(spec.fieldSpecifications.front().annotationType.empty());
+  EXPECT_EQ("value*Tail", spec.fieldSpecifications.front().name);
+  EXPECT_EQ("***", spec.fieldSpecifications.front().descriptor);
+  EXPECT_EQ("Lp/Fixed;", spec.methodSpecifications.front().annotationType);
+  EXPECT_EQ("method*", spec.methodSpecifications.front().name);
+  EXPECT_EQ("()V", spec.methodSpecifications.front().descriptor);
+  KeepSpec negative;
+  negative.source_line = 1;
+  negative.class_spec.classNames.emplace_back("p.Excluded<1>", true);
+  negative.class_spec.extendsAnnotationType = "Lp/<1>;";
+  negative.class_spec.extendsClassName = "p.Base";
+  auto widened = conditional::CompiledKeepTemplate(negative, 1).conservative();
+  EXPECT_EQ((std::vector<NameSpec>{{"**", false}}),
+            widened->class_spec.classNames);
+  EXPECT_TRUE(widened->class_spec.extendsAnnotationType.empty());
+  EXPECT_EQ("p.Base", widened->class_spec.extendsClassName);
+}
+
+TEST_F(CompiledConditionalTest, ConstantAndIdentityTemplatePredicates) {
+  for (const auto& [keep, identity] : std::vector<std::pair<std::string, bool>>{
+           {"class <1>", true},
+           {"class !<1>", false},
+           {"class <1>,p.Other", false},
+           {"@p.<1> class <1>", false},
+           {"class <1> extends @p.<1> p.Fixed", false},
+           {"class <1> extends p.<1>", false},
+           {"class <1> { @p.<1> int field; }", false},
+           {"class <1> { int field<1>; }", false},
+           {"class <1> { <1> field; }", false},
+           {"class <1> { <1> method(); }", false}}) {
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input("-if class * -keep " + keep);
+    ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+    const auto& compiled = config.conditional_rules.front().keep_template();
+    EXPECT_FALSE(compiled.constant());
+    EXPECT_EQ(identity, compiled.targets_matched_classes(0)) << keep;
+    EXPECT_FALSE(compiled.targets_matched_classes(1));
+  }
+  KeepSpec constant;
+  constant.source_line = 1;
+  constant.class_spec.classNames.emplace_back("p.Fixed", false);
+  conditional::CompiledKeepTemplate compiled(constant, 2);
+  EXPECT_TRUE(compiled.constant());
+  EXPECT_FALSE(compiled.targets_matched_classes(0));
+}
+
+TEST_F(CompiledConditionalTest, TemplatesPreserveEmptyMethodArguments) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(
+      "-if class p.Trigger { % source(); } "
+      "-keepclassmembers class p.Target** { <1> f(); }");
+  ASSERT_EQ(0, proguard_parser::parse(input, &config).parse_errors);
+  ASSERT_EQ(1, config.conditional_rules.size());
+  auto effect =
+      config.conditional_rules.front().keep_template().resolve({"int"});
+  ASSERT_EQ(1, effect->class_spec.methodSpecifications.size());
+  EXPECT_EQ("()I", effect->class_spec.methodSpecifications.front().descriptor);
+}

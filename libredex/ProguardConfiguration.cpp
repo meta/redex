@@ -11,6 +11,7 @@
 #include <boost/functional/hash.hpp>
 
 #include "Debug.h"
+#include "ProguardConditional.h"
 
 namespace keep_rules {
 
@@ -150,7 +151,23 @@ ConditionalKeepSpec::ConditionalKeepSpec(ClassSpecification condition,
                                          std::unique_ptr<KeepSpec> consequent)
     : if_spec(std::move(condition)), keep_spec(std::move(consequent)) {
   always_assert(keep_spec != nullptr);
+  m_compiled_condition =
+      std::make_unique<conditional::CompiledCondition>(if_spec);
+  m_compiled_keep = std::make_unique<conditional::CompiledKeepTemplate>(
+      *keep_spec, m_compiled_condition->capture_count());
 }
+const conditional::CompiledCondition& ConditionalKeepSpec::condition() const {
+  return *m_compiled_condition;
+}
+const conditional::CompiledKeepTemplate& ConditionalKeepSpec::keep_template()
+    const {
+  return *m_compiled_keep;
+}
+ConditionalKeepSpec::~ConditionalKeepSpec() = default;
+ConditionalKeepSpec::ConditionalKeepSpec(ConditionalKeepSpec&&) noexcept =
+    default;
+ConditionalKeepSpec& ConditionalKeepSpec::operator=(
+    ConditionalKeepSpec&&) noexcept = default;
 
 namespace {
 bool member_orders_equal(const ClassSpecification& lhs,

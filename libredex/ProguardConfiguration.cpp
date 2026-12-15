@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <boost/functional/hash.hpp>
 
+#include "Debug.h"
+
 namespace keep_rules {
 
 namespace {
@@ -142,6 +144,49 @@ bool operator==(const KeepSpec& lhs, const KeepSpec& rhs) {
          lhs.allowoptimization == rhs.allowoptimization &&
          lhs.allowobfuscation == rhs.allowobfuscation &&
          lhs.class_spec == rhs.class_spec;
+}
+
+ConditionalKeepSpec::ConditionalKeepSpec(ClassSpecification condition,
+                                         std::unique_ptr<KeepSpec> consequent)
+    : if_spec(std::move(condition)), keep_spec(std::move(consequent)) {
+  always_assert(keep_spec != nullptr);
+}
+
+namespace {
+bool member_orders_equal(const ClassSpecification& lhs,
+                         const ClassSpecification& rhs) {
+  auto same_order = [](const MemberSpecification& l,
+                       const MemberSpecification& r) {
+    return l.order == r.order;
+  };
+  const auto& lf = lhs.fieldSpecifications;
+  const auto& rf = rhs.fieldSpecifications;
+  const auto& lm = lhs.methodSpecifications;
+  const auto& rm = rhs.methodSpecifications;
+  return std::equal(lf.begin(), lf.end(), rf.begin(), rf.end(), same_order) &&
+         std::equal(lm.begin(), lm.end(), rm.begin(), rm.end(), same_order);
+}
+} // namespace
+
+bool resolved_keep_effect_equal(const KeepSpec& lhs, const KeepSpec& rhs) {
+  return lhs == rhs && lhs.mark_classes == rhs.mark_classes &&
+         lhs.mark_conditionally == rhs.mark_conditionally;
+}
+
+size_t hash_resolved_keep_effect(const KeepSpec& spec) {
+  size_t seed = hash_value(spec);
+  boost::hash_combine(seed, spec.mark_classes);
+  boost::hash_combine(seed, spec.mark_conditionally);
+  return seed;
+}
+
+bool conditional_rule_identity_equal(const ConditionalKeepSpec& lhs,
+                                     const ConditionalKeepSpec& rhs) {
+  return lhs.if_spec == rhs.if_spec &&
+         resolved_keep_effect_equal(*lhs.keep_spec, *rhs.keep_spec) &&
+         member_orders_equal(lhs.if_spec, rhs.if_spec) &&
+         member_orders_equal(lhs.keep_spec->class_spec,
+                             rhs.keep_spec->class_spec);
 }
 
 std::ostream& operator<<(std::ostream& oss, const AssumeReturnValue& asr) {

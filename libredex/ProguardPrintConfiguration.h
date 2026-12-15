@@ -25,6 +25,8 @@ std::string show_keep(const KeepSpec& keep_rule, bool show_source = true);
 std::string show_simple_keep_rule(const KeepSpec& keep_rule,
                                   std::string_view command,
                                   bool show_source = true);
+std::string show_conditional(const ConditionalKeepSpec& cond_rule,
+                             bool show_source = true);
 } // namespace keep_rules
 
 // namespace keep_rules

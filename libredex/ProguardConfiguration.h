@@ -121,6 +121,25 @@ struct KeepSpec {
 
 size_t hash_value(const KeepSpec&);
 
+struct ConditionalKeepSpec {
+  ClassSpecification if_spec;
+  std::unique_ptr<KeepSpec> keep_spec;
+
+  ConditionalKeepSpec(ClassSpecification condition,
+                      std::unique_ptr<KeepSpec> consequent);
+  ConditionalKeepSpec(ConditionalKeepSpec&&) = default;
+  ConditionalKeepSpec& operator=(ConditionalKeepSpec&&) = default;
+  ConditionalKeepSpec(const ConditionalKeepSpec&) = delete;
+  ConditionalKeepSpec& operator=(const ConditionalKeepSpec&) = delete;
+};
+
+// These APIs accept conditional keep-family rules without assumed returns.
+// Conditional identity includes capture order; resolved effects do not.
+bool conditional_rule_identity_equal(const ConditionalKeepSpec& lhs,
+                                     const ConditionalKeepSpec& rhs);
+bool resolved_keep_effect_equal(const KeepSpec& lhs, const KeepSpec& rhs);
+size_t hash_resolved_keep_effect(const KeepSpec& spec);
+
 /*
  * The rules of one kind, in insertion order. Despite the name this is a list,
  * not a set: identical rules are separate entries, each matched on its own.
@@ -172,6 +191,7 @@ inline KeepSpecSet::iterator KeepSpecSet::stable_partition(Pred p) {
 }
 
 struct ProguardConfiguration {
+  bool evaluate_if_rules{false};
   bool ok;
   std::vector<std::string> includes;
   std::set<std::string> already_included;
@@ -197,6 +217,7 @@ struct ProguardConfiguration {
   KeepSpecSet assumenosideeffects_rules;
   KeepSpecSet assumevalues_rules;
   KeepSpecSet whyareyoukeeping_rules;
+  std::vector<ConditionalKeepSpec> conditional_rules; // -if conditional rules
   std::vector<std::string> optimization_filters;
   std::vector<std::string> keepattributes;
   std::vector<std::string> dontwarn;

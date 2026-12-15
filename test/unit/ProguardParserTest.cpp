@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <type_traits>
 #include <vector>
 
 #include "ProguardConfiguration.h"
@@ -16,6 +17,8 @@
 #include "ProguardPrintConfiguration.h"
 
 using namespace keep_rules;
+
+static_assert(!std::is_default_constructible_v<ConditionalKeepSpec>);
 
 // Identical rules are separate entries, and erasing calls the predicate once
 // per entry.
@@ -1234,4 +1237,199 @@ TEST(ProguardParserTest, user_dir) {
   ASSERT_TRUE(config.ok);
   auto cwd = std::filesystem::current_path();
   EXPECT_EQ(cwd.string(), config.basedirectory);
+}
+
+TEST(ProguardParserTest, conditional_keep_flavors) {
+  struct Case {
+    const char* command;
+    bool mark_classes;
+    bool mark_conditionally;
+    bool allowshrinking;
+  };
+  const std::vector<Case> cases = {
+      {"-keep", true, false, false},
+      {"-keepclassmembers", false, false, false},
+      {"-keepclasseswithmembers", false, true, false},
+      {"-keepnames", true, false, true},
+      {"-keepclassmembernames", false, false, true},
+      {"-keepclasseswithmembernames", false, true, true},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.command);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(
+        std::string("-if class **\n# consequent\n") + c.command +
+        ",allowoptimization,allowobfuscation,includedescriptorclasses "
+        "class <1> { public void method(); }");
+    auto stats = proguard_parser::parse(input, &config, "conditional.pro");
+    ASSERT_TRUE(config.ok);
+    EXPECT_EQ(stats.skipped_if_rules, 0);
+    EXPECT_TRUE(config.keep_rules.empty());
+    ASSERT_EQ(config.conditional_rules.size(), 1);
+    const auto& rule = config.conditional_rules.front();
+    ASSERT_NE(rule.keep_spec, nullptr);
+    EXPECT_EQ(rule.keep_spec->mark_classes, c.mark_classes);
+    EXPECT_EQ(rule.keep_spec->mark_conditionally, c.mark_conditionally);
+    EXPECT_EQ(rule.keep_spec->allowshrinking, c.allowshrinking);
+    EXPECT_TRUE(rule.keep_spec->allowoptimization);
+    EXPECT_TRUE(rule.keep_spec->allowobfuscation);
+    EXPECT_TRUE(rule.keep_spec->includedescriptorclasses);
+    EXPECT_EQ(rule.keep_spec->class_spec.classNames[0].name, "<1>");
+    EXPECT_EQ(rule.keep_spec->source_filename, "conditional.pro");
+    EXPECT_EQ(rule.keep_spec->source_line, 3);
+  }
+}
+
+TEST(ProguardParserTest, conditional_patterns) {
+  struct Case {
+    const char* input;
+    const char* annotation;
+    const char* condition;
+    const char* consequent;
+    size_t fields;
+    size_t methods;
+  };
+  const std::vector<Case> cases = {
+      {"-if class Trigger -keep class Target { *; }", "", "Trigger", "Target",
+       0, 0},
+      {"-if @kotlinx.serialization.Serializable class ** { static **$* *; } "
+       "-keepclassmembers class <2>$<3> { "
+       "kotlinx.serialization.KSerializer serializer(...); }",
+       "Lkotlinx/serialization/Serializable;", "**", "<2>$<3>", 1, 0},
+      {"-if @kotlinx.serialization.internal.NamedCompanion class * "
+       "-keepclassmembers class * { static <1> *; }",
+       "Lkotlinx/serialization/internal/NamedCompanion;", "*", "*", 0, 0},
+      {"-if public class ** implements java.io.Serializable "
+       "-keepclassmembers class <1> { public void method(); }",
+       "", "**", "<1>", 0, 0},
+      {"-if class ** { public % field; public *** method(...); } "
+       "-keep class <1>",
+       "", "**", "<1>", 1, 1},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.input);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(c.input);
+    auto stats = proguard_parser::parse(input, &config);
+    ASSERT_TRUE(config.ok);
+    EXPECT_EQ(stats.parse_errors, 0);
+    EXPECT_EQ(stats.skipped_if_rules, 0);
+    EXPECT_EQ(stats.unimplemented, 0);
+    EXPECT_EQ(stats.if_rules, 1);
+    ASSERT_EQ(config.conditional_rules.size(), 1);
+    const auto& rule = config.conditional_rules.front();
+    EXPECT_EQ(rule.if_spec.annotationType, c.annotation);
+    EXPECT_EQ(rule.if_spec.classNames[0].name, c.condition);
+    EXPECT_EQ(rule.keep_spec->class_spec.classNames[0].name, c.consequent);
+    EXPECT_EQ(rule.if_spec.fieldSpecifications.size(), c.fields);
+    EXPECT_EQ(rule.if_spec.methodSpecifications.size(), c.methods);
+  }
+}
+
+TEST(ProguardParserTest, malformed_conditionals_are_counted) {
+  const std::vector<const char*> cases = {
+      "-if",
+      "-if class Trigger",
+      "-if class Trigger -dontwarn **",
+      "-if nonsense Trigger -keep class Target",
+      "-if class Trigger -keep,invalid class Target",
+      "-if class Trigger -keep nonsense Target",
+      "-if class Trigger { boolean f return true; } -keep class Target",
+      "-if class Trigger -keep class Target { boolean f return false; }",
+  };
+  for (const auto* c : cases) {
+    SCOPED_TRACE(c);
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(c);
+    auto stats = proguard_parser::parse(input, &config);
+    EXPECT_FALSE(config.ok);
+    EXPECT_GE(stats.parse_errors, 1);
+    EXPECT_EQ(stats.skipped_if_rules, 1);
+    EXPECT_TRUE(config.conditional_rules.empty());
+  }
+}
+
+TEST(ProguardParserTest, default_blocklist_preserves_ordinary_equality) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(R"(
+    -keep class **.R$* { public static <fields>; }
+    -keep class Foo
+  )");
+  proguard_parser::parse(input, &config);
+  ASSERT_TRUE(config.ok);
+  EXPECT_EQ(proguard_parser::remove_default_blocklisted_rules(&config), 1);
+  ASSERT_EQ(config.keep_rules.size(), 1);
+  EXPECT_EQ((*config.keep_rules.begin())->class_spec.classNames[0].name, "Foo");
+}
+
+TEST(ProguardParserTest, conditional_identity_and_resolved_effects) {
+  ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  std::istringstream input(R"(
+    -if class Trigger { int a; void b(); }
+    -keep class Target { int a; void b(); }
+    -if class Trigger { void b(); int a; }
+    -keep class Target { int a; void b(); }
+    -if class Trigger { int a; void b(); }
+    -keepclassmembers class Target { int a; void b(); }
+    -if class Trigger { int a; void b(); }
+    -keep class Target { int a; void b(); }
+    -if class Trigger { int a; void b(); }
+    -keep class Target { void b(); int a; }
+  )");
+  proguard_parser::parse(input, &config);
+  ASSERT_TRUE(config.ok);
+  ASSERT_EQ(config.conditional_rules.size(), 5);
+  const auto& a = config.conditional_rules[0];
+  const auto& b = config.conditional_rules[1];
+  const auto& c = config.conditional_rules[2];
+  const auto& d = config.conditional_rules[3];
+  const auto& e = config.conditional_rules[4];
+  EXPECT_EQ(a.if_spec, b.if_spec);
+  EXPECT_EQ(hash_value(a.if_spec), hash_value(b.if_spec));
+  EXPECT_EQ(*a.keep_spec, *c.keep_spec);
+  EXPECT_EQ(hash_value(*a.keep_spec), hash_value(*c.keep_spec));
+  EXPECT_FALSE(conditional_rule_identity_equal(a, b));
+  EXPECT_FALSE(conditional_rule_identity_equal(a, c));
+  EXPECT_TRUE(conditional_rule_identity_equal(a, d));
+  EXPECT_FALSE(conditional_rule_identity_equal(a, e));
+  EXPECT_TRUE(resolved_keep_effect_equal(*a.keep_spec, *e.keep_spec));
+  EXPECT_TRUE(resolved_keep_effect_equal(*a.keep_spec, *b.keep_spec));
+  EXPECT_EQ(hash_resolved_keep_effect(*a.keep_spec),
+            hash_resolved_keep_effect(*b.keep_spec));
+  EXPECT_FALSE(resolved_keep_effect_equal(*a.keep_spec, *c.keep_spec));
+  auto removed = proguard_parser::remove_blocklisted_rules(R"(
+    -if class Trigger { int a; void b(); }
+    -keep class Target { int a; void b(); }
+  )",
+                                                           &config);
+  EXPECT_EQ(removed, 2);
+  EXPECT_EQ(config.conditional_rules.size(), 3);
+}
+
+TEST(ProguardParserTest, skipped_if_preserves_legacy_diagnostics) {
+  ProguardConfiguration config;
+  proguard_parser::Diagnostics diagnostics;
+  std::istringstream input("-if class Missing\n-keep class Target\n");
+  ::testing::internal::CaptureStderr();
+  auto stats =
+      proguard_parser::parse(input, &config, "legacy.pro", &diagnostics);
+  auto message = ::testing::internal::GetCapturedStderr();
+  EXPECT_EQ(1, stats.skipped_if_rules);
+  EXPECT_EQ(1, stats.if_rules);
+  EXPECT_EQ(1, stats.unimplemented);
+  EXPECT_EQ(0, stats.parse_errors);
+  ASSERT_EQ(1, diagnostics.skipped_commands.size());
+  EXPECT_EQ("-if", diagnostics.skipped_commands[0].command);
+  EXPECT_EQ("legacy.pro", diagnostics.skipped_commands[0].filename);
+  EXPECT_EQ(1, diagnostics.skipped_commands[0].line);
+  EXPECT_NE(std::string::npos,
+            message.find("Unimplemented command (skipping): -if at line 1"));
+  ASSERT_EQ(1, config.keep_rules.size());
+  EXPECT_EQ("Target",
+            (*config.keep_rules.begin())->class_spec.classNames[0].name);
 }

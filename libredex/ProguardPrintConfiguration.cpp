@@ -39,18 +39,24 @@ std::string show_keep_modifiers(const keep_rules::KeepSpec& keep_rule) {
   }
   return modifiers;
 }
+std::string with_source(std::string text,
+                        const keep_rules::KeepSpec& rule,
+                        bool show_source) {
+  if (!show_source) {
+    return text;
+  }
+  std::ostringstream result;
+  result << '\'' << text << "' from " << rule.source_filename << ":"
+         << rule.source_line;
+  return result.str();
+}
 } // namespace
 
 std::string keep_rules::show_keep(const KeepSpec& keep_rule, bool show_source) {
   std::ostringstream text;
   text << keep_rules::show_keep_style(keep_rule)
        << show_keep_modifiers(keep_rule) << " " << keep_rule;
-  if (show_source) {
-    std::ostringstream source;
-    source << keep_rule.source_filename << ":" << keep_rule.source_line;
-    return '\'' + text.str() + "\' from " + source.str();
-  }
-  return text.str();
+  return with_source(text.str(), keep_rule, show_source);
 }
 
 std::string keep_rules::show_simple_keep_rule(const KeepSpec& keep_rule,
@@ -58,12 +64,15 @@ std::string keep_rules::show_simple_keep_rule(const KeepSpec& keep_rule,
                                               bool show_source) {
   std::ostringstream text;
   text << command << " " << keep_rule;
-  if (show_source) {
-    std::ostringstream source;
-    source << keep_rule.source_filename << ":" << keep_rule.source_line;
-    return '\'' + text.str() + "\' from " + source.str();
-  }
-  return text.str();
+  return with_source(text.str(), keep_rule, show_source);
+}
+
+std::string keep_rules::show_conditional(const ConditionalKeepSpec& cond_rule,
+                                         bool show_source) {
+  std::ostringstream text;
+  text << "-if " << cond_rule.if_spec;
+  text << "\n" << show_keep(*cond_rule.keep_spec, false);
+  return with_source(text.str(), *cond_rule.keep_spec, show_source);
 }
 
 void keep_rules::show_configuration(
@@ -72,5 +81,8 @@ void keep_rules::show_configuration(
     const keep_rules::ProguardConfiguration& config) {
   for (const auto& keep : config.keep_rules) {
     output << keep_rules::show_keep(*keep) << '\n';
+  }
+  for (const auto& cond_rule : config.conditional_rules) {
+    output << keep_rules::show_conditional(cond_rule) << '\n';
   }
 }

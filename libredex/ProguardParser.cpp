@@ -10,6 +10,7 @@
 #include <iterator>
 #include <sstream>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 #include "Debug.h"
@@ -802,14 +803,15 @@ std::optional<ClassSpecification> parse_class_specification(
   return std::move(class_spec);
 }
 
-bool parse_keep(TokenIndex& idx,
-                KeepSpecSet* spec,
-                bool mark_classes,
-                bool mark_conditionally,
-                bool allowshrinking,
-                bool allow_return,
-                const std::string& filename,
-                uint32_t line) {
+std::tuple<std::unique_ptr<KeepSpec>, bool> parse_keep(
+    TokenIndex& idx,
+    bool mark_classes,
+    bool mark_conditionally,
+    bool allowshrinking,
+    bool allow_return,
+    const std::string& filename,
+    uint32_t line,
+    bool preserve_member_order = false) {
   auto keep = std::make_unique<KeepSpec>();
   keep->mark_classes = mark_classes;
   keep->mark_conditionally = mark_conditionally;
@@ -818,14 +820,14 @@ bool parse_keep(TokenIndex& idx,
   keep->source_line = line;
   if (!parse_modifiers(idx, &*keep)) {
     skip_to_next_command(idx);
-    return false;
+    return {nullptr, false};
   }
-  auto class_spec = parse_class_specification(idx, allow_return);
+  auto class_spec =
+      parse_class_specification(idx, allow_return, preserve_member_order);
   if (class_spec) {
     keep->class_spec = std::move(*class_spec);
   }
-  spec->emplace(std::move(keep));
-  return class_spec.has_value();
+  return {std::move(keep), class_spec.has_value()};
 }
 
 namespace keep_spec_desc {
@@ -943,11 +945,51 @@ bool parse_keep(TokenIndex& idx,
                 const std::string& filename,
                 uint32_t line) {
   using namespace keep_spec_desc;
-  return parse_keep(idx, get_spec_set(KeepSpecDesc<kk>::spec_set, pg_config),
-                    KeepSpecDesc<kk>::mark_classes,
+  auto [keep, result] = parse_keep(
+      idx, KeepSpecDesc<kk>::mark_classes, KeepSpecDesc<kk>::mark_conditionally,
+      KeepSpecDesc<kk>::allowshrinking, KeepSpecDesc<kk>::allow_return,
+      filename, line);
+  if (keep) {
+    get_spec_set(KeepSpecDesc<kk>::spec_set, pg_config)
+        ->emplace(std::move(keep));
+  }
+  return result;
+}
+
+template <TokenType kk>
+std::tuple<std::unique_ptr<KeepSpec>, bool> parse_keep(
+    TokenIndex& idx, const std::string& filename, uint32_t line) {
+  using namespace keep_spec_desc;
+  return parse_keep(idx, KeepSpecDesc<kk>::mark_classes,
                     KeepSpecDesc<kk>::mark_conditionally,
                     KeepSpecDesc<kk>::allowshrinking,
-                    KeepSpecDesc<kk>::allow_return, filename, line);
+                    KeepSpecDesc<kk>::allow_return, filename, line,
+                    /*preserve_member_order=*/true);
+}
+
+std::tuple<std::unique_ptr<KeepSpec>, bool> parse_keep_for_conditional(
+    TokenIndex& idx,
+    TokenType keep_type,
+    const std::string& filename,
+    uint32_t line) {
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  switch (keep_type) {
+  case TokenType::keep:
+    return parse_keep<TokenType::keep>(idx, filename, line);
+  case TokenType::keepclassmembers:
+    return parse_keep<TokenType::keepclassmembers>(idx, filename, line);
+  case TokenType::keepclasseswithmembers:
+    return parse_keep<TokenType::keepclasseswithmembers>(idx, filename, line);
+  case TokenType::keepnames:
+    return parse_keep<TokenType::keepnames>(idx, filename, line);
+  case TokenType::keepclassmembernames:
+    return parse_keep<TokenType::keepclassmembernames>(idx, filename, line);
+  case TokenType::keepclasseswithmembernames:
+    return parse_keep<TokenType::keepclasseswithmembernames>(idx, filename,
+                                                             line);
+  default:
+    return {nullptr, false};
+  }
 }
 
 template <typename T>
@@ -1184,6 +1226,58 @@ void parse(const std::vector<Token>& vec,
     }
 
     case TokenType::ifToken:
+      ++stats.if_rules;
+      if (pg_config->evaluate_if_rules) {
+        auto if_spec =
+            parse_class_specification(idx, /*allow_return=*/false,
+                                      /*preserve_member_order=*/true);
+        if (!if_spec) {
+          std::cerr << "Error parsing -if condition at line " << line << '\n';
+          ++stats.parse_errors;
+          ++stats.skipped_if_rules;
+          skip_to_next_command(idx);
+          continue;
+        }
+
+        if (idx.type() == TokenType::eof_token) {
+          std::cerr << "Error: -if at end of file without a keep rule at line "
+                    << line << '\n';
+          ++stats.parse_errors;
+          ++stats.skipped_if_rules;
+          continue;
+        }
+        auto keep_type = idx.type();
+        if (keep_type != TokenType::keep &&
+            keep_type != TokenType::keepclassmembers &&
+            keep_type != TokenType::keepclasseswithmembers &&
+            keep_type != TokenType::keepnames &&
+            keep_type != TokenType::keepclassmembernames &&
+            keep_type != TokenType::keepclasseswithmembernames) {
+          std::cerr << "Error: -if must be followed by a keep rule, found "
+                    << idx.show() << " at line " << idx.line() << '\n';
+          ++stats.parse_errors;
+          ++stats.skipped_if_rules;
+          skip_to_next_command(idx);
+          continue;
+        }
+
+        uint32_t keep_line = idx.line();
+        idx.next();
+
+        auto [keep_spec, keep_result] =
+            parse_keep_for_conditional(idx, keep_type, filename, keep_line);
+        if (!keep_result) {
+          std::cerr << "Error parsing keep rule in -if at line " << keep_line
+                    << '\n';
+          ++stats.parse_errors;
+          ++stats.skipped_if_rules;
+          continue;
+        }
+
+        pg_config->conditional_rules.emplace_back(std::move(*if_spec),
+                                                  std::move(keep_spec));
+        continue;
+      }
       ++stats.skipped_if_rules;
       [[fallthrough]];
     case TokenType::command:
@@ -1373,6 +1467,7 @@ size_t remove_default_blocklisted_rules(ProguardConfiguration* pg_config) {
 size_t remove_blocklisted_rules(const std::string& rules,
                                 ProguardConfiguration* pg_config) {
   ProguardConfiguration pg_config_blocklist;
+  pg_config_blocklist.evaluate_if_rules = pg_config->evaluate_if_rules;
   parse(rules, &pg_config_blocklist, "<internal blocklist>");
   size_t removed{0};
   pg_config->keep_rules.erase_if([&](const KeepSpec& ks) {
@@ -1384,6 +1479,15 @@ size_t remove_blocklisted_rules(const std::string& rules,
     }
     return false;
   });
+  const auto& blocklisted = pg_config_blocklist.conditional_rules;
+  removed += std::erase_if(
+      pg_config->conditional_rules, [&](const ConditionalKeepSpec& cs) {
+        return std::any_of(blocklisted.begin(), blocklisted.end(),
+                           [&](const ConditionalKeepSpec& blocklisted_cs) {
+                             return conditional_rule_identity_equal(
+                                 cs, blocklisted_cs);
+                           });
+      });
   return removed;
 }
 

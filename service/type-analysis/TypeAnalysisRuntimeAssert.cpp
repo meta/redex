@@ -154,6 +154,9 @@ RuntimeAssertTransform::Stats RuntimeAssertTransform::apply(
   auto* code = method->get_code();
   always_assert(code != nullptr);
   RuntimeAssertTransform::Stats stats{};
+  if (!method::is_optimizable(method)) {
+    return stats;
+  }
   bool in_clinit_or_init = method::is_clinit(method) && method::is_init(method);
   bool in_try = false;
   auto& cfg = code->cfg();

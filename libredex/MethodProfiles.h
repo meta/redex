@@ -40,7 +40,13 @@ enum ParsingMode {
 };
 
 struct Stats {
-  // The percentage of samples that this method appeared in
+  // The percentage of samples that this method appeared in. A parsed row of
+  // its file's own interaction takes it from its appearance count (`appear#`)
+  // and that file's trace count where the trace count is positive, `appear#`
+  // is at most it, and `appear100` matches the legacy writer's text or reads
+  // back as the current writer's float for them, since the legacy writer
+  // prints only four decimals. A row that still reads 0 for a method that was
+  // called is dropped.
   double appear_percent{0.0}; // appear100
 
   // Number of invocations of this method (averaged over all samples)
@@ -66,6 +72,14 @@ struct Stats {
 using StatsMap = UnorderedMap<const DexMethodRef*, Stats>;
 using AllInteractions = std::map<std::string, StatsMap>;
 inline const std::string COLD_START = "ColdStart";
+
+namespace detail {
+
+// Whether `printed`, a decimal number, reads back as the float `value`.
+// Exposed for testing.
+bool reads_back_as(std::string_view printed, float value);
+
+} // namespace detail
 
 class MethodProfiles {
  public:
@@ -228,6 +242,12 @@ class MethodProfiles {
   UnorderedMap<uint32_t, std::string> m_optional_columns;
   // The interaction id from the metadata at the top of the file
   std::string m_interaction_id;
+  // The trace count the metadata line of the file being parsed gives its
+  // interaction, `m_interaction_id`.
+  std::optional<uint32_t> m_file_trace_count;
+  // Rows of the main profiles that name a resolved method and were dropped
+  // because their share of the traces is unknown.
+  size_t m_rows_omitted{0};
   bool m_initialized{false};
 
   // Read a "simple" csv file (no quoted commas or extra spaces) and populate
@@ -240,8 +260,9 @@ class MethodProfiles {
 
   // Read a line of data (not a header)
   bool parse_line(const std::string& line, bool baseline_profile_variant);
-  // Read a line from the main section of the aggregated stats file and put an
-  // entry into m_method_stats
+  // Read a line from the main section of the aggregated stats file and record
+  // its stats, or defer them until its method resolves. A row whose share of
+  // the traces is unknown is dropped.
   bool parse_main(const std::string& line,
                   std::string* interaction_id,
                   bool baseline_profile_variant);

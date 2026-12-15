@@ -513,16 +513,7 @@ TEST_F(ConfigFilesTest, violations_tracking_unset_old_key_is_fine) {
 
 namespace {
 
-std::string write_lines(const std::string& dir,
-                        const std::string& name,
-                        const std::vector<std::string>& lines) {
-  std::string path = dir + "/" + name;
-  std::ofstream out(path);
-  for (const auto& line : lines) {
-    out << line << "\n";
-  }
-  return path;
-}
+using redex::write_lines;
 
 // The betamap complement only considers methods whose class is in scope, so the
 // profile entries below need a real class backing them.

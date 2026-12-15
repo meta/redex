@@ -74,6 +74,19 @@ inline void copy_file(const std::string& from, const std::string& to) {
   dest_stream << src_stream.rdbuf();
 }
 
+// Writes `lines`, each followed by a newline, to the file `name` in `dir`, and
+// returns its path.
+inline std::string write_lines(const std::string& dir,
+                               const std::string& name,
+                               const std::vector<std::string>& lines) {
+  std::string path = dir + "/" + name;
+  std::ofstream out(path);
+  for (const auto& line : lines) {
+    out << line << "\n";
+  }
+  return path;
+}
+
 bool are_files_equal(const std::string&, const std::string&);
 
 // Prints the instructions of every method with code, keyed by the method, so

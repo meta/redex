@@ -147,6 +147,7 @@ check_PROGRAMS = \
     kotlin_instance_rewriter_method_handle_test \
     kotlin_lambda_analyzer_test \
     kotlin_lambda_dedup_pass_test \
+    library_summaries_test \
     literals_test \
     live_range_test \
     local_dce_test \
@@ -612,6 +613,9 @@ kotlin_lambda_analyzer_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 kotlin_lambda_dedup_pass_test_SOURCES = KotlinLambdaDeduplicationPassTest.cpp
 kotlin_lambda_dedup_pass_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+library_summaries_test_SOURCES = LibrarySummariesTest.cpp
+library_summaries_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 literals_test_SOURCES = LiteralsTest.cpp
 

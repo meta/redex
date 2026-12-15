@@ -310,6 +310,8 @@ libredex_la_SOURCES = \
 	service/init-classes/InitClassPruner.cpp \
 	service/init-deps/InitDeps.cpp \
 	opt/kotlin-lambda/KotlinInstanceRewriter.cpp \
+	service/library-summaries/JavaLibrarySummaries.cpp \
+	service/library-summaries/LibrarySummaries.cpp \
 	service/local-dce/LocalDce.cpp \
 	service/method-dedup/ConstantLifting.cpp \
 	service/method-dedup/ConstantValue.cpp \

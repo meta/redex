@@ -276,3 +276,52 @@ TEST(ProguardRegexTest, types) {
     EXPECT_EQ("Lalpha/**/beta;", descriptor);
   }
 }
+
+TEST(ProguardRegexTest, conditional_captures) {
+  struct Case {
+    const char* pattern;
+    const char* value;
+    std::vector<std::string> captures;
+  };
+  const std::vector<Case> cases = {
+      {"", "[Ljava/lang/String;", {}},
+      {"Lp/A**$*;", "Lp/A$B$C;", {"", "B$C"}},
+      {"%", "I", {"int"}},
+      {"***", "[[I", {"int[][]"}},
+      {"***", "[Ljava/lang/String;", {"java.lang.String[]"}},
+      {"Lfoo/?;", "Lfoo/A;", {"A"}},
+      {"Lfoo/*;", "Lfoo/Bar;", {"Bar"}},
+      {"Lfoo/**;", "Lfoo/a/Bar;", {"a.Bar"}},
+      {"(...)%", "(I[Ljava/lang/String;)I", {"int"}},
+      {"(***I)V", "(Ljava/lang/String;I)V", {"java.lang.String"}},
+      {"L*;", "Lfoo/Bar;", {"foo.Bar"}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.pattern);
+    proguard_parser::CapturingRegex regex(c.pattern, true);
+    EXPECT_EQ(regex.capture_count(), c.captures.size());
+    auto result = regex.match(c.value);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, c.captures);
+  }
+  proguard_parser::CapturingRegex bounded("(***I)V", true);
+  EXPECT_FALSE(bounded.match("(Ljava/lang/String;Ljava/lang/Object;I)V"));
+  EXPECT_FALSE(proguard_parser::CapturingRegex("%", true).match("V"));
+  proguard_parser::CapturingRegex member("a*$?", false);
+  EXPECT_EQ(*member.match("abc$z"), (std::vector<std::string>{"bc", "z"}));
+}
+
+TEST(ProguardRegexTest, conditional_argument_types) {
+  proguard_parser::CapturingRegex regex("(...)%", true);
+  std::string descriptor = "(";
+  for (size_t i = 0; i < 32; ++i) {
+    descriptor += "Ljava/lang/Object;";
+  }
+  descriptor += "[[I)I";
+  EXPECT_EQ(regex.match(descriptor), (std::vector<std::string>{"int"}));
+  EXPECT_EQ(regex.match("()I"), (std::vector<std::string>{"int"}));
+  EXPECT_FALSE(regex.match("(V)I"));
+  EXPECT_FALSE(regex.match("(Lbad[Name;)I"));
+  EXPECT_FALSE(
+      proguard_parser::CapturingRegex("***", true).match("Lbad[Name;"));
+}

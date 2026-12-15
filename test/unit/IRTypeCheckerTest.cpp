@@ -3569,6 +3569,40 @@ TEST_F(IRTypeCheckerTest, synchronizedThrowOutsideCatchAllInTry) {
   EXPECT_TRUE(checker.fail());
 }
 
+// The monitor checks are skipped for code without monitor instructions, so a
+// monitor-enter or a monitor-exit alone must still reach them.
+TEST_F(IRTypeCheckerTest, monitorEnterWithoutExit) {
+  auto* method = DexMethod::make_method("LFoo;.enterOnly:()V;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (monitor-enter v0)
+      (return-void)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(), HasSubstr("Monitor-stack mismatch"));
+}
+
+TEST_F(IRTypeCheckerTest, monitorExitWithoutEnter) {
+  auto* method = DexMethod::make_method("LFoo;.exitOnly:()V;")
+                     ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (monitor-exit v0)
+      (return-void)
+    )
+  )"));
+  IRTypeChecker checker(method);
+  checker.run();
+  EXPECT_TRUE(checker.fail());
+  EXPECT_THAT(checker.what(), HasSubstr("Monitor-stack mismatch"));
+}
+
 TEST_F(IRTypeCheckerTest, invokePolymorphic) {
   // Mimic java.lang.invoke.MethodHandle as closely as possible.
   auto* const type_method_handle =

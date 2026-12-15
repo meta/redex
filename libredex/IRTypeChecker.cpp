@@ -720,6 +720,18 @@ Result check_positions_cfg(cfg::ControlFlowGraph& cfg) {
   return Result::Ok();
 }
 
+// Whether `cfg` has a monitor-enter or a monitor-exit, the only instructions
+// that change the monitor stack depth.
+bool has_monitor_instruction(const cfg::ControlFlowGraph& cfg) {
+  for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
+    auto op = mie.insn->opcode();
+    if (op == OPCODE_MONITOR_ENTER || op == OPCODE_MONITOR_EXIT) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /*
  * For now, we only check if there are...
  * - mismatches in the monitor stack depth
@@ -728,6 +740,11 @@ Result check_positions_cfg(cfg::ControlFlowGraph& cfg) {
  */
 Result check_monitors(const DexMethod* method) {
   const auto* code = method->get_code();
+  // Without monitor instructions the monitor stack stays empty, and neither
+  // check can fail.
+  if (!has_monitor_instruction(code->cfg())) {
+    return Result::Ok();
+  }
   monitor_count::Analyzer monitor_analyzer(code->cfg());
   auto blocks = monitor_analyzer.get_monitor_mismatches();
   if (!blocks.empty()) {

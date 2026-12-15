@@ -47,3 +47,35 @@ TEST(ProguardPrintConfigurationTest, class_kinds_round_trip) {
   EXPECT_EQ(round_trip("-keep @interface Foo"), "-keep @interface Foo ");
   EXPECT_EQ(round_trip("-keep !interface Foo"), "-keep !interface class Foo ");
 }
+
+TEST(ProguardPrintConfigurationTest, member_source_order) {
+  std::istringstream input(
+      "-keep class Trigger { int z; void middle(); int a; }");
+  keep_rules::ProguardConfiguration config;
+  keep_rules::proguard_parser::parse(input, &config);
+  ASSERT_TRUE(config.ok);
+  ASSERT_EQ(config.keep_rules.size(), 1);
+  keep_rules::KeepSpec rule;
+  rule.class_spec = (*config.keep_rules.begin())->class_spec;
+  auto& fields = rule.class_spec.fieldSpecifications;
+  auto& methods = rule.class_spec.methodSpecifications;
+  ASSERT_EQ(fields.size(), 2);
+  ASSERT_EQ(methods.size(), 1);
+  EXPECT_EQ(fields[0].name, "a");
+  EXPECT_FALSE(fields[0].order.has_value());
+  EXPECT_FALSE(fields[1].order.has_value());
+  EXPECT_FALSE(methods[0].order.has_value());
+  fields[0].order = 2;
+  fields[1].order = 0;
+  methods[0].order = 1;
+  EXPECT_EQ(rule, **config.keep_rules.begin());
+  EXPECT_EQ(hash_value(rule), hash_value(**config.keep_rules.begin()));
+  auto text = keep_rules::show_keep(rule, false);
+  EXPECT_LT(text.find("z;"), text.find("middle()"));
+  EXPECT_LT(text.find("middle()"), text.find("a;"));
+}
+
+TEST(ProguardPrintConfigurationTest, ordinary_member_order_is_unchanged) {
+  EXPECT_EQ(round_trip("-keep class Foo { int z; void middle(); int a; }"),
+            "-keep class Foo { I a; I z; ()V middle(); }");
+}

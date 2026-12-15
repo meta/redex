@@ -11,6 +11,7 @@
 #include <boost/functional/hash.hpp>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -41,6 +42,9 @@ struct MemberSpecification {
   std::string name;
   std::string descriptor;
   AssumeReturnValue return_value;
+  // Order in which this member spec appeared in the original rule.
+  // Used to preserve capture order when fields and methods are interleaved.
+  std::optional<int> order;
 
   friend bool operator==(const MemberSpecification& lhs,
                          const MemberSpecification& rhs);
@@ -86,6 +90,8 @@ struct ClassSpecification {
 };
 
 size_t hash_value(const ClassSpecification&);
+
+std::ostream& operator<<(std::ostream&, const ClassSpecification&);
 
 struct KeepSpec {
   // Also keeps the classes named in the descriptors of the fields and methods

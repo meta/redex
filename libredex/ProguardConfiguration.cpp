@@ -77,35 +77,17 @@ std::string show_access_flags(const DexAccessFlags flags,
   return ss.str();
 }
 
-std::string show_fields(
-    const std::vector<keep_rules::MemberSpecification>& fields) {
-  std::ostringstream ss;
-  for (const auto& field : fields) {
-    if (!(field.annotationType.empty())) {
-      ss << "@" << field.annotationType << " ";
-    }
-    ss << show_access_flags(
-        field.requiredSetAccessFlags, field.requiredUnsetAccessFlags, false);
-    auto name = field.name.empty() ? "*" : field.name;
-    ss << field.descriptor << " " << name << field.return_value << "; ";
+void show_member(std::ostream& text,
+                 const MemberSpecification& member,
+                 bool is_method) {
+  if (!member.annotationType.empty()) {
+    text << "@" << member.annotationType << " ";
   }
-  return ss.str();
-}
-
-std::string show_methods(
-    const std::vector<keep_rules::MemberSpecification>& methods) {
-  std::ostringstream ss;
-  for (const auto& method : methods) {
-    if (!(method.annotationType.empty())) {
-      ss << "@" << method.annotationType << " ";
-    }
-    ss << show_access_flags(
-        method.requiredSetAccessFlags, method.requiredUnsetAccessFlags, true);
-    auto name = method.name.empty() ? "*" : method.name;
-    ss << method.descriptor << " " << name << "()" << method.return_value
-       << "; ";
-  }
-  return ss.str();
+  text << show_access_flags(member.requiredSetAccessFlags,
+                            member.requiredUnsetAccessFlags, is_method);
+  auto name = member.name.empty() ? "*" : member.name;
+  text << member.descriptor << " " << name << (is_method ? "()" : "")
+       << member.return_value << "; ";
 }
 } // namespace
 
@@ -173,13 +155,13 @@ std::ostream& operator<<(std::ostream& oss, const AssumeReturnValue& asr) {
   return oss;
 }
 
-std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
-  const auto class_spec = keep_rule.class_spec;
+std::ostream& operator<<(std::ostream& text,
+                         const ClassSpecification& class_spec) {
   if (!(class_spec.annotationType.empty())) {
     text << "@" << class_spec.annotationType << " ";
   }
-  text << show_access_flags(
-      class_spec.setAccessFlags, class_spec.unsetAccessFlags, false);
+  text << show_access_flags(class_spec.setAccessFlags,
+                            class_spec.unsetAccessFlags, false);
   // `show_access_flags` above already emits the kind for a rule that names one
   // - "enum", "@interface". A rule that names none is a plain class rule, and
   // has to say so: written as nested ifs, this printed a kind only for a rule
@@ -204,12 +186,32 @@ std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
   }
   if (!class_spec.fieldSpecifications.empty() ||
       !class_spec.methodSpecifications.empty()) {
+    std::vector<std::pair<const MemberSpecification*, bool>> members;
+    members.reserve(class_spec.fieldSpecifications.size() +
+                    class_spec.methodSpecifications.size());
+    for (const auto& field : class_spec.fieldSpecifications) {
+      members.emplace_back(&field, false);
+    }
+    for (const auto& method : class_spec.methodSpecifications) {
+      members.emplace_back(&method, true);
+    }
+    std::stable_sort(members.begin(), members.end(),
+                     [](const auto& lhs, const auto& rhs) {
+                       const auto& a = lhs.first->order;
+                       const auto& b = rhs.first->order;
+                       return a && (!b || *a < *b);
+                     });
     text << "{ ";
-    text << show_fields(class_spec.fieldSpecifications);
-    text << show_methods(class_spec.methodSpecifications);
+    for (const auto& [member, is_method] : members) {
+      show_member(text, *member, is_method);
+    }
     text << "}";
   }
   return text;
+}
+
+std::ostream& operator<<(std::ostream& text, const KeepSpec& keep_rule) {
+  return text << keep_rule.class_spec;
 }
 
 size_t hash_value(const KeepSpec& spec) {

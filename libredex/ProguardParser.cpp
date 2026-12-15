@@ -514,8 +514,10 @@ void skip_to_semicolon(TokenIndex& idx) {
 
 bool parse_member_specification(TokenIndex& idx,
                                 ClassSpecification* class_spec,
-                                bool allow_return) {
+                                bool allow_return,
+                                std::optional<int> order) {
   MemberSpecification member_specification;
+  member_specification.order = order;
   member_specification.annotationType = parse_annotation_type(idx);
   if (!parse_access_flags(idx,
                           member_specification.requiredSetAccessFlags,
@@ -671,17 +673,24 @@ bool parse_member_specification(TokenIndex& idx,
 
 bool parse_member_specifications(TokenIndex& idx,
                                  ClassSpecification* class_spec,
-                                 bool allow_return) {
+                                 bool allow_return,
+                                 bool preserve_member_order) {
   bool ok = true;
+  int order = 0;
   if (idx.type() == TokenType::openCurlyBracket) {
     idx.next();
     while ((idx.type() != TokenType::closeCurlyBracket) &&
            (idx.type() != TokenType::eof_token)) {
-      if (!parse_member_specification(idx, class_spec, allow_return)) {
+      auto member_order =
+          preserve_member_order ? std::optional<int>(order) : std::nullopt;
+      if (!parse_member_specification(idx, class_spec, allow_return,
+                                      member_order)) {
         // We failed to parse a member specification so skip to the next
         // semicolon.
         skip_to_semicolon(idx);
         ok = false;
+      } else {
+        ++order;
       }
     }
     if (idx.type() == TokenType::closeCurlyBracket) {
@@ -743,8 +752,8 @@ bool parse_class_names(
   return true;
 }
 
-std::optional<ClassSpecification> parse_class_specification(TokenIndex& idx,
-                                                            bool allow_return) {
+std::optional<ClassSpecification> parse_class_specification(
+    TokenIndex& idx, bool allow_return, bool preserve_member_order = false) {
   ClassSpecification class_spec;
   class_spec.annotationType = parse_annotation_type(idx);
   if (!parse_access_flags(idx, class_spec.setAccessFlags,
@@ -779,8 +788,8 @@ std::optional<ClassSpecification> parse_class_specification(TokenIndex& idx,
     }
   }
   // Parse the member specifications, if there are any
-  const bool member_ok =
-      parse_member_specifications(idx, &class_spec, allow_return);
+  const bool member_ok = parse_member_specifications(
+      idx, &class_spec, allow_return, preserve_member_order);
   if (!ok || !member_ok) {
     return std::nullopt;
   }

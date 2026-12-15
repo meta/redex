@@ -349,7 +349,7 @@ TEST_F(FixJumbosTest, WritingPicksTheWidthEachStringIndexNeeds) {
   };
   auto string_number = [](const DexInstruction* insn) {
     const auto str =
-        static_cast<const DexOpcodeString*>(insn)->get_string()->str_copy();
+        dynamic_cast<const DexOpcodeString*>(insn)->get_string()->str_copy();
     return static_cast<uint32_t>(std::stoul(str.substr(1)));
   };
   walk::code(classes, [&](DexMethod*, IRCode& code) {

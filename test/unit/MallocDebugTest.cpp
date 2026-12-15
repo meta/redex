@@ -27,9 +27,12 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "StableHash.h"
 
 #if defined(MALLOC_DEBUG_JEMALLOC)
 #include <jemalloc/jemalloc.h>
@@ -107,11 +110,9 @@ auto run_on_new_thread_with_seed(const char* seed, Fn fn) {
 // operator new.
 uint64_t hash_fresh_contents() {
   constexpr size_t kSize = 48;
-  uint64_t hash = 0xcbf29ce484222325ULL;
+  stable_hash::Fnv1a64 hash;
   auto mix = [&](const unsigned char* bytes) {
-    for (size_t i = 0; i < kSize; ++i) {
-      hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
-    }
+    hash.add(std::span<const unsigned char>(bytes, kSize));
   };
   for (int i = 0; i < 64; ++i) {
     auto* from_malloc = opaque(static_cast<unsigned char*>(malloc(kSize)));
@@ -121,7 +122,7 @@ uint64_t hash_fresh_contents() {
     free(from_malloc);
     ::operator delete(from_new);
   }
-  return hash;
+  return hash.digest();
 }
 
 // For 256 blocks of 48 bytes, all live at once: the rank of each block's

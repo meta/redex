@@ -270,6 +270,7 @@ check_PROGRAMS = \
     split_net_saving_test \
     synthetic_block_counts_test \
     split_huge_switch_test \
+    stable_hash_test \
     static_field_access_analysis_test \
     static_field_dependency_graph_test \
     static_relo_v2_test \
@@ -929,6 +930,8 @@ split_net_saving_test_SOURCES = SplitNetSavingTest.cpp
 synthetic_block_counts_test_SOURCES = SyntheticBlockCountsTest.cpp
 
 split_huge_switch_test_SOURCES = SplitHugeSwitchTest.cpp
+
+stable_hash_test_SOURCES = StableHashTest.cpp
 
 static_field_access_analysis_test_SOURCES = constant-propagation/StaticFieldAccessAnalysisTest.cpp
 

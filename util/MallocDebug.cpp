@@ -67,6 +67,8 @@
 #include <cstring>
 #include <new>
 
+#include "StableHash.h"
+
 #if defined(MALLOC_DEBUG_JEMALLOC)
 
 #include <jemalloc/jemalloc.h>
@@ -138,10 +140,8 @@ void* backend_memalign(size_t alignment, size_t size) {
 namespace {
 
 uint64_t splitmix64(uint64_t& state) {
-  uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
+  state += 0x9e3779b97f4a7c15ULL;
+  return stable_hash::splitmix64_mix(state);
 }
 
 // FNV-1a of MALLOC_SEED, or of a fixed string when it is unset.
@@ -150,12 +150,7 @@ uint64_t seed_from_env() {
   if (seed == nullptr) {
     seed = "wharblegarbl";
   }
-  uint64_t hash = 0xcbf29ce484222325ULL;
-  for (const char* c = seed; *c != '\0'; ++c) {
-    hash ^= static_cast<unsigned char>(*c);
-    hash *= 0x100000001b3ULL;
-  }
-  return hash;
+  return stable_hash::fnv1a64(seed);
 }
 
 // Fills [ptr, ptr + size) with a Weyl sequence starting at `start`: every

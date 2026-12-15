@@ -14,8 +14,10 @@
 #include "DexUtil.h"
 #include "IRAssembler.h"
 #include "MethodProfiles.h"
+#include "NoOptimizationsMatcher.h"
 #include "PassManager.h"
 #include "RedexTest.h"
+#include "ScopedCFG.h"
 #include "SingleImpl.h"
 #include "TypeUtil.h"
 
@@ -515,4 +517,51 @@ TEST_F(SingleImplTest, KeepsInterfaceWhoseImplAnnotationValueNames) {
   run_passes(passes);
 
   EXPECT_TRUE(is_defined(stores, "Lcom/facebook/redextest/Compared;"));
+}
+
+namespace {
+
+// Whether `caller` is defined and calls the interface method `callee`.
+bool invokes_interface(const char* caller, const char* callee) {
+  auto* method = DexMethod::get_method(caller);
+  if (method == nullptr || !method->is_def()) {
+    return false;
+  }
+  cfg::ScopedCFG cfg(method->as_def()->get_code());
+  for (const auto& mie : cfg::InstructionIterable(*cfg)) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_INTERFACE &&
+        mie.insn->get_method() == DexMethod::get_method(callee)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+// The no_optimizations blocklist names `Runner`, so SingleImpl must leave its
+// methods as they are and keep the interfaces they name: `Task` in a
+// signature, `Job` only in code and `Shape` only in an annotation.
+TEST_F(SingleImplTest, KeepsInterfacesThatNoOptimizationsMethodsName) {
+  keep_rules::process_no_optimizations_rules(
+      /* no_optimizations_annos */ {},
+      /* no_optimizations_blocklist */ {"Lcom/facebook/redextest/Runner;"},
+      build_class_scope(stores));
+
+  auto si = std::make_unique<SingleImplPass>();
+  std::vector<Pass*> passes{si.get()};
+  run_passes(passes);
+
+  EXPECT_TRUE(invokes_interface(
+      "Lcom/facebook/redextest/Runner;.runTask:(Lcom/facebook/redextest/"
+      "Task;)V",
+      "Lcom/facebook/redextest/Task;.run:()V"));
+  EXPECT_TRUE(invokes_interface("Lcom/facebook/redextest/Runner;.runJob:()V",
+                                "Lcom/facebook/redextest/Job;.run:()V"));
+  for (const auto* impl :
+       {"Lcom/facebook/redextest/TaskImpl;", "Lcom/facebook/redextest/JobImpl;",
+        "Lcom/facebook/redextest/ShapeImpl;"}) {
+    EXPECT_FALSE(type_class(DexType::get_type(impl))->get_interfaces()->empty())
+        << impl;
+  }
 }

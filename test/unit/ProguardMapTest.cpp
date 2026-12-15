@@ -7,12 +7,14 @@
 
 #include "ProguardMap.h"
 
+#include <fstream>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <sstream>
 
 #include "IRAssembler.h"
 #include "RedexTest.h"
+#include "RedexTestUtils.h"
 
 using ::testing::AllOf;
 using ::testing::Pointee;
@@ -340,4 +342,56 @@ TEST_F(ProguardMapTest, DeobfuscateFramesWithoutLineRange) {
 )");
 
   EXPECT_CODE_EQ(code.get(), expected_code.get());
+}
+
+// Only line ends change: `\r\n` becomes `\n`. The class line keeps its
+// trailing space, and the inlined method keeps both of its line ranges
+// (`1:1:void com.foo.Util.log():20:20 -> b`).
+// For `p.b`, both `read_class_entries()` and `deobfuscate_class()` choose
+// `Main`, the last class mapped to that name.
+TEST_F(ProguardMapTest, ReadClassEntries) {
+  auto tmp_dir = redex::make_tmp_dir("redex_proguard_map_test_%%%%%%%%");
+  const auto path = tmp_dir.path + "/mapping.txt";
+  std::ofstream(path) << "# compiler: R8\n"
+                         "com.foo.Greeter -> p.a: \n"
+                         "    14:14:int answer() -> a\n"
+                         "    18:19:int greet(int) -> a\n"
+                         "com.foo.Old -> p.b:\n"
+                         "    int count -> a\n"
+                         "com.foo.Main -> p.b:\r\n"
+                         "    void <init>() -> <init>\r\n"
+                         "    1:1:void com.foo.Util.log():20:20 -> b\r\n"
+                         "    1:1:void run():10 -> b\r\n";
+
+  ProguardMap pm(path);
+  auto entries = pm.read_class_entries();
+
+  EXPECT_EQ(pm.deobfuscate_class("Lp/b;"), "Lcom/foo/Main;");
+  EXPECT_EQ(entries.size(), 2);
+  EXPECT_EQ(entries.at("Lp/a;"),
+            "com.foo.Greeter -> p.a: \n"
+            "    14:14:int answer() -> a\n"
+            "    18:19:int greet(int) -> a\n");
+  EXPECT_EQ(entries.at("Lp/b;"),
+            "com.foo.Main -> p.b:\n"
+            "    void <init>() -> <init>\n"
+            "    1:1:void com.foo.Util.log():20:20 -> b\n"
+            "    1:1:void run():10 -> b\n");
+}
+
+// Without a ProGuard map file name, there is nothing to read again. A stream
+// supplies no file name. A file in Redex's own format still resolves `p.a` to
+// its original name, but supplies no ProGuard entry text.
+TEST_F(ProguardMapTest, ReadClassEntriesWithoutAProguardMapFile) {
+  EXPECT_EQ(ProguardMap().read_class_entries().size(), 0);
+  EXPECT_EQ(ProguardMap("").read_class_entries().size(), 0);
+  std::stringstream ss("com.foo.Greeter -> p.a:\n");
+  EXPECT_EQ(ProguardMap(ss).read_class_entries().size(), 0);
+
+  auto tmp_dir = redex::make_tmp_dir("redex_proguard_map_test_%%%%%%%%");
+  const auto path = tmp_dir.path + "/redex-full-rename-map.txt";
+  std::ofstream(path) << "type Lcom/foo/Greeter; -> Lp/a;\n";
+  ProguardMap full_map(path, /* use_new_rename_map */ true);
+  EXPECT_EQ(full_map.deobfuscate_class("Lp/a;"), "Lcom/foo/Greeter;");
+  EXPECT_EQ(full_map.read_class_entries().size(), 0);
 }

@@ -14,6 +14,7 @@
 #include "DexAsm.h"
 #include "DexClass.h"
 #include "DexUtil.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -131,6 +132,9 @@ void CheckRecursionPass::run_pass(DexStoresVector& stores,
       scope,
       [this, &num_methods_detected, &num_methods_patched](DexMethod* method,
                                                           IRCode& code) {
+        if (!method::is_optimizable(method)) {
+          return;
+        }
         switch (do_check_recursion(method, code, bad_recursion_count)) {
         case CheckRecursionResult::SafeRecursion:
           ++num_methods_detected;

@@ -67,6 +67,7 @@ check_PROGRAMS = \
     class_order_sample_test \
     class_util_test \
     check_breadcrumbs_test \
+    check_recursion_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
     concurrent_containers_test \
@@ -389,6 +390,8 @@ cfg_positions_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 chrome_trace_writer_test_SOURCES = ChromeTraceWriterTest.cpp
 
 check_breadcrumbs_test_SOURCES = CheckBreadCrumbsTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+
+check_recursion_test_SOURCES = CheckRecursionTest.cpp
 
 check_cast_analysis_test_SOURCES = CheckCastAnalysisTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 

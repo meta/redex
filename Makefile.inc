@@ -23,6 +23,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/builder_pattern \
 	-I$(top_srcdir)/opt/callsite-never-inline-cloning \
 	-I$(top_srcdir)/opt/check_breadcrumbs \
+	-I$(top_srcdir)/opt/check-recursion \
 	-I$(top_srcdir)/opt/class-merging \
 	-I$(top_srcdir)/opt/class-reordering \
 	-I$(top_srcdir)/opt/clinit-batching \

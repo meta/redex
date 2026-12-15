@@ -11,6 +11,7 @@
 #include "ConfigFiles.h"
 #include "Debug.h"
 #include "DexUtil.h"
+#include "MethodUtil.h"
 #include "ProguardConfiguration.h"
 #include "RedexContext.h"
 #include "Resolver.h"
@@ -25,7 +26,7 @@ void ResolveProguardAssumeValuesPass::run_pass(DexStoresVector& stores,
   Scope scope = build_class_scope(stores);
 
   Stats stats = walk::parallel::methods<Stats>(scope, [&](DexMethod* method) {
-    if ((method == nullptr) || (method->get_code() == nullptr)) {
+    if ((method == nullptr) || !method::is_optimizable(method)) {
       return Stats{};
     }
     always_assert(method->get_code()->cfg_built());

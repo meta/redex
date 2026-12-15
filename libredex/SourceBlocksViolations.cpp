@@ -33,6 +33,7 @@
 #include "Macros.h"
 #include "MethodOverrideGraph.h"
 #include "MetricsSink.h"
+#include "RedexContext.h"
 #include "ScopedCFG.h"
 #include "Show.h"
 #include "ShowCFG.h"
@@ -279,11 +280,13 @@ bool is_ghost_block(Block* block) {
   return false;
 }
 
-} // namespace
-
-static void process_source_blocks_for_violations(SourceBlock* first_sb,
-                                                 std::vector<bool>& hit_tracker,
-                                                 bool update_hit_before_fix) {
+// With `disable_violation_fixes`, `fix_violations` falls back to the three
+// separate fixes below. Both walks in `fix_chain_violations_separately` follow
+// each `SourceBlock::next` chain in link order, so a hit later in the chain can
+// leave earlier source blocks unmarked.
+void process_source_blocks_for_violations(SourceBlock* first_sb,
+                                          std::vector<bool>& hit_tracker,
+                                          bool update_hit_before_fix) {
   for (auto* sb = first_sb; sb != nullptr; sb = sb->next.get()) {
     for (size_t i = 0; i < sb->vals_size; i++) {
       always_assert(i < hit_tracker.size());
@@ -304,7 +307,7 @@ static void process_source_blocks_for_violations(SourceBlock* first_sb,
   }
 }
 
-void fix_chain_violations(ControlFlowGraph* cfg) {
+void fix_chain_violations_separately(ControlFlowGraph* cfg) {
   impl::visit_in_order(
       cfg,
       [&](Block* cur) {
@@ -341,7 +344,7 @@ void fix_chain_violations(ControlFlowGraph* cfg) {
       [&](Block* /* cur */, const Edge* /* e */) {}, [&](Block* /* cur */) {});
 }
 
-void fix_idom_violation(
+void fix_idom_violation_separately(
     Block* cur,
     uint32_t vals_index,
     const dominators::SimpleFastDominators<cfg::GraphInterface>& dom) {
@@ -360,11 +363,11 @@ void fix_idom_violation(
   });
   auto* idom = dom.get_idom(cur);
   if (first_source_block_changed && idom != cur) {
-    fix_idom_violation(idom, vals_index, dom);
+    fix_idom_violation_separately(idom, vals_index, dom);
   }
 }
 
-void fix_idom_violations(ControlFlowGraph* cfg) {
+void fix_idom_violations_separately(ControlFlowGraph* cfg) {
   dominators::SimpleFastDominators<cfg::GraphInterface> dom{*cfg};
   impl::visit_in_order(
       cfg,
@@ -375,7 +378,7 @@ void fix_idom_violations(ControlFlowGraph* cfg) {
           uint32_t vals_size = first_sb->vals_size;
           for (uint32_t i = 0; i < vals_size; i++) {
             if (first_sb->get_val(i).value_or(0) > 0) {
-              fix_idom_violation(idom, i, dom);
+              fix_idom_violation_separately(idom, i, dom);
             }
           }
         }
@@ -383,7 +386,7 @@ void fix_idom_violations(ControlFlowGraph* cfg) {
       [&](Block* /* cur */, const Edge* /* e */) {}, [&](Block* /* cur */) {});
 }
 
-void fix_hot_method_cold_entry_violations(ControlFlowGraph* cfg) {
+void fix_hot_method_cold_entry_violations_separately(ControlFlowGraph* cfg) {
   auto* entry_block = cfg->entry_block();
   if (entry_block == nullptr) {
     return;
@@ -399,6 +402,129 @@ void fix_hot_method_cold_entry_violations(ControlFlowGraph* cfg) {
       sb->set_at(i, SourceBlock::Val(1, sb->get_appear100(i).value_or(1)));
     }
   };
+}
+
+// The source blocks of `b` in order, each with its segment. Source blocks in
+// one segment run together. Segments are numbered from 0, and a new one starts
+// after each instruction that can throw.
+std::vector<std::pair<SourceBlock*, size_t>> gather_source_blocks_by_segment(
+    Block* b) {
+  std::vector<std::pair<SourceBlock*, size_t>> sbs;
+  size_t segment = 0;
+  for (auto& mie : *b) {
+    if (mie.type == MFLOW_OPCODE && opcode::can_throw(mie.insn->opcode())) {
+      ++segment;
+    } else if (mie.type == MFLOW_SOURCE_BLOCK) {
+      for (auto* sb = mie.src_block.get(); sb != nullptr; sb = sb->next.get()) {
+        sbs.emplace_back(sb, segment);
+      }
+    }
+  }
+  return sbs;
+}
+
+} // namespace
+
+void fix_violations(ControlFlowGraph* cfg) {
+  if (g_redex->disable_violation_fixes) {
+    fix_hot_method_cold_entry_violations_separately(cfg);
+    fix_chain_violations_separately(cfg);
+    fix_idom_violations_separately(cfg);
+    return;
+  }
+  // `InsertSourceBlocksPass` gives every source block of a method one value per
+  // interaction, possibly unknown. So any source block gives the number of
+  // interactions.
+  std::optional<uint32_t> width;
+  for (auto* b : cfg->blocks()) {
+    if (const auto* sb = get_first_source_block(b); sb != nullptr) {
+      width = sb->vals_size;
+      break;
+    }
+  }
+  if (!width) {
+    return;
+  }
+  dominators::SimpleFastDominators<cfg::GraphInterface> dom{*cfg};
+  const auto* entry_sb = get_first_source_block(cfg->entry_block());
+  // For interaction `i`, `entered[b][i]` holds the largest `appear100` from
+  // proven segments in other blocks reachable only through `b`. An empty slot
+  // means none of those blocks supplied a hit. A stored 0 means a hit came from
+  // one, but none of the contributing percentages was positive.
+  UnorderedMap<Block*, std::vector<std::optional<float>>> entered;
+  // Before repairing `cur`, the walk must collect evidence from every other
+  // block reachable only through `cur`. Those blocks lie below `cur` in the
+  // depth-first tree, so the walk finishes them first.
+  auto fix_block = [&](Block* cur) {
+    std::vector<std::optional<float>> evidence(*width);
+    auto entered_it = entered.find(cur);
+    if (entered_it != entered.end()) {
+      evidence = std::move(entered_it->second);
+    }
+    auto sbs = gather_source_blocks_by_segment(cur);
+    for (const auto& [sb, seg] : sbs) {
+      redex_assert(sb->vals_size == *width);
+    }
+    for (size_t i = 0; i < *width; i++) {
+      auto proves_run = [&](const SourceBlock* sb) {
+        return sb->get_val(i).value_or(0) > 0 ||
+               (sb == entry_sb && sb->get_appear100(i).value_or(0) > 0);
+      };
+      // A hit in this block proves that its segment and earlier segments ran,
+      // but a hit before a call does not prove that the call returned. A hit in
+      // another block reachable only through `cur` proves that all of `cur`'s
+      // source blocks ran. If `cur` has a throw edge, `InsertSourceBlocksPass`
+      // puts all source blocks of `cur` before its first instruction that can
+      // throw. Otherwise, a throw from `cur` exits the invocation and cannot
+      // reach the hit.
+      std::optional<size_t> last;
+      if (evidence[i] && !sbs.empty()) {
+        last = sbs.back().second;
+      } else {
+        for (const auto& [sb, seg] : sbs) {
+          if (proves_run(sb)) {
+            last = seg;
+          }
+        }
+      }
+      if (!last) {
+        continue;
+      }
+      // A later proven segment can raise the lower bound on an earlier
+      // segment's percentage, but not vice versa. Evidence from strictly
+      // dominated blocks applies to all source blocks in `cur`.
+      std::vector<float> bound(*last + 1, evidence[i].value_or(0));
+      for (const auto& [sb, seg] : sbs) {
+        if (seg <= *last) {
+          bound[seg] = std::max(bound[seg], sb->get_appear100(i).value_or(0));
+        }
+      }
+      for (size_t k = *last; k > 0; --k) {
+        bound[k - 1] = std::max(bound[k - 1], bound[k]);
+      }
+      for (const auto& [sb, seg] : sbs) {
+        if (seg <= *last) {
+          auto count = sb->get_val(i).value_or(0);
+          sb->set_at(i, SourceBlock::Val(count > 0 ? count : 1, bound[seg]));
+        }
+      }
+      evidence[i] = bound[0];
+    }
+    auto* idom = dom.get_idom(cur);
+    if (idom == cur) {
+      return;
+    }
+    auto& idom_entered = entered[idom];
+    idom_entered.resize(*width);
+    for (size_t i = 0; i < *width; i++) {
+      if (evidence[i]) {
+        idom_entered[i] = std::max(idom_entered[i].value_or(0), *evidence[i]);
+      }
+    }
+  };
+  impl::visit_in_order(
+      cfg, [&](Block* /* cur */) {},
+      [&](Block* /* cur */, const Edge* /* e */) {}, fix_block);
 }
 
 namespace {

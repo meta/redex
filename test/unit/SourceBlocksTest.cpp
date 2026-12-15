@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -3950,4 +3951,432 @@ TEST_F(SourceBlocksTest, consistency_check_no_false_report_after_violation) {
   // consistent; the removal of 4 was reported when it happened.
   remove_source_blocks_with_ids(cfg, {2, 3});
   EXPECT_EQ(sbcc.run(scope), 0u);
+}
+
+namespace {
+
+std::map<uint32_t, std::vector<SourceBlock::Val>> collect_vals_by_id(
+    ControlFlowGraph& cfg) {
+  std::map<uint32_t, std::vector<SourceBlock::Val>> vals;
+  for (auto* block : cfg.blocks()) {
+    foreach_source_block(block, [&](auto* sb) {
+      auto& sb_vals = vals[sb->id];
+      for (size_t i = 0; i < sb->vals_size; i++) {
+        sb_vals.push_back(sb->get_at(i));
+      }
+    });
+  }
+  return vals;
+}
+
+// On one branch, two calls can throw within the same basic block. They divide
+// it into three segments. Hits at source blocks `2` and `3` prove the segment
+// before the first call ran. Source block `4` has count 0 but records the
+// segment's highest percentage, 60%. With the default repair, every source
+// block in that segment gets (1, 60%). The hit at `8` proves that the first
+// call returned. Between the two calls, source blocks `5`, `8` and `9` run
+// together, so all three get the 40% recorded at `8`. Nothing proves that the
+// second call returned, so `10` stays (0, 0). The other branch supplies 90% to
+// the entry `0`.
+constexpr const char* kFixChainCode = R"(
+  (
+    (load-param v0)
+    (.src_block "LFixChain;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :other)
+    (.src_block "LFixChain;.bar:()V" 1 (0.0 0.0))
+    (const v1 0)
+    (.src_block "LFixChain;.bar:()V" 2 (1.0 10.0))
+    (const v1 1)
+    (.src_block "LFixChain;.bar:()V" 3 (1.0 30.0))
+    (const v1 2)
+    (.src_block "LFixChain;.bar:()V" 7 (0.0 0.0))
+    (const v1 3)
+    (.src_block "LFixChain;.bar:()V" 4 (0.0 60.0))
+    (invoke-static () "LFixChain;.baz:()V")
+    (.src_block "LFixChain;.bar:()V" 5 (0.0 0.0))
+    (const v1 4)
+    (.src_block "LFixChain;.bar:()V" 8 (1.0 40.0))
+    (const v1 5)
+    (.src_block "LFixChain;.bar:()V" 9 (0.0 0.0))
+    (invoke-static () "LFixChain;.baz:()V")
+    (.src_block "LFixChain;.bar:()V" 10 (0.0 0.0))
+    (return-void)
+    (:other)
+    (.src_block "LFixChain;.bar:()V" 6 (1.0 90.0))
+    (return-void)
+  )
+)";
+
+// Source block `1` has an unknown value. Every path to the 0.2% hit at `2`
+// passes through `1`. The default repair carries the 90% at `4` to entry `0`,
+// but the path to `4` bypasses `1`. `kFixIdomCodeInverted` swaps the branches,
+// which does not change the repaired values.
+constexpr const char* kFixIdomCode = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixIdom;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :other)
+    (.src_block "LFixIdom;.bar:()V" 1 ())
+    (if-eqz v1 :end)
+    (.src_block "LFixIdom;.bar:()V" 2 (1.0 0.2))
+    (const v2 0)
+    (:end)
+    (.src_block "LFixIdom;.bar:()V" 3 (0.0 0.0))
+    (return-void)
+    (:other)
+    (.src_block "LFixIdom;.bar:()V" 4 (1.0 90.0))
+    (return-void)
+  )
+)";
+
+constexpr const char* kFixIdomCodeInverted = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixIdom;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :nested)
+    (.src_block "LFixIdom;.bar:()V" 4 (1.0 90.0))
+    (return-void)
+    (:nested)
+    (.src_block "LFixIdom;.bar:()V" 1 ())
+    (if-eqz v1 :end)
+    (.src_block "LFixIdom;.bar:()V" 2 (1.0 0.2))
+    (const v2 0)
+    (:end)
+    (.src_block "LFixIdom;.bar:()V" 3 (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// Every path to `2` passes through `0` and `1`. By default, entry `0` gets the
+// 80% recorded at `2`. Source block `1` also gets 80% and keeps its count. With
+// `disable_violation_fixes`, `0` gets (1, 0%) and `1` keeps (1, 10%) instead.
+constexpr const char* kFixIdomThroughRunCode = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixIdomRun;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :end)
+    (.src_block "LFixIdomRun;.bar:()V" 1 (1.0 10.0))
+    (if-eqz v1 :end)
+    (.src_block "LFixIdomRun;.bar:()V" 2 (1.0 80.0))
+    (const v2 0)
+    (:end)
+    (.src_block "LFixIdomRun;.bar:()V" 3 (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// Default repair in two interactions: every path to the 80% hit at `2` passes
+// through `1`, so `1` appeared in at least 80% of runs. In the first
+// interaction, `1` ran but records 0%: it gets (1, 80%), and so does the entry
+// `0`. In the second, `1` keeps (4, 95%) and supplies 95% to the entry `0`.
+// With `disable_violation_fixes`, `1` keeps (1, 0%) in the first interaction.
+constexpr const char* kFixRanAtZeroCode = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixRanAtZero;.bar:()V" 0 (0.0 0.0) (0.0 0.0))
+    (if-eqz v0 :end)
+    (.src_block "LFixRanAtZero;.bar:()V" 1 (1.0 0.0) (4.0 95.0))
+    (if-eqz v1 :end)
+    (.src_block "LFixRanAtZero;.bar:()V" 2 (1.0 80.0) (1.0 80.0))
+    (const v2 0)
+    (:end)
+    (.src_block "LFixRanAtZero;.bar:()V" 3 (0.0 0.0) (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// Reaching `3` requires returning from the call and passing `2`. `2` records
+// 70% but has count 0. The default repair gives it count 1 and carries its 70%
+// back to `1` and the entry `0`.
+constexpr const char* kFixIdomSegmentsCode = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixIdomSeg;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :end)
+    (.src_block "LFixIdomSeg;.bar:()V" 1 (0.0 0.0))
+    (invoke-static () "LFixIdomSeg;.baz:()V")
+    (.src_block "LFixIdomSeg;.bar:()V" 2 (0.0 70.0))
+    (if-eqz v1 :end)
+    (.src_block "LFixIdomSeg;.bar:()V" 3 (1.0 10.0))
+    (const v2 0)
+    (:end)
+    (.src_block "LFixIdomSeg;.bar:()V" 4 (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// Default repair in three interactions: at the entry `0`, an `appear100` of 5%
+// alone shows that it ran. In the first interaction, source block `1` supplies
+// 90% to the entry `0`. In the second, the entry keeps its count and gets
+// (7, 90%). In the third, its own 5% is enough to mark it (1, 5%).
+constexpr const char* kFixEntryCode = R"(
+  (
+    (load-param v0)
+    (.src_block "LFixEntry;.bar:()V" 0 (0.0 5.0) (7.0 5.0) (0.0 5.0))
+    (if-eqz v0 :end)
+    (.src_block "LFixEntry;.bar:()V" 1 (1.0 90.0) (1.0 90.0) (0.0 0.0))
+    (const v1 0)
+    (:end)
+    (.src_block "LFixEntry;.bar:()V" 2 (0.0 0.0) (0.0 0.0) (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// In the try region, the call ends its block. The handler's source block `2`
+// ran in 30% of runs. The path to `2` passes through `0` and `1`, so both get
+// 30%. That path skips `3` after the call and `4` at `:end`. The handler's 30%
+// therefore proves nothing about `3` or `4`; both keep (0, 0).
+constexpr const char* kFixTryCode = R"(
+  (
+    (load-param v0)
+    (.src_block "LFixTry;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :end)
+    (.src_block "LFixTry;.bar:()V" 1 (0.0 0.0))
+    (.try_start a)
+    (invoke-static () "LFixTry;.baz:()V")
+    (.try_end a)
+    (.src_block "LFixTry;.bar:()V" 3 (0.0 0.0))
+    (const v1 0)
+    (:end)
+    (.src_block "LFixTry;.bar:()V" 4 (0.0 0.0))
+    (return-void)
+    (.catch (a))
+    (.src_block "LFixTry;.bar:()V" 2 (1.0 30.0))
+    (return-void)
+  )
+)";
+
+// Reaching the loop body (`2`) requires passing the entry (`0`) and header
+// (`1`). Since 30% of runs reached the body, the entry and header both get 30%.
+// A run can reach the body `2` without passing exit `3`, so the hit leaves `3`
+// unchanged.
+constexpr const char* kFixLoopCode = R"(
+  (
+    (load-param v0)
+    (.src_block "LFixLoop;.bar:()V" 0 (0.0 0.0))
+    (:loop)
+    (.src_block "LFixLoop;.bar:()V" 1 (0.0 0.0))
+    (if-eqz v0 :exit)
+    (.src_block "LFixLoop;.bar:()V" 2 (1.0 30.0))
+    (const v1 0)
+    (goto :loop)
+    (:exit)
+    (.src_block "LFixLoop;.bar:()V" 3 (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// `2` supplies 40% to the entry `0`. The basic block between them has no
+// source block but still passes that bound on.
+constexpr const char* kFixNoSourceBlockCode = R"(
+  (
+    (load-param v0)
+    (load-param v1)
+    (.src_block "LFixNoSb;.bar:()V" 0 (0.0 0.0))
+    (if-eqz v0 :end)
+    (const v2 0)
+    (if-eqz v1 :end)
+    (.src_block "LFixNoSb;.bar:()V" 2 (1.0 40.0))
+    (const v2 1)
+    (:end)
+    (.src_block "LFixNoSb;.bar:()V" 3 (0.0 0.0))
+    (return-void)
+  )
+)";
+
+// With consecutive source blocks chained, `0` and `1` sit at the same point,
+// so `0` ran whenever `1` did.
+constexpr const char* kFixChainedCode = R"(
+  (
+    (.src_block "LFixChained;.bar:()V" 0 (0.0 0.0))
+    (.src_block "LFixChained;.bar:()V" 1 (1.0 40.0))
+    (return-void)
+  )
+)";
+
+std::map<uint32_t, std::vector<SourceBlock::Val>> run_fix_violations(
+    const std::string& class_name, const char* code) {
+  auto* method = SourceBlocksTest::create_method(class_name);
+  method->set_code(assembler::ircode_from_string(code));
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  fix_violations(&cfg);
+  return collect_vals_by_id(cfg);
+}
+
+using ValsById = std::map<uint32_t, std::vector<SourceBlock::Val>>;
+
+} // namespace
+
+TEST_F(SourceBlocksTest, fix_violations_takes_appear100_of_the_proofs) {
+  EXPECT_EQ(run_fix_violations("LFixChain", kFixChainCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 90)}},
+                {1, {SourceBlock::Val(1, 60)}},
+                {2, {SourceBlock::Val(1, 60)}},
+                {3, {SourceBlock::Val(1, 60)}},
+                {4, {SourceBlock::Val(1, 60)}},
+                {5, {SourceBlock::Val(1, 40)}},
+                {6, {SourceBlock::Val(1, 90)}},
+                {7, {SourceBlock::Val(1, 60)}},
+                {8, {SourceBlock::Val(1, 40)}},
+                {9, {SourceBlock::Val(1, 40)}},
+                {10, {SourceBlock::Val(0, 0)}},
+            }));
+  for (const auto* code : {kFixIdomCode, kFixIdomCodeInverted}) {
+    EXPECT_EQ(run_fix_violations("LFixIdom", code),
+              (ValsById{
+                  {0, {SourceBlock::Val(1, 90)}},
+                  {1, {SourceBlock::Val(1, 0.2)}},
+                  {2, {SourceBlock::Val(1, 0.2)}},
+                  {3, {SourceBlock::Val(0, 0)}},
+                  {4, {SourceBlock::Val(1, 90)}},
+              }))
+        << code;
+  }
+  EXPECT_EQ(run_fix_violations("LFixIdomRun", kFixIdomThroughRunCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 80)}},
+                {1, {SourceBlock::Val(1, 80)}},
+                {2, {SourceBlock::Val(1, 80)}},
+                {3, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixIdomSeg", kFixIdomSegmentsCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 70)}},
+                {1, {SourceBlock::Val(1, 70)}},
+                {2, {SourceBlock::Val(1, 70)}},
+                {3, {SourceBlock::Val(1, 10)}},
+                {4, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixEntry", kFixEntryCode),
+            (ValsById{
+                {0,
+                 {SourceBlock::Val(1, 90), SourceBlock::Val(7, 90),
+                  SourceBlock::Val(1, 5)}},
+                {1,
+                 {SourceBlock::Val(1, 90), SourceBlock::Val(1, 90),
+                  SourceBlock::Val(0, 0)}},
+                {2,
+                 {SourceBlock::Val(0, 0), SourceBlock::Val(0, 0),
+                  SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixTry", kFixTryCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 30)}},
+                {1, {SourceBlock::Val(1, 30)}},
+                {2, {SourceBlock::Val(1, 30)}},
+                {3, {SourceBlock::Val(0, 0)}},
+                {4, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixLoop", kFixLoopCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 30)}},
+                {1, {SourceBlock::Val(1, 30)}},
+                {2, {SourceBlock::Val(1, 30)}},
+                {3, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixNoSb", kFixNoSourceBlockCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 40)}},
+                {2, {SourceBlock::Val(1, 40)}},
+                {3, {SourceBlock::Val(0, 0)}},
+            }));
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  EXPECT_EQ(run_fix_violations("LFixChained", kFixChainedCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 40)}},
+                {1, {SourceBlock::Val(1, 40)}},
+            }));
+}
+
+TEST_F(SourceBlocksTest,
+       fix_violations_raises_appear100_of_a_source_block_that_ran) {
+  EXPECT_EQ(run_fix_violations("LFixRanAtZero", kFixRanAtZeroCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 80), SourceBlock::Val(1, 95)}},
+                {1, {SourceBlock::Val(1, 80), SourceBlock::Val(4, 95)}},
+                {2, {SourceBlock::Val(1, 80), SourceBlock::Val(1, 80)}},
+                {3, {SourceBlock::Val(0, 0), SourceBlock::Val(0, 0)}},
+            }));
+}
+
+// With `disable_violation_fixes` set, `fix_violations` applies the entry,
+// within-block and dominator fixes one after another. When the fallback repairs
+// a known pair, it sets the count to 1 and keeps the percentage, even 0%. If it
+// repairs an unknown value, it writes (1, 1%). A source block with a positive
+// count keeps its pair.
+TEST_F(SourceBlocksTest, fix_violations_with_disable_violation_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  EXPECT_EQ(run_fix_violations("LFixChain", kFixChainCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 0)}},
+                {1, {SourceBlock::Val(1, 0)}},
+                {2, {SourceBlock::Val(1, 10)}},
+                {3, {SourceBlock::Val(1, 30)}},
+                {4, {SourceBlock::Val(1, 60)}},
+                {5, {SourceBlock::Val(1, 0)}},
+                {6, {SourceBlock::Val(1, 90)}},
+                {7, {SourceBlock::Val(1, 0)}},
+                {8, {SourceBlock::Val(1, 40)}},
+                {9, {SourceBlock::Val(1, 0)}},
+                {10, {SourceBlock::Val(0, 0)}},
+            }));
+  for (const auto* code : {kFixIdomCode, kFixIdomCodeInverted}) {
+    EXPECT_EQ(run_fix_violations("LFixIdom", code),
+              (ValsById{
+                  {0, {SourceBlock::Val(1, 0)}},
+                  {1, {SourceBlock::Val(1, 1)}},
+                  {2, {SourceBlock::Val(1, 0.2)}},
+                  {3, {SourceBlock::Val(0, 0)}},
+                  {4, {SourceBlock::Val(1, 90)}},
+              }))
+        << code;
+  }
+  EXPECT_EQ(run_fix_violations("LFixIdomRun", kFixIdomThroughRunCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 0)}},
+                {1, {SourceBlock::Val(1, 10)}},
+                {2, {SourceBlock::Val(1, 80)}},
+                {3, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixRanAtZero", kFixRanAtZeroCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 0), SourceBlock::Val(1, 0)}},
+                {1, {SourceBlock::Val(1, 0), SourceBlock::Val(4, 95)}},
+                {2, {SourceBlock::Val(1, 80), SourceBlock::Val(1, 80)}},
+                {3, {SourceBlock::Val(0, 0), SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixIdomSeg", kFixIdomSegmentsCode),
+            (ValsById{
+                {0, {SourceBlock::Val(1, 0)}},
+                {1, {SourceBlock::Val(1, 0)}},
+                {2, {SourceBlock::Val(1, 70)}},
+                {3, {SourceBlock::Val(1, 10)}},
+                {4, {SourceBlock::Val(0, 0)}},
+            }));
+  EXPECT_EQ(run_fix_violations("LFixEntry", kFixEntryCode),
+            (ValsById{
+                {0,
+                 {SourceBlock::Val(1, 5), SourceBlock::Val(7, 5),
+                  SourceBlock::Val(1, 5)}},
+                {1,
+                 {SourceBlock::Val(1, 90), SourceBlock::Val(1, 90),
+                  SourceBlock::Val(0, 0)}},
+                {2,
+                 {SourceBlock::Val(0, 0), SourceBlock::Val(0, 0),
+                  SourceBlock::Val(0, 0)}},
+            }));
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+  EXPECT_EQ(run_fix_violations("LFixChained", kFixChainedCode),
+            (ValsById{
+                {0, {SourceBlock::Val(0, 0)}},
+                {1, {SourceBlock::Val(1, 40)}},
+            }));
 }

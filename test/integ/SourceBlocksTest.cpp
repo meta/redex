@@ -13,6 +13,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -113,6 +114,36 @@ class SourceBlocksTest : public RedexIntegrationTest {
 
   std::string get_blocks_as_txt(const cfg::ControlFlowGraph& cfg) {
     return get_blocks_as_txt_impl<false>(cfg);
+  }
+
+  // Runs InsertSourceBlocksPass with `fix_violations`. For each method with
+  // code in the named class, returns its repaired source blocks as text, keyed
+  // by full method signature. `profile_env` names the environment variable
+  // containing the profile path.
+  std::map<std::string, std::string> fix_violations_on(const char* profile_env,
+                                                       const char* class_name,
+                                                       bool insert_after_excs) {
+    auto* profile_path = std::getenv(profile_env);
+    always_assert_log(profile_path != nullptr, "Missing profile path %s.",
+                      profile_env);
+    InsertSourceBlocksPass isbp{};
+    run_passes({&isbp}, nullptr, Json::nullValue, [&](const auto&) {
+      enable_pass(isbp);
+      set_insert_after_excs(isbp, insert_after_excs);
+      set_profile(isbp, profile_path);
+      set_force_serialize(isbp);
+      set_fix_violations(isbp);
+    });
+    auto* cls = type_class(DexType::get_type(class_name));
+    always_assert_log(cls != nullptr, "Missing class %s.", class_name);
+    std::map<std::string, std::string> blocks;
+    for (auto* m : cls->get_all_methods()) {
+      if (m->get_code() != nullptr) {
+        cfg::ScopedCFG cfg{m->get_code()};
+        blocks.emplace(show(m), get_blocks_as_txt(*cfg));
+      }
+    }
+    return blocks;
   }
 
   std::string get_blocks_as_txt_full(const cfg::ControlFlowGraph& cfg) {
@@ -1305,7 +1336,7 @@ TEST_F(SourceBlocksTest, fix_idom_test) {
        "B0: 0(0:0)"},
       {"Lcom/facebook/redextest/"
        "SourceBlocksTest$ViolationsFixTest;.idom_branch:()V",
-       "B0: 0(1:0)\nB1: 1(1:0.1)\nB2: 2(0:0)\nB3: 3(0:0)"},
+       "B0: 0(1:0.1)\nB1: 1(1:0.1)\nB2: 2(0:0)\nB3: 3(0:0)"},
       {"Lcom/facebook/redextest/"
        "SourceBlocksTest$ViolationsFixTest;.branch_1:()V",
        "B0: 0(0:0)"},
@@ -1370,13 +1401,14 @@ TEST_F(SourceBlocksTest, chain_and_dom_fix_chain_test) {
     }
     if (m->get_name()->str().substr(0, 6) == "chains") {
       cfg::ScopedCFG cfg{m->get_code()};
-      // After fix_chain_violations, check if all source blocks now have values
-      // of (1:0)
+      // The last source block's positive count proves both earlier ones ran.
+      // Both get `(1, 0.1%)`, the same pair as the unchanged last source block.
       for (auto* b : cfg->blocks()) {
         for (const auto& mie : *b) {
           if (mie.type == MFLOW_SOURCE_BLOCK) {
             auto* sb = mie.src_block.get();
             ASSERT_EQ(sb->get_at(0)->val, 1.0f);
+            ASSERT_EQ(sb->get_at(0)->appear100, 0.1f);
           }
         }
       }
@@ -1423,8 +1455,9 @@ TEST_F(SourceBlocksTest, chain_and_dom_fix_thrower_test) {
     if (m->get_name()->str().substr(0, 7) == "thrower") {
       cfg::ScopedCFG cfg{m->get_code()};
 
-      // should expect the (0:0) blocks to be converted into (1:1) unless
-      // there is a throw exception
+      // The source block before the call to `throwable()` already has count 1.
+      // Nothing proves that the call returned, so the source block after it
+      // keeps count 0.
       std::vector<int> expected_vals{1, 0};
       int idx = 0;
       for (auto* b : cfg->blocks()) {
@@ -1438,6 +1471,103 @@ TEST_F(SourceBlocksTest, chain_and_dom_fix_thrower_test) {
       }
     }
   }
+}
+
+// The global opt-out does not turn repair off. With `disable_violation_fixes`
+// set, `fix_violations` applies the separate entry, within-block and dominator
+// fixes, which can leave a repaired pair at (1, 0%).
+class SourceBlocksFixViolationsDisabledTest : public SourceBlocksTest {
+ protected:
+  SourceBlocksFixViolationsDisabledTest() {
+    g_redex->disable_violation_fixes = true;
+  }
+  ~SourceBlocksFixViolationsDisabledTest() override {
+    g_redex->disable_violation_fixes = false;
+  }
+};
+
+TEST_F(SourceBlocksFixViolationsDisabledTest, hot_method_cold_entry) {
+  std::map<std::string, std::string> expected = {
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "branch_1:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "branch_2:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "cold_method:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "hot_method_2:()V",
+       "B0: 0(1:0.5)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "hot_method:()V",
+       "B0: 0(1:0.5)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "idom_branch:()V",
+       "B0: 0(0:0)\nB1: 1(0:0)\nB2: 2(0:0)\nB3: 3(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "<init>:()V",
+       "B0: 0(0:0)"},
+  };
+  EXPECT_EQ(fix_violations_on(
+                "hot-method-cold-entry",
+                "Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;",
+                false),
+            expected);
+}
+
+TEST_F(SourceBlocksFixViolationsDisabledTest, idom) {
+  std::map<std::string, std::string> expected = {
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "branch_1:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "branch_2:()V",
+       "B0: 0(1:0.5)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "cold_method:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "hot_method_2:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "hot_method:()V",
+       "B0: 0(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "idom_branch:()V",
+       "B0: 0(1:0)\nB1: 1(1:0.1)\nB2: 2(0:0)\nB3: 3(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;."
+       "<init>:()V",
+       "B0: 0(0:0)"},
+  };
+  EXPECT_EQ(fix_violations_on(
+                "idom",
+                "Lcom/facebook/redextest/SourceBlocksTest$ViolationsFixTest;",
+                false),
+            expected);
+}
+
+TEST_F(SourceBlocksFixViolationsDisabledTest, chain_and_dom) {
+  std::map<std::string, std::string> expected = {
+      {"Lcom/facebook/redextest/SourceBlocksTest$ChainAndDomClass;."
+       "chains:()V",
+       "B0: 0(1:0) 1(1:0) 2(1:0.1)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ChainAndDomClass;."
+       "<init>:()V",
+       "B0: 0(0:0) 1(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ChainAndDomClass;."
+       "throwable:()V",
+       "B0: 0(0:0) 1(0:0) 2(0:0)"},
+      {"Lcom/facebook/redextest/SourceBlocksTest$ChainAndDomClass;."
+       "thrower:(I)V",
+       "B0: 0(1:0) 1(0:0)"},
+  };
+  EXPECT_EQ(fix_violations_on(
+                "chain-and-dom",
+                "Lcom/facebook/redextest/SourceBlocksTest$ChainAndDomClass;",
+                true),
+            expected);
 }
 
 TEST_F(SourceBlocksTest, test_counting_with_idom_violations) {

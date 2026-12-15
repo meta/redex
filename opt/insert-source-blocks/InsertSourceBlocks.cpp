@@ -815,9 +815,7 @@ struct Injector {
                                                   serialize, exc_inject);
 
     if (fix_violations) {
-      source_blocks::fix_hot_method_cold_entry_violations(&cfg);
-      source_blocks::fix_chain_violations(&cfg);
-      source_blocks::fix_idom_violations(&cfg);
+      source_blocks::fix_violations(&cfg);
     }
 
     if (block_appear100_threshold > 0) {

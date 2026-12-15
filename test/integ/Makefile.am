@@ -365,7 +365,7 @@ reflection_analysis_test-class.jar: ReflectionAnalysis.java
 resolve_refs_test-class.jar: ResolveRefsTest.java
 	$(create_jar)
 
-remove_unreachable_test-class.jar: RemoveUnreachableForNameTest.java RemoveUnreachableTest.java
+remove_unreachable_test-class.jar: RemoveUnreachableForNameTest.java RemoveUnreachableKeptConstructorTest.java RemoveUnreachableTest.java
 	$(create_jar)
 
 rename_classes_v2_test-class.jar: RenameClassesV2Test.java

@@ -287,11 +287,18 @@ void RemoveUnreachablePassBase::bind_config() {
        "matters for runs that write that file (see "
        "`always_emit_unreachable_symbols`).");
   bind("relaxed_keep_class_members", false, m_relaxed_keep_class_members,
-       "For classes that are not themselves kept by keep rules, instance "
-       "fields and virtual methods matched by member keep rules are kept "
-       "only if the class may be instantiated or is referenced "
-       "dynamically, for example by a class literal. It also stops "
-       "keeping instance fields just because they are volatile.");
+       "The following conditions on member keep rules apply only when no rule "
+       "keeps the class itself; interfaces and annotation types are exempt. "
+       "For an instance field or virtual method, a member keep rule takes "
+       "effect only if the class may be instantiated or is referenced "
+       "dynamically. Constructors, static methods and private methods have a "
+       "stricter rule: if the method has a body, its keep rule takes effect "
+       "only if the class is referenced dynamically. `C.class` counts; "
+       "`o instanceof C` does not. Static initializers are not affected. If "
+       "only code Redex "
+       "does not see, such as native code, creates instances and no code "
+       "references the class dynamically, keep the class itself. The option "
+       "also stops keeping instance fields just because they are volatile.");
   bind("prune_uninstantiable_insns", false, m_prune_uninstantiable_insns,
        "When Redex finds a class cannot have instances, instance calls "
        "and field accesses on it can throw immediately, and "

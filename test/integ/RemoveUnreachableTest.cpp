@@ -867,15 +867,19 @@ TEST_F(RemoveUnreachableTest, UnreferencedInterfaces) {
 
 namespace {
 
-Json::Value remove_unreachable_config(bool keep_class_in_string) {
+Json::Value remove_unreachable_pass_config(Json::Value pass_options) {
   Json::Value config(Json::objectValue);
   config["redex"] = Json::objectValue;
   config["redex"]["passes"] = Json::arrayValue;
   config["redex"]["passes"].append("RemoveUnreachablePass");
-  config["RemoveUnreachablePass"] = Json::objectValue;
-  config["RemoveUnreachablePass"]["keep_class_in_string"] =
-      keep_class_in_string;
+  config["RemoveUnreachablePass"] = std::move(pass_options);
   return config;
+}
+
+Json::Value remove_unreachable_config(bool keep_class_in_string) {
+  Json::Value pass_options(Json::objectValue);
+  pass_options["keep_class_in_string"] = keep_class_in_string;
+  return remove_unreachable_pass_config(std::move(pass_options));
 }
 
 } // namespace
@@ -1142,4 +1146,84 @@ TEST_F(RemoveUnreachableTest, InvokeSuperOfInterfaceRunsDefaultMethod) {
   run_passes({new RemoveUnreachablePass()}, std::move(pg_config), config);
 
   EXPECT_TRUE(has_original_body(find_vmethod(*classes, "LIS1;", "V", "m", {})));
+}
+
+// Models classes that native code creates through JNI: a member keep rule
+// matches their constructors, as apps write for `@DoNotStrip`. Java code
+// tests the type and calls a method; one class is also named by a class
+// literal.
+class RemoveUnreachableKeptConstructorTest : public RemoveUnreachableTest {
+ protected:
+  void run_remove_unreachable(const Json::Value& options) {
+    auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+      -keepclassmembers class * {
+        @KeptByRule *;
+      }
+      -keepclasseswithmembers class NativeConstructedUser {
+        public static <methods>;
+      }
+    )");
+    ASSERT_TRUE(pg_config->ok);
+
+    run_passes({new RemoveUnreachablePass()}, std::move(pg_config),
+               remove_unreachable_pass_config(options));
+  }
+
+  // Whether `method` still tests for `type` and still calls `callee`.
+  static bool tests_and_calls(DexMethod* method,
+                              const char* type,
+                              const std::string& callee) {
+    if (method == nullptr || method->get_code() == nullptr) {
+      return false;
+    }
+    cfg::ScopedCFG cfg(method->get_code());
+    bool tests = false;
+    bool calls = false;
+    for (auto& mie : cfg::InstructionIterable(*cfg)) {
+      auto* insn = mie.insn;
+      if (insn->opcode() == OPCODE_INSTANCE_OF &&
+          insn->get_type()->str() == type) {
+        tests = true;
+      } else if (insn->has_method() && show(insn->get_method()) == callee) {
+        calls = true;
+      }
+    }
+    return tests && calls;
+  }
+
+  // Checks that `cls_name` stays non-abstract, that neither its annotated
+  // constructor nor `method_name` is replaced by a throw, and that
+  // NativeConstructedUser's `user` still tests for `cls_name` and calls
+  // `method_name`.
+  void expect_kept(const char* cls_name,
+                   const char* method_name,
+                   const char* user,
+                   const char* user_param) {
+    auto* cls = find_class(*classes, cls_name);
+    ASSERT_TRUE(cls);
+    EXPECT_FALSE(is_abstract(cls));
+    EXPECT_TRUE(has_original_body(
+        find_dmethod(*classes, cls_name, "V", "<init>", {"J"})));
+    EXPECT_TRUE(has_original_body(
+        find_vmethod(*classes, cls_name, "I", method_name, {})));
+    EXPECT_TRUE(tests_and_calls(
+        find_dmethod(*classes, "LNativeConstructedUser;", "I", user,
+                     {user_param}),
+        cls_name, std::string(cls_name) + "." + method_name + ":()I"));
+  }
+};
+
+// With relaxed_keep_class_members, a member keep rule alone keeps a
+// constructor only while code names its class dynamically.
+TEST_F(RemoveUnreachableKeptConstructorTest,
+       RelaxedKeepClassMembersKeepsOnlyDynamicallyNamedClass) {
+  Json::Value options(Json::objectValue);
+  options["relaxed_keep_class_members"] = true;
+  options["prune_uninstantiable_insns"] = true;
+  options["prune_uncallable_instance_method_bodies"] = true;
+  run_remove_unreachable(options);
+  expect_kept("LDynamicallyNamedNativeConstructed;", "value", "dynamicValueOf",
+              "Ljava/lang/Object;");
+  EXPECT_FALSE(find_class(*classes, "LNativeConstructed;"));
+  EXPECT_FALSE(find_class(*classes, "LNativeConstructedChild;"));
 }

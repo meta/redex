@@ -12,6 +12,7 @@
 #include "DexClass.h"
 #include "IRCode.h"
 #include "Match.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "Show.h"
 #include "Trace.h"
@@ -37,7 +38,8 @@ void RedundantCheckCastRemover::run() {
       [&num_check_casts_removed](DexMethod* method,
                                  cfg::Block*,
                                  const std::vector<IRInstruction*>& insns) {
-        if (RedundantCheckCastRemover::can_remove_check_cast(insns)) {
+        if (method::is_optimizable(method) &&
+            RedundantCheckCastRemover::can_remove_check_cast(insns)) {
           IRInstruction* check_cast = insns[2];
           auto& cfg = method->get_code()->cfg();
           auto pos_it = cfg.find_insn(check_cast);

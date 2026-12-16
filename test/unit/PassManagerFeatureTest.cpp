@@ -25,11 +25,17 @@ namespace {
 
 class FeatureCheckPass : public Pass {
  public:
-  explicit FeatureCheckPass(const std::string& name) : Pass(name) {}
+  explicit FeatureCheckPass(const std::string& name,
+                            int supported_dex_version = 35)
+      : Pass(name), m_supported_dex_version(supported_dex_version) {}
+  int pass_support_dex_version() override { return m_supported_dex_version; }
   void run_pass(DexStoresVector&, ConfigFiles&, PassManager&) override {
     ++runs;
   }
   size_t runs{0};
+
+ private:
+  int m_supported_dex_version;
 };
 
 struct PassManagerFeatureTest : public RedexTest {
@@ -47,6 +53,44 @@ struct PassManagerFeatureTest : public RedexTest {
     return result;
   }
 
+  struct Outcome {
+    size_t runs;
+    std::string error;
+  };
+
+  // Runs PassManager on `input` so that a test can check whether it runs one
+  // pass and refuses the next: FeatureCheckPass declares
+  // `supported_dex_version`, and LaterFeatureCheckPass after it keeps the dex
+  // 035 default. Returns how many times FeatureCheckPass ran and the abort
+  // message, if any; the message names the refused pass. ClassReorderingPass is
+  // in the pipeline because PassManager requires it for dex 037 and later
+  // input.
+  static Outcome run(std::vector<DexStore> input,
+                     int version,
+                     int supported_dex_version) {
+    FeatureCheckPass pass("FeatureCheckPass", supported_dex_version);
+    FeatureCheckPass later("LaterFeatureCheckPass");
+    ClassReorderingPass reorder;
+    ConfigFiles config(Json::nullValue);
+    config.parse_global_config();
+    RedexOptions options;
+    options.input_dex_version = version;
+    PassManager manager({&pass, &later, &reorder}, config, options);
+    try {
+      manager.run_passes(input, config);
+    } catch (const RedexException& error) {
+      return {pass.runs, error.what()};
+    }
+    return {pass.runs, ""};
+  }
+
+  static Outcome run(DexMethod* method,
+                     int version,
+                     int supported_dex_version,
+                     bool is_interface = false) {
+    return run(stores(method, is_interface), version, supported_dex_version);
+  }
+
   static void run_rejecting(DexMethod* method,
                             int version,
                             const std::string& expected,
@@ -57,21 +101,9 @@ struct PassManagerFeatureTest : public RedexTest {
   static void run_rejecting(std::vector<DexStore> input,
                             int version,
                             const std::string& expected) {
-    FeatureCheckPass pass("FeatureCheckPass");
-    ClassReorderingPass reorder;
-    ConfigFiles config(Json::nullValue);
-    config.parse_global_config();
-    RedexOptions options;
-    options.input_dex_version = version;
-    PassManager manager({&pass, &reorder}, config, options);
-    try {
-      manager.run_passes(input, config);
-      FAIL() << "Unsupported feature was accepted";
-    } catch (const RedexException& error) {
-      EXPECT_NE(std::string::npos, std::string(error.what()).find(expected))
-          << error.what();
-    }
-    EXPECT_EQ(0, pass.runs);
+    auto [runs, error] = run(std::move(input), version, 35);
+    EXPECT_NE(std::string::npos, error.find(expected)) << error;
+    EXPECT_EQ(0, runs);
   }
 };
 
@@ -224,6 +256,46 @@ TEST_F(PassManagerFeatureTest, encoded_method_handles_and_types_reject) {
                   "Input APK has dex38 features that this pass "
                   "FeatureCheckPass doesn't support");
   }
+}
+
+TEST_F(PassManagerFeatureTest, dex38_pass_runs_on_dex39_invoke_polymorphic) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFeaturePolymorphic;.call:(Ljava/lang/invoke/MethodHandle;)V"
+      ((load-param-object v0)
+       (invoke-polymorphic (v0) "Ljava/lang/invoke/MethodHandle;.invokeExact:([Ljava/lang/Object;)Ljava/lang/Object;" "()V")
+       (return-void))))");
+  auto [runs, error] = run(method, 39, 38);
+  EXPECT_EQ(1, runs);
+  EXPECT_NE(std::string::npos,
+            error.find("Input APK has dex38 features that this pass "
+                       "LaterFeatureCheckPass doesn't support"))
+      << error;
+}
+
+TEST_F(PassManagerFeatureTest, dex38_pass_rejects_dex39_method_type_constants) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFeatureMethodType38;.constant:()V"
+      ((const-method-type "()V")
+       (move-result-pseudo-object v0)
+       (return-void))))");
+  auto [runs, error] = run(method, 39, 38);
+  EXPECT_EQ(0, runs);
+  EXPECT_NE(std::string::npos,
+            error.find("Input APK has dex39 features that this pass "
+                       "FeatureCheckPass doesn't support"))
+      << error;
+}
+
+TEST_F(PassManagerFeatureTest, dex37_pass_runs_on_dex38_default_methods) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public) "LFeatureDefault;.body:()V"
+      ((load-param-object v0)(return-void))))");
+  auto [runs, error] = run(method, 38, 37, true);
+  EXPECT_EQ(1, runs);
+  EXPECT_NE(std::string::npos,
+            error.find("Input APK has dex37 features that this pass "
+                       "LaterFeatureCheckPass doesn't support"))
+      << error;
 }
 
 } // namespace

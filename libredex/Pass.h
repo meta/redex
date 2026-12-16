@@ -38,8 +38,8 @@ class Pass : public Configurable {
   // The highest dex version whose input features this pass handles correctly:
   // the features that DexVersion.h lists for each version up to it.
   // PassManager aborts before calling `run_pass` on input of a later version in
-  // which its feature scan finds a feature of any version from dex 037 through
-  // the input's version; the known gaps in DexVersion.h say what the scan
+  // which its feature scan finds a feature that this pass's version lacks and
+  // the input's version has; the known gaps in DexVersion.h say what the scan
   // misses and what else it counts. Raising it to dex_version::kMethodHandles
   // or more takes on the contract in DexMethodHandle.h: each decision to delete
   // a member, change a prototype, make a method static or merge a class asks

@@ -35,7 +35,7 @@
  *      input dex files to have the same version;
  *    - pass readiness: before a pass runs, PassManager aborts if the input
  *      is newer than Pass::pass_support_dex_version() and its feature scan
- *      found a feature of any version from 037 up to the input's;
+ *      found a feature that the input's version has and the pass's lacks;
  *    - format legality: for dex 037 and later input, PassManager requires
  *      ClassReorderingPass, which puts each class after its superclass and
  *      interfaces in the same dex file, an order the dex format requires

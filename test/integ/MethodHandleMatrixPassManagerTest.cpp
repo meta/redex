@@ -128,7 +128,7 @@ void expect_method_handle_targets_defined(const DexClasses& classes) {
 
 // PassManager refuses a pass on input whose dex version is newer than the one
 // the pass declares in `pass_support_dex_version`, when its feature scan finds
-// a feature of dex 037 or later. Each program uses features of its own dex
+// a feature the pass's version lacks. Each program uses features of its own dex
 // version. Each pass registered in this binary that declares support for the
 // case's version runs on the case's program, before the passes every pipeline
 // ends with. The program written and read back keeps its call sites, method

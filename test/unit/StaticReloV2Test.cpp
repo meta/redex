@@ -408,4 +408,30 @@ TEST_F(StaticReloV2Test, keepMethodWithInvokeCustom) {
   EXPECT_EQ(relocated_methods, 0);
   EXPECT_EQ(log->get_class(), class_logging->get_type());
 }
+
+/**
+ * A static method that `no_optimizations` code calls stays in its class: that
+ * code must keep its invoke as written, and the invoke names the method's
+ * class.
+ */
+TEST_F(StaticReloV2Test, keepMethodThatNoOptimizationsCodeCalls) {
+  DexClass* class_log = create_class("LLog;");
+  DexMethod* error = create_method(class_log, "e", ACC_PUBLIC | ACC_STATIC);
+  DexClass* class_sysdeps = create_class("LSysdeps;");
+  DexMethod* abis =
+      create_method(class_sysdeps, "abis", ACC_PUBLIC | ACC_STATIC);
+  abis->rstate.set_no_optimizations();
+  call(abis, error);
+
+  Scope scope({class_log, class_sysdeps});
+  api::LevelChecker::init(0, scope);
+  std::vector<DexClass*> candidate_classes =
+      StaticReloPassV2::gen_candidates(scope);
+  EXPECT_EQ(candidate_classes, std::vector<DexClass*>{class_log});
+  int relocated_methods =
+      StaticReloPassV2::run_relocation(scope, candidate_classes);
+
+  EXPECT_EQ(relocated_methods, 0);
+  EXPECT_EQ(error->get_class(), class_log->get_type());
+}
 } // namespace static_relo_v2

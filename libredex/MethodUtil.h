@@ -280,14 +280,15 @@ class MethodHandlePins {
 [[nodiscard]] MethodHandlePins gather_method_handle_pins(const Scope& scope);
 
 /**
- * The methods of a scope whose signature (name, prototype or whether it is
- * static) no pass may change, because code that the pass cannot rewrite would
- * still call the old signature: `gather_signature_pins` gathers it. A pass
- * that changes a signature rewrites the invokes whose reference names the
- * method; after `ResolveRefsPass` (`NoResolvablePureRefs`), those are all the
- * invokes that resolve to it, except an invoke-super that resolves to an
- * interface method, which can run it only when it is a default method (dex
- * 037 and later). A method of the app is pinned when:
+ * The methods of a scope that no pass may move to another class or give
+ * another signature (name, prototype or whether it is static), because code
+ * that the pass cannot rewrite would still call them by that signature:
+ * `gather_signature_pins` gathers them. A pass that changes a signature or
+ * moves a method rewrites the invokes whose reference names the method; after
+ * `ResolveRefsPass` (`NoResolvablePureRefs`), those are all the invokes that
+ * resolve to it, except an invoke-super that resolves to an interface method,
+ * which can run it only when it is a default method (dex 037 and later). A
+ * method of the app is pinned when:
  * - a method handle pins it (`MethodHandlePins`);
  * - an invoke in `no_optimizations` code names it or resolves to it: a pass
  *   must not rewrite that invoke to use a new signature, so the invoke would
@@ -316,8 +317,8 @@ class MethodHandlePins {
  */
 class SignaturePins {
  public:
-  // Whether a pass may change the signature of `method`, given that it
-  // rewrites every invoke whose reference names `method`.
+  // Whether a pass may change the signature of `method` or move it to another
+  // class, given that it rewrites every invoke whose reference names `method`.
   bool can_change_signature(const DexMethod* method) const {
     return m_method_handle_pins.can_change_signature(method) &&
            m_methods.count(method) == 0;

@@ -209,10 +209,15 @@ bool depends_on_its_class(const DexMethod* method) {
 /**
  * Relocate static methods in the graph to their callers
  */
-int relocate_clusters(const StaticCallGraph& graph, const Scope& scope) {
+int relocate_clusters(const StaticCallGraph& graph,
+                      const Scope& scope,
+                      const method::SignaturePins& pins) {
   int relocated_methods = 0;
   for (const StaticCallGraph::Vertex& vertex : graph.vertices) {
-    bool can_move = !depends_on_its_class(vertex.method);
+    // Moving a method rewrites every invoke that names it. A pinned method,
+    // such as one that `no_optimizations` code calls, stays in its class.
+    bool can_move = !depends_on_its_class(vertex.method) &&
+                    pins.can_change_signature(vertex.method);
     // Vertex is not colored, which means the method is unreachable outside the
     // static call graph. Do the proper logging or relocation for them if there
     // are such kind of unreachable static methods.
@@ -302,7 +307,7 @@ int StaticReloPassV2::run_relocation(
     color_from_a_class(graph, scope[color], static_cast<int>(color));
   }
 
-  return relocate_clusters(graph, scope);
+  return relocate_clusters(graph, scope, method::gather_signature_pins(scope));
 }
 
 void StaticReloPassV2::run_pass(DexStoresVector& stores,

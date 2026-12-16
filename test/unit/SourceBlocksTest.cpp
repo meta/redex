@@ -1336,6 +1336,92 @@ TEST_F(SourceBlocksTest, scale_source_blocks_sum_ignores_predecessor_order) {
   EXPECT_EQ(backward->appear100, forward->appear100);
 }
 
+namespace {
+
+// The values of a join's source block, initially `join`, after
+// `scale_source_blocks`, when it is reached from two arms whose source blocks
+// have the values `arm1` and `arm2`.
+std::vector<SourceBlock::Val> scaled_join_after_two_arms(
+    const std::string& arm1, const std::string& arm2, const std::string& join) {
+  auto code = assembler::ircode_from_string(
+      R"((
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)V" 0 (1 100) (1 100))
+        (if-eqz v0 :arm2)
+        (.src_block "LFoo;.bar:(I)V" 1 )" +
+      arm1 + R"()
+        (invoke-static () "LFoo;.f:()V")
+        (goto :join)
+        (:arm2)
+        (.src_block "LFoo;.bar:(I)V" 2 )" +
+      arm2 + R"()
+        (invoke-static () "LFoo;.g:()V")
+        (goto :join)
+        (:join)
+        (.src_block "LFoo;.bar:(I)V" 3 )" +
+      join + R"()
+        (return-void)
+      ))");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb != nullptr && sb->id == 3) {
+      always_assert_log(b->preds().size() == 2, "%s", SHOW(cfg));
+      source_blocks::scale_source_blocks(b);
+      std::vector<SourceBlock::Val> vals;
+      for (size_t i = 0; i != sb->vals_size; ++i) {
+        vals.push_back(sb->get_at(i));
+      }
+      return vals;
+    }
+  }
+  not_reached();
+}
+
+} // namespace
+
+// Known values bound a join by the sum of its predecessors, per interaction.
+TEST_F(SourceBlocksTest, scale_source_blocks_bounds_by_known_preds) {
+  auto vals = scaled_join_after_two_arms("(1 30) (0 0)", "(2 20) (0 0)",
+                                         "(5 100) (5 100)");
+  ASSERT_EQ(vals.size(), 2u);
+  EXPECT_EQ(vals[0], SourceBlock::Val(3, 50));
+  EXPECT_EQ(vals[1], SourceBlock::Val(0, 0));
+}
+
+// A predecessor whose value is unknown in an interaction may hand control to
+// the join any number of times there, so that interaction keeps its value
+// rather than becoming cold. The other interaction is still bounded.
+TEST_F(SourceBlocksTest,
+       scale_source_blocks_keeps_interaction_with_unknown_pred) {
+  auto vals =
+      scaled_join_after_two_arms("(0 0) (0 0)", "(0 0) ()", "(5 100) (5 100)");
+  ASSERT_EQ(vals.size(), 2u);
+  EXPECT_EQ(vals[0], SourceBlock::Val(0, 0));
+  EXPECT_EQ(vals[1], SourceBlock::Val(5, 100));
+}
+
+// A predecessor with fewer values than the join has no value for the
+// interactions past its end, as if they were unknown.
+TEST_F(SourceBlocksTest,
+       scale_source_blocks_keeps_interaction_past_short_pred) {
+  auto vals =
+      scaled_join_after_two_arms("(0 0) (0 0)", "(0 0)", "(5 100) (5 100)");
+  ASSERT_EQ(vals.size(), 2u);
+  EXPECT_EQ(vals[0], SourceBlock::Val(0, 0));
+  EXPECT_EQ(vals[1], SourceBlock::Val(5, 100));
+}
+
+// A bound is no estimate of a value that is unknown: it stays unknown.
+TEST_F(SourceBlocksTest, scale_source_blocks_keeps_unknown_value_unknown) {
+  auto vals =
+      scaled_join_after_two_arms("(0 0) (1 10)", "(0 0) (1 10)", "() (5 100)");
+  ASSERT_EQ(vals.size(), 2u);
+  EXPECT_EQ(vals[0], SourceBlock::Val::none());
+  EXPECT_EQ(vals[1], SourceBlock::Val(2, 20));
+}
+
 // With `disable_violation_fixes` set, the whole-CFG scale is not clamped, as
 // before the clamp was added: the entry's 1.0 becomes the dominating 1000.
 TEST_F(SourceBlocksTest, normalize_cfg_does_not_clamp_with_fixes_disabled) {

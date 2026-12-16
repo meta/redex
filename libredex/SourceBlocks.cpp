@@ -1183,6 +1183,10 @@ void scale_source_blocks(cfg::Block* block) {
   // predecessors.
   std::vector<std::vector<float>> vals(limit_sb.vals_size);
   std::vector<std::vector<float>> appear100s(limit_sb.vals_size);
+  // An interaction in which some predecessor has no value, because it is
+  // unknown or past the end of that predecessor's values, has no bound: that
+  // predecessor may hand control to `block` any number of times there.
+  std::vector<bool> unbounded(limit_sb.vals_size, false);
   // A predecessor with several edges into `block` (switch cases sharing a
   // target) still hands control to it at most once per execution.
   UnorderedSet<cfg::Block*> counted_preds;
@@ -1201,31 +1205,53 @@ void scale_source_blocks(cfg::Block* block) {
       limit_sb.max(*pred_sb);
       continue;
     }
-    const size_t len = std::min(limit_sb.vals_size, pred_sb->vals_size);
-    for (size_t i = 0; i != len; ++i) {
-      const auto& pred_val = pred_sb->get_at(i);
+    for (size_t i = 0; i != limit_sb.vals_size; ++i) {
+      const SourceBlock::Val pred_val = i < pred_sb->vals_size
+                                            ? pred_sb->get_at(i)
+                                            : SourceBlock::Val::none();
       if (!pred_val) {
+        unbounded[i] = true;
         continue;
       }
       vals[i].push_back(pred_val->val);
       appear100s[i].push_back(pred_val->appear100);
     }
   }
-  if (!g_redex->disable_violation_fixes) {
-    auto sum_ascending = [](std::vector<float>& xs) {
-      std::sort(xs.begin(), xs.end());
-      return std::accumulate(xs.begin(), xs.end(), 0.0);
-    };
-    for (size_t i = 0; i != limit_sb.vals_size; ++i) {
-      const double val_sum = sum_ascending(vals[i]);
-      const double appear100_sum = sum_ascending(appear100s[i]);
-      limit_sb.set_at(i, SourceBlock::Val(static_cast<float>(val_sum),
-                                          static_cast<float>(
-                                              std::min(100.0, appear100_sum))));
-    }
+  if (g_redex->disable_violation_fixes) {
+    source_blocks::foreach_source_block(block,
+                                        [&](auto* sb) { sb->min(limit_sb); });
+    return;
   }
-  source_blocks::foreach_source_block(block,
-                                      [&](auto* sb) { sb->min(limit_sb); });
+  auto sum_ascending = [](std::vector<float>& xs) {
+    std::sort(xs.begin(), xs.end());
+    return std::accumulate(xs.begin(), xs.end(), 0.0);
+  };
+  for (size_t i = 0; i != limit_sb.vals_size; ++i) {
+    if (unbounded[i]) {
+      limit_sb.set_at(i, SourceBlock::Val::none());
+      continue;
+    }
+    const double val_sum = sum_ascending(vals[i]);
+    const double appear100_sum = sum_ascending(appear100s[i]);
+    limit_sb.set_at(i, SourceBlock::Val(
+                           static_cast<float>(val_sum),
+                           static_cast<float>(std::min(100.0, appear100_sum))));
+  }
+  // A bound lowers a known value only. An unknown value stays unknown: the
+  // bound is no estimate of it.
+  source_blocks::foreach_source_block(block, [&](auto* sb) {
+    const size_t len = std::min(sb->vals_size, limit_sb.vals_size);
+    for (size_t i = 0; i != len; ++i) {
+      const auto& limit = limit_sb.get_at(i);
+      if (!limit || !sb->get_at(i)) {
+        continue;
+      }
+      sb->apply_at(i, [&](auto& val) {
+        val->val = std::min(val->val, limit->val);
+        val->appear100 = std::min(val->appear100, limit->appear100);
+      });
+    }
+  });
 }
 
 bool has_source_block_positive_val(const SourceBlock* sb) {

@@ -44,8 +44,9 @@
  * We leave debug and position info in the original block. This is required for
  * correctness of the suffix.
  *
- * We hoist source blocks. The reasoning for that is tracking of exceptional
- * flow.
+ * When a hoisted instruction may throw, the hoisted code gets a source block
+ * carrying the hoisting block's own values (a successor's, if the block has
+ * none), for tracking of exceptional flow; the successors keep theirs.
  *
  * Note: if an instruction gets hoisted may throw, the line numbers in stack
  * trace may be pointing to before the branch. The hoisted copy records that its

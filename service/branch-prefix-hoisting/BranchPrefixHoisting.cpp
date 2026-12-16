@@ -471,12 +471,8 @@ size_t hoist_insns_for_block(
             // gives better information than SB3 (or may be necessary to have
             // any SB in the remaining block!).
             //
-            // For simplicity, if any instruction to hoist throws, we *copy*
-            // *all* source blocks we encounter. This will duplicate every SB,
-            // but avoids complicated tracking of what to hoist, clone, or leave
-            // alone. Duplication is not an issue for coverage profiling, but
-            // for counting.
-            // TODO: Revisit.
+            // If any instruction to hoist throws, the hoisted prefix gets one
+            // SourceBlock of its own (below); the successors keep theirs.
             //
             // If all hoisted instructions do not throw, just move the
             // instructions. It is safe to do so, as no "additional" control
@@ -490,16 +486,20 @@ size_t hoist_insns_for_block(
             // instructions throw, we can be sure that one of the successor
             // blocks will be hit and the profiling will work correctly.
             if (any_throw && !g_redex->instrument_mode) {
-              if (!g_redex->preserve_count_integrity) {
+              if (g_redex->disable_violation_fixes) {
                 cfg.insert_before(
                     insert_it, std::make_unique<SourceBlock>(*it->src_block));
               } else if (!hoisted_source_block_inserted) {
                 // The hoisted instructions now live in this block, so they run
                 // exactly as often as it does -- whatever the successors they
-                // came from ran. Emit one SourceBlock carrying this block's own
-                // count, rather than a verbatim copy of every successor's,
-                // which left the prefix annotated N times over, each claiming
-                // the whole of it.
+                // came from ran -- whether a val is a count or only says
+                // whether the code was reached. So one SourceBlock carrying
+                // this block's own values describes them. A successor's values
+                // would describe only the runs that took its arm; and the copy
+                // that inserting a hoisted instruction that can throw makes
+                // behind it (of the last SourceBlock in front of it) covers
+                // the branch too, which the runs of every successor pass, so
+                // it must not carry one successor's values either.
                 //
                 // Same trigger as before: only when a successor actually had a
                 // leading SourceBlock to hoist.
@@ -508,11 +508,11 @@ size_t hoist_insns_for_block(
                   cfg.insert_before(
                       insert_it, source_blocks::clone_as_synthetic(block_sb));
                 } else {
-                  // No count of our own to attribute the prefix to. Fall back
-                  // to the verbatim copy rather than leaving the hoisted code
-                  // with no SourceBlock at all: keeping the new control flow
-                  // covered is the reason this copy exists, and a count that
-                  // over-attributes beats no annotation.
+                  // No values of our own to give the prefix. Fall back to a
+                  // verbatim copy of this successor's rather than leaving the
+                  // hoisted code with no SourceBlock at all: keeping the new
+                  // control flow covered is the reason this copy exists, even
+                  // though one successor's values may misstate the others'.
                   cfg.insert_before(
                       insert_it, std::make_unique<SourceBlock>(*it->src_block));
                 }

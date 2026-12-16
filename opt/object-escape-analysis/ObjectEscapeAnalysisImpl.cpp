@@ -70,6 +70,9 @@ std::pair<const Callees*, bool> get_or_create_callees(
           auto visit_callee = [&](const auto* m) {
             if (m->get_code()) {
               res.with_code.push_back(const_cast<DexMethod*>(m));
+              if (m->rstate.no_optimizations()) {
+                res.any_unknown = true;
+              }
             } else if (m->is_external() || is_native(m)) {
               res.any_unknown = true;
             } else {

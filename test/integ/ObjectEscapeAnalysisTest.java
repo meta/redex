@@ -679,4 +679,48 @@ public class ObjectEscapeAnalysisTest {
     Object s = S3.allocator(42);
     return s instanceof AutoCloseable;
   }
+
+  static class Payload {
+    int x = 42;
+  }
+
+  interface Sink {
+    void consume(Object o);
+  }
+
+  // The tests mark SinkImpl's methods no_optimizations: a replacement
+  // consume() could save its argument.
+  static class SinkImpl implements Sink {
+    public void consume(Object o) {}
+  }
+
+  public static int passToSink(Sink s) {
+    Payload p = new Payload();
+    s.consume(p);
+    return p.x;
+  }
+
+  // The tests mark Recorder's methods no_optimizations: a replacement record()
+  // could save its argument.
+  static class Recorder {
+    static void record(Object o) {}
+  }
+
+  public static int passToRecorder() {
+    Payload p = new Payload();
+    Recorder.record(p);
+    return p.x;
+  }
+
+  // The tests mark Maker's methods no_optimizations: a replacement make() could
+  // save the Payload before returning it.
+  static class Maker {
+    static Payload make() {
+      return new Payload();
+    }
+  }
+
+  public static int takeFromMaker() {
+    return Maker.make().x;
+  }
 }

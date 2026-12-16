@@ -69,7 +69,8 @@ check_PROGRAMS += \
     bitwise_ops_constant_propagation_test \
     kotlin_default_args_test \
     recursive_bitset_constant_propagation_test \
-    remove_redundant_nullcheck
+    remove_redundant_nullcheck \
+    type_analysis_resolve_method_refs_test
 endif
 
 # As CircleCI treats XFAIL tests as fails, we need to exclude failing
@@ -124,7 +125,8 @@ TESTS += \
     bitwise_ops_constant_propagation_test \
     kotlin_default_args_test \
     recursive_bitset_constant_propagation_test \
-    remove_redundant_nullcheck
+    remove_redundant_nullcheck \
+    type_analysis_resolve_method_refs_test
 endif
 
 app_module_usage_test_SOURCES = AppModuleUsageTest.cpp
@@ -411,6 +413,8 @@ recursive_bitset_constant_propagation_test_SOURCES = RecursiveBitsetConstantProp
 EXTRA_recursive_bitset_constant_propagation_test_DEPENDENCIES = recursive_bitset_constant_propagation_test-class.dex
 remove_redundant_nullcheck_SOURCES = TypeAnalysisRemoveRedundantNullCheck.cpp
 EXTRA_remove_redundant_nullcheck_DEPENDENCIES = remove_redundant_nullcheck-class.dex
+type_analysis_resolve_method_refs_test_SOURCES = TypeAnalysisResolveMethodRefs.cpp
+EXTRA_type_analysis_resolve_method_refs_test_DEPENDENCIES = type_analysis_resolve_method_refs_test-class.dex
 
 define create_jar_from_kotlin
 	mkdir -p $@.tmp
@@ -428,6 +432,9 @@ recursive_bitset_constant_propagation_test-class.jar: RecursiveBitsetConstantPro
 	$(create_jar_from_kotlin)
 
 remove_redundant_nullcheck-class.jar: TypeAnalysisRemoveRedundantNullCheck.kt
+	$(create_jar_from_kotlin)
+
+type_analysis_resolve_method_refs_test-class.jar: TypeAnalysisResolveMethodRefs.kt
 	$(create_jar_from_kotlin)
 
 endif

@@ -9,6 +9,7 @@
 
 #include "CFGMutation.h"
 #include "KotlinLambdaAnalyzer.h"
+#include "MethodUtil.h"
 #include "ScopedCFG.h"
 #include "Show.h"
 #include "Trace.h"
@@ -21,11 +22,10 @@ ResolveMethodRefs::ResolveMethodRefs(
   Timer t("ResolveMethodRefs");
   m_num_resolved_kt_non_capturing_lambda_calls =
       walk::parallel::methods<size_t>(scope, [&](DexMethod* method) -> size_t {
-        auto* code = method->get_code();
-        if (code == nullptr) {
+        if (!method::is_optimizable(method)) {
           return 0;
         }
-        cfg::ScopedCFG cfg(code);
+        cfg::ScopedCFG cfg(method->get_code());
         auto lta = gta.get_replayable_local_analysis(method);
         // Using the result of GTA, check if an interface can be resolved to
         // its implementor at certain callsite.

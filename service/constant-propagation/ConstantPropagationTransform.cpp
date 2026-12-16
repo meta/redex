@@ -1681,16 +1681,39 @@ void Transform::forward_targets(
     // removed In this case, the block's source block values should at most be
     // the sum of the other predecessor blocks, except for the entry block,
     // which also runs once per call (see `scale_source_blocks`).
-
-    // This is an optimization, if block wasn't hit, we don't need to fix up
-    // source blocks
+    //
+    // The forwarded edge takes executions away from the skipped blocks only in
+    // interactions in which `block` ran. So a skipped block needs no new bound
+    // when the last SourceBlock of `block` holds a known 0 in each of its
+    // interactions. An unknown or absent value shows nothing about the edge,
+    // so the skipped block is bounded then too: `scale_source_blocks` lowers
+    // it only where all of its remaining predecessors are known, and leaves an
+    // unknown value unknown. Apportioning the departed count
+    // (`preserve_count_integrity`) needs a known count from `block`, so it,
+    // and `disable_violation_fixes`, bound the skipped blocks only when
+    // `block` is known to have run.
     auto* last_source_sb = source_blocks::get_last_source_block(block);
     bool block_was_hit = false;
     if (last_source_sb != nullptr) {
       block_was_hit = last_source_sb->foreach_val_early(
           [](const auto& v) { return v && v->val > 0; });
     }
-    if (block_was_hit) {
+    const bool bound_only_if_hit =
+        preserve_counts || g_redex->disable_violation_fixes;
+    auto block_never_ran_in = [last_source_sb](const SourceBlock* target_sb) {
+      if (last_source_sb == nullptr ||
+          last_source_sb->vals_size < target_sb->vals_size) {
+        return false;
+      }
+      for (size_t i = 0; i != target_sb->vals_size; ++i) {
+        const auto val = last_source_sb->get_val(i);
+        if (!val || *val > 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (block_was_hit || !bound_only_if_hit) {
       // Iterate over the chain of unconditional targets
       for (const auto& [target, _] : unconditional_targets) {
         if (target == new_target) {
@@ -1719,7 +1742,9 @@ void Transform::forward_targets(
               ++slot;
             }
             source_blocks::apportion::shrink_by_departed(target, leaving);
-          } else {
+          } else if (bound_only_if_hit ||
+                     !block_never_ran_in(
+                         source_blocks::get_first_source_block(target))) {
             source_blocks::scale_source_blocks(target);
           }
         }

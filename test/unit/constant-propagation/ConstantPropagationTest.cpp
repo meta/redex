@@ -398,6 +398,174 @@ TEST_F(ConstantPropagationTest, SourceBlockCountsEachPredecessorOnce) {
 
 namespace {
 
+// `:pf` always sets v2 to 1, so its edge into `:join` is forwarded past the
+// branch to `:nz`, which leaves `:pk` as the only predecessor of `:join`. `:nz`
+// reads v2, so the entry block's edge cannot skip `:pf` too. The arguments are
+// the values of `:pf`, `:pk` and `:join`, written as in `.src_block`. Returns
+// `:join`'s source block afterwards.
+std::unique_ptr<SourceBlock> join_after_forwarding(
+    const std::string& pf_vals,
+    const std::string& pk_vals,
+    const std::string& join_vals) {
+  auto code = assembler::ircode_from_string(
+      R"((
+        (load-param v0)
+        (.src_block "LFoo;.bar:(I)V" 0 (10 100) (10 100))
+        (if-eqz v0 :pf)
+        (.src_block "LFoo;.bar:(I)V" 1 )" +
+      pk_vals + R"()
+        (invoke-static () "LFoo;.c:()I")
+        (move-result v2)
+        (goto :join)
+        (:pf)
+        (.src_block "LFoo;.bar:(I)V" 2 )" +
+      pf_vals + R"()
+        (const v2 1)
+        (:join)
+        (.src_block "LFoo;.bar:(I)V" 3 )" +
+      join_vals + R"()
+        (if-eqz v2 :z)
+        (:nz)
+        (.src_block "LFoo;.bar:(I)V" 4 (10 100) (10 100))
+        (invoke-static (v2) "LFoo;.e:(I)V")
+        (return-void)
+        (:z)
+        (.src_block "LFoo;.bar:(I)V" 5 (0 0) (0 0))
+        (return-void)
+      ))");
+
+  ConstantPropagationTest::do_const_prop(
+      code.get(), cp::ConstantPrimitiveAnalyzer(), cp::Transform::Config(),
+      ConstPropMode::OnlyForwardTargets);
+
+  code->build_cfg();
+  for (auto* block : code->cfg().blocks()) {
+    auto sbs = source_blocks::gather_source_blocks(block);
+    auto it = std::find_if(sbs.begin(), sbs.end(),
+                           [](const SourceBlock* sb) { return sb->id == 3; });
+    if (it == sbs.end()) {
+      continue;
+    }
+    // The edge from `:pf` was forwarded, and `:pk` is all that is left: it is
+    // `:join`'s only predecessor, or the CFG merged the two.
+    if (it == sbs.begin()) {
+      always_assert(block->preds().size() == 1);
+      const auto* pred_sb =
+          source_blocks::get_last_source_block(block->preds().front()->src());
+      always_assert(pred_sb != nullptr && pred_sb->id == 1);
+    } else {
+      always_assert((*std::prev(it))->id == 1);
+    }
+    return std::make_unique<SourceBlock>(**it);
+  }
+  not_reached();
+}
+
+} // namespace
+
+// `:pf` has an unknown value, so the 10 runs of `:join` may all have come from
+// it, and forwarding its edge may take them all away. `:join` is bounded by
+// what `:pk`, its only remaining predecessor, can send it.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredWithUnknownValue) {
+  auto join =
+      join_after_forwarding("() ()", "(3 40) (3 40)", "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 3);
+    EXPECT_EQ(value->appear100, 40);
+  }
+}
+
+// `:pf` is known never to have run, so no execution took the forwarded edge,
+// and `:join` keeps its count.
+TEST_F(ConstantPropagationTest, SourceBlockKeptAfterForwardingPredNeverRun) {
+  auto join = join_after_forwarding("(0 0) (0 0)", "(3 40) (3 40)",
+                                    "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 10);
+    EXPECT_EQ(value->appear100, 100);
+  }
+}
+
+// `:pf` ran, so `:join` is bounded by what `:pk` can send it.
+TEST_F(ConstantPropagationTest, SourceBlockBoundedAfterForwardingPredThatRan) {
+  auto join = join_after_forwarding("(7 60) (7 60)", "(3 40) (3 40)",
+                                    "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 3);
+    EXPECT_EQ(value->appear100, 40);
+  }
+}
+
+// The remaining predecessor `:pk` has no known value either, so nothing bounds
+// `:join`: it keeps its known count, and its unknown value stays unknown.
+TEST_F(ConstantPropagationTest,
+       SourceBlockNotBoundedByRemainingPredWithUnknownValue) {
+  auto join = join_after_forwarding("() ()", "() (3 40)", "(10 100) ()");
+  auto known = join->get_at(0);
+  ASSERT_TRUE(known);
+  EXPECT_EQ(known->val, 10);
+  EXPECT_EQ(known->appear100, 100);
+  EXPECT_FALSE(join->get_at(1));
+}
+
+// Interactions are bounded separately: in the first, `:pf` is unknown and
+// `:join` is bounded by `:pk`; in the second, `:pf` never ran, and `:join`,
+// already within what `:pk` sends it, keeps its count.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredUnknownInOneInteraction) {
+  auto join =
+      join_after_forwarding("() (0 0)", "(3 40) (5 50)", "(10 100) (5 50)");
+  auto first = join->get_at(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->val, 3);
+  EXPECT_EQ(first->appear100, 40);
+  auto second = join->get_at(1);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->val, 5);
+  EXPECT_EQ(second->appear100, 50);
+}
+
+// `:pf` has a value for the first interaction only. A missing interaction
+// shows nothing about the forwarded edge, so `:join` is bounded by `:pk` in
+// the second interaction too.
+TEST_F(ConstantPropagationTest,
+       SourceBlockBoundedAfterForwardingPredWithFewerInteractions) {
+  auto join = join_after_forwarding("(0 0)", "(3 40) (5 50)", "(3 40) (9 90)");
+  auto first = join->get_at(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->val, 3);
+  EXPECT_EQ(first->appear100, 40);
+  auto second = join->get_at(1);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->val, 5);
+  EXPECT_EQ(second->appear100, 50);
+}
+
+// With `disable_violation_fixes` set, the skipped blocks are bounded only
+// when the forwarded predecessor is known to have run.
+TEST_F(ConstantPropagationTest,
+       SourceBlockKeptAfterForwardingPredWithUnknownValueWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto join =
+      join_after_forwarding("() ()", "(3 40) (3 40)", "(10 100) (10 100)");
+  for (size_t i = 0; i != 2; ++i) {
+    auto value = join->get_at(i);
+    ASSERT_TRUE(value);
+    EXPECT_EQ(value->val, 10);
+    EXPECT_EQ(value->appear100, 100);
+  }
+}
+
+namespace {
+
 // The entry block `:head` is also the head of a loop. Its back edge from
 // `:tail` is forwarded to `:body`, which leaves the entry block with no
 // predecessors. Returns the entry block's value afterwards.

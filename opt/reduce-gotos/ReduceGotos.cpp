@@ -433,16 +433,15 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
         // blocks is worth the extra goto.
         auto* new_block = cfg.create_block();
         new_block->push_back(cloned_insn.release());
-        // Seed the duplicated block with a verbatim copy of `b`'s SourceBlock
-        // so the clones aren't left without one (otherwise the original return
-        // block can lose all its goto-preds and be simplified away, dropping
-        // its SB, while the clones carry none -- leaving is_hot inconsistent
-        // with is_not_cold/maybe_hot). Verbatim is correct for appear100
-        // (MAX-union across the N clones).
-        if (auto* template_sb =
-                g_redex->disable_violation_fixes
-                    ? nullptr
-                    : source_blocks::get_first_source_block(b)) {
+        // Seed the duplicated block with a copy of `b`'s SourceBlock so the
+        // clones aren't left without one (otherwise the original return block
+        // can lose all its goto-preds and be simplified away, dropping its SB,
+        // while the clones carry none -- leaving is_hot inconsistent with
+        // is_not_cold/maybe_hot).
+        auto* template_sb = g_redex->disable_violation_fixes
+                                ? nullptr
+                                : source_blocks::get_first_source_block(b);
+        if (template_sb != nullptr) {
           auto new_sb = source_blocks::clone_as_synthetic(template_sb);
           for (size_t i = 0; i < n_slots; ++i) {
             const double share = share_of(src, i);
@@ -456,6 +455,15 @@ std::tuple<bool, size_t, size_t> process_code_ifs_impl(
               new_block, std::move(new_sb));
         }
         cfg.set_edge_target(e, new_block);
+        // Without counts, the copy still holds `b`'s values, which describe
+        // the inflow from ALL of `b`'s predecessors. But `src` is now the
+        // copy's only predecessor, so the copy runs at most as often as `src`
+        // hands control to it: a copy made for a `src` that never ran never
+        // runs either. Bound it by `src`, as `b` is bounded by its remaining
+        // predecessors below and as TailDuplication bounds its copies.
+        if (template_sb != nullptr && n_slots == 0) {
+          source_blocks::scale_source_blocks(new_block);
+        }
       } else {
         // `src` has no other outgoing edges, we will add a return to this
         // block directly. However, we can't do it yet because we're iterating

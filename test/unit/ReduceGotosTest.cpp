@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <algorithm>
+
 #include <gtest/gtest.h>
 
 #include "CppUtil.h"
@@ -930,6 +932,215 @@ TEST_F(ReduceGotosTest, clone_return_block_keeps_original_with_fixes_disabled) {
     }
   }
   EXPECT_TRUE(found_original) << show(cfg);
+}
+
+// In coverage mode, each copy of the return block is reached only from the
+// predecessor it was made for, so it must not claim more than that
+// predecessor: a copy made for a predecessor that never ran never runs either,
+// although the original return block ran, and the copy made for the hot one
+// appears in no more runs than it does. All three predecessors sit in a try
+// region, so each gets a copy unless the layout lets it fall through to the
+// original; at most one can, so at least one copy is made for a cold one.
+TEST_F(ReduceGotosTest,
+       clone_return_block_bounded_by_its_pred_in_coverage_mode) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (load-param v1)
+      (.src_block "LFoo;.bar:(II)I" 0 (1 100))
+      (const v2 0)
+      (if-eqz v0 :cold)
+
+      (.src_block "LFoo;.bar:(II)I" 1 (1 30))
+      (.try_start a)
+      (invoke-static () "LFoo;.mayThrow:()V")
+      (goto :end)
+      (.try_end a)
+
+      (:cold)
+      (.src_block "LFoo;.bar:(II)I" 2 (0 0))
+      (if-eqz v1 :cold2)
+
+      (.src_block "LFoo;.bar:(II)I" 3 (0 0))
+      (.try_start b)
+      (invoke-static () "LFoo;.mayThrow:()V")
+      (goto :end)
+      (.try_end b)
+
+      (:cold2)
+      (.src_block "LFoo;.bar:(II)I" 7 (0 0))
+      (.try_start c)
+      (invoke-static () "LFoo;.mayThrow:()V")
+      (goto :end)
+      (.try_end c)
+
+      (.catch (a))
+      (.src_block "LFoo;.bar:(II)I" 5 (0 0))
+      (return v2)
+
+      (.catch (b))
+      (.src_block "LFoo;.bar:(II)I" 6 (0 0))
+      (return v2)
+
+      (.catch (c))
+      (.src_block "LFoo;.bar:(II)I" 8 (0 0))
+      (return v2)
+
+      (:end)
+      (.src_block "LFoo;.bar:(II)I" 4 (1 100))
+      (return v2)
+    )
+  )");
+  code->build_cfg();
+  auto stats = ReduceGotosPass::process_code(code.get());
+  EXPECT_GE(stats.replaced_gotos_with_returns, 2u);
+
+  auto& cfg = code->cfg();
+  size_t copies_for_cold_preds = 0;
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb == nullptr || sb->id != SourceBlock::kSyntheticId) {
+      continue;
+    }
+    ASSERT_EQ(b->preds().size(), 1u) << show(cfg);
+    auto* pred_sb =
+        source_blocks::get_last_source_block(b->preds().front()->src());
+    ASSERT_NE(pred_sb, nullptr) << show(cfg);
+    auto val = sb->get_at(0);
+    ASSERT_TRUE(val) << show(cfg);
+    if (pred_sb->id == 1) {
+      EXPECT_EQ(val->val, 1) << show(cfg);
+      EXPECT_EQ(val->appear100, 30) << show(cfg);
+      continue;
+    }
+    copies_for_cold_preds++;
+    EXPECT_EQ(val->val, 0)
+        << "copy reached only from a block that never ran claims to run:\n"
+        << show(cfg);
+    EXPECT_EQ(val->appear100, 0) << show(cfg);
+  }
+  EXPECT_GE(copies_for_cold_preds, 1u) << show(cfg);
+}
+
+namespace {
+
+struct TerminalCopy {
+  // The id of the last source block of the copy's only predecessor.
+  uint32_t pred_id;
+  std::vector<SourceBlock::Val> vals;
+};
+
+// Each case `i` of a switch, with source block `10 + i` holding
+// `case_vals[i]`, reaches one shared terminal block, a `return-void` or a
+// `throw` with source block values `terminal_vals`, by a goto from a try
+// region. So each case gets its own copy of the terminal block unless the
+// layout lets it fall through to the original, which at most one case can.
+// Returns the copies after ReduceGotos.
+std::vector<TerminalCopy> terminal_copies_after_reduce_gotos(
+    const std::vector<std::string>& case_vals,
+    const std::string& terminal_vals,
+    bool throw_terminal) {
+  const std::string m = "\"LFoo;.bar:(ILjava/lang/Throwable;)V\"";
+  std::string labels;
+  std::string cases;
+  std::string catches;
+  for (size_t i = 0; i < case_vals.size(); ++i) {
+    const auto n = std::to_string(i);
+    labels += " :c" + n;
+    cases += "(:c" + n + " " + n + ")\n(.src_block " + m + " " +
+             std::to_string(10 + i) + " " + case_vals[i] + ")\n(.try_start t" +
+             n + ")\n(invoke-static () \"LFoo;.mayThrow:()V\")\n(goto :end)\n" +
+             "(.try_end t" + n + ")\n";
+    catches += "(.catch (t" + n + "))\n(.src_block " + m + " " +
+               std::to_string(30 + i) + " (0 0))\n(return-void)\n";
+  }
+  auto code = assembler::ircode_from_string(
+      "((load-param v0)\n(load-param-object v1)\n(.src_block " + m +
+      " 0 (1 100) (1 100))\n(switch v0 (" + labels + "))\n(.src_block " + m +
+      " 1 (0 0) (0 0))\n(return-void)\n" + cases + catches + "(:end)\n" +
+      "(.src_block " + m + " 99 " + terminal_vals + ")\n" +
+      (throw_terminal ? "(throw v1)" : "(return-void)") + "\n)");
+  code->build_cfg();
+  ReduceGotosPass::process_code(code.get());
+
+  auto& cfg = code->cfg();
+  std::vector<TerminalCopy> copies;
+  for (auto* b : cfg.blocks()) {
+    auto* sb = source_blocks::get_first_source_block(b);
+    if (sb == nullptr || sb->id != SourceBlock::kSyntheticId) {
+      continue;
+    }
+    always_assert_log(b->preds().size() == 1, "%s", SHOW(cfg));
+    auto* pred_sb =
+        source_blocks::get_last_source_block(b->preds().front()->src());
+    always_assert_log(pred_sb != nullptr, "%s", SHOW(cfg));
+    TerminalCopy copy{pred_sb->id, {}};
+    for (size_t i = 0; i != sb->vals_size; ++i) {
+      copy.vals.push_back(sb->get_at(i));
+    }
+    copies.push_back(std::move(copy));
+  }
+  return copies;
+}
+
+// Counts the copies made for the cases in `pred_ids`, and expects each to hold
+// `expected`.
+size_t count_copies_holding(const std::vector<TerminalCopy>& copies,
+                            const std::vector<uint32_t>& pred_ids,
+                            const std::vector<SourceBlock::Val>& expected) {
+  size_t count = 0;
+  for (const auto& copy : copies) {
+    if (std::find(pred_ids.begin(), pred_ids.end(), copy.pred_id) ==
+        pred_ids.end()) {
+      continue;
+    }
+    count++;
+    EXPECT_EQ(copy.vals, expected)
+        << "copy for case source block " << copy.pred_id;
+  }
+  return count;
+}
+
+} // namespace
+
+// Each copy holds, per interaction, the smaller of the original's values and
+// its predecessor's: cases 10 and 11 ran only in the first interaction, cases
+// 12 and 13 only in the second. Two cases of each kind make sure at least one
+// copy of each kind is checked, whichever case falls through.
+TEST_F(ReduceGotosTest, clone_return_block_bounded_per_interaction) {
+  auto copies = terminal_copies_after_reduce_gotos(
+      {"(1 30) (0 0)", "(1 30) (0 0)", "(0 0) (1 40)", "(0 0) (1 40)"},
+      "(1 100) (1 100)", /* throw_terminal */ false);
+  EXPECT_GE(count_copies_holding(copies, {10, 11}, {{1, 30}, {0, 0}}), 1u);
+  EXPECT_GE(count_copies_holding(copies, {12, 13}, {{0, 0}, {1, 40}}), 1u);
+}
+
+// The same holds for the copies of a block that throws.
+TEST_F(ReduceGotosTest, clone_throw_block_bounded_per_interaction) {
+  auto copies = terminal_copies_after_reduce_gotos(
+      {"(1 30) (0 0)", "(1 30) (0 0)", "(0 0) (1 40)", "(0 0) (1 40)"},
+      "(1 100) (1 100)", /* throw_terminal */ true);
+  EXPECT_GE(count_copies_holding(copies, {10, 11}, {{1, 30}, {0, 0}}), 1u);
+  EXPECT_GE(count_copies_holding(copies, {12, 13}, {{0, 0}, {1, 40}}), 1u);
+}
+
+// A predecessor that has no value in the second interaction, unknown (cases 10
+// and 11) or past the end of its values (cases 12 and 13), does not bound the
+// copy there: the copy keeps the original's value instead of becoming cold. A
+// value the original does not know stays unknown in the copies.
+TEST_F(ReduceGotosTest, clone_return_block_not_bounded_by_unknown) {
+  auto copies = terminal_copies_after_reduce_gotos(
+      {"(0 0) ()", "(0 0) ()", "(0 0)", "(0 0)"}, "(1 100) (1 100)",
+      /* throw_terminal */ false);
+  EXPECT_GE(count_copies_holding(copies, {10, 11}, {{0, 0}, {1, 100}}), 1u);
+  EXPECT_GE(count_copies_holding(copies, {12, 13}, {{0, 0}, {1, 100}}), 1u);
+
+  auto unknown_original = terminal_copies_after_reduce_gotos(
+      {"(0 0) (0 0)", "(0 0) (0 0)"}, "(1 100) ()",
+      /* throw_terminal */ false);
+  EXPECT_GE(count_copies_holding(unknown_original, {10, 11},
+                                 {{0, 0}, SourceBlock::Val::none()}),
+            1u);
 }
 
 namespace {

@@ -15,6 +15,7 @@
 #include "MethodOverrideGraph.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "TypeAnalysisTransform.h"
 #include "Walkers.h"
 
 using namespace type_analyzer;
@@ -1214,4 +1215,295 @@ TEST_F(GlobalTypeAnalysisTest, fieldWrittenThroughPutHandleOutsideCode) {
                               false);
   auto gta = analysis.analyze(scope);
   EXPECT_TRUE(gta->get_whole_program_state().get_field_type(field_1).is_top());
+}
+
+// A method marked `no_optimizations` may run different code at run time from
+// the body Redex sees, so the analysis propagates no types out of its body.
+// Each test runs once with the method marked and once without; the unmarked
+// run shows what the analysis concludes when it trusts the body.
+class GlobalTypeAnalysisNoOptimizationsTest
+    : public GlobalTypeAnalysisTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  bool excluded() const { return GetParam(); }
+
+  DexMethod* maybe_exclude(DexMethod* method) const {
+    if (excluded()) {
+      method->rstate.set_no_optimizations();
+    }
+    return method;
+  }
+
+  // Analyzes `scope` as GlobalTypeAnalysisPass does by default.
+  static std::unique_ptr<GlobalTypeAnalyzer> analyze(const Scope& scope) {
+    walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+    GlobalTypeAnalysis analysis(/* max_global_analysis_iteration */ 10,
+                                /* use_multiple_callee_callgraph */ true);
+    return analysis.analyze(scope);
+  }
+
+  DexTypeDomain expected(DexTypeDomain known) const {
+    return excluded() ? DexTypeDomain::top() : std::move(known);
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Excluded,
+                         GlobalTypeAnalysisNoOptimizationsTest,
+                         ::testing::Bool());
+
+// Java: static O make() { return new O(); }
+//       static void foo() { bar(make()); }
+// At run time, `make` may return null or an instance of a subclass of O.
+TEST_P(GlobalTypeAnalysisNoOptimizationsTest, ReturnTypeTest) {
+  Scope scope;
+  prepare_scope(scope);
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  auto* meth_make = maybe_exclude(assembler::method_from_string(R"(
+    (method (public static) "LA;.make:()LO;"
+     (
+      (new-instance "LO;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LO;.<init>:()V")
+      (return-object v0)
+     )
+    )
+  )"));
+  creator.add_method(meth_make);
+  auto* meth_bar = assembler::method_from_string(R"(
+    (method (public static) "LA;.bar:(LO;)V"
+     ((load-param-object v0) (return-void)))
+  )");
+  creator.add_method(meth_bar);
+  auto* meth_foo = assembler::method_from_string(R"(
+    (method (public static) "LA;.foo:()V"
+     (
+      (invoke-static () "LA;.make:()LO;")
+      (move-result-object v0)
+      (invoke-static (v0) "LA;.bar:(LO;)V")
+      (return-void)
+     )
+    )
+  )");
+  meth_foo->rstate.set_root();
+  creator.add_method(meth_foo);
+  scope.push_back(creator.create());
+
+  auto gta = analyze(scope);
+  EXPECT_EQ(gta->get_whole_program_state().get_return_type(meth_make),
+            expected(get_type_domain("LO;")));
+  const auto& graph = gta->get_call_graph();
+  EXPECT_EQ(gta->get_entry_state_at(graph.node(meth_bar))
+                .get(CURRENT_PARTITION_LABEL)
+                .get(0),
+            expected(get_type_domain("LO;")));
+}
+
+// Java: class M extends O {}
+//       abstract class Base { abstract O get(); }
+//       class Sub1 extends Base { O get() { return new M(); } }
+//       class Sub2 extends Base { O get() { throw new RuntimeException(); } }
+//       static void foo(Base b) { bar(b.get()); }
+// The call graph resolves `b.get()` to both overrides. At run time, `Sub2.get`
+// may return a plain O, or null.
+TEST_P(GlobalTypeAnalysisNoOptimizationsTest, NeverReturningOverrideTest) {
+  Scope scope;
+  prepare_scope(scope);
+  ClassCreator m_creator(DexType::make_type("LM;"));
+  m_creator.set_super(DexType::make_type("LO;"));
+  m_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LM;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "LO;.<init>:()V")
+      (return-void)
+     )
+    )
+  )"));
+  scope.push_back(m_creator.create());
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  base_creator.add_method(DexMethod::make_method("LBase;.get:()LO;")
+                              ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                              /* is_virtual */ true));
+  scope.push_back(base_creator.create());
+  ClassCreator sub1_creator(DexType::make_type("LSub1;"));
+  sub1_creator.set_super(DexType::make_type("LBase;"));
+  sub1_creator.add_method(assembler::method_from_string(R"(
+    (method (public) "LSub1;.get:()LO;"
+     (
+      (load-param-object v1)
+      (new-instance "LM;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LM;.<init>:()V")
+      (return-object v0)
+     )
+    )
+  )"));
+  scope.push_back(sub1_creator.create());
+  ClassCreator sub2_creator(DexType::make_type("LSub2;"));
+  sub2_creator.set_super(DexType::make_type("LBase;"));
+  sub2_creator.add_method(maybe_exclude(assembler::method_from_string(R"(
+    (method (public) "LSub2;.get:()LO;"
+     (
+      (load-param-object v1)
+      (new-instance "Ljava/lang/RuntimeException;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "Ljava/lang/RuntimeException;.<init>:()V")
+      (throw v0)
+     )
+    )
+  )")));
+  scope.push_back(sub2_creator.create());
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  auto* meth_bar = assembler::method_from_string(R"(
+    (method (public static) "LA;.bar:(LO;)V"
+     ((load-param-object v0) (return-void)))
+  )");
+  creator.add_method(meth_bar);
+  auto* meth_foo = assembler::method_from_string(R"(
+    (method (public static) "LA;.foo:(LBase;)V"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LBase;.get:()LO;")
+      (move-result-object v1)
+      (invoke-static (v1) "LA;.bar:(LO;)V")
+      (return-void)
+     )
+    )
+  )");
+  meth_foo->rstate.set_root();
+  creator.add_method(meth_foo);
+  scope.push_back(creator.create());
+
+  auto gta = analyze(scope);
+  const auto& graph = gta->get_call_graph();
+  EXPECT_EQ(gta->get_entry_state_at(graph.node(meth_bar))
+                .get(CURRENT_PARTITION_LABEL)
+                .get(0),
+            expected(get_type_domain("LM;")));
+}
+
+// Java: static void foo() { bar(new O()); }
+// At run time, `foo` may pass `bar` null or an instance of a subclass of O.
+TEST_P(GlobalTypeAnalysisNoOptimizationsTest, ArgumentTypeTest) {
+  Scope scope;
+  prepare_scope(scope);
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  auto* meth_bar = assembler::method_from_string(R"(
+    (method (public static) "LA;.bar:(LO;)V"
+     ((load-param-object v0) (return-void)))
+  )");
+  creator.add_method(meth_bar);
+  auto* meth_foo = maybe_exclude(assembler::method_from_string(R"(
+    (method (public static) "LA;.foo:()V"
+     (
+      (new-instance "LO;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LO;.<init>:()V")
+      (invoke-static (v0) "LA;.bar:(LO;)V")
+      (return-void)
+     )
+    )
+  )"));
+  meth_foo->rstate.set_root();
+  creator.add_method(meth_foo);
+  scope.push_back(creator.create());
+
+  auto gta = analyze(scope);
+  const auto& graph = gta->get_call_graph();
+  EXPECT_EQ(gta->get_entry_state_at(graph.node(meth_bar))
+                .get(CURRENT_PARTITION_LABEL)
+                .get(0),
+            expected(get_type_domain("LO;")));
+}
+
+// Java: static O f1;
+//       static void init() { f1 = new O(); }
+// At run time, `init` may store an instance of a subclass of O.
+TEST_P(GlobalTypeAnalysisNoOptimizationsTest, FieldTypeTest) {
+  Scope scope;
+  prepare_scope(scope);
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field_1 = DexField::make_field("LA;.f1:LO;")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  creator.add_field(field_1);
+  auto* meth_init = maybe_exclude(assembler::method_from_string(R"(
+    (method (public static) "LA;.init:()V"
+     (
+      (new-instance "LO;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LO;.<init>:()V")
+      (sput-object v0 "LA;.f1:LO;")
+      (return-void)
+     )
+    )
+  )"));
+  meth_init->rstate.set_root();
+  creator.add_method(meth_init);
+  scope.push_back(creator.create());
+
+  auto gta = analyze(scope);
+  EXPECT_EQ(gta->get_whole_program_state().get_field_type(field_1),
+            expected(get_type_domain("LO;").join(DexTypeDomain::null())));
+}
+
+// Java: class M extends O {}
+//       static O make() { return new M(); }
+//       static boolean isM() { return make() instanceof M; }
+// GlobalTypeAnalysisPass folds the `instance-of` only when it may take the
+// type from the body of `make`, which at run time may return a plain O, or
+// null.
+TEST_P(GlobalTypeAnalysisNoOptimizationsTest, InstanceOfOnResultTest) {
+  Scope scope;
+  prepare_scope(scope);
+  ClassCreator m_creator(DexType::make_type("LM;"));
+  m_creator.set_super(DexType::make_type("LO;"));
+  m_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LM;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "LO;.<init>:()V")
+      (return-void)
+     )
+    )
+  )"));
+  scope.push_back(m_creator.create());
+  ClassCreator creator(DexType::make_type("LA;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(maybe_exclude(assembler::method_from_string(R"(
+    (method (public static) "LA;.make:()LO;"
+     (
+      (new-instance "LM;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LM;.<init>:()V")
+      (return-object v0)
+     )
+    )
+  )")));
+  auto* meth_is_m = assembler::method_from_string(R"(
+    (method (public static) "LA;.isM:()Z"
+     (
+      (invoke-static () "LA;.make:()LO;")
+      (move-result-object v0)
+      (instance-of v0 "LM;")
+      (move-result-pseudo v1)
+      (return v1)
+     )
+    )
+  )");
+  meth_is_m->rstate.set_root();
+  creator.add_method(meth_is_m);
+  scope.push_back(creator.create());
+
+  auto gta = analyze(scope);
+  Transform transform;
+  auto stats = transform.apply(*gta->get_replayable_local_analysis(meth_is_m),
+                               gta->get_whole_program_state(), meth_is_m,
+                               /* null_assertion_set */ {});
+  EXPECT_EQ(stats.type_check_removed, excluded() ? 0u : 1u);
 }

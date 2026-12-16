@@ -153,7 +153,6 @@ void GlobalTypeAnalyzer::analyze_node(
     return;
   }
   const auto& cfg = code->cfg();
-  auto intra_ta = get_internal_local_analysis(method);
   const auto outgoing_edges =
       call_graph::GraphInterface::successors(*m_call_graph, node);
   UnorderedSet<IRInstruction*> outgoing_insns;
@@ -163,6 +162,14 @@ void GlobalTypeAnalyzer::analyze_node(
     }
     outgoing_insns.emplace(edge->invoke_insn());
   }
+  if (method->rstate.no_optimizations()) {
+    // The arguments it passes are unknown (see GlobalTypeAnalyzer).
+    for (auto* insn : UnorderedIterable(outgoing_insns)) {
+      current_partition->set(insn, ArgumentTypeEnvironment::top());
+    }
+    return;
+  }
+  auto intra_ta = get_internal_local_analysis(method);
   for (auto* block : cfg.blocks()) {
     auto state = intra_ta->get_entry_state_at(block);
     for (auto& mie : InstructionIterable(block)) {

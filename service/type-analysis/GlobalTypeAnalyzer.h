@@ -62,6 +62,15 @@ DexTypeEnvironment env_with_params(const IRCode* code,
 /*
  * Performs interprocedural DexType analysis of stack / register values.
  * The intraprocedural propagation logic is delegated to the LocalTypeAnalyzer.
+ *
+ * A method marked `no_optimizations` may run different code at run time from
+ * the body Redex sees, so the analysis propagates no types out of its body.
+ * The arguments it passes have unknown types (analyze_node). The values it
+ * writes into fields and the values it returns have unknown types too, and
+ * whether it returns normally is unknown (WholeProgramState::collect). The
+ * analysis still reads from its body which methods it calls and which fields
+ * it writes. Relies on L07: as for reflection and native code, the code that
+ * runs may use another method or field only if it is a root.
  */
 class GlobalTypeAnalyzer : public sparta::ParallelMonotonicFixpointIterator<
                                call_graph::GraphInterface,

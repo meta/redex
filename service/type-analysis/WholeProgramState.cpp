@@ -310,6 +310,22 @@ void WholeProgramState::collect(const Scope& scope,
       return;
     }
     auto& cfg = code->cfg();
+    if (method->rstate.no_optimizations()) {
+      // It may return normally even if its body never does, and the values it
+      // returns and writes into fields have unknown types (see
+      // GlobalTypeAnalyzer).
+      DexTypeEnvironment unknown;
+      unknown.set_to_top();
+      for (auto& mie : cfg::InstructionIterable(cfg)) {
+        collect_field_types(mie.insn, unknown, eligible_ifields, &fields_tmp);
+      }
+      methods_tmp.update(
+          method,
+          [](const DexMethod*, DexTypeDomain& current_type, bool /* exists */) {
+            current_type = DexTypeDomain::top();
+          });
+      return;
+    }
     auto lta = gta.get_internal_local_analysis(method);
     for (cfg::Block* b : cfg.blocks()) {
       auto env = lta->get_entry_state_at(b);

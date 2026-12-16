@@ -2425,10 +2425,12 @@ std::vector<cfg::Block*> v1_defining_blocks(cfg::ControlFlowGraph& cfg) {
 }
 } // namespace
 
-// Golden: DedupBlocks folds two identical arms into one; the survivor's count
-// is the SUM of the merged duplicates (10 + 3 = 13), not the MAX (10). This is
-// the non-instrument path (`max`->`add`, M11).
+// Golden: with execution counts (`preserve_count_integrity`), DedupBlocks folds
+// two identical arms into one whose count is the SUM of the merged duplicates
+// (10 + 3 = 13), not the MAX (10). This is the non-instrument path.
 TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsBySum) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
   auto input_code = assembler::ircode_from_string(R"(
     (
       (const v0 0)
@@ -2524,9 +2526,9 @@ TEST_F(DedupBlocksTest, DedupMergesSourceBlockCountsByMaxWithFixesDisabled) {
   EXPECT_FLOAT_EQ(sb->get_val(0).value_or(-1.0f), 10.0f);
 }
 
-// Binary-NFC: on today's 0/1 data the same merge preserves support (`add>0` iff
-// `max>0`) -- the merged arm stays covered and no surviving SB is zeroed.
-TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
+// On 0/1 coverage data (no `preserve_count_integrity`) the same merge takes the
+// arms' union: the merged arm stays covered at 1 and no surviving SB is zeroed.
+TEST_F(DedupBlocksTest, DedupSourceBlockMergeOfCoverageIsUnion) {
   auto input_code = assembler::ircode_from_string(R"(
     (
       (const v0 0)
@@ -2541,7 +2543,7 @@ TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
       (return-void)
     )
   )");
-  auto* method = get_fresh_method("DedupSourceBlockMergeIsBinaryNfc");
+  auto* method = get_fresh_method("DedupSourceBlockMergeOfCoverageIsUnion");
   method->set_deobfuscated_name(show(method));
   method->set_code(std::move(input_code));
   auto* code = method->get_code();
@@ -2564,12 +2566,12 @@ TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
   impl.run();
 
   // Support preserved: no surviving SB is zeroed, and the merged arm is covered
-  // (val = 1 + 1 = 2 > 0 -- the point is `>0`, not the magnitude).
+  // once, not 1 + 1 = 2 times.
   auto survivors = v1_defining_blocks(cfg);
   ASSERT_EQ(survivors.size(), 1u);
   auto* merged = source_blocks::get_first_source_block(survivors[0]);
   ASSERT_NE(merged, nullptr);
-  EXPECT_GT(merged->get_val(0).value_or(-1.0f), 0.0f); // still covered
+  EXPECT_EQ(merged->get_val(0).value_or(-1.0f), 1.0f);
   for (auto* b : cfg.blocks()) {
     source_blocks::foreach_source_block(b, [&](SourceBlock* sb) {
       auto v = sb->get_val(0);
@@ -2578,6 +2580,196 @@ TEST_F(DedupBlocksTest, DedupSourceBlockMergeIsBinaryNfc) {
       }
     });
   }
+}
+
+// The shape of an OptimizeEnums getter: a switch whose cases all ran, each
+// returning its own constant. DedupBlocks splits off the cases' common
+// `return` tail and folds the three copies into one block. As 0/1 coverage
+// that block ran, as the entry did, so it reads 1; summing the copies would
+// make it read 3 under an entry that reads 1. With `preserve_count_integrity`
+// the vals are counts: the entry ran 3 times, once into each case, and the
+// folded tail gets their sum, 3. Either way the tail reads as the entry.
+TEST_F(DedupBlocksTest, DedupFoldsCoveredReturnTailsByUnion) {
+  size_t run = 0;
+  for (bool counts : {false, true}) {
+    g_redex->preserve_count_integrity = counts;
+    ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
+    std::string ir = R"(
+    (method (public static) "LFoo;.get)" +
+                     std::to_string(run++) + R"(:(I)I"
+      (
+        (load-param v0)
+        (.src_block "LFoo;.get:(I)I" 0 (ENTRY 100.0))
+        (switch v0 (:b :c))
+        (.src_block "LFoo;.get:(I)I" 1 (1.0 100.0))
+        (const v1 10)
+        (return v1)
+        (:b 1)
+        (.src_block "LFoo;.get:(I)I" 2 (1.0 100.0))
+        (const v1 20)
+        (return v1)
+        (:c 2)
+        (.src_block "LFoo;.get:(I)I" 3 (1.0 100.0))
+        (const v1 30)
+        (return v1)
+      )
+    ))";
+    ir.replace(ir.find("ENTRY"), 5, counts ? "3.0" : "1.0");
+    auto* method = assembler::method_from_string(ir);
+    auto* code = method->get_code();
+    code->build_cfg();
+    auto& cfg = code->cfg();
+
+    dedup_blocks_impl::Config config;
+    dedup_blocks_impl::DedupBlocks impl(&config, method);
+    impl.run();
+
+    std::vector<cfg::Block*> returns;
+    for (auto* b : cfg.blocks()) {
+      auto last = b->get_last_insn();
+      if (last != b->end() && opcode::is_a_return(last->insn->opcode())) {
+        returns.push_back(b);
+      }
+    }
+    ASSERT_EQ(returns.size(), 1u) << "the three return tails were not folded";
+    ASSERT_EQ(returns[0]->preds().size(), 3u);
+    auto* tail_sb = source_blocks::get_first_source_block(returns[0]);
+    ASSERT_NE(tail_sb, nullptr);
+    EXPECT_EQ(tail_sb->get_val(0).value_or(-1.0f), counts ? 3.0f : 1.0f);
+    EXPECT_EQ(tail_sb->get_appear100(0).value_or(-1.0f), 100.0f);
+    auto* entry_sb = source_blocks::get_first_source_block(cfg.entry_block());
+    ASSERT_NE(entry_sb, nullptr);
+    EXPECT_EQ(entry_sb->get_val(0).value_or(-1.0f), counts ? 3.0f : 1.0f);
+    code->clear_cfg();
+  }
+}
+
+// The coverage fold keeps the four states of an interaction apart. Per
+// interaction, with the survivor (lower id) first and its duplicate second:
+// covered and unknown fold to covered (some copy ran), not run and unknown
+// stay unknown (the unknown copy may have run), not run and not run stay not
+// run, and an interaction the duplicate lacks gives no evidence that the
+// survivor's "not run" covers.
+TEST_F(DedupBlocksTest, DedupFoldsCoverageKeepingUnknowns) {
+  auto input_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (if-eqz v0 :left)
+      (goto :right)
+      (:left)
+      (const v1 1)
+      (goto :middle)
+      (:right)
+      (const v1 1)
+      (:middle)
+      (return-void)
+    )
+  )");
+  auto* method = get_fresh_method("DedupFoldsCoverageKeepingUnknowns");
+  method->set_deobfuscated_name(show(method));
+  method->set_code(std::move(input_code));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto arms = v1_defining_blocks(cfg);
+  ASSERT_EQ(arms.size(), 2u);
+  std::sort(arms.begin(), arms.end(),
+            [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+  const auto none = SourceBlock::Val::none();
+  const std::array<std::vector<SourceBlock::Val>, 2> vals = {
+      std::vector<SourceBlock::Val>{
+          SourceBlock::Val(1, 100), SourceBlock::Val(0, 0),
+          SourceBlock::Val(0, 0), SourceBlock::Val(0, 0)},
+      std::vector<SourceBlock::Val>{none, none, SourceBlock::Val(0, 0)}};
+  for (size_t i = 0; i < 2; i++) {
+    auto sb = std::make_unique<SourceBlock>(
+        method->get_deobfuscated_name_or_null(), arms[i]->id(), vals[i]);
+    source_blocks::impl::BlockAccessor::push_source_block(arms[i],
+                                                          std::move(sb));
+  }
+
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+
+  auto survivors = v1_defining_blocks(cfg);
+  ASSERT_EQ(survivors.size(), 1u);
+  auto* sb = source_blocks::get_first_source_block(survivors[0]);
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 4u);
+  EXPECT_EQ(sb->get_at(0), SourceBlock::Val(1, 100));
+  EXPECT_EQ(sb->get_at(1), none);
+  EXPECT_EQ(sb->get_at(2), SourceBlock::Val(0, 0));
+  EXPECT_EQ(sb->get_at(3), none);
+}
+
+// Three copies, the survivor (lowest id) first, per interaction: covered,
+// unknown and not run fold to covered; not run, unknown and not run to
+// unknown; three times not run to not run; an unknown survivor with two copies
+// that did not run to unknown; an unknown survivor and an unknown copy with a
+// covered one to covered; covered copies with different appearances to the
+// largest appearance; and not run in two copies that the third lacks to
+// unknown.
+TEST_F(DedupBlocksTest, DedupFoldsCoverageOfThreeCopies) {
+  auto input_code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (switch v0 (:b :c))
+      (const v1 1)
+      (goto :end)
+      (:b 1)
+      (const v1 1)
+      (goto :end)
+      (:c 2)
+      (const v1 1)
+      (:end)
+      (return-void)
+    )
+  )");
+  auto* method = get_fresh_method("DedupFoldsCoverageOfThreeCopies");
+  method->set_deobfuscated_name(show(method));
+  method->set_code(std::move(input_code));
+  auto* code = method->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto arms = v1_defining_blocks(cfg);
+  ASSERT_EQ(arms.size(), 3u);
+  std::sort(arms.begin(), arms.end(),
+            [](cfg::Block* a, cfg::Block* b) { return a->id() < b->id(); });
+  using Val = SourceBlock::Val;
+  const auto none = Val::none();
+  const std::array<std::vector<Val>, 3> vals = {
+      std::vector<Val>{Val(1, 100), Val(0, 0), Val(0, 0), none, none,
+                       Val(1, 10), Val(0, 0)},
+      std::vector<Val>{none, none, Val(0, 0), Val(0, 0), Val(1, 30), Val(1, 70),
+                       Val(0, 0)},
+      std::vector<Val>{Val(0, 0), Val(0, 0), Val(0, 0), Val(0, 0), none,
+                       Val(0, 0)}};
+  for (size_t i = 0; i < arms.size(); i++) {
+    auto sb = std::make_unique<SourceBlock>(
+        method->get_deobfuscated_name_or_null(), arms[i]->id(), vals[i]);
+    source_blocks::impl::BlockAccessor::push_source_block(arms[i],
+                                                          std::move(sb));
+  }
+
+  dedup_blocks_impl::Config config;
+  dedup_blocks_impl::DedupBlocks impl(&config, method);
+  impl.run();
+
+  auto survivors = v1_defining_blocks(cfg);
+  ASSERT_EQ(survivors.size(), 1u);
+  auto* sb = source_blocks::get_first_source_block(survivors[0]);
+  ASSERT_NE(sb, nullptr);
+  ASSERT_EQ(sb->vals_size, 7u);
+  EXPECT_EQ(sb->get_at(0), Val(1, 100));
+  EXPECT_EQ(sb->get_at(1), none);
+  EXPECT_EQ(sb->get_at(2), Val(0, 0));
+  EXPECT_EQ(sb->get_at(3), none);
+  EXPECT_EQ(sb->get_at(4), Val(1, 30));
+  EXPECT_EQ(sb->get_at(5), Val(1, 70));
+  EXPECT_EQ(sb->get_at(6), none);
 }
 
 // Instrument mode folds a duplicate that carries several source blocks: one
@@ -2637,8 +2829,9 @@ TEST_F(DedupBlocksTest, DedupInstrumentModeSumsEachSourceBlockPairwise) {
   EXPECT_EQ(vals_by_id, expected);
 }
 
-// Folding three identical arms with counts 2^24, 1 and 1 gives one sum of all
-// three, 2^24 + 2, whichever arm survives. Adding one copy at a time in 32-bit
+// Folding three identical arms with counts 2^24, 1 and 1 (in instrument mode,
+// or with `preserve_count_integrity`) gives one sum of all three, 2^24 + 2,
+// whichever arm survives. Adding one copy at a time in 32-bit
 // floats would give 2^24 when the arm with 2^24 survives, since 2^24 + 1
 // rounds back to 2^24, but 2^24 + 2 when an arm with 1 does.
 TEST_F(DedupBlocksTest, DedupFoldsAllCopiesInOneSum) {
@@ -2646,7 +2839,11 @@ TEST_F(DedupBlocksTest, DedupFoldsAllCopiesInOneSum) {
   size_t run = 0;
   for (bool instrument : {false, true}) {
     g_redex->instrument_mode = instrument;
-    ScopeGuard restore{[]() { g_redex->instrument_mode = false; }};
+    g_redex->preserve_count_integrity = !instrument;
+    ScopeGuard restore{[]() {
+      g_redex->instrument_mode = false;
+      g_redex->preserve_count_integrity = false;
+    }};
     for (const auto& counts : {std::array<float, 3>{kBig, 1.0f, 1.0f},
                                std::array<float, 3>{1.0f, 1.0f, kBig}}) {
       auto input_code = assembler::ircode_from_string(R"(
@@ -2703,15 +2900,21 @@ TEST_F(DedupBlocksTest, DedupFoldsAllCopiesInOneSum) {
 // When a duplicate carries a different number of source blocks than the
 // survivor, its first source block folds into the survivor's first one and the
 // first of its last entry (here 8, at the head of the chain 8 -> 3) into each
-// of the others: the sums are 10 + 20 and 1 + 8, and with
-// `disable_violation_fixes` the maxes 20 and 8.
+// of the others: with `preserve_count_integrity` the sums are 10 + 20 and
+// 1 + 8; as coverage, and with `disable_violation_fixes` (which wins over
+// `preserve_count_integrity`), the maxes 20 and 8.
 TEST_F(DedupBlocksTest, DedupFoldsMismatchedSourceBlocksByEntry) {
   ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
   size_t run = 0;
   for (bool disable_fixes : {false, true}) {
-    g_redex->disable_violation_fixes = disable_fixes;
-    ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
-    auto input_code = assembler::ircode_from_string(R"(
+    for (bool counts : {false, true}) {
+      g_redex->disable_violation_fixes = disable_fixes;
+      g_redex->preserve_count_integrity = counts;
+      ScopeGuard restore{[]() {
+        g_redex->disable_violation_fixes = false;
+        g_redex->preserve_count_integrity = false;
+      }};
+      auto input_code = assembler::ircode_from_string(R"(
       (
         (const v0 0)
         (if-eqz v0 :left)
@@ -2730,26 +2933,28 @@ TEST_F(DedupBlocksTest, DedupFoldsMismatchedSourceBlocksByEntry) {
         (return-void)
       )
     )");
-    auto* method = get_fresh_method("DedupFoldsMismatchedSourceBlocksByEntry" +
-                                    std::to_string(run++));
-    method->set_code(std::move(input_code));
-    auto* code = method->get_code();
-    code->build_cfg();
-    auto& cfg = code->cfg();
+      auto* method = get_fresh_method(
+          "DedupFoldsMismatchedSourceBlocksByEntry" + std::to_string(run++));
+      method->set_code(std::move(input_code));
+      auto* code = method->get_code();
+      code->build_cfg();
+      auto& cfg = code->cfg();
 
-    dedup_blocks_impl::Config config;
-    dedup_blocks_impl::DedupBlocks impl(&config, method);
-    impl.run();
+      dedup_blocks_impl::Config config;
+      dedup_blocks_impl::DedupBlocks impl(&config, method);
+      impl.run();
 
-    auto survivors = v1_defining_blocks(cfg);
-    ASSERT_EQ(survivors.size(), 1u);
-    std::vector<float> vals;
-    source_blocks::foreach_source_block(survivors[0], [&](SourceBlock* sb) {
-      vals.push_back(sb->get_val(0).value_or(-1.0f));
-    });
-    EXPECT_EQ(vals, disable_fixes ? std::vector<float>({20.0f, 8.0f})
-                                  : std::vector<float>({30.0f, 9.0f}));
-    code->clear_cfg();
+      auto survivors = v1_defining_blocks(cfg);
+      ASSERT_EQ(survivors.size(), 1u);
+      std::vector<float> vals;
+      source_blocks::foreach_source_block(survivors[0], [&](SourceBlock* sb) {
+        vals.push_back(sb->get_val(0).value_or(-1.0f));
+      });
+      EXPECT_EQ(vals, counts && !disable_fixes
+                          ? std::vector<float>({30.0f, 9.0f})
+                          : std::vector<float>({20.0f, 8.0f}));
+      code->clear_cfg();
+    }
   }
 }
 
@@ -3692,9 +3897,11 @@ TEST_F(DedupBlocksTest, splitPostfixAfterCallSkipsSourceBlockBehindTailCall) {
 
 // Source blocks with no instruction between them form a chain, whose last
 // member is the one nearest the split point after the arms' own `const v2`:
-// each arm's chain ends with 0.1, so the shared block counts 0.2, not the
-// 1.0 + 1.0 of the chain heads.
+// each arm's chain ends with 0.1, so with execution counts the shared block
+// counts 0.2, not the 1.0 + 1.0 of the chain heads.
 TEST_F(DedupBlocksTest, splitPostfixTakesLastSourceBlockOfChain) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
   ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
   auto* method = get_fresh_method("splitPostfixAfterChain");
   method->set_code(assembler::ircode_from_string(R"(
@@ -3762,9 +3969,11 @@ TEST_F(DedupBlocksTest, splitPostfixAfterCallWithDisableViolationFixes) {
 
 // The arms call a method and then set the same constants, with a source block
 // between the constants that records how often the call returned. Nothing
-// between the call and that source block can throw, so the shared block starts
-// with its count.
+// between the call and that source block can throw, so with execution counts
+// the shared block starts with their sum.
 TEST_F(DedupBlocksTest, splitPostfixAfterCallTakesCountFromSharedTail) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
   auto* method = get_fresh_method("splitPostfixAfterCallCounted");
   method->set_code(assembler::ircode_from_string(R"(
     (
@@ -3795,9 +4004,11 @@ TEST_F(DedupBlocksTest, splitPostfixAfterCallTakesCountFromSharedTail) {
 }
 
 // When nothing between the arms' source blocks and the split point can throw,
-// every run that enters an arm reaches the shared block, which runs as often
-// as both arms together.
+// every run that enters an arm reaches the shared block, which with execution
+// counts runs as often as both arms together.
 TEST_F(DedupBlocksTest, splitPostfixAfterNonThrowingInsnKeepsArmCounts) {
+  g_redex->preserve_count_integrity = true;
+  ScopeGuard restore{[]() { g_redex->preserve_count_integrity = false; }};
   auto* method = get_fresh_method("splitPostfixAfterConst");
   method->set_code(assembler::ircode_from_string(R"(
     (

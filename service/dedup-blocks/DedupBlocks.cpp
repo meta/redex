@@ -281,6 +281,38 @@ bool needs_pos(const IRList::iterator& begin, const IRList::iterator& end) {
   return true;
 }
 
+// Folds `copies` into `canon` as 0/1 coverage: in each interaction, `canon`
+// is covered if any of them is. So the result is the largest known `val` when
+// one is positive; otherwise none (unknown) when one of them is none or lacks
+// the interaction, since that copy may have run; otherwise 0. `appear100` is
+// the largest known one.
+void union_coverage(SourceBlock* canon,
+                    const std::vector<const SourceBlock*>& copies) {
+  for (size_t i = 0; i != canon->vals_size; ++i) {
+    std::optional<SourceBlock::Val> largest;
+    bool unknown = false;
+    auto take = [&](const SourceBlock::Val& val) {
+      if (!val) {
+        unknown = true;
+      } else if (!largest) {
+        largest = val;
+      } else {
+        (*largest)->val = std::max((*largest)->val, val->val);
+        (*largest)->appear100 = std::max((*largest)->appear100, val->appear100);
+      }
+    };
+    take(canon->get_at(i));
+    for (const auto* copy : copies) {
+      take(i < copy->vals_size ? copy->get_at(i) : SourceBlock::Val::none());
+    }
+    if (largest && ((*largest)->val > 0 || !unknown)) {
+      canon->set_at(i, *largest);
+    } else {
+      canon->set_at(i, SourceBlock::Val::none());
+    }
+  }
+}
+
 } // namespace
 
 namespace dedup_blocks_impl {
@@ -871,17 +903,24 @@ class DedupBlocksImpl {
         }
 
         // Each duplicate block ran independently; folding it into canon means
-        // canon is now reached by the union of predecessors, so the counts
-        // accumulate (SUM), all copies at once so that the rounded sum does not
-        // depend on which block survives. `add` also maxes `appear100` (a
-        // probability, never summed).
+        // canon is now reached by the union of predecessors. With execution
+        // counts (`preserve_count_integrity`) the counts accumulate (SUM), all
+        // copies at once so that the rounded sum does not depend on which
+        // block survives. Without it a `val` is 0/1 coverage (see
+        // RedexContext::preserve_count_integrity), and a sum would claim more
+        // runs than any input shows: the k `return` tails of a switch whose
+        // cases are all covered would fold into one block reading k under a
+        // method entry reading 1. `add` and `union_coverage` max `appear100`
+        // (a probability, never summed).
         for (size_t i = 0; i < num_canon_sb; i++) {
           if (g_redex->disable_violation_fixes) {
             for (const auto* sb : folded[i]) {
               canon_source_blocks[i]->max(*sb);
             }
-          } else {
+          } else if (g_redex->preserve_count_integrity) {
             canon_source_blocks[i]->add(folded[i]);
+          } else {
+            union_coverage(canon_source_blocks[i], folded[i]);
           }
         }
       }

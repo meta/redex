@@ -84,11 +84,39 @@ std::string tsv_safe(std::string s) {
   return s;
 }
 
+void append_json_string(std::string& out, auto value) {
+  // Jsoncpp's unescaped fast path expects a NUL terminator even when given
+  // a length. Append unescaped views directly so that their bounds are kept.
+  if (std::none_of(value.begin(), value.end(), [](unsigned char c) {
+        return c < 0x20 || c > 0x7f || c == '"' || c == '\\';
+      })) {
+    out += '"';
+    out += value;
+    out += '"';
+    return;
+  }
+
+  // Older system jsoncpp versions have only the NUL-terminated overload.
+  if constexpr (requires {
+                  Json::valueToQuotedString(value.data(), value.size());
+                }) {
+    out += Json::valueToQuotedString(value.data(), value.size());
+  } else {
+    static const auto compact_writer = [] {
+      Json::StreamWriterBuilder builder;
+      builder["indentation"] = "";
+      return builder;
+    }();
+    out += Json::writeString(
+        compact_writer, Json::Value(value.data(), value.data() + value.size()));
+  }
+}
+
 /*
  * Appends JSON text to `out` exactly as the export's Json::StreamWriter (no
  * indentation, reals to 7 significant digits) writes the same values, without
- * building a Json::Value: jsoncpp's own functions format each number and
- * string. Json::Value writes an object's members sorted by key, so callers
+ * building a Json::Value tree. Jsoncpp formats the numbers and strings.
+ * Json::Value writes an object's members sorted by key, so callers
  * must add each object's keys in strictly increasing order, which `key`
  * asserts. `key` keeps a `std::string_view` of the object's last key to check
  * the next one against, so a key's text must stay valid until the next key of
@@ -127,7 +155,7 @@ class JsonWriter {
     }
     frame.first = false;
     frame.last_key = key;
-    m_out += Json::valueToQuotedString(key.data(), key.size());
+    append_json_string(m_out, key);
     m_out += ':';
   }
   void uint(uint64_t value) {
@@ -153,7 +181,7 @@ class JsonWriter {
   }
   void string(std::string_view value) {
     before_value();
-    m_out += Json::valueToQuotedString(value.data(), value.size());
+    append_json_string(m_out, value);
   }
 
   // The export writer's `precision` (significant digits for reals).

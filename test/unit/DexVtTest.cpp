@@ -1579,8 +1579,8 @@ TEST_F(DexVtTest, writesNamedMembersDeobfuscated) {
       }));
 }
 
-// Strings are written decoded, so strings the disasm escapes alike (a
-// newline, and the six characters of its escape) keep apart.
+// Strings are written decoded: a newline is distinct from the six characters
+// of its escape, and an embedded NUL does not truncate its reference target.
 TEST_F(DexVtTest, writesStringsDecoded) {
   ClassCreator cc(DexType::make_type("LStr;"));
   cc.set_super(type::java_lang_Object());
@@ -1591,12 +1591,16 @@ TEST_F(DexVtTest, writesStringsDecoded) {
         (move-result-pseudo-object v0)
         (const-string "y")
         (move-result-pseudo-object v0)
+        (const-string "z")
+        (move-result-pseudo-object v0)
         (return-void)
       )
     )
   )");
   const std::vector<const DexString*> strings = {
-      DexString::make_string("\n"), DexString::make_string("\\u000a")};
+      DexString::make_string("\n"), DexString::make_string("\\u000a"),
+      DexString::make_string("a\xc0\x80"
+                             "b")};
   size_t i = 0;
   for (auto& mie : InstructionIterable(m->get_code())) {
     if (mie.insn->opcode() == OPCODE_CONST_STRING) {
@@ -1605,8 +1609,9 @@ TEST_F(DexVtTest, writesStringsDecoded) {
   }
   cc.add_method(m);
   EXPECT_EQ(emitted_xrefs({cc.create()}).at("LStr;.m:()V"),
-            (std::vector<std::string>{"const-string \n unused",
-                                      "const-string \\u000a unused"}));
+            (std::vector<std::string>{
+                "const-string \n unused", "const-string \\u000a unused",
+                "const-string " + std::string("a\0b", 3) + " unused"}));
 }
 
 // Two strings written alike (a lone surrogate and U+FFFD are both written as

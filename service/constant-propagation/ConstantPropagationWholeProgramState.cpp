@@ -382,6 +382,22 @@ void WholeProgramState::collect(
         }
       }
     }
+    if (method->rstate.dont_inline()) {
+      // Its code may still change (see the class comment).
+      methods_value_tmp.update(
+          method,
+          [](const DexMethod*, ConstantValue& current_value,
+             bool /* exists */) { current_value = ConstantValue::top(); });
+      // TODO(T275196808): Remove this guard once the feature is fully rolled
+      // out.
+      if (enable_param_exit_value_summary) {
+        methods_param_env_tmp.update(
+            method,
+            [](const DexMethod*, MethodParamEnv& current, bool /* exists */) {
+              current = MethodParamEnv::top();
+            });
+      }
+    }
   });
   for (const auto& pair : UnorderedIterable(fields_value_tmp)) {
     m_field_partition.update(pair.first, [&pair](auto* current_value) {

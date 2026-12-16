@@ -1227,7 +1227,8 @@ struct ParamSummaryCase {
 
 class InterproceduralConstantPropagationParamSummaryTest
     : public InterproceduralConstantPropagationTest,
-      public ::testing::WithParamInterface<std::tuple<ParamSummaryCase, bool>> {
+      public ::testing::WithParamInterface<
+          std::tuple<ParamSummaryCase, bool, bool>> {
  protected:
   std::string fill(std::string_view tmpl) {
     const auto& test_case = std::get<0>(GetParam());
@@ -1241,10 +1242,12 @@ class InterproceduralConstantPropagationParamSummaryTest
 
 // A callee that dereferences its parameter records a non-null per-parameter
 // exit-value summary, so on the call's no-throw edge the caller's redundant
-// null check on that argument folds away.
+// null check on that argument folds away. Not when the callee is marked
+// DoNotInline: its code may still change after IPCP.
 TEST_P(InterproceduralConstantPropagationParamSummaryTest,
        propagateRedundantArgNullCheck) {
   const bool use_call_graph = std::get<1>(GetParam());
+  const bool dont_inline = std::get<2>(GetParam());
 
   Scope scope;
   auto* cls_ty = DexType::make_type("LFoo;");
@@ -1252,6 +1255,9 @@ TEST_P(InterproceduralConstantPropagationParamSummaryTest,
   creator.set_super(type::java_lang_Object());
 
   auto* deref = assembler::method_from_string(fill(kParamSummaryDerefTemplate));
+  if (dont_inline) {
+    deref->rstate.set_dont_inline();
+  }
   creator.add_method(deref);
   deref->get_code()->build_cfg();
 
@@ -1259,6 +1265,7 @@ TEST_P(InterproceduralConstantPropagationParamSummaryTest,
       assembler::method_from_string(fill(kParamSummaryCallerTemplate));
   caller->rstate.set_root();
   creator.add_method(caller);
+  IRCode unchanged_caller(*caller->get_code());
   caller->get_code()->build_cfg();
 
   scope.push_back(creator.create());
@@ -1272,7 +1279,8 @@ TEST_P(InterproceduralConstantPropagationParamSummaryTest,
   auto expected_caller =
       assembler::ircode_from_string(fill(kParamSummaryExpectedTemplate));
   caller->get_code()->clear_cfg();
-  EXPECT_CODE_EQ(caller->get_code(), expected_caller.get());
+  EXPECT_CODE_EQ(caller->get_code(),
+                 dont_inline ? &unchanged_caller : expected_caller.get());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1289,10 +1297,162 @@ INSTANTIATE_TEST_SUITE_P(
                            ParamSummaryCase{"invoke_virtual_final",
                                             "public final", "(LFoo;)V",
                                             "invoke-virtual"}),
+                       ::testing::Bool(),
                        ::testing::Bool()),
     [](const auto& info) {
       return std::get<0>(info.param).name +
-             (std::get<1>(info.param) ? "_with_call_graph" : "_no_call_graph");
+             (std::get<1>(info.param) ? "_with_call_graph" : "_no_call_graph") +
+             (std::get<2>(info.param) ? "_dont_inline" : "");
+    });
+
+// A method marked DoNotInline may still change after IPCP, so no call of it
+// takes its return value or parameter summary, in either call-graph mode. Each
+// test also runs without the mark, which shows what the code would otherwise
+// tell.
+class InterproceduralConstantPropagationDontInlineTest
+    : public InterproceduralConstantPropagationTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {
+ protected:
+  bool use_call_graph() const { return std::get<0>(GetParam()); }
+  bool dont_inline() const { return std::get<1>(GetParam()); }
+
+  // Marks `method` DoNotInline when the test does.
+  DexMethod* maybe_mark(DexMethod* method) const {
+    if (dont_inline()) {
+      method->rstate.set_dont_inline();
+    }
+    return method;
+  }
+
+  void run(const Scope& scope) {
+    walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+    InterproceduralConstantPropagationPass::Config config;
+    config.max_heap_analysis_iterations = 1;
+    config.use_multiple_callee_callgraph = use_call_graph();
+    InterproceduralConstantPropagationPass(config).run(
+        make_simple_stores(scope), conf);
+    walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+  }
+};
+
+// Java: @DoNotInline private static int letter() { return 'X'; }
+//       static boolean isX() { return letter() == 'X'; }
+TEST_P(InterproceduralConstantPropagationDontInlineTest, returnValue) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(maybe_mark(assembler::method_from_string(R"(
+    (method (private static) "LFoo;.letter:()I"
+     (
+      (const v0 88)
+      (return v0)
+     )
+    )
+  )")));
+  const auto* const is_x_code = R"(
+     (
+      (invoke-static () "LFoo;.letter:()I")
+      (move-result v0)
+      (const v1 88)
+      (if-ne v0 v1 :no)
+      (const v2 1)
+      (return v2)
+      (:no)
+      (const v2 0)
+      (return v2)
+     )
+  )";
+  auto* is_x = assembler::method_from_string(
+      std::string(R"((method (public static) "LFoo;.isX:()Z")") + is_x_code +
+      ")");
+  is_x->rstate.set_root();
+  creator.add_method(is_x);
+  Scope scope{creator.create()};
+
+  run(scope);
+
+  auto expected = assembler::ircode_from_string(dont_inline() ? is_x_code : R"(
+     (
+      (invoke-static () "LFoo;.letter:()I")
+      (move-result v0)
+      (const v1 88)
+      (const v2 1)
+      (return v2)
+     )
+  )");
+  EXPECT_CODE_EQ(is_x->get_code(), expected.get());
+}
+
+// Java: class Base { int letter() { return 'X'; } }
+//       class Sub extends Base {
+//         @DoNotInline int letter() { return 'X'; }
+//       }
+//       static boolean isX(Base b) { return b.letter() == 'X'; }
+// With a call graph, the call may run either method. Without one, IPCP takes
+// nothing from a method that may be overridden.
+TEST_P(InterproceduralConstantPropagationDontInlineTest, overridingCallee) {
+  const auto* const letter_code = R"(
+     (
+      (load-param-object v0)
+      (const v1 88)
+      (return v1)
+     )
+  )";
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  base_creator.add_method(assembler::method_from_string(
+      std::string(R"((method (public) "LBase;.letter:()I")") + letter_code +
+      ")"));
+  ClassCreator sub_creator(DexType::make_type("LSub;"));
+  sub_creator.set_super(DexType::make_type("LBase;"));
+  sub_creator.add_method(maybe_mark(assembler::method_from_string(
+      std::string(R"((method (public) "LSub;.letter:()I")") + letter_code +
+      ")")));
+  const auto* const is_x_code = R"(
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LBase;.letter:()I")
+      (move-result v1)
+      (const v2 88)
+      (if-ne v1 v2 :no)
+      (const v3 1)
+      (return v3)
+      (:no)
+      (const v3 0)
+      (return v3)
+     )
+  )";
+  auto* is_x = assembler::method_from_string(
+      std::string(R"((method (public static) "LBase;.isX:(LBase;)Z")") +
+      is_x_code + ")");
+  is_x->rstate.set_root();
+  base_creator.add_method(is_x);
+  Scope scope{base_creator.create(), sub_creator.create()};
+
+  run(scope);
+
+  auto expected = assembler::ircode_from_string(
+      use_call_graph() && !dont_inline() ? R"(
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "LBase;.letter:()I")
+      (move-result v1)
+      (const v2 88)
+      (const v3 1)
+      (return v3)
+     )
+  )"
+                                         : is_x_code);
+  EXPECT_CODE_EQ(is_x->get_code(), expected.get());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InterproceduralConstantPropagationDontInlineTests,
+    InterproceduralConstantPropagationDontInlineTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+    [](const auto& info) {
+      return std::string(std::get<0>(info.param) ? "with_call_graph"
+                                                 : "no_call_graph") +
+             (std::get<1>(info.param) ? "_dont_inline" : "_inlinable");
     });
 
 // invoke-super is statically dispatched, so it refines the caller's argument in
@@ -2410,6 +2570,51 @@ TEST_F(RuntimeAssertTest, RuntimeAssertConstantReturnValue) {
       (invoke-static (v1) "Lcom/facebook/redex/ConstantPropagationAssertHandler;.returnValueError:(Ljava/lang/String;)V")
 
       (:ok)
+      (return-void)
+    )
+  )");
+  method->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(method->get_code(), expected_code.get());
+}
+
+// A method marked DoNotInline may still change after IPCP, so no assertion
+// checks what its code returns today.
+TEST_F(RuntimeAssertTest, RuntimeAssertDontInlineReturnValue) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.bar:()V"
+     (
+      (invoke-static () "LFoo;.constantReturnValue:()I")
+      (move-result v0)
+      (return-void)
+     )
+    )
+  )");
+  method->get_code()->build_cfg();
+  creator.add_method(method);
+
+  auto* constant_return_method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.constantReturnValue:()I"
+     (
+      (const v0 1)
+      (return v0)
+     )
+    )
+  )");
+  constant_return_method->rstate.set_dont_inline();
+  creator.add_method(constant_return_method);
+  constant_return_method->get_code()->build_cfg();
+
+  Scope scope{creator.create()};
+  InterproceduralConstantPropagationPass(m_config).run(
+      make_simple_stores(scope), conf);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (invoke-static () "LFoo;.constantReturnValue:()I")
+      (move-result v0)
       (return-void)
     )
   )");

@@ -69,6 +69,11 @@ using MethodParamPartition =
  * It should never be written to as part of the inter/intra-procedural fixpoint
  * iteration process. Instead, it takes the results of a completed fixpoint
  * iteration and extracts the constant values.
+ *
+ * Calls of a method marked DoNotInline stay calls, and a step after the
+ * analysis may still rewrite what it returns: a later pass, or a build step
+ * after Redex. So its return value (which also says whether it returns at all)
+ * and its parameter summary are Top, whichever callee lookup a call uses.
  */
 class WholeProgramState {
  public:

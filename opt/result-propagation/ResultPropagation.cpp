@@ -577,10 +577,14 @@ ResultPropagationPass::find_methods_which_return_parameter(
             scope, [&](DexMethod* method) {
               UnorderedMap<const DexMethod*, ParamIndex> res;
 
-              const auto* code = method->get_code();
-              if (code == nullptr) {
+              // The code that runs for a method marked no_optimizations can
+              // differ from the code Redex sees, so the method gets no entry.
+              // Then every call that may run it keeps its result, including a
+              // virtual call that runs it as an override.
+              if (!method::is_optimizable(method)) {
                 return res;
               }
+              const auto* code = method->get_code();
               const auto* proto = method->get_proto();
               if (proto->is_void()) {
                 // void methods cannot return a parameter, skip expensive

@@ -86,6 +86,47 @@ class FrameworkCallers {
   }
 }
 
+// ResultPropagationTest.noOptimizationsCallees marks every method of the
+// classes below whose names start with `Unoptimizable` as `no_optimizations`.
+class UnoptimizableIdentity {
+  static Object identity(Object object) {
+    return object;
+  }
+}
+
+class Overridden {
+  Object self(Object object) {
+    return object;
+  }
+}
+
+class UnoptimizableOverride extends Overridden {
+  @Override
+  Object self(Object object) {
+    return object;
+  }
+}
+
+class Identity {
+  static Object identity(Object object) {
+    return object;
+  }
+}
+
+class NoOptimizationsCallers {
+  static Object callUnoptimizable(Object object) {
+    return UnoptimizableIdentity.identity(object);
+  }
+
+  static Object callOverridden(Overridden overridden, Object object) {
+    return overridden.self(object);
+  }
+
+  static Object callOptimizable(Object object) {
+    return Identity.identity(object);
+  }
+}
+
 public class ResultPropagation {
   public class Test1 {
     int returns_none(I receiver, boolean b, int i, int j) {

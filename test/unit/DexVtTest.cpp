@@ -36,8 +36,14 @@
 
 namespace {
 
+// A fixture location for the tests' input classes, which no test loads from
+// disk: ClassCreator's default is the empty location of a class Redex creates.
+const DexLocation* input_location() {
+  return DexLocation::make_location("dex", "classes.dex");
+}
+
 DexClass* create_foo_class() {
-  ClassCreator cc(DexType::make_type("LFoo;"));
+  ClassCreator cc(DexType::make_type("LFoo;"), input_location());
   cc.set_super(type::java_lang_Object());
   cc.add_method(assembler::method_from_string(R"(
     (method (public) "LFoo;.bar:()I"
@@ -78,7 +84,7 @@ ConfigFiles make_config() {
 // call graph records a real caller edge (exercises caller-set
 // capture/interning).
 DexClass* create_caller_class() {
-  ClassCreator cc(DexType::make_type("LCallers;"));
+  ClassCreator cc(DexType::make_type("LCallers;"), input_location());
   cc.set_super(type::java_lang_Object());
   cc.add_method(assembler::method_from_string(R"(
     (method (public static) "LCallers;.callee:()V"
@@ -1759,4 +1765,127 @@ TEST_F(DexVtTest, writesMethodRecordsInIdOrderAtTheirSidecarOffsets) {
     }
   }
   EXPECT_EQ(seen, 40u);
+}
+
+namespace {
+// Emits LFoo; and LCallers; with the given config, and returns the manifest
+// and every class record by name.
+std::pair<Json::Value, std::map<std::string, Json::Value>> emit_class_records(
+    const Json::Value& config, const std::vector<DexClass*>& more = {}) {
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes({create_foo_class(), create_caller_class()});
+  store.add_classes(more);
+  stores.emplace_back(std::move(store));
+  ConfigFiles conf(config);
+  auto tmp = redex::make_tmp_dir("dexvt_class_records%%%%%%%%");
+  conf.set_outdir(tmp.path);
+  dexvt::Exporter exporter;
+  exporter.capture_pre_lowering(stores, conf);
+  enhanced_dex_stats_t totals;
+  exporter.emit(conf, totals);
+  std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));
+  std::string line;
+  Json::Value manifest;
+  std::map<std::string, Json::Value> classes;
+  if (std::getline(nd, line)) {
+    Json::Reader().parse(line, manifest);
+  }
+  while (std::getline(nd, line)) {
+    Json::Value r;
+    Json::Reader().parse(line, r);
+    if (r["kind"].asString() == "class") {
+      classes[r["class"].asString()] = r;
+    }
+  }
+  return {manifest, classes};
+}
+} // namespace
+
+// A listed input class carries its row, without its trailing zeros; an
+// unlisted input class carries none. The manifest names the interactions.
+TEST_F(DexVtTest, emitsClassFrequencies) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart BackgroundSet 123 456\n";
+    out << "LFoo;,100 0 3 0\n";
+    out << "LGone;,7 7 7\n";
+  }
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config);
+
+  EXPECT_EQ(manifest["features"]["class_frequencies"].asInt(), 2);
+  ASSERT_EQ(manifest["class_frequency_interactions"].size(), 4u);
+  EXPECT_EQ(manifest["class_frequency_interactions"][0].asString(),
+            "ColdStart");
+  const auto& foo = classes.at("LFoo;")["frequencies"];
+  ASSERT_EQ(foo.size(), 3u);
+  EXPECT_EQ(foo[0].asUInt(), 100u);
+  EXPECT_EQ(foo[1].asUInt(), 0u);
+  EXPECT_EQ(foo[2].asUInt(), 3u);
+  EXPECT_FALSE(classes.at("LCallers;").isMember("frequencies"));
+}
+
+// A listed input class whose values are all zero carries an empty row, which
+// tells it apart from a class the file does not list.
+TEST_F(DexVtTest, emitsAnEmptyRowForAListedClassWithOnlyZeros) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs_zero%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart BackgroundSet\n";
+    out << "LFoo;,0 0\n";
+  }
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config);
+
+  const auto& foo = classes.at("LFoo;");
+  ASSERT_TRUE(foo.isMember("frequencies"));
+  EXPECT_TRUE(foo["frequencies"].isArray());
+  EXPECT_EQ(foo["frequencies"].size(), 0u);
+  EXPECT_FALSE(classes.at("LCallers;").isMember("frequencies"));
+}
+
+// A class Redex creates can carry a name another class had in the build the
+// class frequencies file was recorded on. This test uses `ClassCreator`'s
+// default DEX location, which has an empty file name; the class is marked as
+// created by Redex and gets no `frequencies`, even when the file lists its
+// name.
+TEST_F(DexVtTest, aClassRedexCreatedGetsNoClassFrequencies) {
+  auto tmp = redex::make_tmp_dir("dexvt_class_freqs_made%%%%%%%%");
+  const auto path = (std::filesystem::path(tmp.path) / "freqs.txt").string();
+  {
+    std::ofstream out(path);
+    out << "ColdStart\n";
+    out << "LFoo;,90\n";
+    out << "LOutlined$0$13$0;,84\n";
+  }
+  ClassCreator made(DexType::make_type("LOutlined$0$13$0;"));
+  made.set_super(type::java_lang_Object());
+  Json::Value config;
+  config["class_frequencies"] = path;
+  auto [manifest, classes] = emit_class_records(config, {made.create()});
+
+  const auto& outlined = classes.at("LOutlined$0$13$0;");
+  EXPECT_FALSE(outlined.isMember("frequencies"));
+  EXPECT_TRUE(outlined["created_by_redex"].asBool());
+  EXPECT_EQ(classes.at("LFoo;")["frequencies"][0].asUInt(), 90u);
+  EXPECT_FALSE(classes.at("LFoo;").isMember("created_by_redex"));
+}
+
+// A build without class frequencies records none, and says so by leaving the
+// feature out.
+TEST_F(DexVtTest, noClassFrequenciesWithoutTheFile) {
+  ClassCreator made(DexType::make_type("LOutlined$1;"));
+  made.set_super(type::java_lang_Object());
+  auto [manifest, classes] = emit_class_records(Json::Value(), {made.create()});
+  EXPECT_FALSE(manifest["features"].isMember("class_frequencies"));
+  EXPECT_FALSE(manifest.isMember("class_frequency_interactions"));
+  EXPECT_FALSE(classes.at("LFoo;").isMember("frequencies"));
+  // Without the feature, nothing says which classes Redex created.
+  EXPECT_FALSE(classes.at("LOutlined$1;").isMember("created_by_redex"));
 }

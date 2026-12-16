@@ -699,10 +699,31 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
   // Class inheritance edges (deobfuscated super + directly-implemented
   // interfaces). Subclasses/implementors are derived on the read side by
   // inverting these, so only the forward edges are captured here.
+  // The build's class frequencies: per class, the percentage of profiled runs
+  // of each interaction that loaded it (the class_frequencies config file).
+  const auto& class_frequencies = conf.get_class_frequencies();
+  if (!class_frequencies.empty()) {
+    m_class_frequency_interactions = conf.get_interactions();
+  }
   m_classes.reserve(scope.size());
   for (auto* cls : scope) {
     ClassRecord cr;
     cr.name = deobfuscated_type_name(cls->get_type());
+    // Input classes carry their DEX file path (ClassRecord::created_by_redex).
+    const auto* location = cls->get_location();
+    cr.created_by_redex =
+        location == nullptr || location->get_file_name().empty();
+    if (const auto* key = DexString::get_string(cr.name);
+        key != nullptr && !cr.created_by_redex) {
+      if (auto it = class_frequencies.find(key);
+          it != class_frequencies.end()) {
+        std::vector<uint8_t> row = it->second;
+        while (!row.empty() && row.back() == 0) {
+          row.pop_back();
+        }
+        cr.frequencies = std::move(row);
+      }
+    }
     if (auto* super = cls->get_super_class(); super != nullptr) {
       cr.super = deobfuscated_type_name(super);
     }
@@ -1155,6 +1176,17 @@ void Exporter::emit(ConfigFiles& conf,
     xref_names.append(name);
   }
   manifest["xref_names"] = xref_names;
+  if (!m_class_frequency_interactions.empty()) {
+    Json::Value interactions(Json::arrayValue);
+    for (const auto& name : m_class_frequency_interactions) {
+      interactions.append(name);
+    }
+    manifest["class_frequency_interactions"] = interactions;
+    // The catalog reader requires `class_frequencies` format version 2: when
+    // the feature is present, every class Redex created has a
+    // `created_by_redex` mark.
+    manifest["features"]["class_frequencies"] = 2;
+  }
   manifest["baseline_available"] = m_baseline_available;
   // Method-profile resolution health (raw counts; size() and unresolved_size()
   // have different denominators, so do not divide them). Low unresolved => the
@@ -1482,9 +1514,11 @@ void Exporter::emit(ConfigFiles& conf,
         tsv_safe(r["class"].asString()), tsv_safe(r["field"].asString()), 'f'});
   }
 
-  // Class records (kind:"class"): inheritance edges only (super + interfaces),
-  // no code/size, so they are not in the skeleton. Empty super/interfaces are
-  // omitted; the read side derives subclasses/implementors by inverting these.
+  // Class records (kind:"class") carry inheritance edges (super + interfaces)
+  // and may carry a class-frequency row or a mark that Redex created the
+  // class; no code/size, so they are not in the skeleton. Empty
+  // super/interfaces are omitted; the read side derives subclasses/implementors
+  // by inverting these.
   for (const ClassRecord& cr : m_classes) {
     Json::Value r;
     r["kind"] = "class";
@@ -1498,6 +1532,16 @@ void Exporter::emit(ConfigFiles& conf,
         intfs.append(json_descriptor(i));
       }
       r["interfaces"] = intfs;
+    }
+    if (cr.created_by_redex && !m_class_frequency_interactions.empty()) {
+      r["created_by_redex"] = true;
+    }
+    if (cr.frequencies) {
+      Json::Value frequencies(Json::arrayValue);
+      for (const auto pct : *cr.frequencies) {
+        frequencies.append(static_cast<Json::UInt>(pct));
+      }
+      r["frequencies"] = frequencies;
     }
     writer->write(r, &ofs);
     ofs << "\n";

@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -214,6 +215,19 @@ struct ClassRecord {
   std::string super; // empty when the class has no super (e.g. Object,
                      // interfaces)
   std::vector<std::string> interfaces;
+  // Set for a class Redex created in this run, such as a holder of outlined
+  // code or a merged class. Input classes carry their DEX file path, so this
+  // exporter counts a class as created by Redex when it has no DEX location or
+  // its location has an empty file name. Such a class gets no `frequencies`,
+  // even when the class frequencies file lists its name: some created classes,
+  // such as the instruction outliner's numbered holders, can carry a name
+  // another class had in the build the file was recorded on.
+  bool created_by_redex{false};
+  // The class's row of the build's class frequencies (ConfigFiles), one
+  // percentage per interaction the manifest's `class_frequency_interactions`
+  // lists, trailing zeros dropped; unset when the build lists no such row or
+  // Redex created the class.
+  std::optional<std::vector<uint8_t>> frequencies;
 };
 
 /*
@@ -276,6 +290,9 @@ class Exporter {
   // Class inheritance edges (super + interfaces), scope-ordered; emitted as
   // kind:"class" records so the read-side can query the hierarchy.
   std::vector<ClassRecord> m_classes;
+  // The interactions of the build's class frequencies; empty when the build
+  // supplied none.
+  std::vector<std::string> m_class_frequency_interactions;
 };
 
 } // namespace dexvt

@@ -54,7 +54,7 @@ bool is_low_surrogate(char32_t unit) {
 
 } // namespace
 
-std::string mutf8_to_utf8(const std::string& mutf8) {
+std::string mutf8_to_utf8(const std::string& mutf8, LoneSurrogate lone) {
   std::string out;
   out.reserve(mutf8.size());
   // `mutf8_next_code_point` returns UTF-16 code units; modified UTF-8 has no
@@ -62,15 +62,24 @@ std::string mutf8_to_utf8(const std::string& mutf8) {
   const char* ptr = mutf8.c_str();
   while (*ptr != '\0') {
     char32_t unit = mutf8_next_code_point(ptr);
-    if (is_low_surrogate(unit)) {
-      dex_encoding::details::throw_invalid("Unpaired low surrogate");
-    }
-    if (is_high_surrogate(unit)) {
-      char32_t low = *ptr == '\0' ? 0 : mutf8_next_code_point(ptr);
-      if (!is_low_surrogate(low)) {
-        dex_encoding::details::throw_invalid("Unpaired high surrogate");
+    if (is_high_surrogate(unit) && *ptr != '\0') {
+      // Peek at the next code unit, and advance `ptr` only for a valid pair, so
+      // with `Replace` a unit that does not complete the pair is converted on
+      // the next iteration.
+      const char* next = ptr;
+      const char32_t low = mutf8_next_code_point(next);
+      if (is_low_surrogate(low)) {
+        unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+        ptr = next;
       }
-      unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+    }
+    if (is_high_surrogate(unit) || is_low_surrogate(unit)) {
+      if (lone == LoneSurrogate::Throw) {
+        dex_encoding::details::throw_invalid(is_high_surrogate(unit)
+                                                 ? "Unpaired high surrogate"
+                                                 : "Unpaired low surrogate");
+      }
+      unit = 0xFFFD;
     }
     append_utf8(out, unit);
   }

@@ -12,8 +12,11 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
+#include <variant>
 
 #include <boost/io/quoted.hpp>
 #include <json/value.h>
@@ -41,14 +44,18 @@
 #include "IRInstruction.h"
 #include "IRList.h"
 #include "IROpcode.h"
+#include "Liveness.h"
 #include "LoopInfo.h"
 #include "MethodOverrideGraph.h"
 #include "MethodProfiles.h"
 #include "RedexContext.h"
+#include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
+#include "WorkQueue.h"
 
 namespace dexvt {
 
@@ -76,6 +83,104 @@ std::string tsv_safe(std::string s) {
   }
   return s;
 }
+
+/*
+ * Appends JSON text to `out` exactly as the export's Json::StreamWriter (no
+ * indentation, reals to 7 significant digits) writes the same values, without
+ * building a Json::Value: jsoncpp's own functions format each number and
+ * string. Json::Value writes an object's members sorted by key, so callers
+ * must add each object's keys in strictly increasing order, which `key`
+ * asserts. `key` keeps a `std::string_view` of the object's last key to check
+ * the next one against, so a key's text must stay valid until the next key of
+ * its object, or the object's end. Calls nest as the JSON does: each end_*
+ * must match the innermost open container, and key is called only when that
+ * container is an object, followed by exactly one value or begin_*.
+ */
+class JsonWriter {
+ public:
+  explicit JsonWriter(std::string& out) : m_out(out) {}
+
+  void begin_object() {
+    before_value();
+    m_out += '{';
+    m_frames.emplace_back(/* is_array */ false);
+  }
+  void end_object() {
+    m_frames.pop_back();
+    m_out += '}';
+  }
+  void begin_array() {
+    before_value();
+    m_out += '[';
+    m_frames.emplace_back(/* is_array */ true);
+  }
+  void end_array() {
+    m_frames.pop_back();
+    m_out += ']';
+  }
+  void key(std::string_view key) {
+    Frame& frame = m_frames.back();
+    redex_assert(!frame.is_array);
+    redex_assert(frame.first || frame.last_key < key);
+    if (!frame.first) {
+      m_out += ',';
+    }
+    frame.first = false;
+    frame.last_key = key;
+    m_out += Json::valueToQuotedString(key.data(), key.size());
+    m_out += ':';
+  }
+  void uint(uint64_t value) {
+    before_value();
+    m_out += Json::valueToString(static_cast<Json::LargestUInt>(value));
+  }
+  void int64(int64_t value) {
+    before_value();
+    m_out += Json::valueToString(static_cast<Json::LargestInt>(value));
+  }
+  void real(double value) {
+    before_value();
+    m_out += Json::valueToString(value, kRealPrecision,
+                                 Json::PrecisionType::significantDigits);
+  }
+  void boolean(bool value) {
+    before_value();
+    m_out += Json::valueToString(value);
+  }
+  void null() {
+    before_value();
+    m_out += "null";
+  }
+  void string(std::string_view value) {
+    before_value();
+    m_out += Json::valueToQuotedString(value.data(), value.size());
+  }
+
+  // The export writer's `precision` (significant digits for reals).
+  static constexpr unsigned kRealPrecision = 7;
+
+ private:
+  struct Frame {
+    explicit Frame(bool is_array) : is_array(is_array) {}
+    bool is_array;
+    bool first{true};
+    std::string_view last_key;
+  };
+  // An array element after the first follows a comma; an object member's
+  // value follows its key.
+  void before_value() {
+    if (m_frames.empty() || !m_frames.back().is_array) {
+      return;
+    }
+    if (!m_frames.back().first) {
+      m_out += ',';
+    }
+    m_frames.back().first = false;
+  }
+
+  std::string& m_out;
+  std::vector<Frame> m_frames;
+};
 
 // Short lowercase word for a CFG edge type (the vocabulary of ControlFlow's
 // Edge printer, minus its pointer-bearing verbosity).
@@ -244,6 +349,309 @@ LineMapKeys split_line_map_keys(
   return keys;
 }
 
+// A type's name as the class records spell it: the deobfuscated name of its
+// class definition (type_class: a class of the app or an external class) when
+// it has one, else the type's own descriptor.
+std::string deobfuscated_type_name(const DexType* type) {
+  if (const auto* cls = type_class(type); cls != nullptr) {
+    auto name = cls->get_deobfuscated_name_or_empty_copy();
+    if (!name.empty()) {
+      return name;
+    }
+  }
+  return show(type);
+}
+
+// A type's name as the catalog keys classes (deobfuscated_type_name), each
+// array dimension kept as its `[`.
+std::string xref_type_name(const DexType* type) {
+  return json_descriptor(
+      std::string(type::get_array_level(type), '[') +
+      deobfuscated_type_name(type::get_element_type_if_array(type)));
+}
+
+// The instructions with a move-result-pseudo whose register is dead right after
+// it: their value is never read. Liveness needs the CFG's exit block, so the
+// caller passes a CFG it owns.
+UnorderedSet<const IRInstruction*> unused_results(cfg::ControlFlowGraph& cfg) {
+  cfg.calculate_exit_block();
+  LivenessFixpointIterator liveness(cfg);
+  liveness.run(LivenessDomain());
+  UnorderedSet<const IRInstruction*> dead_results;
+  for (auto* block : cfg.blocks()) {
+    auto live = liveness.get_live_out_vars_at(block);
+    for (auto it = block->rbegin(); it != block->rend(); ++it) {
+      if (it->type != MFLOW_OPCODE) {
+        continue;
+      }
+      IRInstruction* insn = it->insn;
+      if (opcode::is_a_move_result_pseudo(insn->opcode()) &&
+          !live.contains(insn->dest())) {
+        dead_results.insert(insn);
+      }
+      liveness.analyze_instruction(insn, &live);
+    }
+  }
+  // In a try region the CFG ends a block after an instruction that can throw,
+  // so its move-result-pseudo starts the next block:
+  // primary_instruction_of_move_result follows that edge.
+  UnorderedSet<const IRInstruction*> unused;
+  auto ii = cfg::InstructionIterable(cfg);
+  for (auto it = ii.begin(); it != ii.end(); ++it) {
+    if (dead_results.count(it->insn) != 0) {
+      unused.insert(cfg.primary_instruction_of_move_result(it)->insn);
+    }
+  }
+  return unused;
+}
+
+// The kind of reference `insn` makes, if it makes one an xref records.
+std::optional<XrefKind> xref_kind(const IRInstruction* insn) {
+  const IROpcode op = insn->opcode();
+  if (opcode::is_invoke_static(op)) {
+    return XrefKind::InvokeStatic;
+  }
+  if (opcode::is_invoke_direct(op)) {
+    return XrefKind::InvokeDirect;
+  }
+  if (opcode::is_invoke_virtual(op)) {
+    return XrefKind::InvokeVirtual;
+  }
+  if (opcode::is_invoke_super(op)) {
+    return XrefKind::InvokeSuper;
+  }
+  if (opcode::is_invoke_interface(op)) {
+    return XrefKind::InvokeInterface;
+  }
+  if (opcode::is_an_sget(op)) {
+    return XrefKind::Sget;
+  }
+  if (opcode::is_an_sput(op)) {
+    return XrefKind::Sput;
+  }
+  if (opcode::is_an_iget(op)) {
+    return XrefKind::Iget;
+  }
+  if (opcode::is_an_iput(op)) {
+    return XrefKind::Iput;
+  }
+  if (opcode::is_new_instance(op)) {
+    return XrefKind::NewInstance;
+  }
+  if (opcode::is_new_array(op)) {
+    return XrefKind::NewArray;
+  }
+  if (opcode::is_filled_new_array(op)) {
+    return XrefKind::FilledNewArray;
+  }
+  if (opcode::is_check_cast(op)) {
+    return XrefKind::CheckCast;
+  }
+  if (opcode::is_instance_of(op)) {
+    return XrefKind::InstanceOf;
+  }
+  if (opcode::is_const_class(op)) {
+    return XrefKind::ConstClass;
+  }
+  if (opcode::is_const_string(op)) {
+    return XrefKind::ConstString;
+  }
+  return std::nullopt;
+}
+
+// A reference's target as capture resolves it (XrefRecord has the contract).
+using XrefTarget = std::variant<uint32_t,
+                                const DexType*,
+                                const DexFieldRef*,
+                                const DexMethodRef*,
+                                const DexString*>;
+
+// Capture key: block, kind, and either the member id or a pointer to the
+// shared target text.
+struct XrefKey {
+  uint32_t block_id;
+  XrefKind kind;
+  std::variant<uint32_t, const std::string*> written;
+  bool operator==(const XrefKey&) const = default;
+};
+
+struct XrefKeyHash {
+  size_t operator()(const XrefKey& key) const {
+    size_t seed = 0;
+    boost::hash_combine(seed, key.block_id);
+    boost::hash_combine(seed, static_cast<uint8_t>(key.kind));
+    boost::hash_combine(
+        seed,
+        std::hash<std::variant<uint32_t, const std::string*>>()(key.written));
+    return seed;
+  }
+};
+
+// Whether the export can mark a reference of `kind` unused: its instruction
+// puts its value in a move-result-pseudo (XrefRecord::unused).
+bool may_be_unused(XrefKind kind) {
+  switch (kind) {
+  case XrefKind::Sget:
+  case XrefKind::Iget:
+  case XrefKind::NewInstance:
+  case XrefKind::NewArray:
+  case XrefKind::CheckCast:
+  case XrefKind::InstanceOf:
+  case XrefKind::ConstClass:
+  case XrefKind::ConstString:
+    return true;
+  // Every other kind is a call, a field write, a catch type or an array created
+  // with its elements: none puts its value in a move-result-pseudo.
+  default:
+    return false;
+  }
+}
+
+// The target a member reference names in an xref (XrefRecord has the
+// contract).
+XrefTarget member_target(
+    const IRInstruction* insn,
+    const DexMethod* method,
+    const UnorderedMap<const DexMethod*, uint32_t>& method_ids,
+    const UnorderedMap<const DexField*, uint32_t>& field_ids) {
+  if (insn->has_method()) {
+    const DexMethodRef* ref = insn->get_method();
+    const DexMethod* def = resolve_invoke_method(insn, method);
+    if (def == nullptr) {
+      return ref;
+    }
+    if (def->get_code() != nullptr) {
+      if (auto it = method_ids.find(def); it != method_ids.end()) {
+        return it->second;
+      }
+    }
+    return static_cast<const DexMethodRef*>(def);
+  }
+  const DexFieldRef* ref = insn->get_field();
+  const DexField* def = resolve_field(
+      ref, opcode::is_an_sfield_op(insn->opcode()) ? FieldSearch::Static
+                                                   : FieldSearch::Instance);
+  if (def != nullptr) {
+    if (auto it = field_ids.find(def); it != field_ids.end()) {
+      return it->second;
+    }
+  }
+  return def != nullptr ? static_cast<const DexFieldRef*>(def) : ref;
+}
+
+// The text the export writes for a target without an export id (XrefRecord
+// has the contract).
+std::string xref_target_text(const XrefTarget& target) {
+  if (const auto* type = std::get_if<const DexType*>(&target)) {
+    return xref_type_name(*type);
+  }
+  if (const auto* field = std::get_if<const DexFieldRef*>(&target)) {
+    return json_descriptor(show_deobfuscated(*field));
+  }
+  if (const auto* ref = std::get_if<const DexMethodRef*>(&target)) {
+    return json_descriptor(show_deobfuscated(*ref));
+  }
+  // A string literal, unlike a name, may hold a lone surrogate.
+  return mutf8_to_utf8(std::get<const DexString*>(target)->str_copy(),
+                       LoneSurrogate::Replace);
+}
+
+// A method's references, and the texts of its named ones in their order.
+struct CapturedXrefs {
+  std::vector<XrefRecord> xrefs;
+  std::vector<const std::string*> texts;
+};
+
+// The method's references of the kinds `XrefKind` lists (XrefRecord has the
+// contract), read from `cfg`, a CFG of the method's code the capture owns:
+// Liveness, which runs only when the method makes a reference that can be
+// unused, may add an exit block to it. Texts are interned in `names`; a named
+// entry's `target` is set once all methods are captured.
+CapturedXrefs capture_xrefs(
+    cfg::ControlFlowGraph& cfg,
+    const DexMethod* method,
+    const UnorderedMap<const DexMethod*, uint32_t>& method_ids,
+    const UnorderedMap<const DexField*, uint32_t>& field_ids,
+    InsertOnlyConcurrentSet<std::string>& names) {
+  std::vector<cfg::Block*> blocks = cfg.blocks();
+  std::sort(blocks.begin(), blocks.end(),
+            [](const cfg::Block* a, const cfg::Block* b) {
+              return a->id() < b->id();
+            });
+  // Each reference in order, with the instruction that makes it (nullptr for a
+  // catch type, which is never unused).
+  struct Found {
+    uint32_t block_id;
+    XrefKind kind;
+    XrefTarget target;
+    const IRInstruction* insn;
+  };
+  std::vector<Found> found;
+  bool any_may_be_unused = false;
+  for (cfg::Block* block : blocks) {
+    const auto block_id = static_cast<uint32_t>(block->id());
+    for (const auto& mie : InstructionIterable(block)) {
+      const IRInstruction* insn = mie.insn;
+      const auto kind = xref_kind(insn);
+      if (!kind) {
+        continue;
+      }
+      XrefTarget target;
+      if (insn->has_method() || insn->has_field()) {
+        target = member_target(insn, method, method_ids, field_ids);
+      } else if (insn->has_type()) {
+        target = insn->get_type();
+      } else {
+        target = insn->get_string();
+      }
+      any_may_be_unused = any_may_be_unused || may_be_unused(*kind);
+      found.push_back(Found{block_id, *kind, target, insn});
+    }
+    for (const cfg::Edge* e : block->succs()) {
+      if (e->type() == cfg::EDGE_THROW &&
+          e->throw_info()->catch_type != nullptr) {
+        found.push_back(Found{
+            block_id, XrefKind::Catch,
+            static_cast<const DexType*>(e->throw_info()->catch_type), nullptr});
+      }
+    }
+  }
+  UnorderedSet<const IRInstruction*> unused;
+  if (any_may_be_unused) {
+    unused = unused_results(cfg);
+  }
+  CapturedXrefs captured;
+  auto& xrefs = captured.xrefs;
+  UnorderedMap<XrefKey, size_t, XrefKeyHash> position;
+  for (const auto& f : found) {
+    const bool is_unused = f.insn != nullptr && unused.count(f.insn) != 0;
+    const std::string* name = nullptr;
+    std::variant<uint32_t, const std::string*> written;
+    if (const auto* id = std::get_if<uint32_t>(&f.target)) {
+      written = *id;
+    } else {
+      name = names.insert(xref_target_text(f.target)).first;
+      written = name;
+    }
+    auto [it, inserted] =
+        position.emplace(XrefKey{f.block_id, f.kind, written}, xrefs.size());
+    if (inserted) {
+      const auto* id = std::get_if<uint32_t>(&written);
+      xrefs.push_back(XrefRecord{f.block_id, id != nullptr ? *id : 0, f.kind,
+                                 id == nullptr, is_unused});
+      if (id == nullptr) {
+        captured.texts.push_back(name);
+      }
+    } else {
+      // `position` holds only indices of entries already pushed to `xrefs`.
+      xrefs[it->second].unused = xrefs[it->second].unused && is_unused;
+    }
+  }
+  // Every method's references stay in memory until the export is written.
+  xrefs.shrink_to_fit();
+  return captured;
+}
+
 } // namespace
 
 void Exporter::capture_pre_lowering(DexStoresVector& stores,
@@ -279,9 +687,11 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
     auto it = class_dex.find(cls);
     const std::string dx = it != class_dex.end() ? it->second : std::string();
     for (auto* f : cls->get_sfields()) {
+      m_field_ids.emplace(f, next_id);
       m_fields.push_back(FieldRecord{f, next_id++, dx});
     }
     for (auto* f : cls->get_ifields()) {
+      m_field_ids.emplace(f, next_id);
       m_fields.push_back(FieldRecord{f, next_id++, dx});
     }
   }
@@ -289,19 +699,15 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
   // Class inheritance edges (deobfuscated super + directly-implemented
   // interfaces). Subclasses/implementors are derived on the read side by
   // inverting these, so only the forward edges are captured here.
-  auto deobf_type = [](const DexType* t) -> std::string {
-    auto* c = type_class(t);
-    return c != nullptr ? c->get_deobfuscated_name_or_empty_copy() : show(t);
-  };
   m_classes.reserve(scope.size());
   for (auto* cls : scope) {
     ClassRecord cr;
-    cr.name = cls->get_deobfuscated_name_or_empty_copy();
+    cr.name = deobfuscated_type_name(cls->get_type());
     if (auto* super = cls->get_super_class(); super != nullptr) {
-      cr.super = deobf_type(super);
+      cr.super = deobfuscated_type_name(super);
     }
     for (const auto* intf : *cls->get_interfaces()) {
-      cr.interfaces.push_back(deobf_type(intf));
+      cr.interfaces.push_back(deobfuscated_type_name(intf));
     }
     m_classes.push_back(std::move(cr));
   }
@@ -369,6 +775,11 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
   // own entries.
   // The file of the position entries that mark gotos in a method's copy.
   const DexString* goto_mark_file = DexString::make_string("dexvt goto mark");
+  // The texts of named targets, and each method's in the order of its
+  // references, until the texts are numbered below.
+  InsertOnlyConcurrentSet<std::string> xref_text_set;
+  InsertOnlyConcurrentMap<const DexMethod*, std::vector<const std::string*>>
+      xref_texts;
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     MethodRecord rec;
     rec.id = m_ids.at(method);
@@ -563,8 +974,48 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
       }
     }
 
+    // Last: run this on a CFG the exporter owns. If the method owns the
+    // original CFG, deep-copy it to keep the disassembly's block ids.
+    std::unique_ptr<IRCode> xref_copy;
+    if (copy == nullptr) {
+      xref_copy = std::make_unique<IRCode>(code);
+    }
+    auto captured =
+        capture_xrefs(copy != nullptr ? copy->cfg() : xref_copy->cfg(), method,
+                      m_ids, m_field_ids, xref_text_set);
+    rec.xrefs = std::move(captured.xrefs);
+    xref_texts.emplace(method, std::move(captured.texts));
+
     m_records.emplace(method, std::move(rec));
   });
+
+  // Give each named target its text's position in the manifest's
+  // `xref_names`, numbering the texts at first use in method-id order; the
+  // order makes the positions deterministic.
+  std::vector<const DexMethod*> by_id;
+  by_id.reserve(m_records.size());
+  for (auto&& entry : UnorderedIterable(m_records)) {
+    by_id.push_back(entry.first);
+  }
+  std::sort(by_id.begin(), by_id.end(),
+            [this](const DexMethod* a, const DexMethod* b) {
+              return m_records.at_unsafe(a).id < m_records.at_unsafe(b).id;
+            });
+  UnorderedMap<const std::string*, uint32_t> text_positions;
+  for (const DexMethod* method : by_id) {
+    auto text = xref_texts.at_unsafe(method).begin();
+    for (auto& x : m_records.at_unsafe(method).xrefs) {
+      if (!x.named) {
+        continue;
+      }
+      auto [it, inserted] = text_positions.emplace(
+          *text++, static_cast<uint32_t>(m_xref_names.size()));
+      if (inserted) {
+        m_xref_names.push_back(*it->first);
+      }
+      x.target = it->second;
+    }
+  }
 
   // Enable the block-offset sink so IRCode::sync (driven later by DexOutput)
   // records each SourceBlock's final code-unit offset; emit() drains it.
@@ -590,7 +1041,7 @@ void Exporter::emit(ConfigFiles& conf,
   // Hotness/PGO floats (SourceBlock val/appear, MethodProfiles percents) carry
   // ~15 meaningless digits; 7 significant figures is well beyond real precision
   // and cuts ~17-char literals to ~5. Ints (ids, sizes, access) are unaffected.
-  builder["precision"] = 7;
+  builder["precision"] = JsonWriter::kRealPrecision;
   builder["precisionType"] = "significant";
   auto writer = std::unique_ptr<Json::StreamWriter>(builder.newStreamWriter());
 
@@ -692,6 +1143,18 @@ void Exporter::emit(ConfigFiles& conf,
   manifest["proguard_map"] =
       conf.get_json_config().get("proguard_map", std::string());
   manifest["callgraph"] = "complete";
+  Json::Value xref_kinds(Json::arrayValue);
+  for (const auto name : kXrefKindNames) {
+    xref_kinds.append(std::string(name));
+  }
+  manifest["xref_kinds"] = xref_kinds;
+  // Version 2 writes each name a reference targets once, in `xref_names`.
+  manifest["features"]["xrefs"] = 2;
+  Json::Value xref_names(Json::arrayValue);
+  for (const std::string& name : m_xref_names) {
+    xref_names.append(name);
+  }
+  manifest["xref_names"] = xref_names;
   manifest["baseline_available"] = m_baseline_available;
   // Method-profile resolution health (raw counts; size() and unresolved_size()
   // have different denominators, so do not divide them). Low unresolved => the
@@ -723,59 +1186,54 @@ void Exporter::emit(ConfigFiles& conf,
   std::vector<SkelEntry> skeleton;
   skeleton.reserve(order.size() + m_fields.size());
 
-  for (const DexMethod* method : order) {
+  // Each method's line is formatted in parallel, a batch at a time so only one
+  // batch of lines is held, then written in id order: the output is the one a
+  // serial loop would write. A line is written straight into its batch slot,
+  // members in key order (JsonWriter).
+  struct FormattedMethod {
+    std::string line;
+    uint64_t code_item_size{0};
+    std::string obf;
+    std::string deobf_class;
+    std::string deobf_member;
+  };
+  auto format_method = [&](const DexMethod* method, FormattedMethod& out) {
     const MethodRecord& rec = m_records.at_unsafe(method);
-    Json::Value r;
-    r["id"] = static_cast<Json::UInt>(rec.id);
-    r["obfuscated_name"] =
-        json_descriptor(show(method)); // canonical cross-artifact join key
-    r["method"] = json_descriptor(
-        bare_method(method->get_deobfuscated_name_or_empty_copy())); // display
-    if (auto* cls = type_class(method->get_class()); cls != nullptr) {
-      r["class"] = json_descriptor(cls->get_deobfuscated_name_or_empty_copy());
-    } else {
-      r["class"] = json_descriptor(show(method->get_class()));
+    // The canonical cross-artifact join key, then the display names.
+    const std::string obfuscated_name = json_descriptor(show(method));
+    const std::string method_name = json_descriptor(
+        bare_method(method->get_deobfuscated_name_or_empty_copy()));
+    const std::string class_name =
+        json_descriptor(deobfuscated_type_name(method->get_class()));
+    JsonWriter w(out.line);
+    w.begin_object();
+    w.key("access");
+    w.uint(method->get_access());
+    if (rec.baseline_hot || rec.baseline_startup || rec.baseline_post_startup) {
+      w.key("baseline");
+      w.begin_object();
+      w.key("hot");
+      w.boolean(rec.baseline_hot);
+      w.key("post_startup");
+      w.boolean(rec.baseline_post_startup);
+      w.key("startup");
+      w.boolean(rec.baseline_startup);
+      w.end_object();
     }
-    r["access"] = static_cast<Json::UInt>(method->get_access());
-    r["kind"] = "method";
-    if (!rec.dex.empty()) {
-      r["dex"] = rec.dex;
+    if (rec.betamap_rank >= 0) {
+      w.key("betamap_rank");
+      w.int64(rec.betamap_rank);
     }
-    if (auto it = line_map_keys.dex_method_idx.find(method);
-        it != line_map_keys.dex_method_idx.end()) {
-      r["dex_method_idx"] = static_cast<Json::UInt>(it->second);
-    }
-
-    if (auto it = output_totals.method_size.find(method);
-        it != output_totals.method_size.end()) {
-      r["code_item_size"] = static_cast<Json::UInt64>(it->second);
-    }
-    if (auto it = output_totals.method_insns_size.find(method);
-        it != output_totals.method_insns_size.end()) {
-      r["dex_insns_size"] = static_cast<Json::UInt>(it->second);
-    }
-    if (!rec.disasm.empty()) {
-      r["disasm"] = rec.disasm;
-    }
-    if (!rec.blocks.empty()) {
-      // Columnar (struct-of-arrays): the 4 keys are spelled once per method
-      // instead of once per sample, and `ix` is the SourceBlock interaction
-      // index (resolve via manifest `sb_interactions`) rather than the name
-      // re-spelled every sample.
-      Json::Value blk(Json::arrayValue), ix(Json::arrayValue),
-          val(Json::arrayValue), a100(Json::arrayValue);
-      for (const auto& b : rec.blocks) {
-        blk.append(static_cast<Json::UInt>(b.block_id));
-        ix.append(static_cast<Json::UInt>(b.interaction_idx));
-        val.append(b.val);
-        a100.append(b.appear100);
+    if (!rec.loops.empty()) {
+      w.key("block_loop");
+      w.begin_array();
+      for (const auto& [blk, loop_id] : rec.block_loop) {
+        w.begin_array();
+        w.uint(blk);
+        w.uint(loop_id);
+        w.end_array();
       }
-      Json::Value blocks(Json::objectValue);
-      blocks["blk"] = blk;
-      blocks["ix"] = ix;
-      blocks["val"] = val;
-      blocks["a100"] = a100;
-      r["blocks"] = blocks;
+      w.end_array();
     }
     // block_offsets: [blk, start_code_unit] for EVERY cfg block. The
     // BlockOffsetSink resolved each block's first-MethodItemEntry anchor
@@ -785,88 +1243,220 @@ void Exporter::emit(ConfigFiles& conf,
     // to exactly the same region. Sorted by (offset, blk) to match the read
     // side. Empty unless a sync pass ran under the enabled sink (the real
     // backend, or a driving test).
-    if (const auto* offs = block_offset_sink::get(method); offs != nullptr) {
+    if (const auto* offs = block_offset_sink::get(method);
+        offs != nullptr && !offs->empty()) {
       std::vector<std::pair<uint32_t, uint32_t>> sorted(offs->begin(),
                                                         offs->end());
       std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
         return a.second != b.second ? a.second < b.second : a.first < b.first;
       });
-      Json::Value block_offsets(Json::arrayValue);
+      w.key("block_offsets");
+      w.begin_array();
       for (const auto& [blk, off] : sorted) {
-        Json::Value pair(Json::arrayValue);
-        pair.append(static_cast<Json::UInt>(blk));
-        pair.append(static_cast<Json::UInt>(off));
-        block_offsets.append(pair);
+        w.begin_array();
+        w.uint(blk);
+        w.uint(off);
+        w.end_array();
       }
-      if (!block_offsets.empty()) {
-        r["block_offsets"] = block_offsets;
-      }
+      w.end_array();
     }
+    if (!rec.blocks.empty()) {
+      // Columnar (struct-of-arrays): the 4 keys are spelled once per method
+      // instead of once per sample, and `ix` is the SourceBlock interaction
+      // index (resolve via manifest `sb_interactions`) rather than the name
+      // re-spelled every sample.
+      w.key("blocks");
+      w.begin_object();
+      w.key("a100");
+      w.begin_array();
+      for (const auto& b : rec.blocks) {
+        w.real(b.appear100);
+      }
+      w.end_array();
+      w.key("blk");
+      w.begin_array();
+      for (const auto& b : rec.blocks) {
+        w.uint(b.block_id);
+      }
+      w.end_array();
+      w.key("ix");
+      w.begin_array();
+      for (const auto& b : rec.blocks) {
+        w.uint(b.interaction_idx);
+      }
+      w.end_array();
+      w.key("val");
+      w.begin_array();
+      for (const auto& b : rec.blocks) {
+        w.real(b.val);
+      }
+      w.end_array();
+      w.end_object();
+    }
+    if (rec.callers != nullptr) {
+      // Reference the interned caller set (caller lists are often huge and
+      // shared). Empty sets omit the field entirely.
+      w.key("caller_set");
+      w.uint(caller_set_ids.at(rec.callers));
+    }
+    w.key("class");
+    w.string(class_name);
+    if (auto it = output_totals.method_size.find(method);
+        it != output_totals.method_size.end()) {
+      w.key("code_item_size");
+      w.uint(it->second);
+      out.code_item_size = it->second;
+    }
+    if (!rec.dex.empty()) {
+      w.key("dex");
+      w.string(rec.dex);
+    }
+    if (auto it = output_totals.method_insns_size.find(method);
+        it != output_totals.method_insns_size.end()) {
+      w.key("dex_insns_size");
+      w.uint(it->second);
+    }
+    if (auto it = line_map_keys.dex_method_idx.find(method);
+        it != line_map_keys.dex_method_idx.end()) {
+      w.key("dex_method_idx");
+      w.uint(it->second);
+    }
+    if (!rec.disasm.empty()) {
+      w.key("disasm");
+      w.string(rec.disasm);
+    }
+    w.key("id");
+    w.uint(rec.id);
+    if (rec.interdex_group >= 0) {
+      w.key("interdex_group");
+      w.int64(rec.interdex_group);
+    }
+    w.key("kind");
+    w.string("method");
     if (!rec.loops.empty()) {
       // Columnar like `blocks`: loop i is (header[i], parent[i]), the parent
       // null for an outermost loop. Depth and loop sizes follow from these and
       // block_loop, so the read side derives them instead of the artifact
       // carrying a second copy that could disagree.
-      Json::Value header(Json::arrayValue), parent(Json::arrayValue);
+      w.key("loops");
+      w.begin_object();
+      w.key("header");
+      w.begin_array();
       for (const auto& loop : rec.loops) {
-        header.append(static_cast<Json::UInt>(loop.header_blk));
-        parent.append(loop.parent < 0
-                          ? Json::Value(Json::nullValue)
-                          : Json::Value(static_cast<Json::UInt>(loop.parent)));
+        w.uint(loop.header_blk);
       }
-      Json::Value loops(Json::objectValue);
-      loops["header"] = header;
-      loops["parent"] = parent;
-      r["loops"] = loops;
-      Json::Value block_loop(Json::arrayValue);
-      for (const auto& [blk, loop_id] : rec.block_loop) {
-        Json::Value pair(Json::arrayValue);
-        pair.append(static_cast<Json::UInt>(blk));
-        pair.append(static_cast<Json::UInt>(loop_id));
-        block_loop.append(pair);
+      w.end_array();
+      w.key("parent");
+      w.begin_array();
+      for (const auto& loop : rec.loops) {
+        if (loop.parent < 0) {
+          w.null();
+        } else {
+          w.uint(static_cast<uint32_t>(loop.parent));
+        }
       }
-      r["block_loop"] = block_loop;
+      w.end_array();
+      w.end_object();
     }
+    w.key("method");
+    w.string(method_name);
+    w.key("obfuscated_name");
+    w.string(obfuscated_name);
     if (!rec.pgo.empty()) {
-      Json::Value pgo(Json::objectValue);
+      // By interaction; for an interaction listed twice, the later entry.
+      std::map<std::string_view, const MethodPgoStat*> by_interaction;
       for (const auto& p : rec.pgo) {
-        Json::Value jp;
-        jp["appear_pct"] = p.appear_percent;
-        jp["call_count"] = p.call_count;
-        jp["order_pct"] = p.order_percent;
-        pgo[p.interaction] = jp;
+        by_interaction[p.interaction] = &p;
       }
-      r["pgo"] = pgo;
+      w.key("pgo");
+      w.begin_object();
+      for (const auto& [interaction, p] : by_interaction) {
+        w.key(interaction);
+        w.begin_object();
+        w.key("appear_pct");
+        w.real(p->appear_percent);
+        w.key("call_count");
+        w.real(p->call_count);
+        w.key("order_pct");
+        w.real(p->order_percent);
+        w.end_object();
+      }
+      w.end_object();
     }
-    if (rec.betamap_rank >= 0) {
-      r["betamap_rank"] = static_cast<Json::Int64>(rec.betamap_rank);
+    if (!rec.xrefs.empty()) {
+      // Columnar like `blocks`: xref i is (blk[i], kind[i], ref[i]); `kind` is
+      // a position in the manifest's `xref_kinds`, `ref` an export id, or
+      // -(1 + n) for the name at position n of the manifest's `xref_names`,
+      // and `unused` lists the i whose value is never read. Capture already
+      // made the entries distinct by what the export writes.
+      w.key("xrefs");
+      w.begin_object();
+      w.key("blk");
+      w.begin_array();
+      for (const auto& x : rec.xrefs) {
+        w.uint(x.block_id);
+      }
+      w.end_array();
+      w.key("kind");
+      w.begin_array();
+      for (const auto& x : rec.xrefs) {
+        w.uint(static_cast<uint8_t>(x.kind));
+      }
+      w.end_array();
+      w.key("ref");
+      w.begin_array();
+      for (const auto& x : rec.xrefs) {
+        if (x.named) {
+          w.int64(-1 - static_cast<int64_t>(x.target));
+        } else {
+          w.uint(x.target);
+        }
+      }
+      w.end_array();
+      // Sparse: the positions of the entries whose value is never read.
+      if (std::any_of(rec.xrefs.begin(), rec.xrefs.end(),
+                      [](const XrefRecord& x) { return x.unused; })) {
+        w.key("unused");
+        w.begin_array();
+        for (size_t i = 0; i < rec.xrefs.size(); ++i) {
+          if (rec.xrefs[i].unused) {
+            w.uint(i);
+          }
+        }
+        w.end_array();
+      }
+      w.end_object();
     }
-    if (rec.interdex_group >= 0) {
-      r["interdex_group"] = static_cast<Json::Int64>(rec.interdex_group);
+    w.end_object();
+    out.obf = tsv_safe(obfuscated_name);
+    out.deobf_class = tsv_safe(class_name);
+    out.deobf_member = tsv_safe(method_name);
+  };
+  constexpr size_t kEmitBatch = 1 << 14;
+  // Workers format each record straight into a string, without a JSON tree.
+  // The worker count limits how many records are formatted at once, which
+  // reduces the memory the allocator keeps for the workers' freed buffers, at
+  // a small cost in emit time.
+  constexpr size_t kEmitWorkers = 16;
+  for (size_t begin = 0; begin < order.size(); begin += kEmitBatch) {
+    const size_t n = std::min(kEmitBatch, order.size() - begin);
+    auto batch = workqueue_map<FormattedMethod>(
+        n,
+        [&](size_t i, FormattedMethod& out) {
+          format_method(order[begin + i], out);
+        },
+        std::min(kEmitWorkers, redex_parallel::default_num_threads()));
+    // `batch` has `n` entries: `workqueue_map` returns one per index.
+    for (size_t i = 0; i < n; ++i) {
+      // Record this body record's byte offset for the O(1) seek sidecar.
+      const uint64_t byte_off = static_cast<uint64_t>(ofs.tellp());
+      ofs << batch[i].line << "\n";
+      skeleton.push_back(SkelEntry{m_records.at_unsafe(order[begin + i]).id,
+                                   byte_off, batch[i].code_item_size,
+                                   std::move(batch[i].obf),
+                                   std::move(batch[i].deobf_class),
+                                   std::move(batch[i].deobf_member), 'm'});
     }
-    if (rec.baseline_hot || rec.baseline_startup || rec.baseline_post_startup) {
-      Json::Value bp;
-      bp["hot"] = rec.baseline_hot;
-      bp["startup"] = rec.baseline_startup;
-      bp["post_startup"] = rec.baseline_post_startup;
-      r["baseline"] = bp;
-    }
-    if (rec.callers != nullptr) {
-      // Reference the interned caller set (caller lists are often huge and
-      // shared). Empty sets omit the field entirely.
-      r["caller_set"] = static_cast<Json::UInt>(caller_set_ids.at(rec.callers));
-    }
-
-    // Record this body record's byte offset for the O(1) seek sidecar.
-    const uint64_t byte_off = static_cast<uint64_t>(ofs.tellp());
-    writer->write(r, &ofs);
-    ofs << "\n";
-    skeleton.push_back(SkelEntry{
-        rec.id, byte_off,
-        r.isMember("code_item_size") ? r["code_item_size"].asUInt64() : 0,
-        tsv_safe(r["obfuscated_name"].asString()),
-        tsv_safe(r["class"].asString()), tsv_safe(r["method"].asString()),
-        'm'});
   }
 
   // Field records (kind:"field"): fields have no code, so no
@@ -877,11 +1467,7 @@ void Exporter::emit(ConfigFiles& conf,
     r["id"] = static_cast<Json::UInt>(fr.id);
     r["kind"] = "field";
     r["obfuscated_name"] = json_descriptor(show(fr.field));
-    if (auto* cls = type_class(fr.field->get_class()); cls != nullptr) {
-      r["class"] = json_descriptor(cls->get_deobfuscated_name_or_empty_copy());
-    } else {
-      r["class"] = json_descriptor(show(fr.field->get_class()));
-    }
+    r["class"] = json_descriptor(deobfuscated_type_name(fr.field->get_class()));
     r["field"] = json_descriptor(
         bare_method(fr.field->get_deobfuscated_name_or_empty()));
     r["access"] = static_cast<Json::UInt>(fr.field->get_access());

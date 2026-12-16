@@ -37,3 +37,25 @@ TEST_F(Mutf8CompareTest, mutf8_to_utf8) {
                std::invalid_argument);
   EXPECT_THROW(mutf8_to_utf8("\xed\xb0\x80"), std::invalid_argument);
 }
+
+TEST_F(Mutf8CompareTest, mutf8_to_utf8ReplacesLoneSurrogates) {
+  const auto replace = [](const std::string& mutf8) {
+    return mutf8_to_utf8(mutf8, LoneSurrogate::Replace);
+  };
+  // A pair is still joined.
+  EXPECT_EQ(replace("\xed\xa0\x81\xed\xb0\x80"), "\xf0\x90\x90\x80");
+  // A lone high half at the end, and a lone low half, each become U+FFFD.
+  EXPECT_EQ(replace("a\xed\xa0\x81"), "a\xef\xbf\xbd");
+  EXPECT_EQ(replace("\xed\xb0\x80"
+                    "b"),
+            "\xef\xbf\xbd"
+            "b");
+  // A high half followed by a character that does not complete the pair: the
+  // character is kept, after the U+FFFD.
+  EXPECT_EQ(replace("\xed\xa0\x81"
+                    "a"),
+            "\xef\xbf\xbd"
+            "a");
+  // Two high halves: each is lone.
+  EXPECT_EQ(replace("\xed\xa0\x81\xed\xa0\x81"), "\xef\xbf\xbd\xef\xbf\xbd");
+}

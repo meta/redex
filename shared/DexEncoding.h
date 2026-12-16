@@ -305,14 +305,22 @@ inline uint32_t size_of_utf8_char(const int32_t ival) {
   }
 }
 
+// What `mutf8_to_utf8` does with an unpaired high or low surrogate, which
+// standard UTF-8 cannot encode. A dex name holds surrogates only in pairs, so
+// a lone one there breaks the input (`Throw`); a string literal may hold one,
+// as a Java string may (`Replace` writes U+FFFD in its place).
+enum class LoneSurrogate { Throw, Replace };
+
 // Converts `mutf8`, a dex string in modified UTF-8, to standard UTF-8 for text
 // that other programs read (JSON, TSV); dex names themselves compare as
 // modified UTF-8. A surrogate pair (two 3-byte sequences) becomes one 4-byte
 // sequence, and the encoded NUL `C0 80` becomes one zero byte. The input must
 // be well-formed modified UTF-8, so it holds no literal zero byte. This is not
-// a full validator, but throws `std::invalid_argument` on an unpaired high or
-// low surrogate (and on byte sequences `mutf8_next_code_point` rejects).
-std::string mutf8_to_utf8(const std::string& mutf8);
+// a full validator, but throws `std::invalid_argument` on byte sequences
+// `mutf8_next_code_point` rejects, and on an unpaired surrogate unless `lone`
+// is `Replace`.
+std::string mutf8_to_utf8(const std::string& mutf8,
+                          LoneSurrogate lone = LoneSurrogate::Throw);
 
 // Pretty much the reverse of mutf8_next_code_point().
 inline std::string encode_utf8_char_to_mutf8_string(const int32_t ival) {

@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <boost/functional/hash.hpp>
@@ -20,10 +23,98 @@
 
 struct ConfigFiles;
 class DexField;
+class DexFieldRef;
 class DexMethod;
+class DexMethodRef;
+class DexString;
+class DexType;
 struct enhanced_dex_stats_t;
 
 namespace dexvt {
+
+/*
+ * What a method's code references, one kind per opcode family, plus `catch`,
+ * the type a block's throw edge catches. The manifest's `xref_kinds` lists the
+ * names below in this order, and each exported xref stores the position of its
+ * kind.
+ */
+enum class XrefKind : uint8_t {
+  InvokeStatic,
+  InvokeDirect,
+  InvokeVirtual,
+  InvokeSuper,
+  InvokeInterface,
+  Sget,
+  Sput,
+  Iget,
+  Iput,
+  NewInstance,
+  NewArray,
+  FilledNewArray,
+  CheckCast,
+  InstanceOf,
+  ConstClass,
+  ConstString,
+  Catch,
+};
+
+inline constexpr std::array<std::string_view, 17> kXrefKindNames = {
+    "invoke-static",
+    "invoke-direct",
+    "invoke-virtual",
+    "invoke-super",
+    "invoke-interface",
+    "sget",
+    "sput",
+    "iget",
+    "iput",
+    "new-instance",
+    "new-array",
+    "filled-new-array",
+    "check-cast",
+    "instance-of",
+    "const-class",
+    "const-string",
+    "catch"};
+static_assert(kXrefKindNames.size() == static_cast<size_t>(XrefKind::Catch) + 1,
+              "one name per XrefKind");
+
+/*
+ * One reference that a method's code makes from one CFG block (an xref). A
+ * method keeps one per distinct (block, kind, target as the export writes
+ * it), in block id order, then in the order of the first instruction that
+ * makes it; a block's catch types follow its instructions. Targets written
+ * alike share an entry, which is unused only when all of them are.
+ *
+ * A reference that resolves (Resolver.h) to an app method with code or to an
+ * app field uses that definition's nonnegative export id. For other members,
+ * the target is the resolved name, or the reference's own name if it does not
+ * resolve, in deobfuscated form (show_deobfuscated), so it joins the class
+ * records, which name classes the same way. These names, type names (array
+ * types included) and string literals go in the header's `xref_names`: after
+ * capture, a named entry's `target` holds the text's position there, which
+ * the export writes as `ref` `-(position + 1)`.
+ *
+ * A string target is written decoded to UTF-8. UTF-8 cannot encode a lone
+ * surrogate, so the target holds U+FFFD in its place: a string with a lone
+ * surrogate and the same string with U+FFFD there are written alike.
+ *
+ * `unused` means the result of every instruction behind the entry is unread
+ * (its move-result-pseudo's register is dead, Liveness). It does not mean the
+ * instruction can be removed: a cast can throw, and a class literal can load
+ * a class, as the class literals of a class preloader do. Accounts for L12:
+ * earlier passes may remove such a class literal, so the ones recorded are
+ * the ones the DEX still has.
+ */
+struct XrefRecord {
+  uint32_t block_id{0};
+  // The target's export id or, when `named`, the position of its text in
+  // the export header's `xref_names`.
+  uint32_t target{0};
+  XrefKind kind{XrefKind::InvokeStatic};
+  bool named{false};
+  bool unused{false};
+};
 
 /*
  * Sparse per-basic-block hotness sample from a SourceBlock, for one
@@ -75,6 +166,7 @@ struct MethodRecord {
   std::vector<LoopRecord> loops;
   std::vector<std::pair<uint32_t, uint32_t>> block_loop;
   std::vector<MethodPgoStat> pgo;
+  std::vector<XrefRecord> xrefs;
   // Betamap coldstart order position of the owning class (-1 if absent); coarse
   // InterDex group (-1 if grouping disabled/absent); ART baseline membership.
   int64_t betamap_rank{-1};
@@ -164,6 +256,9 @@ class Exporter {
   // sites: every override of an interface method has the callers of that
   // interface method.
   InsertOnlyConcurrentSet<std::vector<uint32_t>, CallerIdsHash> m_caller_sets;
+  // The texts of the targets without an export id, in the order of the
+  // manifest's `xref_names`: each at its first use in method-id order.
+  std::vector<std::string> m_xref_names;
   // SourceBlock interaction index -> name (for the manifest / block labelling).
   std::vector<std::string> m_sb_interaction_names;
   // MethodProfiles interaction ids (the pgo{} axis), recorded for the manifest.
@@ -175,6 +270,9 @@ class Exporter {
   // Fields (static + instance) across all classes, id-ordered; emitted as
   // kind:"field" records alongside methods so the read-side can list them.
   std::vector<FieldRecord> m_fields;
+  // interned DexField* -> its id in `m_fields`, so an xref can name the field
+  // it resolves to.
+  UnorderedMap<const DexField*, uint32_t> m_field_ids;
   // Class inheritance edges (super + interfaces), scope-ordered; emitted as
   // kind:"class" records so the read-side can query the hierarchy.
   std::vector<ClassRecord> m_classes;

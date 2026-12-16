@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ControlFlow.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "IRAssembler.h"
@@ -41,7 +42,7 @@ DexClass* make_class(const std::string& name,
 
 // `LFoo;` has the final methods `m` and `n` and the private method `p`, which
 // do not use `this`, and the final method `self`, which returns it. Only the
-// handles and keep rules in each test refer to them.
+// handles, keep rules and callers that each test adds refer to them.
 class MethodDevirtualizerMethodHandleTest : public RedexTest {
  protected:
   void SetUp() override {
@@ -62,6 +63,41 @@ class MethodDevirtualizerMethodHandleTest : public RedexTest {
     m_user = make_class(
         "LUser;", type::java_lang_Object(),
         {"(method (public static) \"LUser;.use:()V\" " + code + ")"});
+  }
+
+  // `LUser;.use(Foo foo)` calls `foo.m()` and is no_optimizations.
+  void make_no_optimizations_user_calling_m() {
+    m_user = make_class("LUser;", type::java_lang_Object(),
+                        {R"((method (public static) "LUser;.use:(LFoo;)V"
+              ((load-param-object v0)
+               (invoke-virtual (v0) "LFoo;.m:()V")
+               (return-void))))"});
+    DexMethod::get_method("LUser;.use:(LFoo;)V")
+        ->as_def()
+        ->rstate.set_no_optimizations();
+  }
+
+  // The only invoke in the code of the method `descriptor`.
+  static const IRInstruction* only_invoke(const char* descriptor) {
+    const IRInstruction* invoke = nullptr;
+    auto* method = DexMethod::get_method(descriptor)->as_def();
+    for (const auto& mie :
+         cfg::InstructionIterable(method->get_code()->cfg())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode())) {
+        EXPECT_EQ(invoke, nullptr);
+        invoke = mie.insn;
+      }
+    }
+    return invoke;
+  }
+
+  // `LUser;.use` still makes the call `invoke-virtual {v0}, LFoo;.m()V`.
+  static void expect_user_calls_m_virtually() {
+    const auto* invoke = only_invoke("LUser;.use:(LFoo;)V");
+    ASSERT_NE(invoke, nullptr);
+    EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_VIRTUAL);
+    EXPECT_EQ(invoke->get_method(), DexMethod::get_method("LFoo;.m:()V"));
+    EXPECT_EQ(invoke->srcs_size(), 1);
   }
 
   // Applies the ProGuard keep rules `rules` to the classes.
@@ -216,5 +252,48 @@ TEST_F(MethodDevirtualizerMethodHandleTest,
   ))");
   devirtualize(/* ignore_keep */ false, {bar});
   EXPECT_FALSE(is_static(run));
+  EXPECT_TRUE(is_static_method("n"));
+}
+
+// `User.use` is no_optimizations: its code stays as it is, and the `User`
+// that runs may not be the one in the input (the no_optimizations blocklist
+// covers it), so it still calls `m` as an instance method.
+TEST_F(MethodDevirtualizerMethodHandleTest,
+       keepsMethodThatNoOptimizationsCodeCalls) {
+  make_no_optimizations_user_calling_m();
+  devirtualize();
+  EXPECT_FALSE(is_static_method("m"));
+  expect_user_calls_m_virtually();
+  EXPECT_TRUE(is_static_method("n"));
+}
+
+// `ignore_keep` lets the devirtualizer ignore keep rules, not
+// no_optimizations callers.
+TEST_F(MethodDevirtualizerMethodHandleTest,
+       keepsMethodThatNoOptimizationsCodeCallsWhenIgnoringKeepRules) {
+  make_no_optimizations_user_calling_m();
+  devirtualize(/* ignore_keep */ true);
+  EXPECT_FALSE(is_static_method("m"));
+  expect_user_calls_m_virtually();
+  EXPECT_TRUE(is_static_method("n"));
+}
+
+// class Base extends Missing {}  // Missing is not in the input
+// class Bar extends Base { final void run() {} }
+// static void use(Base b) { b.run(); }
+// `b.run()` resolves to no method, so it may run `Bar.run`, which stays
+// virtual.
+TEST_F(MethodDevirtualizerMethodHandleTest, keepsPossibleTargetOfUnknownCall) {
+  auto* base = make_class("LBase;", DexType::make_type("LMissing;"), {});
+  auto* bar = make_class("LBar;", base->get_type(),
+                         {R"((method (public final) "LBar;.run:()V"
+              ((load-param-object v0) (return-void))))"});
+  m_user = make_class("LUser;", type::java_lang_Object(),
+                      {R"((method (public static) "LUser;.use:(LBase;)V"
+              ((load-param-object v0)
+               (invoke-virtual (v0) "LBase;.run:()V")
+               (return-void))))"});
+  devirtualize(/* ignore_keep */ false, {base, bar});
+  EXPECT_FALSE(is_static(DexMethod::get_method("LBar;.run:()V")->as_def()));
   EXPECT_TRUE(is_static_method("n"));
 }

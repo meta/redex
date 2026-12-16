@@ -698,6 +698,43 @@ TEST_F(MethodUtilTest, gather_signature_pins) {
   EXPECT_TRUE(pins.can_change_signature(method_def("LB;.h:(I)V")));
   EXPECT_TRUE(pins.can_change_signature(method_def("LPlain;.use:()V")));
   EXPECT_FALSE(pins.can_change_signature(method_def("LCaller;.use:()V")));
+  // `Caller.use` keeps its signature for its own no_optimizations bit, which
+  // `contains` does not ask: no call pins it.
+  EXPECT_TRUE(pins.contains(method_def("LB;.g:(I)V")));
+  EXPECT_FALSE(pins.contains(method_def("LB;.h:(I)V")));
+  EXPECT_FALSE(pins.contains(method_def("LCaller;.use:()V")));
+}
+
+// class Caller { static void use() { Lib.external(); } }  // no_optimizations
+//
+// The pins hold no external method, though no_optimizations code calls one:
+// no pass changes an external method's signature.
+TEST_F(MethodUtilTest, gather_signature_pins_holds_no_external_method) {
+  create_object_class();
+  ClassCreator lib(DexType::make_type("LLib;"));
+  lib.set_super(type::java_lang_Object());
+  lib.set_external();
+  auto* external =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LLib;.external:()V"));
+  external->set_access(ACC_PUBLIC | ACC_STATIC);
+  external->set_external();
+  lib.add_method(external);
+  lib.create();
+  auto* caller =
+      make_class_with_methods("LCaller;", type::java_lang_Object(), {R"(
+    (method (public static) "LCaller;.use:()V"
+     (
+      (invoke-static () "LLib;.external:()V")
+      (return-void)
+     )
+    )
+  )"});
+  const_cast<DexMethod*>(method_def("LCaller;.use:()V"))
+      ->rstate.set_no_optimizations();
+
+  auto pins = method::gather_signature_pins({caller});
+
+  EXPECT_FALSE(pins.contains(external));
 }
 
 // interface I { void kept(); void plain(); static void keptStatic() {} }

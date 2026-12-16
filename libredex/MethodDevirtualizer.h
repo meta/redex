@@ -83,7 +83,7 @@ class MethodDevirtualizer {
       const UnorderedSet<DexMethod*>& methods);
 
   void verify_and_split(const std::vector<DexMethod*>& candidates,
-                        const method::MethodHandlePins& method_handle_pins,
+                        const method::SignaturePins& signature_pins,
                         UnorderedSet<DexMethod*>& using_this,
                         UnorderedSet<DexMethod*>& not_using_this);
 };

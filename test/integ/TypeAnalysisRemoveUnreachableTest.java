@@ -78,6 +78,16 @@ class Sub5 extends Base5 {
   void foo() {}
 }
 
+class Base9 {
+  int m() { return 1; }
+}
+class A9 extends Base9 {
+  int m() { return 2; }
+}
+class B9 extends Base9 {
+  int m() { return 3; }
+}
+
 public class TypeAnalysisRemoveUnreachableTest {
   public void typeAnalysisRMUTest1() {
     Base1 b = Sub1.createSub1();
@@ -112,5 +122,14 @@ public class TypeAnalysisRemoveUnreachableTest {
     new Native8(); // its native foo() is the only override it has
     Base8 b = new Sub8();
     b.foo();
+  }
+
+  public void typeAnalysisRMUTest9() {
+    callM9(new B9());
+  }
+
+  static int callM9(Base9 p) {
+    Base9 a = new A9();
+    return a.m();
   }
 }

@@ -329,6 +329,13 @@ class TypeAnalysisAwareClosureMarkerWorker final
         m_shared_state(shared_state) {}
 
   void gather_and_push(const DexMethod* method) override {
+    // A method marked `no_optimizations` may run another body than Redex
+    // sees, which may call the same methods on other objects. So type
+    // analysis of its visible body must not rule out any target.
+    if (method->rstate.no_optimizations()) {
+      reachability::TransitiveClosureMarkerWorker::gather_and_push(method);
+      return;
+    }
     GatherMieFunction gather_mie =
         std::bind(&TypeAnalysisAwareClosureMarkerSharedState::gather_mie,
                   m_shared_state,

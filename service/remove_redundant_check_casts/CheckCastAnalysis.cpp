@@ -483,8 +483,11 @@ CheckCastReplacements CheckCastAnalysis::collect_redundant_checks_replacement()
              get_chains().reaches_merge(insn, type::get_array_level(type) - 1);
     };
     const auto* check_type = insn->get_type();
-    // Relies on L05: unless a handler that covers this cast can catch
-    // ClassCastException, the cast need only satisfy its uses.
+    // Relies on L05: weakening a cast to the type its uses need is allowed
+    // even when doing so suppresses a ClassCastException. As a courtesy to
+    // developers, this analysis skips weakening when it can tell that a
+    // handler in this method covers the cast and catches ClassCastException.
+    // That check is best effort (see can_catch_class_cast_exception).
     if (!can_catch_class_cast_exception(block) && !can_lose_bound(check_type)) {
       check_type = weaken_to_demand(insn, check_type,
                                     /* weaken_to_not_interfacy */ false);
@@ -573,6 +576,14 @@ const live_range::MoveAwareChains& CheckCastAnalysis::get_chains() const {
   return *m_chains;
 }
 
+// Returning false means no handler covering block was recognized as
+// catching ClassCastException. A handler may still catch it; L05 allows
+// weakening the cast anyway. type::is_subclass walks up from
+// ClassCastException, comparing each class with the handler's type, and
+// needs each class's definition to find its superclass. For example,
+// when ClassCastException is missing from the input, a
+// catch (ClassCastException) handler is recognized, but a
+// catch (RuntimeException) handler is not.
 bool CheckCastAnalysis::can_catch_class_cast_exception(
     cfg::Block* block) const {
   for (auto* edge : block->succs()) {

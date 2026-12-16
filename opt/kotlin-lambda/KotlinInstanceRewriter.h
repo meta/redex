@@ -43,8 +43,8 @@ class KotlinInstanceRewriter {
     always_assert(m_instance);
   }
 
-  // Collect Kotlin noncapturing Lambda which would have an INSTANCE field of
-  // the same type and is initilized in <clinit>. Collect all such Lambda. Map
+  // Collect the Kotlin non-capturing lambdas which have an INSTANCE field of
+  // the same type and whose <clinit> is not marked no_optimizations. Map
   // contains the field (that contains INSTANCE) and {insn, method} where it is
   // read (or used).
   Stats collect_instance_usage(
@@ -53,8 +53,8 @@ class KotlinInstanceRewriter {
                     std::set<std::pair<IRInstruction*, DexMethod*>>>&
           concurrent_instance_map);
 
-  // Filter out any INSTANCE that might escape and whose use we might not be
-  // able to track
+  // Filter out any INSTANCE that is named by a method handle, written outside
+  // its <clinit>, or read in a method marked no_optimizations.
   Stats remove_escaping_instance(
       const Scope& scope,
       ConcurrentMap<DexFieldRef*,

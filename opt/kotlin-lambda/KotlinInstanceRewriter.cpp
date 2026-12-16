@@ -58,6 +58,11 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::collect_instance_usage(
       lambda_without_instance_count++;
       return;
     }
+    // The rewrite deletes the store into INSTANCE from <clinit>.
+    if (const auto* clinit = cls->get_clinit();
+        clinit != nullptr && !method::is_optimizable(clinit)) {
+      return;
+    }
     if (concurrent_instance_map.count(instance) != 0u) {
       return;
     }
@@ -121,6 +126,11 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::remove_escaping_instance(
                   return;
                 }
 
+                // The rewrite changes the code of every reader.
+                if (!method::is_optimizable(method)) {
+                  remove_list.insert(field);
+                  return;
+                }
                 concurrent_instance_map.update(
                     field,
                     [&](DexFieldRef*,

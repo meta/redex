@@ -38,6 +38,8 @@ On Android devices, peak performance throughput is less relevant than initial st
 
 This godbolt [example](https://godbolt.org/z/Mznrzs8T4) shows the singleton pattern produced by our current kotlinc setup. This pass removes the singleton pattern shown in the example.
 
+A lambda keeps its singleton when a method that reads `INSTANCE`, or the lambda's `<clinit>`, is marked `no_optimizations`, since the rewrite would change their code.
+
 This pass replaces references to the singleton `INSTANCE` field (via `sget-object`) with inline instantiation (`new-instance` + `move-result-pseudo-object` + `invoke-direct <init>`), and removes the static `INSTANCE` field and its initialization in `<clinit>`.
     )");
   }

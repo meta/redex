@@ -379,6 +379,9 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * writes nothing that other code can observe, runs no app code, and cannot be
  * overridden, so the call runs it and nothing else. Null means that no method
  * is known to be pure.
+ *
+ * A method marked `no_optimizations` may have a different implementation at
+ * run time, so the analysis never uses its code to rule out side effects.
  */
 const DexClass* clinit_may_have_side_effects(
     const DexClass* cls,

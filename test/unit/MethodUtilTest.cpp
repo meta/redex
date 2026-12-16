@@ -263,6 +263,128 @@ TEST_F(MethodUtilTest, clinitCallingOverridableEnumToStringMayHaveSideEffects) {
             nullptr);
 }
 
+// The code of a method marked `no_optimizations` may differ from the code that
+// runs: for example, another library may supply its class at run time. As
+// Redex sees them, these static initializers have no side effects:
+//
+// class Table { static final int[] T = new int[4]; }
+// class Factory {
+//   static final int[] T = make();
+//   static int[] make() { return new int[4]; }
+// }
+// class Single {
+//   static final Single INSTANCE = new Single();
+// }
+//
+// Each case marks one method `no_optimizations`: `Table.<clinit>` itself,
+// `Factory.make()`, which `Factory.<clinit>` calls, or `Single.<init>`,
+// which `Single.<clinit>` calls. Then the code that runs is unknown, so
+// initializing the class may have side effects, and
+// `InitClassesWithSideEffects` reports that the class still needs
+// initializing.
+TEST_F(MethodUtilTest, clinitRunningNoOptimizationsCodeMayHaveSideEffects) {
+  auto make_class = [](const char* name, const char* field,
+                       const std::vector<std::string>& methods) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_field(DexField::make_field(std::string(name) + field)
+                          ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL));
+    for (const auto& method : methods) {
+      creator.add_method(assembler::method_from_string(method));
+    }
+    return creator.create();
+  };
+  auto* table = make_class("LTable;", ".T:[I", {R"(
+    (method (public static constructor) "LTable;.<clinit>:()V"
+      (
+        (const v0 4)
+        (new-array v0 "[I")
+        (move-result-pseudo-object v0)
+        (sput-object v0 "LTable;.T:[I")
+        (return-void)
+      )
+    )
+  )"});
+  auto* factory = make_class("LFactory;", ".T:[I",
+                             {R"(
+    (method (public static constructor) "LFactory;.<clinit>:()V"
+      (
+        (invoke-static () "LFactory;.make:()[I")
+        (move-result-object v0)
+        (sput-object v0 "LFactory;.T:[I")
+        (return-void)
+      )
+    )
+  )",
+                              R"(
+    (method (public static) "LFactory;.make:()[I"
+      (
+        (const v0 4)
+        (new-array v0 "[I")
+        (move-result-pseudo-object v0)
+        (return-object v0)
+      )
+    )
+  )"});
+  // The test supplies `Object.<init>` as Redex loads it from the Android
+  // library: external, with no code. The analysis ignores a call of it only
+  // when Redex has its definition. Without this definition, the analysis
+  // would report that initializing `Single` may have side effects even
+  // before the test marks `Single.<init>`.
+  auto* object_init = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Ljava/lang/Object;.<init>:()V"));
+  object_init->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+  object_init->set_external();
+  object_init->set_deobfuscated_name(show(object_init));
+  auto* single = make_class("LSingle;", ".INSTANCE:LSingle;",
+                            {R"(
+    (method (public static constructor) "LSingle;.<clinit>:()V"
+      (
+        (new-instance "LSingle;")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) "LSingle;.<init>:()V")
+        (sput-object v0 "LSingle;.INSTANCE:LSingle;")
+        (return-void)
+      )
+    )
+  )",
+                             R"(
+    (method (public constructor) "LSingle;.<init>:()V"
+      (
+        (load-param-object v0)
+        (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+        (return-void)
+      )
+    )
+  )"});
+  const std::vector<std::pair<const DexClass*, const char*>> cases = {
+      {table, "LTable;.<clinit>:()V"},
+      {factory, "LFactory;.make:()[I"},
+      {single, "LSingle;.<init>:()V"},
+  };
+  const auto pure_methods = get_pure_methods();
+  auto analyze = [&](const DexClass* cls) {
+    return method::clinit_may_have_side_effects(
+        cls, /* allow_benign_method_invocations */ true,
+        /* clinit_has_no_side_effects */ nullptr,
+        /* non_true_virtuals */ nullptr, &pure_methods);
+  };
+  for (const auto& [cls, _] : cases) {
+    EXPECT_EQ(analyze(cls), nullptr) << show(cls);
+  }
+
+  for (const auto& [cls, method] : cases) {
+    DexMethod::get_method(method)->as_def()->rstate.set_no_optimizations();
+    EXPECT_EQ(analyze(cls), cls) << method;
+  }
+  Scope scope{table, factory, single};
+  init_classes::InitClassesWithSideEffects init_classes(
+      scope, /* create_init_class_insns */ true);
+  for (const auto& [cls, method] : cases) {
+    EXPECT_EQ(init_classes.refine(cls->get_type()), cls->get_type()) << method;
+  }
+}
+
 // A method handle pins the method that it names wherever it is held: in code,
 // as the bootstrap method and arguments of a call site, in a static field value
 // or in an annotation. An invoke-instance handle that names a method by a

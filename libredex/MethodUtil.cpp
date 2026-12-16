@@ -144,7 +144,9 @@ class ClInitSideEffectsAnalysis {
                                     DexMethod* method) {
     always_assert(method::is_init(effective_caller) ||
                   method::is_clinit(effective_caller));
-    if (method->is_external() || (method->get_code() == nullptr)) {
+    // A method marked `no_optimizations` may have a different implementation
+    // at run time, so its code here cannot rule out side effects.
+    if (method->is_external() || !method::is_optimizable(method)) {
       return true;
     }
     if (!m_active.insert(method).second) {

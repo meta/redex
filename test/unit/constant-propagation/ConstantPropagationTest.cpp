@@ -173,6 +173,114 @@ TEST_F(ConstantPropagationTest, DeadBranchCountStaysWhenKeptHasOtherInflow) {
 
 namespace {
 
+// Runs constant propagation on `code_str`, whose source blocks are coverage,
+// and returns each remaining source block's first appearance by id, or -1
+// where it is unknown
+std::map<uint32_t, float> coverage_appear100s(const std::string& code_str) {
+  auto code = assembler::ircode_from_string(code_str);
+  ConstantPropagationTest::do_const_prop(code.get());
+  code->build_cfg();
+  std::map<uint32_t, float> res;
+  for (auto* block : code->cfg().blocks()) {
+    for (auto* sb : source_blocks::gather_source_blocks(block)) {
+      res[sb->id] = sb->get_appear100(0).value_or(-1.0f);
+    }
+  }
+  return res;
+}
+
+// `v1` is 1, so the edge to `:chain` is dead, and nothing else reaches
+// `:chain`. `:join` then runs only after `:other`, which appears in 10% of the
+// traces, and `:hot`, which only `:join` reaches, only after `:join`.
+std::map<uint32_t, float> appear100s_after_dead_branch_cuts_off_join() {
+  return coverage_appear100s(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.j:(I)V" 0 (1.0 100.0))
+     (const v1 1)
+     (if-eqz v0 :other)
+     (.src_block "LDead;.j:(I)V" 1 (1.0 100.0))
+     (if-eqz v1 :chain)
+     (:exit)
+     (.src_block "LDead;.j:(I)V" 2 (1.0 100.0))
+     (return-void)
+     (:chain)
+     (.src_block "LDead;.j:(I)V" 3 (1.0 30.0))
+     (invoke-static (v0) "LDead;.chain:(I)V")
+     (:join)
+     (.src_block "LDead;.j:(I)V" 4 (1.0 30.0))
+     (invoke-static () "LDead;.cond:()Z")
+     (move-result v2)
+     (if-eqz v2 :exit)
+     (:hot)
+     (.src_block "LDead;.j:(I)V" 5 (1.0 30.0))
+     (invoke-static (v0) "LDead;.hot:(I)V")
+     (goto :exit)
+     (:other)
+     (.src_block "LDead;.j:(I)V" 6 (1.0 10.0))
+     (invoke-static (v0) "LDead;.other:(I)V")
+     (goto :join)
+    )
+  )");
+}
+
+// `v1` is 1, so the edge from the branch to `:join` is dead, and `:join` keeps
+// only the inflow of `:b`, whose value is `b_val`. Returns `:join`'s appearance
+// afterwards.
+float join_appear100_after_dead_edge(const std::string& b_val) {
+  return coverage_appear100s(R"(
+    (
+     (load-param v0)
+     (.src_block "LDead;.k:(I)V" 0 (1.0 100.0))
+     (const v1 1)
+     (if-eqz v0 :b)
+     (.src_block "LDead;.k:(I)V" 1 (1.0 100.0))
+     (if-eqz v1 :join)
+     (.src_block "LDead;.k:(I)V" 2 (1.0 100.0))
+     (return-void)
+     (:b)
+     (.src_block "LDead;.k:(I)V" 3 )" +
+                             b_val + R"()
+     (invoke-static (v0) "LDead;.b:(I)V")
+     (:join)
+     (.src_block "LDead;.k:(I)V" 4 (1.0 60.0))
+     (return-void)
+    )
+  )")
+      .at(4);
+}
+
+} // namespace
+
+TEST_F(ConstantPropagationTest, DeadBranchBoundsBlocksThatLostTheirInflow) {
+  auto appear100s = appear100s_after_dead_branch_cuts_off_join();
+  EXPECT_EQ(appear100s.count(3), 0u);
+  EXPECT_EQ(appear100s.at(4), 10.0f);
+  EXPECT_EQ(appear100s.at(5), 10.0f);
+  // `:exit` keeps the inflow of the branch's other edge
+  EXPECT_EQ(appear100s.at(2), 100.0f);
+}
+
+// With `disable_violation_fixes` set, the blocks keep their values, as before.
+TEST_F(ConstantPropagationTest, DeadBranchBoundsNothingWithFixesDisabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto appear100s = appear100s_after_dead_branch_cuts_off_join();
+  EXPECT_EQ(appear100s.at(4), 30.0f);
+  EXPECT_EQ(appear100s.at(5), 30.0f);
+}
+
+TEST_F(ConstantPropagationTest, DeadBranchBoundsTargetOfTheDeadEdge) {
+  EXPECT_EQ(join_appear100_after_dead_edge("(1.0 20.0)"), 20.0f);
+}
+
+// A predecessor whose value is unknown may hand `:join` any number of runs.
+TEST_F(ConstantPropagationTest, DeadBranchKeepsTargetWithUnknownPredecessor) {
+  EXPECT_EQ(join_appear100_after_dead_edge("()"), 60.0f);
+}
+
+namespace {
+
 // With count-preserving source blocks, forwarding a branch past a block takes
 // from that block only the executions the moved edge brought. The entry block
 // `:head` also runs once per call, which no edge carries: of its 5

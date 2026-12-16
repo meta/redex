@@ -150,6 +150,13 @@ class Transform final {
    *     the analysis finds infeasible;
    *   - forward branch targets, if `Config::forward_targets`.
    *
+   * Without `preserve_count_integrity`, and unless `disable_violation_fixes`
+   * is set, removing the infeasible edges bounds the source blocks of each
+   * block that loses inflow by what its remaining predecessors hand to it
+   * (`source_blocks::scale_source_blocks`): a block whose predecessor no
+   * longer reaches it or can no longer run, and a successor of a block the
+   * bound lowers.
+   *
    * Branch forwarding does not run in instrumentation mode, which needs the
    * source blocks of the blocks it skips tracked exactly. It also does not
    * run in a method

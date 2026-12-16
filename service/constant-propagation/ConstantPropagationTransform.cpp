@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "Debug.h"
+#include "GraphUtil.h"
 #include "IRCode.h"
 #include "Match.h"
 #include "ReachableClasses.h"
@@ -1264,10 +1265,104 @@ bool Transform::replace_with_throw(
   return true;
 }
 
+namespace {
+
+UnorderedSet<cfg::Block*> reachable_blocks(cfg::ControlFlowGraph& cfg) {
+  UnorderedSet<cfg::Block*> res;
+  for (auto* b : graph::postorder_sort<cfg::GraphInterface>(cfg)) {
+    res.insert(b);
+  }
+  return res;
+}
+
+// Without `preserve_count_integrity`, source block values are coverage, and a
+// block that loses inflow is bounded by the predecessors that remain
+// (`scale_source_blocks`), as `forward_targets` does for the blocks it skips.
+// Deleting infeasible edges takes inflow from a block when its predecessor no
+// longer reaches it, when that predecessor can no longer run at all because
+// nothing reaches it any more, and when the bound lowers a predecessor, which
+// then hands less to its successors. `reachable_before` and `deleted_edges`
+// (source, target) describe the CFG before the deletions.
+void bound_blocks_that_lost_inflow(
+    cfg::ControlFlowGraph& cfg,
+    const UnorderedSet<cfg::Block*>& reachable_before,
+    const std::vector<std::pair<cfg::Block*, cfg::Block*>>& deleted_edges) {
+  auto rpo = graph::postorder_sort<cfg::GraphInterface>(cfg);
+  std::reverse(rpo.begin(), rpo.end());
+  UnorderedSet<cfg::Block*> reachable;
+  for (auto* b : rpo) {
+    reachable.insert(b);
+  }
+  UnorderedSet<cfg::Block*> lost_inflow;
+  for (const auto& [src, target] : deleted_edges) {
+    if (!reachable.contains(target)) {
+      continue;
+    }
+    const auto& preds = target->preds();
+    if (std::none_of(preds.begin(), preds.end(),
+                     [deleted_src = src](const auto* e) {
+                       return e->src() == deleted_src;
+                     })) {
+      lost_inflow.insert(target);
+    }
+  }
+  for (auto* b : rpo) {
+    for (const auto* e : b->preds()) {
+      if (!reachable.contains(e->src()) &&
+          reachable_before.contains(e->src())) {
+        lost_inflow.insert(b);
+        break;
+      }
+    }
+  }
+  if (lost_inflow.empty()) {
+    return;
+  }
+  // Predecessors that can no longer run must not count towards the bound.
+  cfg.remove_unreachable_blocks();
+  // In reverse post-order, so that a block is bounded after the predecessors
+  // it can be lowered by, except over back edges, which lower nothing.
+  for (auto* b : rpo) {
+    if (!lost_inflow.contains(b) || !source_blocks::has_source_blocks(b)) {
+      continue;
+    }
+    const auto* last = source_blocks::get_last_source_block(b);
+    std::vector<SourceBlock::Val> before;
+    before.reserve(last->vals_size);
+    for (size_t i = 0; i != last->vals_size; ++i) {
+      before.push_back(last->get_at(i));
+    }
+    source_blocks::scale_source_blocks(b);
+    bool lowered = false;
+    for (size_t i = 0; i != last->vals_size && !lowered; ++i) {
+      lowered = last->get_at(i) != before[i];
+    }
+    if (lowered) {
+      for (const auto* e : b->succs()) {
+        lost_inflow.insert(e->target());
+      }
+    }
+  }
+}
+
+} // namespace
+
 void Transform::apply_changes(cfg::ControlFlowGraph& cfg) {
   if (g_redex->preserve_count_integrity && !m_edge_deletes.empty()) {
     source_blocks::apportion::move_counts_of_deleted_edges(m_edge_deletes,
                                                            m_edge_adds);
+  }
+  const bool bound_lost_inflow = !g_redex->preserve_count_integrity &&
+                                 !g_redex->disable_violation_fixes &&
+                                 !m_edge_deletes.empty();
+  UnorderedSet<cfg::Block*> reachable_before;
+  std::vector<std::pair<cfg::Block*, cfg::Block*>> deleted_edges;
+  if (bound_lost_inflow) {
+    reachable_before = reachable_blocks(cfg);
+    deleted_edges.reserve(m_edge_deletes.size());
+    for (const auto* e : m_edge_deletes) {
+      deleted_edges.emplace_back(e->src(), e->target());
+    }
   }
   if (!m_edge_adds.empty()) {
     for (auto& t : m_edge_adds) {
@@ -1289,6 +1384,10 @@ void Transform::apply_changes(cfg::ControlFlowGraph& cfg) {
     // associated with the position of the non-load-param instruction).
     cfg.insert_after_param_loads(m_added_param_values);
     m_added_param_values.clear();
+  }
+
+  if (bound_lost_inflow) {
+    bound_blocks_that_lost_inflow(cfg, reachable_before, deleted_edges);
   }
 }
 

@@ -107,8 +107,8 @@ struct SubtypeMaps;
  *   the call names, that gives no answer where package-private access may
  *   prevent an override: `resolve_virtual_target(cls, name, proto)`;
  * - every method a call may run: `PossibleCallTargets`;
- * - the methods a pass must not re-sign:
- *   `method::gather_possible_targets_of_unknown_calls`;
+ * - the methods a pass must not re-sign: `method::gather_signature_pins`,
+ *   which includes `method::gather_possible_targets_of_unknown_calls`;
  * - the method ART checks access to: `resolve_call`; the method an invoke-super
  *   names: `resolve_super_reference`;
  * - which class of the chain defines a vmethod: `find_class_chain_vmethod`;

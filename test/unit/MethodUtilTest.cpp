@@ -650,6 +650,56 @@ TEST_F(MethodUtilTest, gather_possible_targets_of_unknown_calls) {
   EXPECT_EQ(targets.count(DexMethod::get_method("LSub;.m:()V")->as_def()), 1);
 }
 
+// class B { static void g(int x) {} static void h(int x) {} }
+// class Sub extends B {}
+// class Caller { static void use() { Sub.g(1); } }  // no_optimizations
+// class Plain { static void use() { B.h(1); } }
+//
+// no_optimizations code calls `B.g(int)` through `Sub`, so it keeps its
+// signature. `B.h(int)` has only a call that a pass can rewrite.
+TEST_F(MethodUtilTest, gather_signature_pins) {
+  create_object_class();
+  auto* b = make_class_with_methods("LB;", type::java_lang_Object(),
+                                    {
+                                        R"(
+    (method (public static) "LB;.g:(I)V" ((load-param v0) (return-void)))
+  )",
+                                        R"(
+    (method (public static) "LB;.h:(I)V" ((load-param v0) (return-void)))
+  )",
+                                    });
+  auto* sub = make_class_with_methods("LSub;", b->get_type(), {});
+  auto* caller =
+      make_class_with_methods("LCaller;", type::java_lang_Object(), {R"(
+    (method (public static) "LCaller;.use:()V"
+     (
+      (const v0 1)
+      (invoke-static (v0) "LSub;.g:(I)V")
+      (return-void)
+     )
+    )
+  )"});
+  auto* plain =
+      make_class_with_methods("LPlain;", type::java_lang_Object(), {R"(
+    (method (public static) "LPlain;.use:()V"
+     (
+      (const v0 1)
+      (invoke-static (v0) "LB;.h:(I)V")
+      (return-void)
+     )
+    )
+  )"});
+  const_cast<DexMethod*>(method_def("LCaller;.use:()V"))
+      ->rstate.set_no_optimizations();
+
+  auto pins = method::gather_signature_pins({b, sub, caller, plain});
+
+  EXPECT_FALSE(pins.can_change_signature(method_def("LB;.g:(I)V")));
+  EXPECT_TRUE(pins.can_change_signature(method_def("LB;.h:(I)V")));
+  EXPECT_TRUE(pins.can_change_signature(method_def("LPlain;.use:()V")));
+  EXPECT_FALSE(pins.can_change_signature(method_def("LCaller;.use:()V")));
+}
+
 // interface I { void kept(); void plain(); static void keptStatic() {} }
 // @interface A { int value(); }
 // class C { void kept() {} }

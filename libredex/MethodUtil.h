@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
@@ -277,6 +278,68 @@ class MethodHandlePins {
  * asserts that `scope` holds no handle.
  */
 [[nodiscard]] MethodHandlePins gather_method_handle_pins(const Scope& scope);
+
+/**
+ * The methods of a scope whose signature (name, prototype or whether it is
+ * static) no pass may change, because code that the pass cannot rewrite would
+ * still call the old signature: `gather_signature_pins` gathers it. A pass
+ * that changes a signature rewrites the invokes whose reference names the
+ * method; after `ResolveRefsPass` (`NoResolvablePureRefs`), those are all the
+ * invokes that resolve to it, except an invoke-super that resolves to an
+ * interface method, which can run it only when it is a default method (dex
+ * 037 and later). A method of the app is pinned when:
+ * - a method handle pins it (`MethodHandlePins`);
+ * - an invoke in `no_optimizations` code names it or resolves to it: a pass
+ *   must not rewrite that invoke to use a new signature, so the invoke would
+ *   still call the old one;
+ * - an invoke that resolves to no method may run it (see
+ *   `PossibleCallTargets`).
+ * `can_change_signature` also refuses a method that
+ * `method::can_change_signature` refuses (keep rules, native,
+ * `no_optimizations`, implementations created at run time).
+ * Calling a pinned virtual method can also run its overrides. A pass that
+ * changes a virtual method must change all the methods that a call of it may
+ * run, its overrides and the methods it overrides, together or not at all, as
+ * it must for every invoke it rewrites; so it refuses the whole group when
+ * one of them is pinned, and this does not list the overrides.
+ *
+ * Whether a method may take a particular new signature, without colliding
+ * with another method or a reflective lookup, is a separate question for the
+ * caller.
+ *
+ * The value is an immutable snapshot of the scope that it was gathered from,
+ * like `MethodHandlePins`, and has the same lifetime rules: gather it from the
+ * whole program where a decision needs it, keep it no longer than that
+ * operation, and gather it again after a change to code, to the identity or
+ * access of members or to the class hierarchy that can change what a call
+ * resolves to. Queries are const reads, safe from parallel walks.
+ */
+class SignaturePins {
+ public:
+  // Whether a pass may change the signature of `method`, given that it
+  // rewrites every invoke whose reference names `method`.
+  bool can_change_signature(const DexMethod* method) const {
+    return m_method_handle_pins.can_change_signature(method) &&
+           m_methods.count(method) == 0;
+  }
+
+ private:
+  SignaturePins(MethodHandlePins method_handle_pins,
+                InsertOnlyConcurrentSet<const DexMethod*> methods)
+      : m_method_handle_pins(std::move(method_handle_pins)),
+        m_methods(std::move(methods)) {}
+  friend SignaturePins gather_signature_pins(const Scope& scope);
+
+  MethodHandlePins m_method_handle_pins;
+  // The methods that calls pin.
+  InsertOnlyConcurrentSet<const DexMethod*> m_methods;
+};
+
+/**
+ * What the code, static field values and annotations in `scope` pin (see
+ * `SignaturePins`).
+ */
+[[nodiscard]] SignaturePins gather_signature_pins(const Scope& scope);
 
 using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
 

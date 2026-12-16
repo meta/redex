@@ -47,9 +47,7 @@ class RemoveArgs {
              const UnorderedSet<DexMethodRef*>& pure_methods,
              size_t iteration = 0)
       : m_scope(scope),
-        m_method_handle_pins(method::gather_method_handle_pins(scope)),
-        m_possible_targets_of_unknown_calls(
-            method::gather_possible_targets_of_unknown_calls(scope)),
+        m_signature_pins(method::gather_signature_pins(scope)),
         m_init_classes_with_side_effects(init_classes_with_side_effects),
         m_blocklist(blocklist),
         m_iteration(iteration),
@@ -58,9 +56,7 @@ class RemoveArgs {
 
  private:
   const Scope& m_scope;
-  const method::MethodHandlePins m_method_handle_pins;
-  const InsertOnlyConcurrentSet<const DexMethod*>
-      m_possible_targets_of_unknown_calls;
+  const method::SignaturePins m_signature_pins;
   InsertOnlyConcurrentMap<const DexMethod*, const DexMethod*>
       m_method_representative_map;
   InsertOnlyConcurrentMap<const DexMethod*, UnorderedSet<const DexMethod*>>
@@ -101,7 +97,6 @@ class RemoveArgs {
       const mog::Graph& override_graph,
       const UnorderedSet<DexType*>& no_devirtualize_annos);
   bool compute_remove_result(const DexMethod* method);
-  bool can_change_signature(const DexMethod* method) const;
 
   struct Entry {
     std::vector<cfg::InstructionIterator> dead_insns;

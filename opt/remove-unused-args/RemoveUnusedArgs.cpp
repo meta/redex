@@ -100,10 +100,9 @@ void RemoveArgs::gather_results_used() {
           auto* method = resolve_method(
               insn->get_method(), opcode_to_search(insn->opcode()), caller);
           // nullptr: the target is unknown. The methods such a call may run
-          // keep their signatures (`can_change_signature`), so their results
-          // stay. Because we only remove results for groups of related methods
-          // where every result can be removed, the logic works for true
-          // virtuals.
+          // keep their signatures (`SignaturePins`), so their results stay.
+          // Because we only remove results for groups of related methods where
+          // every result can be removed, the logic works for true virtuals.
           if (method == nullptr) {
             continue;
           }
@@ -172,7 +171,7 @@ void RemoveArgs::compute_reordered_protos(const mog::Graph& override_graph) {
        &defined_protos](DexMethod* caller) {
         auto* caller_proto = caller->get_proto();
         defined_protos.insert(caller_proto);
-        if (!can_change_signature(caller) ||
+        if (!m_signature_pins.can_change_signature(caller) ||
             has_any_parameter_annotation(caller)) {
           record_fixed_proto(caller_proto, 1);
         } else if (caller->is_virtual()) {
@@ -369,15 +368,6 @@ std::deque<uint16_t> live_args(const DexMethod* method,
     }
   }
   return live_args;
-}
-
-/**
- * Whether the definition of `method` allows changing its signature, and no
- * method handle or call with an unknown target fixes its prototype.
- */
-bool RemoveArgs::can_change_signature(const DexMethod* method) const {
-  return m_method_handle_pins.can_change_signature(method) &&
-         m_possible_targets_of_unknown_calls.count(method) == 0;
 }
 
 bool RemoveArgs::compute_remove_result(const DexMethod* method) {
@@ -582,7 +572,7 @@ void RemoveArgs::gather_updated_entries(
           // If we can't edit, just skip. Relies on L25: a framework method the
           // SDK does not declare is absent from the override graph, so it is
           // not in this group and does not stop the change.
-          if (!can_change_signature(m) ||
+          if (!m_signature_pins.can_change_signature(m) ||
               has_any_annotation(m, no_devirtualize_annos) ||
               has_any_parameter_annotation(m)) {
             return;
@@ -823,7 +813,12 @@ RemoveArgs::MethodStats RemoveArgs::update_method_protos(
 size_t RemoveArgs::update_callsite(IRInstruction* instr) {
   auto* method = instr->get_method()->as_def();
   if (method == nullptr) {
-    // TODO: Properly resolve method.
+    // A pure ref. After `ResolveRefsPass` (`NoResolvablePureRefs`), the call
+    // resolves to no method, and the methods that it may run keep their
+    // signatures (`SignaturePins`); or it resolves to an external method; or
+    // it is an invoke-super that resolves to an interface method, which can
+    // run a method of the app only when that method is a default method (dex
+    // 037 and later).
     return 0;
   };
 

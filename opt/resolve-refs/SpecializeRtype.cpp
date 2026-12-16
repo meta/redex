@@ -373,17 +373,15 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
   Timer t("specialize_rtype");
   const auto& override_graph = method_override_graph::build_graph(scope);
   InsertOnlyConcurrentMap<DexMethod*, const DexType*> virtual_roots;
-  // A method handle, or a call with an unknown target, names a method by a
-  // reference that specialization does not rewrite, so the methods that a
-  // handle pins and those that such a call may run keep their return type. A
-  // resolved invoke-super that ResolveRefs leaves naming another method needs
-  // the same and does not get it yet: dex 037 only (T300238161).
-  const auto method_handle_pins = method::gather_method_handle_pins(scope);
-  const auto possible_targets_of_unknown_calls =
-      method::gather_possible_targets_of_unknown_calls(scope);
+  // A method handle, a call with an unknown target and a call in
+  // no_optimizations code name a method by a reference that specialization
+  // does not rewrite, or must not, so the methods they pin keep their return
+  // type. A resolved invoke-super outside no_optimizations code that
+  // ResolveRefs leaves naming another method needs the same and does not get
+  // it yet: dex 037 only (T300238161).
+  const auto signature_pins = method::gather_signature_pins(scope);
   auto has_fixed_proto = [&](const DexMethod* meth) {
-    return method_handle_pins.contains(meth) ||
-           possible_targets_of_unknown_calls.count(meth) != 0;
+    return signature_pins.contains(meth);
   };
 
   // Preprocess the candidates to cut down the size of candidates.

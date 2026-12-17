@@ -39,11 +39,16 @@ depends on them.
   python3 check_derivation.py names.rec
   ```
 
-A change to the rendering or the derivation can change the stable names of
-the classes it affects. Before one, and before each Kotlin or D8 default
-flip, rerun the unit tests and the build-pair measurement. The measurement's
-harness (the pinned build pairs, source truth and scorer) is not checked in
-here; it lives with the measurement results its runs recorded.
+- `resolve_ref.py`: the reference resolver, the matching rule of Redex's
+  `stable_class_key::resolve` in Python (restated in its docstring); what
+  each list does with a match is its reader's policy.
+  A change to the rendering or the derivation can change the stable names of
+  the classes it affects; a change to the resolver changes which rows match. Before either, and before
+  each Kotlin or D8 default flip, rerun the unit tests and the build-pair
+  measurement. The measurement's harness (the pinned build pairs, source
+  truth and scorer) is not checked in here; it lives with the measurement
+  results its runs recorded.
+- `stable_name.py`: the text form, in pure Python.
 
 `buck2 test fbsource//fbandroid/native/redex/tools/stable_key_eval:`
 runs the unit tests.

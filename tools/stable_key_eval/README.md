@@ -16,13 +16,27 @@ depends on them.
   method, whose module suffix becomes `$MOD`. `--proguard-map=<map>`
   overrides the configuration's map. Two classes the map gives one name get
   two lines with that name, ordered by their names in the input dex; the
-  table does not say which is which. A run that fails leaves the output as
-  it was.
+  table does not say which is which. Every output is written in full before
+  any replaces its file, so a run that fails before that leaves the outputs
+  as they were. The renames are separate: if renaming the `--render` file
+  fails, the table has already been replaced. `--render=<file>` also writes
+  each class's canonical rendering and the inputs of its name.
 
   ```
   buck2 build fbsource//fbandroid/native/redex/tools/stable_key_eval:dump_strings
   dump_strings -j <jars> -p <proguard config> --config=<redex config> \
-    names.tsv <input dexes>
+    --render=names.rec names.tsv <input dexes>
+  ```
+
+- `check_derivation.py`: recomputes every name from the rendering with the
+  reference code in `ref/` (`v6key.py` and `fnv.c`: the hash, MinHash, kind
+  and base32 code of the prototype the stable-name rules were measured with,
+  reformatted, its compiler call made to fail on an error, its docstrings
+  corrected, its Kotlin function interface names read with ASCII digits only)
+  and fails on any byte that differs from what Redex wrote. Needs gcc.
+
+  ```
+  python3 check_derivation.py names.rec
   ```
 
 A change to the rendering or the derivation can change the stable names of

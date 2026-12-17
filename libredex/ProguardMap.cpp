@@ -115,6 +115,16 @@ bool literal(const char*& p, const char* s) {
   return rv;
 }
 
+// Reads the two names of a class line, such as `com.foo.A -> p.a:`. Returns
+// false for a member line, which starts with spaces. Nothing after the second
+// name is checked, not even the colon.
+bool parse_class_line(const std::string& line,
+                      std::string& classname,
+                      std::string& newname) {
+  const auto* p = line.c_str();
+  return id(p, classname) && literal(p, " -> ") && id(p, newname);
+}
+
 bool literal(const char*& p, char s) {
   if (*p == s) {
     ++p;
@@ -140,9 +150,8 @@ bool field_full_format(const char*& p, std::string& s) {
   if (!literal(p, ":")) {
     return false;
   }
-  if (!id(p, type, [](uint32_t s) {
-        return s == ' ' || s == '\n' || s == '\0';
-      })) {
+  if (!id(p, type,
+          [](uint32_t s) { return s == ' ' || s == '\n' || s == '\0'; })) {
     return false;
   }
 
@@ -177,9 +186,8 @@ bool method_full_format(const char*& p, std::string& s) {
     }
   }
 
-  if (!id(p, rtype, [](uint32_t s) {
-        return s == ' ' || s == '\n' || s == '\0';
-      })) {
+  if (!id(p, rtype,
+          [](uint32_t s) { return s == ' ' || s == '\n' || s == '\0'; })) {
     return false;
   }
 
@@ -237,7 +245,38 @@ ProguardMap::ProguardMap(const std::string& filename, bool use_new_rename_map) {
     parse_full_map(fp);
   } else {
     parse_proguard_map(fp);
+    m_proguard_map_file = filename;
   }
+}
+
+UnorderedMap<std::string, std::string> ProguardMap::read_class_entries() const {
+  UnorderedMap<std::string, std::string> entries;
+  if (m_proguard_map_file.empty()) {
+    return entries;
+  }
+  std::ifstream fp(m_proguard_map_file);
+  always_assert_log(fp, "Can't open proguard map: %s\n",
+                    m_proguard_map_file.c_str());
+  std::string* entry = nullptr;
+  std::string line;
+  std::string classname;
+  std::string newname;
+  while (std::getline(fp, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (parse_class_line(line, classname, newname)) {
+      entry = &entries[convert_type(newname)];
+      entry->clear();
+    }
+    if (entry != nullptr) {
+      *entry += line;
+      *entry += '\n';
+    }
+  }
+  always_assert_log(!fp.bad(), "Can't read proguard map: %s\n",
+                    m_proguard_map_file.c_str());
+  return entries;
 }
 
 std::string ProguardMap::translate_class(const std::string& cls) const {
@@ -448,14 +487,7 @@ bool ProguardMap::parse_method_full_format(const std::string& line) {
 bool ProguardMap::parse_class(const std::string& line) {
   std::string classname;
   std::string newname;
-  const auto* p = line.c_str();
-  if (!id(p, classname)) {
-    return false;
-  }
-  if (!literal(p, " -> ")) {
-    return false;
-  }
-  if (!id(p, newname)) {
+  if (!parse_class_line(line, classname, newname)) {
     return false;
   }
   m_currClass = convert_type(classname);

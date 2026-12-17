@@ -105,6 +105,27 @@ struct ProguardMap {
     return m_classMap.empty() && m_fieldMap.empty() && m_methodMap.empty();
   }
 
+  /**
+   * Returns the text of each class's entry in the ProGuard map file that this
+   * map was read from. The key is the class's obfuscated name as a type
+   * descriptor: `p.a` is `Lp/a;`.
+   *
+   * An entry is a class line and every line after it, up to the next class
+   * line or the end of the file. Lines before the first class line belong to
+   * no entry. Each line keeps its text, including method line ranges, which
+   * can tell apart methods with the same obfuscated name when the ranges
+   * differ. Only line ends change: a
+   * `\r\n` becomes `\n`, and a missing final `\n` is added. If two class
+   * lines give the same obfuscated name, the later entry wins, as it does in
+   * `deobfuscate_class`.
+   *
+   * An empty path, a stream or a file in Redex's own format
+   * (`use_new_rename_map`) gives no entries. Otherwise each call reopens the
+   * ProGuard map file and aborts if it cannot be opened or read. Name lookups
+   * still use the tables built when the map was read.
+   */
+  UnorderedMap<std::string, std::string> read_class_entries() const;
+
   bool is_special_interface(const std::string& type) const {
     return m_pg_coalesced_interfaces.find(type) !=
            m_pg_coalesced_interfaces.end();
@@ -148,6 +169,10 @@ struct ProguardMap {
 
   std::string m_currClass;
   std::string m_currNewClass;
+
+  // The path `read_class_entries()` reads again; empty when the map has no
+  // ProGuard map file.
+  std::string m_proguard_map_file;
 };
 
 /**

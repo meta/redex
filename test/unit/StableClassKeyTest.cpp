@@ -2145,3 +2145,314 @@ TEST_F(StableClassKeyTest, key_file_lines_leave_out_names_read_as_stable) {
             (std::vector<std::pair<std::string, std::string>>{
                 {"LHost;", "LHost;"}, {"LHost;", names.at(e).descriptor()}}));
 }
+
+namespace {
+
+// Keeps the first `equal` base slots and offsets the rest, so two results with
+// different offsets agree only on their common unchanged slots.
+std::array<uint8_t, SKETCH_SLOTS> slots_like(size_t equal,
+                                             size_t offset = 100) {
+  std::array<uint8_t, SKETCH_SLOTS> out{};
+  for (size_t j = 0; j < SKETCH_SLOTS; ++j) {
+    out[j] = static_cast<uint8_t>(j < equal ? j : j + offset);
+  }
+  return out;
+}
+
+std::array<uint8_t, SKETCH_SLOTS> base_slots() { return slots_like(32); }
+
+StableName synthetic_name(uint64_t body,
+                          std::array<uint8_t, SKETCH_SLOTS> sketch,
+                          std::string prefix = "a/Feed",
+                          uint32_t site = 7,
+                          uint64_t host = 100) {
+  StableName n;
+  n.prefix = std::move(prefix);
+  n.body = body;
+  n.kind = Kind::ANONYMOUS;
+  n.site = site;
+  n.host = host;
+  n.sketch = sketch;
+  return n;
+}
+
+// The resolutions of `rows` on `build`. Every class of `build` has `items`
+// sketch items, unless `items_of` gives it its own count.
+std::map<std::string, Resolution> resolve_rows(
+    const UnorderedMap<const DexClass*, StableName>& build,
+    const std::vector<StableName>& rows,
+    ResolveMode mode = ResolveMode::ALL_STEPS,
+    uint32_t items = 64,
+    const UnorderedMap<const DexClass*, uint32_t>& items_of = {}) {
+  std::vector<std::string> texts;
+  texts.reserve(rows.size());
+  for (const auto& r : rows) {
+    texts.push_back(r.descriptor());
+  }
+  UnorderedMap<const DexClass*, uint32_t> sketch_items;
+  for (const auto& [cls, _] : UnorderedIterable(build)) {
+    auto own = items_of.find(cls);
+    sketch_items.emplace(cls, own == items_of.end() ? items : own->second);
+  }
+  return resolve(texts, Index(build, sketch_items), mode);
+}
+
+} // namespace
+
+TEST_F(StableClassKeyTest, outer_class_of_a_prefix) {
+  EXPECT_EQ(outer_class("a/Feed$bind"), "a/Feed");
+  EXPECT_EQ(outer_class("a/Feed$"), "a/Feed");
+  EXPECT_EQ(outer_class("p$gen/Feed$begin"), "p$gen/Feed");
+  EXPECT_EQ(outer_class("a/$Feed$run"), "a/$Feed");
+  EXPECT_EQ(outer_class("Feed$bind"), "Feed");
+  EXPECT_EQ(outer_class("a/Feed"), "a/Feed");
+}
+
+// `compute_all` with sketch item counts: one per named class, as the
+// renderer counts them, ready for an `Index`.
+TEST_F(StableClassKeyTest, compute_all_counts_sketch_items) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* b = make_class(runnable("LOuter$2;"));
+  Scope scope{a, b};
+  UnorderedMap<const DexClass*, uint32_t> items;
+  // `compute_all` replaces what the map held.
+  auto* c = make_class(runnable("LOther;"));
+  items.emplace(a, 999);
+  items.emplace(c, 999);
+  auto names = compute_all(scope, &items);
+  ASSERT_EQ(items.size(), names.size());
+  Renderer renderer(scope);
+  for (const auto* cls : scope) {
+    ASSERT_NE(items.find(cls), items.end());
+    EXPECT_EQ(items.at(cls), renderer.render(cls).sketch_tokens.size());
+  }
+  Index index(names, items);
+  EXPECT_EQ(resolve({names.at(a).descriptor()}, index, ResolveMode::ALL_STEPS)
+                .begin()
+                ->second.match,
+            Match::EXACT);
+}
+
+TEST_F(StableClassKeyTest, resolver_steps) {
+  auto* c1 = make_class(runnable("La/Feed$1;"));
+  auto* c2 = make_class(runnable("La/Feed$2;"));
+  auto* c3 = make_class(runnable("La/Feed$start$1;"));
+  auto resolve_one = [](const UnorderedMap<const DexClass*, StableName>& build,
+                        const std::vector<StableName>& rows,
+                        ResolveMode mode = ResolveMode::ALL_STEPS,
+                        uint32_t items = 64) {
+    return resolve_rows(build, rows, mode, items).at(rows[0].descriptor());
+  };
+
+  // Lone candidate: taken without a sketch check.
+  auto res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+                         {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SITE);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+
+  // A claimed clear best match: a duplicate, never redirected to the
+  // runner-up, which agrees with the row on 22 of 32 slots and would be a
+  // clear pick on its own.
+  res = resolve_one(
+      {{c1, synthetic_name(9, slots_like(30))},
+       {c2, synthetic_name(3, slots_like(22, 50))}},
+      {synthetic_name(1, base_slots()), synthetic_name(9, slots_like(30))});
+  EXPECT_EQ(res.match, Match::DUPLICATE);
+  EXPECT_TRUE(res.classes.empty());
+  res = resolve_one({{c1, synthetic_name(9, slots_like(0))},
+                     {c2, synthetic_name(3, slots_like(22, 50))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c2});
+
+  // A claimed best inside a tie: ambiguous.
+  res = resolve_one(
+      {{c1, synthetic_name(8, slots_like(20))},
+       {c2, synthetic_name(9, slots_like(20))}},
+      {synthetic_name(1, base_slots()), synthetic_name(8, slots_like(20))});
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+
+  res = resolve_one({{c1, synthetic_name(8, slots_like(24))},
+                     {c2, synthetic_name(9, slots_like(8))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+  res = resolve_one({{c1, synthetic_name(8, slots_like(24))},
+                     {c2, synthetic_name(9, slots_like(22))}},
+                    {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+
+  // A 6-slot lead (0.19) is a pick at 64 items. At 6 items the margin is
+  // 2 / (6 + 2) = 0.25, so 6 slots fail and 9 slots (0.28) pass.
+  UnorderedMap<const DexClass*, StableName> close = {
+      {c1, synthetic_name(8, slots_like(27))},
+      {c2, synthetic_name(9, slots_like(21))}};
+  res = resolve_one(close, {synthetic_name(1, base_slots())});
+  EXPECT_EQ(res.match, Match::SKETCH);
+  res = resolve_one(close, {synthetic_name(1, base_slots())},
+                    ResolveMode::ALL_STEPS, 6);
+  EXPECT_EQ(res.match, Match::AMBIGUOUS);
+  res =
+      resolve_one({{c1, synthetic_name(8, slots_like(27))},
+                   {c2, synthetic_name(9, slots_like(18))}},
+                  {synthetic_name(1, base_slots())}, ResolveMode::ALL_STEPS, 6);
+  EXPECT_EQ(res.match, Match::SKETCH);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+  // Only the best class's item count sets the margin: with 64 items on the best
+  // class and 6 on the runner-up the lead passes; with the counts swapped it
+  // fails.
+  auto lead = [&](uint32_t best_items, uint32_t runner_up_items) {
+    return resolve_rows(close, {synthetic_name(1, base_slots())},
+                        ResolveMode::ALL_STEPS, 64,
+                        {{c1, best_items}, {c2, runner_up_items}})
+        .at(synthetic_name(1, base_slots()).descriptor())
+        .match;
+  };
+  EXPECT_EQ(lead(64, 6), Match::SKETCH);
+  EXPECT_EQ(lead(6, 64), Match::AMBIGUOUS);
+
+  // Outer, only when the row's site has no class.
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100)});
+  EXPECT_EQ(res.match, Match::OUTER);
+  EXPECT_EQ(res.classes, std::vector<const DexClass*>{c3});
+  // Not when another row has that outer class and host, nor when two classes
+  // of the outer class have it.
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+       synthetic_name(2, base_slots(), "a/Feed$go", 8, 100)});
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+  res = resolve_one(
+      {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)},
+       {c1, synthetic_name(6, base_slots(), "a/Feed$stop", 98, 100)}},
+      {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100)});
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+
+  // Two rows compete for one class. If their scores are within the margin,
+  // neither gets it; otherwise only the higher-scoring row does. Row order
+  // changes neither result. A dropped row gets no class.
+  auto resolve_all = [](const UnorderedMap<const DexClass*, StableName>& build,
+                        const std::vector<StableName>& rows) {
+    auto out = resolve_rows(build, rows);
+    std::vector<Match> matches;
+    matches.reserve(rows.size());
+    for (const auto& r : rows) {
+      const auto& res = out.at(r.descriptor());
+      matches.push_back(res.match);
+      bool placed = res.match == Match::EXACT || res.match == Match::SITE ||
+                    res.match == Match::SKETCH || res.match == Match::OUTER;
+      EXPECT_EQ(res.classes.empty(), !placed) << r.str();
+    }
+    return matches;
+  };
+  UnorderedMap<const DexClass*, StableName> one_class{
+      {c1, synthetic_name(9, slots_like(24))}};
+  auto best = synthetic_name(1, base_slots());
+  auto close_rival = synthetic_name(2, slots_like(23, 50));
+  auto far_rival = synthetic_name(3, slots_like(16, 50));
+  EXPECT_EQ(resolve_all(one_class, {best, close_rival}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {close_rival, best}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {best, far_rival}),
+            (std::vector<Match>{Match::SKETCH, Match::AMBIGUOUS}));
+  EXPECT_EQ(resolve_all(one_class, {far_rival, best}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::SKETCH}));
+  // Below the floor (15 of 32 slots), even with no close rival.
+  EXPECT_EQ(resolve_all({{c1, synthetic_name(9, slots_like(15))}},
+                        {best, synthetic_name(4, slots_like(0, 50))}),
+            (std::vector<Match>{Match::AMBIGUOUS, Match::AMBIGUOUS}));
+  // A claimed class with no runner-up: the row drops as `DUPLICATE` when the
+  // class is its clear match (16 of 32 slots), as `AMBIGUOUS` below the
+  // floor (15).
+  for (const auto& [equal, expected] :
+       {std::pair<size_t, Match>{16, Match::DUPLICATE},
+        std::pair<size_t, Match>{15, Match::AMBIGUOUS}}) {
+    auto claimant = synthetic_name(9, slots_like(equal));
+    EXPECT_EQ(resolve_all({{c1, claimant}}, {claimant, best}),
+              (std::vector<Match>{Match::EXACT, expected}))
+        << equal;
+  }
+  // A row repeated in a list is one row, not its own rival.
+  EXPECT_EQ(resolve_all({{c1, synthetic_name(2, slots_like(0))}}, {best, best}),
+            (std::vector<Match>{Match::SITE, Match::SITE}));
+  // A row whose site has classes never takes the outer step, even when it is
+  // ambiguous there and the outer step would find one class; the same row
+  // without the site's classes takes the outer step. The site's classes have
+  // other hosts, so the host has one candidate either way.
+  auto renamed_site = synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100);
+  auto outer = synthetic_name(5, base_slots(), "a/Feed$start", 99, 100);
+  EXPECT_EQ(
+      resolve_all(
+          {{c1, synthetic_name(8, slots_like(24), "a/Feed$begin", 7, 101)},
+           {c2, synthetic_name(9, slots_like(24), "a/Feed$begin", 7, 102)},
+           {c3, outer}},
+          {renamed_site}),
+      std::vector<Match>{Match::AMBIGUOUS});
+  EXPECT_EQ(resolve_all({{c3, outer}}, {renamed_site}),
+            std::vector<Match>{Match::OUTER});
+  // The outer step skips a class another row's exact match claimed.
+  EXPECT_EQ(
+      resolve_all(
+          {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+          {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+           synthetic_name(5, base_slots(), "a/Feed$start", 99, 555)}),
+      (std::vector<Match>{Match::UNMATCHED, Match::EXACT}));
+  // Nor a class another row's site step took.
+  EXPECT_EQ(
+      resolve_all(
+          {{c3, synthetic_name(5, base_slots(), "a/Feed$start", 99, 100)}},
+          {synthetic_name(1, base_slots(), "a/Feed$begin", 7, 100),
+           synthetic_name(6, base_slots(), "a/Feed$start", 99, 555)}),
+      (std::vector<Match>{Match::UNMATCHED, Match::SITE}));
+
+  UnorderedMap<const DexClass*, uint32_t> items{{c1, 64}};
+  UnorderedMap<const DexClass*, StableName> one{
+      {c1, synthetic_name(1, base_slots())}};
+  auto malformed = synthetic_name(1, base_slots()).descriptor();
+  malformed.insert(malformed.size() - 1, "a");
+  EXPECT_EQ(resolve({malformed}, Index(one, items), ResolveMode::ALL_STEPS)
+                .at(malformed)
+                .match,
+            Match::UNMATCHED);
+
+  res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+                    {synthetic_name(1, base_slots())}, ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.match, Match::UNMATCHED);
+  res = resolve_one({{c1, synthetic_name(1, base_slots())},
+                     {c2, synthetic_name(1, base_slots())}},
+                    {synthetic_name(1, base_slots())}, ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.match, Match::EXACT);
+  EXPECT_EQ(res.classes, (std::vector<const DexClass*>{c1, c2}));
+}
+
+// Exact twins that a ProGuard map gives one input class name come in the
+// order of their names in the input dex.
+TEST_F(StableClassKeyTest, twins_with_one_input_name_order_by_dex_name) {
+  auto* c9 = make_class(runnable("La/Feed$9;"));
+  auto* c8 = make_class(runnable("La/Feed$8;"));
+  c9->set_deobfuscated_name("La/Feed$1;");
+  c8->set_deobfuscated_name("La/Feed$1;");
+  auto row = synthetic_name(1, base_slots());
+  auto res = resolve_rows({{c9, row}, {c8, row}}, {row}).at(row.descriptor());
+  EXPECT_EQ(res.match, Match::EXACT);
+  EXPECT_EQ(res.classes, (std::vector<const DexClass*>{c8, c9}));
+}
+
+// A ProGuard map can restore a name dex cannot spell, such as the lambda
+// `p.Feed!$bind$1` of a Kotlin class named `Feed!`. Its stable name still
+// matches exactly in the build that wrote it.
+TEST_F(StableClassKeyTest, prefix_with_a_character_dex_forbids_matches) {
+  auto* cls = make_class(runnable("Lv/a;"));
+  cls->set_deobfuscated_name("Lp/Feed!$bind$1;");
+  Scope scope{cls};
+  UnorderedMap<const DexClass*, uint32_t> items;
+  auto names = compute_all(scope, &items);
+  ASSERT_EQ(names.size(), 1u);
+  auto row = names.at(cls).descriptor();
+  auto res = resolve({row}, Index(names, items), ResolveMode::EXACT_ONLY);
+  EXPECT_EQ(res.at(row).match, Match::EXACT);
+  EXPECT_EQ(res.at(row).classes, std::vector<const DexClass*>{cls});
+}

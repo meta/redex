@@ -1549,26 +1549,214 @@ std::optional<std::string_view> class_prefix(const DexClass* cls) {
 }
 
 std::optional<StableName> compute(const Renderer& renderer,
-                                  const DexClass* cls) {
+                                  const DexClass* cls,
+                                  uint32_t* sketch_items) {
   auto prefix = class_prefix(cls);
   if (!prefix) {
     return std::nullopt;
   }
-  return derive(*prefix, renderer.render(cls));
+  auto rendering = renderer.render(cls);
+  if (sketch_items != nullptr) {
+    *sketch_items = static_cast<uint32_t>(rendering.sketch_tokens.size());
+  }
+  return derive(*prefix, rendering);
 }
 
-UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope) {
+UnorderedMap<const DexClass*, StableName> compute_all(
+    const Scope& scope, UnorderedMap<const DexClass*, uint32_t>* sketch_items) {
+  if (sketch_items != nullptr) {
+    sketch_items->clear();
+  }
   Renderer renderer(scope);
-  InsertOnlyConcurrentMap<const DexClass*, StableName> names;
+  InsertOnlyConcurrentMap<const DexClass*, std::pair<StableName, uint32_t>>
+      names;
   walk::parallel::classes(scope, [&](DexClass* cls) {
-    if (auto name = compute(renderer, cls)) {
-      names.emplace(cls, std::move(*name));
+    uint32_t items = 0;
+    if (auto name = compute(renderer, cls, &items)) {
+      names.emplace(cls, std::make_pair(std::move(*name), items));
     }
   });
   UnorderedMap<const DexClass*, StableName> result;
   result.reserve(names.size());
-  insert_unordered_iterable(result, names);
+  for (auto& [cls, name_and_items] : UnorderedIterable(names)) {
+    result.emplace(cls, name_and_items.first);
+    if (sketch_items != nullptr) {
+      sketch_items->emplace(cls, name_and_items.second);
+    }
+  }
   return result;
+}
+
+Index::Index(const UnorderedMap<const DexClass*, StableName>& names,
+             const UnorderedMap<const DexClass*, uint32_t>& sketch_items) {
+  m_entries.reserve(names.size());
+  for (const auto& [cls, name] : UnorderedIterable(names)) {
+    auto items = sketch_items.find(cls);
+    always_assert_log(items != sketch_items.end(),
+                      "No sketch item count for %s", SHOW(cls));
+    m_entries.push_back({cls, &name, items->second});
+  }
+  // Sort by deobfuscated name. When a ProGuard map gives two classes one name,
+  // order them by their dex names (`compare_dexclasses`); those are the input's
+  // names only if the index is built before any pass renames a class.
+  std::sort(m_entries.begin(), m_entries.end(),
+            [](const Entry& a, const Entry& b) {
+              auto na = deobfuscated_name(a.cls);
+              auto nb = deobfuscated_name(b.cls);
+              return na != nb ? na < nb : compare_dexclasses(a.cls, b.cls);
+            });
+  for (const auto& e : m_entries) {
+    const auto& n = *e.stable_name;
+    m_by_body[{n.prefix, n.body}].push_back(&e);
+    m_by_site[{n.prefix, n.kind, n.site}].push_back(&e);
+    m_by_host[{std::string(outer_class(n.prefix)), n.host}].push_back(&e);
+  }
+}
+
+std::string_view outer_class(std::string_view prefix) {
+  auto slash = prefix.rfind('/');
+  size_t simple = slash == std::string_view::npos ? 0 : slash + 1;
+  // A package may contain `$`; the simple name's first segment ends at the
+  // first `$` after its first character (as for `ordinal_prefix`).
+  return prefix.substr(0, prefix.find('$', simple + 1));
+}
+
+namespace {
+
+constexpr double FLOOR = 0.5;
+constexpr double MARGIN = 0.1;
+
+template <typename Map, typename Key>
+const typename Map::mapped_type* find_entries(const Map& map, const Key& key) {
+  auto it = map.find(key);
+  return it == map.end() ? nullptr : &it->second;
+}
+
+template <typename Entries>
+std::vector<const DexClass*> classes_of(const Entries& entries) {
+  std::vector<const DexClass*> out;
+  out.reserve(entries.size());
+  for (const auto* e : entries) {
+    out.push_back(e->cls);
+  }
+  return out;
+}
+
+} // namespace
+
+std::map<std::string, Resolution> resolve(const std::vector<std::string>& rows,
+                                          const Index& index,
+                                          ResolveMode mode) {
+  std::map<std::string, Resolution> out;
+  std::map<std::string, StableName> parsed;
+  for (const auto& row : rows) {
+    if (out.count(row) != 0) {
+      continue;
+    }
+    out[row];
+    if (auto name = StableName::parse_descriptor(row)) {
+      parsed.emplace(row, std::move(*name));
+    }
+  }
+
+  UnorderedSet<const DexClass*> claimed;
+  std::vector<const std::string*> unresolved;
+  for (const auto& [row, name] : parsed) {
+    const auto* found =
+        find_entries(index.m_by_body, std::make_pair(name.prefix, name.body));
+    if (found != nullptr) {
+      auto& res = out[row];
+      res.classes = classes_of(*found);
+      res.match = Match::EXACT;
+      for (const auto* c : res.classes) {
+        claimed.insert(c);
+      }
+    } else {
+      unresolved.push_back(&row);
+    }
+  }
+  if (mode == ResolveMode::EXACT_ONLY) {
+    return out;
+  }
+
+  // Site and sketch, against the exact step's claims only.
+  using SiteKey = std::tuple<std::string, Kind, uint32_t>;
+  auto site_key = [](const StableName& n) {
+    return SiteKey{n.prefix, n.kind, n.site};
+  };
+  std::map<SiteKey, std::vector<const std::string*>> rows_at_site;
+  for (const auto* row : unresolved) {
+    rows_at_site[site_key(parsed.at(*row))].push_back(row);
+  }
+  std::vector<std::pair<const std::string*, Resolution>> picks;
+  std::vector<const std::string*> no_site;
+  for (const auto* row : unresolved) {
+    const auto& name = parsed.at(*row);
+    const auto* site = find_entries(index.m_by_site, site_key(name));
+    if (site == nullptr) {
+      no_site.push_back(row);
+      continue;
+    }
+    const auto& at_site = rows_at_site.at(site_key(name));
+    bool rivals = at_site.size() > 1;
+    if (site->size() == 1 && !rivals && !claimed.contains((*site)[0]->cls)) {
+      picks.emplace_back(row, Resolution{{(*site)[0]->cls}, Match::SITE});
+      continue;
+    }
+    const Index::Entry* best = nullptr;
+    double s1 = -1;
+    double s2 = 0;
+    for (const auto* e : *site) {
+      double s = name.similarity(*e->stable_name);
+      if (s > s1) {
+        s2 = std::max(s2, s1);
+        s1 = s;
+        best = e;
+      } else {
+        s2 = std::max(s2, s);
+      }
+    }
+    double rival = 0;
+    for (const auto* other : at_site) {
+      if (other != row) {
+        rival =
+            std::max(rival, parsed.at(*other).similarity(*best->stable_name));
+      }
+    }
+    // One changed item can affect a larger share of a small class's sketch.
+    // Require a larger lead for small candidates. The row has no item count, so
+    // use the best candidate's count.
+    double margin = std::max(MARGIN, 2.0 / (best->sketch_items + 2.0));
+    bool clear = s1 >= FLOOR && s1 - s2 >= margin && s1 - rival >= margin;
+    if (claimed.contains(best->cls)) {
+      out[*row].match = clear ? Match::DUPLICATE : Match::AMBIGUOUS;
+    } else if (clear) {
+      picks.emplace_back(row, Resolution{{best->cls}, Match::SKETCH});
+    } else {
+      out[*row].match = Match::AMBIGUOUS;
+    }
+  }
+  for (auto& [row, res] : picks) {
+    claimed.insert(res.classes[0]);
+    out[*row] = std::move(res);
+  }
+
+  // Outer, only for rows whose site has no class.
+  std::map<std::pair<std::string, uint64_t>, size_t> rows_with_host;
+  for (const auto& [row, name] : parsed) {
+    ++rows_with_host[{std::string(outer_class(name.prefix)), name.host}];
+  }
+  for (const auto* row : no_site) {
+    const auto& name = parsed.at(*row);
+    std::pair<std::string, uint64_t> key{std::string(outer_class(name.prefix)),
+                                         name.host};
+    const auto* host = find_entries(index.m_by_host, key);
+    if (host != nullptr && host->size() == 1 &&
+        !claimed.contains((*host)[0]->cls) && rows_with_host.at(key) == 1) {
+      out[*row] = Resolution{{(*host)[0]->cls}, Match::OUTER};
+    }
+  }
+  return out;
 }
 
 namespace {

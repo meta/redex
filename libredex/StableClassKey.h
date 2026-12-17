@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -327,13 +329,141 @@ StableName derive(std::string_view prefix, const Rendering& rendering);
 std::optional<std::string_view> class_prefix(const DexClass* cls);
 
 // The stable name of `cls`, or nullopt when its name carries no compiler
-// ordinal.
+// ordinal. With `sketch_items`, also stores there the sketch item count
+// (`Rendering::sketch_tokens`) of the class's rendering whenever it returns a
+// name.
 std::optional<StableName> compute(const Renderer& renderer,
-                                  const DexClass* cls);
+                                  const DexClass* cls,
+                                  uint32_t* sketch_items = nullptr);
 
-// Stable names of every class of `scope` whose name carries a compiler
-// ordinal. Requires linear code.
-UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
+// Stable names of every class of `scope` whose name carries a compiler ordinal.
+// Requires linear code. With `sketch_items`, clears it and stores one sketch
+// item count per named class; `Index` needs them for the sketch margin.
+UnorderedMap<const DexClass*, StableName> compute_all(
+    const Scope& scope,
+    UnorderedMap<const DexClass*, uint32_t>* sketch_items = nullptr);
+
+/*
+ * The resolver: maps the stable-name rows of one list to classes of the build
+ * Redex optimizes. Call it once per logical list (one betamap, say), before
+ * merging lists and before translating names with a ProGuard map, so that only
+ * rows of the same list compete. A row that is not a valid stable name comes
+ * back `UNMATCHED`; readers look up ordinary class names themselves.
+ *
+ * A match is evidence, not identity. `EXACT` needs the same prefix and body
+ * digest, a hash of a rendering that names other classes by their simple names,
+ * so code that calls `p.Hooks.hit()` matches code that calls `q.Hooks.hit()`. A
+ * site is the prefix, kind and hash of the declaring method's name, so
+ * overloads share a site. The outer class (`outer_class`) is a spelling rule,
+ * not proof of nesting: unrelated top-level classes `Feed$East` and `Feed$West`
+ * both give `Feed`.
+ *
+ * Steps:
+ * 1. Distinct rows first: a row repeated in a list is resolved once.
+ * 2. Exact: every class with the row's prefix and body (twins included).
+ *    Those classes are claimed.
+ * 3. Site, for a row step 2 left, among the classes with its prefix, kind and
+ *    site: a lone unclaimed class at the site, with no other unresolved row
+ *    there, is taken as is (`SITE`). Otherwise the best class must match at
+ *    least half the slots. This row must beat its runner-up class by at least
+ *    the margin. On the best class, it must also beat every other unresolved
+ *    row at this site by that margin. A tie for best does not produce a
+ *    `SKETCH` match. The margin is max(0.1, 2 / (n + 2)) for the best class's n
+ *    sketch items, a heuristic chosen by measurement: one edited item can
+ *    change a larger share of a small class's sketch. A lead that is convincing
+ *    for a large class can therefore occur by chance for a small one. The row's
+ *    own count is not in its name; the best class's stands for it. From 18
+ *    items on, the margin is 0.1. A claimed best class drops the row, as a
+ *    `DUPLICATE` when it is the row's clear match (the row may be an older
+ *    version of a class another row names) and as `AMBIGUOUS` otherwise; the
+ *    row is never redirected to the runner-up. A row whose site has any class
+ *    is resolved here or dropped.
+ *    Step 3 decides every row against step 2's claims only, so row order does
+ *    not matter. Example: a list holds rows for two older versions of a class
+ *    and the build has a third. No row is exact, and if both rows rank that
+ *    class first within the margin of each other, neither takes it: the rows
+ *    alone cannot tell one class from two.
+ * 4. Outer, only for a row whose site has no class: if exactly one class has
+ *    the row's outer class and host digest, no earlier step claimed it, and no
+ *    other row of the list has that outer class and host digest, the row takes
+ *    it (`OUTER`).
+ * 5. Anything else is `UNMATCHED`.
+ * `EXACT_ONLY` stops after step 2, for lists where a wrong class would move
+ * a class the app does load into the dex files for rarely used classes, or
+ * keep in place one that should move, such as a dead-class list and its
+ * blocklist.
+ */
+enum class Match : uint8_t {
+  EXACT,
+  SITE,
+  SKETCH,
+  OUTER,
+  DUPLICATE,
+  AMBIGUOUS,
+  UNMATCHED,
+};
+
+enum class ResolveMode : uint8_t { ALL_STEPS, EXACT_ONLY };
+
+struct Resolution {
+  // Sorted by input class name, ties by name in the dex (`Index`); empty unless
+  // `match` is EXACT, SITE, SKETCH or OUTER.
+  std::vector<const DexClass*> classes;
+  Match match{Match::UNMATCHED};
+};
+
+class Index;
+
+// Resolves the distinct stable-name rows of one list (each in descriptor
+// form; a row `parse_descriptor` rejects is UNMATCHED).
+std::map<std::string, Resolution> resolve(const std::vector<std::string>& rows,
+                                          const Index& index,
+                                          ResolveMode mode);
+
+// Stable names of one build's input classes, indexed for the resolver.
+// `sketch_items` has an entry for every class of `names` (`compute_all`).
+// `names` must outlive the index and stay unchanged. The index also points into
+// itself, so it cannot be copied or moved. Only `resolve` reads it. Its
+// constructor sorts classes by deobfuscated name, ties by dex name, so build it
+// before any pass renames a class.
+class Index {
+ public:
+  Index(const UnorderedMap<const DexClass*, StableName>& names,
+        const UnorderedMap<const DexClass*, uint32_t>& sketch_items);
+  // The index points into `names`: a temporary would dangle.
+  Index(UnorderedMap<const DexClass*, StableName>&&,
+        const UnorderedMap<const DexClass*, uint32_t>&) = delete;
+  Index(const Index&) = delete;
+  Index& operator=(const Index&) = delete;
+
+ private:
+  friend std::map<std::string, Resolution> resolve(
+      const std::vector<std::string>& rows,
+      const Index& index,
+      ResolveMode mode);
+
+  struct Entry {
+    const DexClass* cls;
+    const StableName* stable_name;
+    uint32_t sketch_items;
+  };
+
+  // Owns the entries the maps below point to.
+  std::vector<Entry> m_entries;
+  // Entries by (prefix, body), (prefix, kind, site) and (outer class, host),
+  // each sorted by input class name.
+  std::map<std::pair<std::string, uint64_t>, std::vector<const Entry*>>
+      m_by_body;
+  std::map<std::tuple<std::string, Kind, uint32_t>, std::vector<const Entry*>>
+      m_by_site;
+  std::map<std::pair<std::string, uint64_t>, std::vector<const Entry*>>
+      m_by_host;
+};
+
+// The outer-class key the outer step matches on: the prefix up to the first `$`
+// after the simple name's first character (`com/x/Feed$bind` -> `com/x/Feed`; a
+// package may contain `$`).
+std::string_view outer_class(std::string_view prefix);
 
 /*
  * Records that `member` was merged into `survivor` and removed, so callers

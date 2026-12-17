@@ -992,35 +992,35 @@ class ClassRenderer {
       return "null";
     case DEVT_STRING:
       return "s:" +
-             quoted(static_cast<const DexEncodedValueString*>(v)->string());
+             quoted(dynamic_cast<const DexEncodedValueString*>(v)->string());
     case DEVT_TYPE:
-      return "t:" + type(static_cast<const DexEncodedValueType*>(v)->type());
+      return "t:" + type(dynamic_cast<const DexEncodedValueType*>(v)->type());
     case DEVT_FIELD:
     case DEVT_ENUM: {
-      const auto* f = static_cast<const DexEncodedValueField*>(v)->field();
+      const auto* f = dynamic_cast<const DexEncodedValueField*>(v)->field();
       return field(f, resolve_field(f, FieldSearch::Any));
     }
     case DEVT_METHOD: {
-      auto* m = static_cast<const DexEncodedValueMethod*>(v)->method();
+      auto* m = dynamic_cast<const DexEncodedValueMethod*>(v)->method();
       return method(m, resolve_method(m, MethodSearch::Any));
     }
     case DEVT_METHOD_TYPE:
       return "p:" +
-             proto(static_cast<const DexEncodedValueMethodType*>(v)->proto());
+             proto(dynamic_cast<const DexEncodedValueMethodType*>(v)->proto());
     case DEVT_METHOD_HANDLE:
       return method_handle(
-          static_cast<const DexEncodedValueMethodHandle*>(v)->methodhandle());
+          dynamic_cast<const DexEncodedValueMethodHandle*>(v)->methodhandle());
     case DEVT_ARRAY: {
       std::string out = "[";
       for (const auto& e :
-           *static_cast<const DexEncodedValueArray*>(v)->evalues()) {
+           *dynamic_cast<const DexEncodedValueArray*>(v)->evalues()) {
         out += value(e.get());
         out += ",";
       }
       return out + "]";
     }
     case DEVT_ANNOTATION: {
-      const auto* a = static_cast<const DexEncodedValueAnnotation*>(v);
+      const auto* a = dynamic_cast<const DexEncodedValueAnnotation*>(v);
       return "@" + type(a->type()) + elements(a->annotations());
     }
     case DEVT_BYTE:
@@ -1454,7 +1454,7 @@ Rendering Renderer::render(const DexClass* cls) const {
             continue;
           }
           auto* m =
-              static_cast<const DexEncodedValueMethod*>(e.encoded_value.get())
+              dynamic_cast<const DexEncodedValueMethod*>(e.encoded_value.get())
                   ->method();
           // A declaration, not a call: inherited methods do not count.
           rendering.enclosing_name = normalized_method_name(m, m->as_def());

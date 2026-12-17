@@ -18,9 +18,12 @@ depends on them.
   two lines with that name, ordered by their names in the input dex; the
   table does not say which is which. Every output is written in full before
   any replaces its file, so a run that fails before that leaves the outputs
-  as they were. The renames are separate: if renaming the `--render` file
-  fails, the table has already been replaced. `--render=<file>` also writes
-  each class's canonical rendering and the inputs of its name.
+  as they were. The renames are separate and run in order (the table, the
+  `--render` file, the `--resolve` output): if one fails, the outputs before
+  it have already been replaced. `--render=<file>` also writes each class's
+  canonical rendering and the inputs of its name; `--resolve=<rows>` resolves
+  a list of stable names on the build with Redex's resolver
+  (`stable_class_key::resolve`; `--exact` for its exact-only mode).
 
   ```
   buck2 build fbsource//fbandroid/native/redex/tools/stable_key_eval:dump_strings
@@ -48,6 +51,16 @@ depends on them.
   measurement. The measurement's harness (the pinned build pairs, source
   truth and scorer) is not checked in here; it lives with the measurement
   results its runs recorded.
+- `compare_resolvers.py`: resolves a list of stable names on a build with
+  `resolve_ref.py`, in the mode `dump_strings --resolve` recorded, and fails
+  on any row whose match or classes differ from Redex's.
+
+  ```
+  dump_strings -j <jars> -p <proguard config> --config=<redex config> \
+    --resolve=rows names.tsv <input dexes of the build>
+  python3 compare_resolvers.py names.tsv rows
+  ```
+
 - `stable_name.py`: the text form, in pure Python.
 
 `buck2 test fbsource//fbandroid/native/redex/tools/stable_key_eval:`

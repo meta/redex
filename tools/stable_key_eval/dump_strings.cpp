@@ -10,7 +10,7 @@
  *
  *   dump_strings [--proguard-map=<map>] [-j <jars>]... [-p <pg config>]...
  *                [--config=<redex config>] [--render=<records>]
- *                <out.tsv> <input.dex>...
+ *                [--resolve=<rows> [--exact]] <out.tsv> <input.dex>...
  *
  * To reproduce a build's names, supply the same input dexes, library jars,
  * ProGuard configurations and Redex configuration. `--config` corresponds to
@@ -29,21 +29,32 @@
  * their input-dex names; the table does not say which is which. `<code units>`
  * estimates the size of the class's methods in 16-bit units
  * (`IRCode::estimate_code_units`), not their encoded size in the input;
- * `<items>` counts the sketch's inputs.
+ * `<items>` counts the sketch's inputs. The resolver's sketch margin depends on
+ * it, so a reference resolver needs it to match Redex.
  *
  * Each output is written to `<output>.tmp.<pid>`, which the run creates.
  * Every temporary file is closed before any output is replaced, so a run that
  * fails before that leaves the outputs as they were. The renames are
- * separate: if renaming `<records>` fails, `<out.tsv>` has already been
- * replaced. A failed run removes its temporary files; a killed run can leave
- * one behind. An output that is a dex, an existing non-regular file, or any
- * input (dexes, map, configurations, the files they `-include`, jars) is
- * refused, as are two outputs that are one file.
+ * separate and run in order (`<out.tsv>`, `<records>`, `<rows>.resolved`): if
+ * one fails, the outputs before it have already been replaced. A failed run
+ * removes its temporary files; a killed run can leave one behind. An output
+ * that is a dex, an existing non-regular file, or any input (dexes, map,
+ * configurations, the files they `-include`, jars) is refused, as are two
+ * outputs that are one file.
  *
  * With `--render`, it also writes each such class's rendering and the inputs
  * of its name for `check_derivation.py`. Each field is a line
  * `<field> <byte length>`, then exactly that many bytes, then a newline; a
  * `class` field starts each record.
+ *
+ * Pass one list in `<rows>`, one descriptor per nonempty line (LF or CRLF).
+ * `--resolve` matches it against the build represented by `<out.tsv>`. Add
+ * `--exact` to disable fallback matches. It writes `<rows>.resolved`: a line
+ * `mode\t<all_steps or exact_only>`, then one line
+ * `<row>\t<match>\t<class>,...` per distinct row, sorted by row. A class is
+ * `<line>:<name>`, its 1-based line in `<out.tsv>`, so classes that share a
+ * name stay distinct. `compare_resolvers.py` checks it against `resolve_ref.py`
+ * in the mode it records.
  */
 
 #include <algorithm>
@@ -52,6 +63,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -271,15 +283,39 @@ struct Staged {
   bool moved{false};
 };
 
+// The spelling of a match in `<rows>.resolved`, as `resolve_ref.py` names it.
+std::string_view match_name(stable_class_key::Match match) {
+  using stable_class_key::Match;
+  switch (match) {
+  case Match::EXACT:
+    return "exact";
+  case Match::SITE:
+    return "site";
+  case Match::SKETCH:
+    return "sketch";
+  case Match::OUTER:
+    return "outer";
+  case Match::DUPLICATE:
+    return "dup";
+  case Match::AMBIGUOUS:
+    return "ambiguous";
+  case Match::UNMATCHED:
+    return "unmatched";
+  }
+  not_reached();
+}
+
 constexpr std::string_view USAGE =
     "usage: dump_strings [--proguard-map=<map>] [-j <jars>]... "
     "[-p <pg config>]... [--config=<redex config>] [--render=<records>] "
-    "<out.tsv> <input.dex>...\n";
+    "[--resolve=<rows> [--exact]] <out.tsv> <input.dex>...\n";
 constexpr std::string_view PROGUARD_MAP = "--proguard-map=";
 constexpr std::string_view JARPATH = "--jarpath=";
 constexpr std::string_view PROGUARD_CONFIG = "--proguard-config=";
 constexpr std::string_view CONFIG = "--config=";
 constexpr std::string_view RENDER = "--render=";
+constexpr std::string_view RESOLVE = "--resolve=";
+constexpr std::string_view EXACT = "--exact";
 
 int run(int argc, char** argv) {
   std::optional<std::string> map_path;
@@ -287,6 +323,8 @@ int run(int argc, char** argv) {
   std::vector<std::string> jar_paths;
   std::vector<std::string> pg_config_paths;
   std::optional<std::string> render_path;
+  std::optional<std::string> resolve_path;
+  bool exact_only = false;
   std::vector<std::string> args;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -308,6 +346,17 @@ int run(int argc, char** argv) {
       return 2;
     } else if (arg.starts_with(CONFIG)) {
       config_path = arg.substr(CONFIG.size());
+    } else if (arg == EXACT) {
+      exact_only = true;
+    } else if (arg.starts_with(RESOLVE) && resolve_path) {
+      std::cerr << "dump_strings: --resolve given twice\n" << USAGE;
+      return 2;
+    } else if (arg.starts_with(RESOLVE)) {
+      if (arg.size() == RESOLVE.size()) {
+        std::cerr << "dump_strings: --resolve requires a path\n" << USAGE;
+        return 2;
+      }
+      resolve_path = arg.substr(RESOLVE.size());
     } else if (arg.starts_with(PROGUARD_MAP) && map_path) {
       std::cerr << "dump_strings: --proguard-map given twice\n" << USAGE;
       return 2;
@@ -337,6 +386,12 @@ int run(int argc, char** argv) {
     std::cerr << USAGE;
     return 2;
   }
+  if (exact_only && !resolve_path) {
+    std::cerr << "dump_strings: --exact requires --resolve\n" << USAGE;
+    return 2;
+  }
+  auto mode = exact_only ? stable_class_key::ResolveMode::EXACT_ONLY
+                         : stable_class_key::ResolveMode::ALL_STEPS;
   Json::Value config(Json::objectValue);
   if (config_path) {
     if (!std::ifstream(*config_path)) {
@@ -398,6 +453,10 @@ int run(int argc, char** argv) {
   // The files the ProGuard configurations `-include`.
   inputs.insert(inputs.end(), pg_config.already_included.begin(),
                 pg_config.already_included.end());
+  if (resolve_path) {
+    outputs.push_back(*resolve_path + ".resolved");
+    inputs.push_back(*resolve_path);
+  }
   bool clash = false;
   for (size_t i = 0; i < outputs.size(); ++i) {
     // Refuse a dex by spelling, by resolved path or by contents, including an
@@ -440,14 +499,56 @@ int run(int argc, char** argv) {
     std::cerr << "dump_strings: cannot write " << args[0] << "\n";
     return 1;
   }
+  std::vector<std::string> rows;
+  if (resolve_path) {
+    std::ifstream in(*resolve_path, std::ios::binary);
+    if (!in) {
+      std::cerr << "dump_strings: cannot read " << *resolve_path << "\n";
+      return 1;
+    }
+    for (std::string line; std::getline(in, line);) {
+      if (line.ends_with('\r')) {
+        line.pop_back();
+      }
+      if (!line.empty()) {
+        rows.push_back(line);
+      }
+    }
+    // A read error also ends the loop. A partial list can lack a rival row and
+    // change a match, so fail instead.
+    if (in.bad()) {
+      std::cerr << "dump_strings: cannot read " << *resolve_path << "\n";
+      return 1;
+    }
+  }
+  // On a case-insensitive file system, two output names can be one file, and so
+  // can their temporary files. Compare each output's temporary file with those
+  // staged before it, without touching the outputs.
+  std::vector<const Staged*> staged{&tsv};
+  auto aliases = [&staged](const std::string& path) {
+    auto temp = Staged::temp_of(path);
+    return std::any_of(staged.begin(), staged.end(), [&](const Staged* s) {
+      std::error_code ec;
+      return std::filesystem::equivalent(s->temp, temp, ec);
+    });
+  };
+  std::optional<Staged> resolved;
+  if (resolve_path) {
+    if (aliases(*resolve_path + ".resolved")) {
+      std::cerr << "dump_strings: two outputs are one file\n" << USAGE;
+      return 2;
+    }
+    resolved.emplace(*resolve_path + ".resolved");
+    if (!resolved->open()) {
+      std::cerr << "dump_strings: cannot write " << *resolve_path
+                << ".resolved\n";
+      return 1;
+    }
+    staged.push_back(&*resolved);
+  }
   std::optional<Staged> records;
   if (render_path) {
-    // On a case-insensitive file system, two output names can be one file.
-    // Compare the temporary paths once the table's temporary file exists,
-    // without touching either output.
-    std::error_code ec;
-    if (std::filesystem::equivalent(tsv.temp, Staged::temp_of(*render_path),
-                                    ec)) {
+    if (aliases(*render_path)) {
       std::cerr << "dump_strings: two outputs are one file\n" << USAGE;
       return 2;
     }
@@ -489,6 +590,10 @@ int run(int argc, char** argv) {
               return na != nb ? na < nb : compare_dexclasses(a, b);
             });
 
+  // What `<out.tsv>` holds, for `--resolve`: names, sketch items and lines.
+  UnorderedMap<const DexClass*, stable_class_key::StableName> names;
+  UnorderedMap<const DexClass*, uint32_t> sketch_items;
+  UnorderedMap<const DexClass*, size_t> line_of;
   stable_class_key::Renderer renderer(scope);
   for (const auto* cls : scope) {
     auto prefix = stable_class_key::class_prefix(cls);
@@ -506,6 +611,11 @@ int run(int argc, char** argv) {
     auto cls_name = cls->get_deobfuscated_name().str();
     tsv.out << cls_name << '\t' << name.descriptor() << '\t' << code_units
             << '\t' << rendering.sketch_tokens.size() << '\n';
+    if (resolve_path) {
+      names.emplace(cls, name);
+      sketch_items.emplace(cls, rendering.sketch_tokens.size());
+      line_of.emplace(cls, line_of.size() + 1);
+    }
     if (!records) {
       continue;
     }
@@ -529,9 +639,25 @@ int run(int argc, char** argv) {
       field(out, "t", t);
     }
   }
+  if (resolved) {
+    stable_class_key::Index index(names, sketch_items);
+    auto& out = resolved->out;
+    out << "mode\t" << (exact_only ? "exact_only" : "all_steps") << '\n';
+    for (const auto& [row, res] :
+         stable_class_key::resolve(rows, index, mode)) {
+      out << row << '\t' << match_name(res.match) << '\t';
+      for (size_t i = 0; i < res.classes.size(); ++i) {
+        out << (i > 0 ? "," : "") << line_of.at(res.classes[i]) << ':'
+            << res.classes[i]->get_deobfuscated_name().str();
+      }
+      out << '\n';
+    }
+  }
   // Every output flushed before any replaces its destination.
   if (!tsv.close() || (records && !records->close()) ||
-      !tsv.move_into_place() || (records && !records->move_into_place())) {
+      (resolved && !resolved->close()) || !tsv.move_into_place() ||
+      (records && !records->move_into_place()) ||
+      (resolved && !resolved->move_into_place())) {
     std::cerr << "dump_strings: write failed\n";
     return 1;
   }

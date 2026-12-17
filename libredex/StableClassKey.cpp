@@ -527,8 +527,332 @@ double StableName::similarity(const StableName& other) const {
 // keyed by its definition.
 using MemberDigests = InsertOnlyConcurrentMap<const DexMethod*, std::string>;
 
+// What a `$EnumSwitchMapping$N` array holds: the enum whose ordinals index it,
+// and the `when` case each constant (by its input name) maps to, sorted by
+// constant name.
+struct SwitchMapping {
+  const DexType* enum_type{nullptr};
+  std::vector<std::pair<std::string, int64_t>> cases;
+};
+
+using SwitchMappings = InsertOnlyConcurrentMap<const DexField*, SwitchMapping>;
+
+namespace {
+
+bool is_switch_mapping_field(const DexField* f) {
+  constexpr std::string_view PREFIX = "$EnumSwitchMapping$";
+  auto name = f->get_simple_deobfuscated_name();
+  return name.size() > PREFIX.size() && name.starts_with(PREFIX) &&
+         std::all_of(name.begin() + PREFIX.size(), name.end(), is_digit);
+}
+
+/*
+ * Read switch tables by content so that kotlinc can renumber their fields
+ * without changing a reader's stable name. Accept the entire static initializer
+ * or record no tables. Each table has this form:
+ *
+ *   int[] a = new int[Color.values().length];
+ *   try { a[Color.RED.ordinal()] = 1; }
+ *   catch (NoSuchFieldError e) {}
+ *   ...
+ *   $EnumSwitchMapping$0 = a;
+ *
+ * and then `return`, as linear code (`Code`). Each store's `sget-object` has
+ * its own handler that catches only `NoSuchFieldError` (it may also cover the
+ * rest of that store). The normal path continues at the next store (or the
+ * field's `sput-object`) by falling through or by a `goto` over the handler.
+ * The handler may first take the exception with `move-exception` into a
+ * register other than the array; it then falls through or jumps to that same
+ * next instruction. D8 places it after the store or after the `return`. Reject
+ * other control flow, extra instructions, duplicate writes to a constant in one
+ * table or to a table field, and stores that use the wrong registers. Also
+ * reject a handler that catches another exception or resumes elsewhere. Field
+ * numbers depend on the order of `when`s over different enums in a file, not on
+ * the table's contents.
+ */
+class WhenMappingsReader {
+ public:
+  // `ops`: the initializer's instructions without parameter loads; the maps
+  // below use positions in `ops`.
+  struct Code {
+    std::vector<const IRInstruction*> ops;
+    // The index each `goto` jumps to.
+    UnorderedMap<size_t, size_t> goto_target;
+    // `handler[i]`: the first catch entry of the try region covering `ops[i]`,
+    // or nullptr.
+    std::vector<const MethodItemEntry*> handler;
+    // The index each catch entry's handler starts at.
+    UnorderedMap<const MethodItemEntry*, size_t> handler_start;
+  };
+
+  WhenMappingsReader(const DexClass* cls, Code code)
+      : m_cls(cls),
+        m_code(std::move(code)),
+        m_consumed(m_code.ops.size(), false) {}
+
+  std::optional<std::vector<std::pair<const DexField*, SwitchMapping>>> read() {
+    std::vector<std::pair<const DexField*, SwitchMapping>> tables;
+    UnorderedSet<const DexField*> fields;
+    while (m_at < m_code.ops.size() &&
+           m_code.ops[m_at]->opcode() != OPCODE_RETURN_VOID) {
+      auto table = read_table();
+      if (!table || !fields.insert(table->first).second) {
+        return std::nullopt;
+      }
+      tables.push_back(std::move(*table));
+    }
+    if (take(OPCODE_RETURN_VOID) == nullptr || tables.empty() ||
+        std::find(m_consumed.begin(), m_consumed.end(), false) !=
+            m_consumed.end()) {
+      return std::nullopt;
+    }
+    return tables;
+  }
+
+ private:
+  // The instruction at `index` when it has opcode `op`, is not consumed yet
+  // and no try region covers it; it is then consumed.
+  const IRInstruction* consume(size_t index, IROpcode op) {
+    if (index >= m_code.ops.size() || m_consumed[index] ||
+        m_code.ops[index]->opcode() != op || m_code.handler[index] != nullptr) {
+      return nullptr;
+    }
+    m_consumed[index] = true;
+    return m_code.ops[index];
+  }
+
+  const IRInstruction* take(IROpcode op) {
+    const auto* insn = consume(m_at, op);
+    if (insn != nullptr) {
+      ++m_at;
+    }
+    return insn;
+  }
+
+  // Whether control from `index` reaches `next`: it is `next`, or it is a
+  // `goto` to `next`, which is then consumed.
+  bool continues_at(size_t index, size_t next) {
+    if (index == next) {
+      return true;
+    }
+    if (consume(index, OPCODE_GOTO) == nullptr) {
+      return false;
+    }
+    auto it = m_code.goto_target.find(index);
+    return it != m_code.goto_target.end() && it->second == next;
+  }
+
+  // `values = E.values(); n = values.length; a = new int[n];`
+  std::optional<std::pair<reg_t, const DexType*>> read_allocation() {
+    const auto* values = take(OPCODE_INVOKE_STATIC);
+    const auto* values_result = take(OPCODE_MOVE_RESULT_OBJECT);
+    const auto* length = take(OPCODE_ARRAY_LENGTH);
+    const auto* length_result = take(IOPCODE_MOVE_RESULT_PSEUDO);
+    const auto* array = take(OPCODE_NEW_ARRAY);
+    const auto* array_result = take(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT);
+    if (values == nullptr || values_result == nullptr || length == nullptr ||
+        length_result == nullptr || array == nullptr ||
+        array_result == nullptr) {
+      return std::nullopt;
+    }
+    auto* m = values->get_method();
+    const auto* e = m->get_class();
+    // By its input name: in an input obfuscated before Redex, `values` can
+    // be `a`.
+    const auto* def = definition_of(m, resolve_method(m, MethodSearch::Static));
+    if (input_member_name(m, def) != "values" ||
+        !m->get_proto()->get_args()->empty() ||
+        type::get_array_component_type(m->get_proto()->get_rtype()) != e ||
+        length->src(0) != values_result->dest() ||
+        array->src(0) != length_result->dest() ||
+        type::get_array_component_type(array->get_type()) != type::_int()) {
+      return std::nullopt;
+    }
+    return std::make_pair(array_result->dest(), e);
+  }
+
+  // `a[E.K.ordinal()] = case;`, its handler, and the optional jump past the
+  // handler.
+  std::optional<std::pair<std::string, int64_t>> read_store(reg_t array,
+                                                            const DexType* e) {
+    // The `sget-object` throws `NoSuchFieldError` when the enum lacks the
+    // constant; the store's other instructions may share its handler.
+    constexpr size_t STORE_SIZE = 6;
+    const auto* catches = m_code.handler[m_at];
+    if (catches == nullptr || catches->centry->next != nullptr ||
+        catches->centry->catch_type !=
+            DexType::get_type("Ljava/lang/NoSuchFieldError;")) {
+      return std::nullopt;
+    }
+    for (size_t i = m_at; i < std::min(m_at + STORE_SIZE, m_code.ops.size());
+         ++i) {
+      if (m_code.handler[i] == catches) {
+        m_code.handler[i] = nullptr;
+      }
+    }
+    const auto* get = take(OPCODE_SGET_OBJECT);
+    const auto* get_result = take(IOPCODE_MOVE_RESULT_PSEUDO_OBJECT);
+    const auto* ordinal = take(OPCODE_INVOKE_VIRTUAL);
+    const auto* ordinal_result = take(OPCODE_MOVE_RESULT);
+    const auto* kase = take(OPCODE_CONST);
+    const auto* store = take(OPCODE_APUT);
+    if (get == nullptr || get_result == nullptr || ordinal == nullptr ||
+        ordinal_result == nullptr || kase == nullptr || store == nullptr) {
+      return std::nullopt;
+    }
+    const auto* constant = get->get_field();
+    const auto* m = ordinal->get_method();
+    // Keep the array and its index alive until the store. If loading case k
+    // overwrites the index, the instruction writes a[k] = k.
+    if (constant->get_class() != e || constant->get_type() != e ||
+        m->get_name()->str() != "ordinal" ||
+        !m->get_proto()->get_args()->empty() ||
+        m->get_proto()->get_rtype() != type::_int() ||
+        ordinal->src(0) != get_result->dest() ||
+        store->src(0) != kase->dest() || store->src(1) != array ||
+        store->src(2) != ordinal_result->dest() ||
+        get_result->dest() == array || ordinal_result->dest() == array ||
+        kase->dest() == array || kase->dest() == ordinal_result->dest()) {
+      return std::nullopt;
+    }
+    // The normal path: on to the next store, or over a handler placed here.
+    size_t next = m_at;
+    if (m_at < m_code.ops.size() && m_code.ops[m_at]->opcode() == OPCODE_GOTO) {
+      auto it = m_code.goto_target.find(m_at);
+      if (it == m_code.goto_target.end() || it->second <= m_at ||
+          consume(m_at, OPCODE_GOTO) == nullptr) {
+        return std::nullopt;
+      }
+      next = it->second;
+    }
+    // The handler: an optional `move-exception` into a register other than the
+    // array, then on to the next store.
+    auto start = m_code.handler_start.find(catches);
+    if (start == m_code.handler_start.end()) {
+      return std::nullopt;
+    }
+    auto index = start->second;
+    if (const auto* exception = consume(index, OPCODE_MOVE_EXCEPTION)) {
+      if (exception->dest() == array) {
+        return std::nullopt;
+      }
+      ++index;
+    }
+    if (!continues_at(index, next)) {
+      return std::nullopt;
+    }
+    m_at = next;
+    const auto* def = resolve_field(constant, FieldSearch::Static);
+    return std::make_pair(input_member_name(constant, def),
+                          kase->get_literal());
+  }
+
+  std::optional<std::pair<const DexField*, SwitchMapping>> read_table() {
+    auto allocation = read_allocation();
+    if (!allocation) {
+      return std::nullopt;
+    }
+    auto [array, e] = *allocation;
+    SwitchMapping mapping;
+    mapping.enum_type = e;
+    UnorderedSet<std::string> constants;
+    while (m_at < m_code.ops.size() &&
+           m_code.ops[m_at]->opcode() == OPCODE_SGET_OBJECT) {
+      auto store = read_store(array, e);
+      if (!store || !constants.insert(store->first).second) {
+        return std::nullopt;
+      }
+      mapping.cases.push_back(std::move(*store));
+    }
+    const auto* put = take(OPCODE_SPUT_OBJECT);
+    if (put == nullptr || put->src(0) != array) {
+      return std::nullopt;
+    }
+    const auto* field = resolve_field(put->get_field(), FieldSearch::Static);
+    if (field == nullptr || field->get_class() != m_cls->get_type() ||
+        !is_switch_mapping_field(field)) {
+      return std::nullopt;
+    }
+    std::sort(mapping.cases.begin(), mapping.cases.end());
+    return std::make_pair(field, std::move(mapping));
+  }
+
+  const DexClass* m_cls;
+  Code m_code;
+  std::vector<bool> m_consumed;
+  size_t m_at{0};
+};
+
+void collect_switch_mappings(const DexClass* cls, SwitchMappings* out) {
+  const auto* clinit = cls->get_clinit();
+  if (clinit == nullptr || clinit->get_code() == nullptr ||
+      std::none_of(cls->get_sfields().begin(), cls->get_sfields().end(),
+                   is_switch_mapping_field)) {
+    return;
+  }
+  WhenMappingsReader::Code code;
+  UnorderedMap<const IRInstruction*, size_t> index_of;
+  // Goto sources and catch entries waiting for the next instruction.
+  std::vector<const IRInstruction*> pending_targets;
+  std::vector<const MethodItemEntry*> pending_catches;
+  const MethodItemEntry* covering = nullptr;
+  std::vector<std::pair<const IRInstruction*, size_t>> gotos;
+  for (const auto& mie : *clinit->get_code()) {
+    switch (mie.type) {
+    case MFLOW_TARGET:
+      if (mie.target->type != BRANCH_SIMPLE) {
+        return;
+      }
+      pending_targets.push_back(mie.target->src->insn);
+      break;
+    case MFLOW_TRY:
+      covering =
+          mie.tentry->type == TRY_START ? mie.tentry->catch_start : nullptr;
+      break;
+    case MFLOW_CATCH:
+      pending_catches.push_back(&mie);
+      break;
+    case MFLOW_OPCODE:
+      if (opcode::is_a_load_param(mie.insn->opcode())) {
+        break;
+      }
+      for (const auto* src : pending_targets) {
+        gotos.emplace_back(src, code.ops.size());
+      }
+      pending_targets.clear();
+      for (const auto* c : pending_catches) {
+        code.handler_start.emplace(c, code.ops.size());
+      }
+      pending_catches.clear();
+      index_of.emplace(mie.insn, code.ops.size());
+      code.ops.push_back(mie.insn);
+      code.handler.push_back(covering);
+      break;
+    default:
+      break;
+    }
+  }
+  for (const auto& [src, target] : gotos) {
+    auto it = index_of.find(src);
+    if (it == index_of.end()) {
+      return;
+    }
+    code.goto_target.emplace(it->second, target);
+  }
+  auto tables = WhenMappingsReader(cls, std::move(code)).read();
+  if (!tables) {
+    return;
+  }
+  for (auto& [field, mapping] : *tables) {
+    out->emplace(field, std::move(mapping));
+  }
+}
+
+} // namespace
+
 struct Renderer::Impl {
   InsertOnlyConcurrentMap<const DexClass*, ClassFacts> facts;
+  SwitchMappings switch_mappings;
   // Second-round digests, whose renderings write numbered callees as their
   // first-round digests (`Renderer::Renderer`); class renderings use these.
   MemberDigests member_digests;
@@ -551,9 +875,13 @@ namespace {
 class ClassRenderer {
  public:
   ClassRenderer(const DexClass* cls,
+                const SwitchMappings& switch_mappings,
                 const MemberDigests* member_digests,
                 std::vector<std::string>* tokens)
-      : m_cls(cls), m_member_digests(member_digests), m_tokens(tokens) {}
+      : m_cls(cls),
+        m_switch_mappings(&switch_mappings),
+        m_member_digests(member_digests),
+        m_tokens(tokens) {}
 
   // One `[` per array dimension, then the element type.
   std::string type(const DexType* t) const {
@@ -597,11 +925,28 @@ class ClassRenderer {
   // reference that names the rendered class also carries the field's type.
   std::string field(const DexFieldRef* f, const DexField* resolved) const {
     auto out = "f:" + type(f->get_class()) + "." +
-               input_member_name(f, definition_of(f, resolved));
+               field_name(f, definition_of(f, resolved));
     if (f->get_class() == m_cls->get_type()) {
       out += ":" + type(f->get_type());
     }
     return out;
+  }
+
+  // A field's rendered name (`def`: its definition, or nullptr). A
+  // `$EnumSwitchMapping$N` field with a recorded `SwitchMapping` renders by its
+  // content, as `$EnumSwitchMapping$#{<enum>:<constant>=<case>,...}`; any other
+  // field by its input name.
+  std::string field_name(const DexFieldRef* f, const DexField* def) const {
+    const auto* mapping =
+        def == nullptr ? nullptr : m_switch_mappings->get(def);
+    if (mapping == nullptr) {
+      return input_member_name(f, def);
+    }
+    std::string out = "$EnumSwitchMapping$#{" + type(mapping->enum_type) + ":";
+    for (const auto& [constant, kase] : mapping->cases) {
+      out += constant + "=" + std::to_string(kase) + ",";
+    }
+    return out + "}";
   }
 
   // `resolved`: the definition the reference resolves to, or nullptr; `use`:
@@ -1009,6 +1354,7 @@ class ClassRenderer {
 
  private:
   const DexClass* m_cls;
+  const SwitchMappings* m_switch_mappings;
   const MemberDigests* m_member_digests;
   std::vector<std::string>* m_tokens;
   // The method whose code `member` renders.
@@ -1020,6 +1366,7 @@ class ClassRenderer {
 Renderer::Renderer(const Scope& scope) : m_impl(std::make_unique<Impl>()) {
   walk::parallel::classes(scope, [&](DexClass* cls) {
     m_impl->facts.emplace(cls, compute_facts(cls));
+    collect_switch_mappings(cls, &m_impl->switch_mappings);
   });
   // Two rounds: the first writes numbered callees by normalized name, the
   // second by their first-round digests. So a member that only calls another
@@ -1033,7 +1380,7 @@ Renderer::Renderer(const Scope& scope) : m_impl(std::make_unique<Impl>()) {
         if (m->get_code() == nullptr || !is_numbered_method(m, m)) {
           continue;
         }
-        ClassRenderer r(cls, inner,
+        ClassRenderer r(cls, m_impl->switch_mappings, inner,
                         /* tokens */ nullptr);
         out->emplace(
             m, stable_hash::to_base32<64>(stable_hash::fnv1a64(r.member(m))));
@@ -1050,7 +1397,8 @@ Renderer::~Renderer() = default;
 Rendering Renderer::render(const DexClass* cls) const {
   Rendering rendering;
   const auto& facts = m_impl->facts_of(cls);
-  ClassRenderer r(cls, &m_impl->member_digests, &rendering.sketch_tokens);
+  ClassRenderer r(cls, m_impl->switch_mappings, &m_impl->member_digests,
+                  &rendering.sketch_tokens);
   rendering.access = cls->get_access();
   const auto* super = cls->get_super_class();
   rendering.super_name = super == nullptr ? std::string() : r.type(super);
@@ -1067,9 +1415,8 @@ Rendering Renderer::render(const DexClass* cls) const {
   std::vector<std::string> fields;
   if (!facts.behavioral) {
     for (const auto* f : cls->get_all_fields()) {
-      auto line = std::to_string(f->get_access()) + " " +
-                  f->get_simple_deobfuscated_name() + " " +
-                  r.type(f->get_type());
+      auto line = std::to_string(f->get_access()) + " " + r.field_name(f, f) +
+                  " " + r.type(f->get_type());
       r.token("fld:" + line);
       fields.push_back("field " + line + "\n");
     }

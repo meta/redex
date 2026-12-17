@@ -107,10 +107,12 @@ using Scope = std::vector<DexClass*>;
  *   `$annotations` helper follows the methods of its member's name; if those
  *   differ in kind, the helper keeps its suffix. Every other name is kept as
  *   spelled. `EnclosingMethod` names its method's declaration, not an inherited
- *   method. Field names keep their numbers: kotlinc numbers the
- *   `$EnumSwitchMapping$N` fields of a `$WhenMappings` class in the order it
- *   compiles `when`s over different enums, so swapping two such `when`s changes
- *   the rendering of each class that reads those fields.
+ *   method. kotlinc numbers the `$EnumSwitchMapping$N` fields of a
+ *   `$WhenMappings` class in the order it compiles `when`s over different
+ *   enums; such a field is named by its content,
+ *   `$EnumSwitchMapping$#{<enum>:<constant>=<case>,...}`, when its class's
+ *   static initializer has the shape kotlinc writes, and keeps its name
+ *   otherwise.
  * - A reference in code (an instruction's operand, also inside a method handle
  *   or a call site's arguments) to a numbered synthetic member or `$r8$lambda$`
  *   bridge renders that member's name as `L:` and its base32 body digest, when
@@ -297,7 +299,8 @@ struct Rendering {
  * building a control-flow graph. The constructor and `render` reject code still
  * in graph form; neither detects an instruction list reordered by an earlier
  * graph round trip. Thread-safe after construction. The constructor also
- * computes the body digests of numbered synthetic members, in two rounds.
+ * computes the content of `$EnumSwitchMapping$N` arrays and, in two rounds,
+ * the body digests of numbered synthetic members.
  */
 class Renderer {
  public:

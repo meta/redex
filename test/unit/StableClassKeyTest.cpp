@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1053,6 +1054,297 @@ TEST_F(StableClassKeyTest, codeless_numbered_callees_keep_their_names) {
   EXPECT_NE(n[0], n[1]);
   auto text = Renderer(scope).render(scope[0]).text;
   EXPECT_NE(text.find("m:Native.lambda$open$#\n"), std::string::npos) << text;
+}
+
+// Builds a `$WhenMappings` class `name` in kotlinc's shape: its static
+// initializer builds `$EnumSwitchMapping$<N>` for each (N, enum, constants) of
+// `tables`, maps each constant to its position plus 1, and puts each store in a
+// try block of its own.
+ClassSpec when_mappings(
+    const std::string& name,
+    const std::vector<std::tuple<int, std::string, std::vector<std::string>>>&
+        tables) {
+  ClassSpec s;
+  s.name = name;
+  std::string code;
+  for (const auto& [n, e, constants] : tables) {
+    auto field = name + ".$EnumSwitchMapping$" + std::to_string(n) + ":[I";
+    s.fields.emplace_back(field, ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
+    code += R"((invoke-static () ")" + e + ".values:()[" + e + R"(")
+        (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0))";
+    for (size_t i = 0; i < constants.size(); ++i) {
+      auto label = "c" + std::to_string(n) + "_" + std::to_string(i);
+      code += "(.try_start " + label + ")";
+      code += R"((sget-object ")" + e + "." + constants[i] + ":" + e + R"(")
+          (move-result-pseudo-object v1)
+          (invoke-virtual (v1) ")" +
+              e + R"(.ordinal:()I") (move-result v1)
+          (const v2 )" +
+              std::to_string(i + 1) + R"() (aput v2 v0 v1))";
+      code += "(.try_end " + label + ") (.catch (" + label +
+              ") \"Ljava/lang/NoSuchFieldError;\")";
+    }
+    code += R"((sput-object v0 ")" + field + R"("))";
+  }
+  s.methods = {R"((method (static constructor) ")" + name +
+               R"(.<clinit>:()V" ()" + code + "(return-void)))"};
+  return s;
+}
+
+// kotlinc numbers the `$EnumSwitchMapping$N` fields of a `$WhenMappings` class
+// in the order it compiles the `when`s over different enums that share that
+// class. A class that reads such a field names it by its content (enum and case
+// per constant), so the reading class keeps its stable name when another `when`
+// renumbers the field, and gets another name when the content differs.
+TEST_F(StableClassKeyTest, enum_switch_mappings_by_content) {
+  auto reading = [](const std::string& name, const std::string& field) {
+    auto s = runnable(name);
+    s.methods.push_back(R"((method (public) ")" + name +
+                        R"(.map:(LColor;)I" ((load-param-object v0)
+         (load-param-object v1)
+         (sget-object ")" +
+                        field + R"(")
+         (move-result-pseudo-object v2)
+         (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v3)
+         (aget v2 v3) (move-result-pseudo v4) (return v4))))");
+    return s;
+  };
+  std::tuple<int, std::string, std::vector<std::string>> shape{
+      0, "LShape;", {"ROUND"}};
+  Scope scope{
+      make_class(reading("La/Feed$1;",
+                         "La/Feed$WhenMappings;.$EnumSwitchMapping$1:[I")),
+      make_class(reading("Lb/Feed$1;",
+                         "Lb/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(reading("Lc/Feed$1;",
+                         "Lc/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(reading("Ld/Feed$1;",
+                         "Ld/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")),
+      make_class(when_mappings("La/Feed$WhenMappings;",
+                               {shape, {1, "LColor;", {"RED", "BLUE"}}})),
+      make_class(when_mappings("Lb/Feed$WhenMappings;",
+                               {{0, "LColor;", {"RED", "BLUE"}}})),
+      make_class(when_mappings("Lc/Feed$WhenMappings;",
+                               {{0, "LColor;", {"BLUE", "RED"}}}))};
+  // `d`'s `$WhenMappings` has no static initializer: the field keeps its name.
+  ClassSpec bare;
+  bare.name = "Ld/Feed$WhenMappings;";
+  bare.fields = {{"Ld/Feed$WhenMappings;.$EnumSwitchMapping$0:[I",
+                  ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+  scope.push_back(make_class(bare));
+  auto n = names_of(scope, 4);
+  EXPECT_EQ(n[0].body, n[1].body);
+  EXPECT_NE(n[1].body, n[2].body);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(
+      text.find(
+          "f:Feed$WhenMappings.$EnumSwitchMapping$#{Color:BLUE=2,RED=1,}"),
+      std::string::npos)
+      << text;
+  auto bare_text = Renderer(scope).render(scope[3]).text;
+  EXPECT_NE(bare_text.find("f:Feed$WhenMappings.$EnumSwitchMapping$0 "),
+            std::string::npos)
+      << bare_text;
+}
+
+// The three handler placements D8 uses are read: falling into the next store,
+// jumped over after the store, and after the `return`. Any other initializer
+// keeps the field's name: a store under a condition, an array whose length is
+// not the enum's, a constant stored twice (sorted cases would read alike in
+// either order), one try block over two stores (a missing first constant skips
+// the second), or a store no handler covers.
+TEST_F(StableClassKeyTest, enum_switch_mappings_need_the_kotlinc_shape) {
+  auto mappings = [](const std::string& name, const std::string& body,
+                     const std::string& after_return = "") {
+    ClassSpec s;
+    s.name = name;
+    s.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                 ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    s.methods = {R"((method (static constructor) ")" + name +
+                 R"(.<clinit>:()V" ()" + body + R"((sput-object v0 ")" + name +
+                 R"(.$EnumSwitchMapping$0:[I") (return-void))" + after_return +
+                 "))"};
+    return s;
+  };
+  const std::string values = R"((invoke-static () "LColor;.values:()[LColor;")
+      (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+      (new-array v0 "[I") (move-result-pseudo-object v0))";
+  int labels = 0;
+  // A store in a try block of its own whose handler falls into what follows.
+  auto store = [&labels](const std::string& constant, int kase) {
+    auto label = "s" + std::to_string(labels++);
+    return "(.try_start " + label + ")" + R"((sget-object "LColor;.)" +
+           constant + R"(:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 )" +
+           std::to_string(kase) + R"() (aput v2 v0 v1))" + "(.try_end " +
+           label + ") (.catch (" + label +
+           ") \"Ljava/lang/NoSuchFieldError;\")";
+  };
+  // As `store`, with the handler placed right after the store: the normal path
+  // jumps over it, and the handler takes the exception and falls through.
+  auto inline_handler = [&labels](const std::string& constant, int kase) {
+    auto label = "s" + std::to_string(labels++);
+    return "(.try_start " + label + ")" + R"((sget-object "LColor;.)" +
+           constant + R"(:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 )" +
+           std::to_string(kase) + R"() (aput v2 v0 v1))" + "(.try_end " +
+           label + ") (goto :n" + label + ") (.catch (" + label +
+           ") \"Ljava/lang/NoSuchFieldError;\") (move-exception v3) (:n" +
+           label + ")";
+  };
+  // One try block over two stores: a missing first constant skips the
+  // second store too.
+  auto shared_try = std::string("(.try_start t)") + R"(
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1)
+        (sget-object "LColor;.BLUE:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 2) (aput v2 v0 v1)
+        (.try_end t) (.catch (t) "Ljava/lang/NoSuchFieldError;"))";
+  std::vector<ClassSpec> tables{
+      mappings("La/Feed$WhenMappings;", values + store("RED", 1)),
+      mappings("Lb/Feed$WhenMappings;",
+               values +
+                   R"((sget-boolean "LFlags;.on:Z") (move-result-pseudo v3)
+                   (if-eqz v3 :skip))" +
+                   store("RED", 1) + "(:skip)"),
+      mappings("Lc/Feed$WhenMappings;",
+               R"((const v0 1) (new-array v0 "[I")
+                 (move-result-pseudo-object v0))" +
+                   store("RED", 1)),
+      mappings("Ld/Feed$WhenMappings;",
+               values + store("RED", 1) + store("RED", 2)),
+      mappings("Le/Feed$WhenMappings;",
+               values + store("RED", 2) + store("RED", 1)),
+      mappings("Lf/Feed$WhenMappings;", values + shared_try),
+      mappings("Lg/Feed$WhenMappings;", values + inline_handler("RED", 1)),
+      mappings("Li/Feed$WhenMappings;",
+               values + R"((.try_start o)
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1) (.try_end o) (:back))",
+               R"((.catch (o) "Ljava/lang/NoSuchFieldError;")
+        (move-exception v3) (goto :back))"),
+      mappings("Lh/Feed$WhenMappings;",
+               values + R"((sget-object "LColor;.RED:LColor;")
+        (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1))")};
+  for (const auto& t : tables) {
+    auto reader = runnable(t.name.substr(0, t.name.find('$')) + "$1;");
+    reader.methods.push_back(R"((method (public) ")" + reader.name +
+                             R"(.map:()[I" ((load-param-object v0)
+         (sget-object ")" + t.name +
+                             R"(.$EnumSwitchMapping$0:[I")
+         (move-result-pseudo-object v1) (return-object v1))))");
+    Scope scope{make_class(reader), make_class(t)};
+    auto text = Renderer(scope).render(scope[0]).text;
+    bool by_content = t.name[1] == 'a' || t.name[1] == 'g' || t.name[1] == 'i';
+    EXPECT_EQ(text.find("$EnumSwitchMapping$#{Color:RED=1,}") !=
+                  std::string::npos,
+              by_content)
+        << text;
+    EXPECT_EQ(text.find("$EnumSwitchMapping$0 ") != std::string::npos,
+              !by_content)
+        << text;
+  }
+}
+
+// `(const v1 1) (aput v1 v0 v1)` overwrites RED's index and writes
+// `a[1] = 1`. The renderer must keep the numbered field name rather than
+// record that RED maps to case 1.
+TEST_F(StableClassKeyTest, enum_switch_mappings_case_keeps_the_index) {
+  auto rendering = [](const std::string& name, const std::string& kase) {
+    ClassSpec table;
+    table.name = name;
+    table.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                     ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    table.methods = {R"((method (static constructor) ")" + name +
+                     R"(.<clinit>:()V" (
+        (invoke-static () "LColor;.values:()[LColor;")
+        (move-result-object v0) (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0)
+        (.try_start s)
+        (sget-object "LColor;.RED:LColor;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "LColor;.ordinal:()I") (move-result v1)
+        (const )" + kase +
+                     R"( 1) (aput )" + kase + R"( v0 v1)
+        (.try_end s) (.catch (s) "Ljava/lang/NoSuchFieldError;")
+        (sput-object v0 ")" +
+                     name + R"(.$EnumSwitchMapping$0:[I") (return-void))))"};
+    auto reader = runnable(name.substr(0, name.find('$')) + "$1;");
+    reader.methods.push_back(R"((method (public) ")" + reader.name +
+                             R"(.map:()[I" ((load-param-object v0)
+         (sget-object ")" + name +
+                             R"(.$EnumSwitchMapping$0:[I")
+         (move-result-pseudo-object v1) (return-object v1))))");
+    Scope scope{make_class(reader), make_class(table)};
+    return Renderer(scope).render(scope[0]).text;
+  };
+  auto kotlinc = rendering("La/Feed$WhenMappings;", "v2");
+  EXPECT_NE(kotlinc.find("$EnumSwitchMapping$#{Color:RED=1,}"),
+            std::string::npos)
+      << kotlinc;
+  auto overwritten = rendering("Lb/Feed$WhenMappings;", "v1");
+  EXPECT_EQ(overwritten.find("$EnumSwitchMapping$#{"), std::string::npos)
+      << overwritten;
+  EXPECT_NE(overwritten.find("$EnumSwitchMapping$0 "), std::string::npos)
+      << overwritten;
+}
+
+// In an input obfuscated before Redex, the enum's `values()` can be `a()`.
+// Without a map the table is not recognized and the field keeps its numbered
+// name; once the map restores `values`, the table reads by its content.
+TEST_F(StableClassKeyTest, enum_switch_mappings_obfuscated_values) {
+  ClassSpec color;
+  color.name = "Lp/c;";
+  color.methods = {R"((method (public static) "Lp/c;.a:()[Lp/c;"
+      ((const v0 0) (return-object v0))))"};
+  auto* enum_class = make_class(color);
+  enum_class->set_deobfuscated_name("Lp/Color;");
+  auto table = [](const std::string& name) {
+    ClassSpec s;
+    s.name = name;
+    s.fields = {{name + ".$EnumSwitchMapping$0:[I",
+                 ACC_PUBLIC | ACC_STATIC | ACC_FINAL}};
+    s.methods = {R"((method (static constructor) ")" + name +
+                 R"(.<clinit>:()V" (
+        (invoke-static () "Lp/c;.a:()[Lp/c;") (move-result-object v0)
+        (array-length v0) (move-result-pseudo v0)
+        (new-array v0 "[I") (move-result-pseudo-object v0)
+        (.try_start s)
+        (sget-object "Lp/c;.RED:Lp/c;") (move-result-pseudo-object v1)
+        (invoke-virtual (v1) "Lp/c;.ordinal:()I") (move-result v1)
+        (const v2 1) (aput v2 v0 v1)
+        (.try_end s) (.catch (s) "Ljava/lang/NoSuchFieldError;")
+        (sput-object v0 ")" +
+                 name + R"(.$EnumSwitchMapping$0:[I") (return-void))))"};
+    return s;
+  };
+  auto* when_mappings = make_class(table("Lp/Feed$WhenMappings;"));
+  auto reader = runnable("Lp/Feed$1;");
+  reader.methods.emplace_back(R"((method (public) "Lp/Feed$1;.map:()[I"
+      ((load-param-object v0)
+       (sget-object "Lp/Feed$WhenMappings;.$EnumSwitchMapping$0:[I")
+       (move-result-pseudo-object v1) (return-object v1))))");
+  auto* cls = make_class(reader);
+  Scope scope{cls, when_mappings, enum_class};
+  auto unmapped = Renderer(scope).render(cls).text;
+  EXPECT_NE(unmapped.find("$EnumSwitchMapping$0 "), std::string::npos)
+      << unmapped;
+  DexMethod::get_method("Lp/c;.a:()[Lp/c;")
+      ->as_def()
+      ->set_deobfuscated_name("Lp/Color;.values:()[Lp/Color;");
+  auto mapped = Renderer(scope).render(cls).text;
+  EXPECT_NE(mapped.find("$EnumSwitchMapping$#{Color:RED=1,}"),
+            std::string::npos)
+      << mapped;
 }
 
 TEST_F(StableClassKeyTest, compute_all_names_only_numbered_classes) {

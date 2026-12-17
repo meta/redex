@@ -262,8 +262,7 @@ CallsiteProfile collect_callsite_profiles(
         walk::code(std::vector<DexClass*>{cls}, [&](DexMethod* caller,
                                                     IRCode& code) {
           redex_assert(code.cfg_built());
-          // A pass must not rewrite bytecode belonging to a method whose
-          // class is flagged `no_optimizations`.
+          // This pass never rewrites a caller flagged `no_optimizations`.
           if (caller->rstate.no_optimizations()) {
             local_stats.callers_no_optimizations++;
             return;
@@ -319,8 +318,9 @@ CallsiteProfile collect_callsite_profiles(
                 // library-name parameter, violating that pass's final analysis.
                 // This is the same gate used by HotColdMethodSpecializingPass
                 // and the other body-extracting/outlining transforms. A plain
-                // `dont_inline` bit is intentionally not enough: it constrains
-                // Redex inlining, not body cloning.
+                // `dont_inline` bit is not enough: it forbids inlining the
+                // body, not cloning the whole method, and the clone keeps it
+                // (see ReferencedState::dont_inline).
                 if (facts->no_outlining) {
                   local_stats.invokes_no_outlining_callee++;
                   return;

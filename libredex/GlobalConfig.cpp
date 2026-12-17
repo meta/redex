@@ -171,12 +171,20 @@ void InlinerConfig::bind_config() {
        "or `none` removes the filter; an unreadable path fails the "
        "build.");
   bind("no_inline_annos", {}, no_inline_annos,
-       "When any of these annotations is present on a method or class, then "
-       "this method or all methods of this class will not get inlined at any "
-       "callsite, and callsites will not get deduplicated.");
+       "Marks an annotated method, or every method of an annotated class, "
+       "with `dont_inline`. No pass may inline a `dont_inline` method's body "
+       "into another method, or use the body to decide what a call to it "
+       "returns or does. `dont_inline` alone does not forbid optimizing the "
+       "method's own code, or an otherwise allowed clone of the whole method "
+       "that keeps the mark; `no_optimizations` forbids the clone, and "
+       "`no_optimizations_annotations` lists the few changes it allows to "
+       "the method's own code. "
+       "Unless its `dedup_fill_in_stack_trace` option is set, DedupBlocksPass "
+       "also keeps blocks separate when they contain calls that resolve to "
+       "the method.");
   bind("no_inline_blocklist", {}, no_inline_blocklist,
-       "Any method matching any given prefix will not get inlined at any "
-       "callsite, and callsites will not get deduplicated.");
+       "Any method matching any given prefix is marked `dont_inline`, with "
+       "the meaning that `no_inline_annos` describes.");
   bind("force_inline_annos", {}, force_inline_annos,
        "When any of these annotations is present on a method or class, then "
        "this method or all methods of this class will get inlined at all "
@@ -849,13 +857,33 @@ void GlobalConfig::bind_config() {
        "supports; 0 or a negative value keeps the detected level.");
   bind("no_optimizations_annotations", {}, string_vector_param,
        "Lists annotation descriptors such as "
-       "`Lcom/example/DoNotOptimize;`. Redex marks methods carrying one "
-       "to be skipped by optimizations such as inlining into those "
-       "methods; annotating a class does not mark its methods.");
+       "`Lcom/example/DoNotOptimize;`. A method carrying one is marked "
+       "`no_optimizations`, which requires Redex to treat its code as "
+       "unknown and leave it as written. No pass may inline anything into "
+       "it, or rewrite its code except in four ways. Register allocation "
+       "may still rework its registers. Reference resolution may still "
+       "rewrite a method or field reference to name the definition it "
+       "already resolves to. For example, if `Child` inherits `m` from "
+       "`Base`, a call that names `Child.m` may name `Base.m` instead. That "
+       "changes how the reference is spelled, not what it refers to. A pass "
+       "that generates a placeholder's body may write it. Some static "
+       "fields hold ids that Redex may renumber at build time, such as "
+       "dependency-injection ids. Redex may replace a read of such a field "
+       "with the id's final value, which still selects the same target. "
+       "Once no code references the field, the mark does not prevent Redex "
+       "from removing it, even while the marked method remains. No pass may "
+       "copy the marked method's body, or learn anything from the body for use "
+       "elsewhere, such as what a call to it returns or does. While the method "
+       "exists, the classes, methods and fields it still references after "
+       "these rewrites must stay. Their names may change, but their types and "
+       "whether they are static may not. Use it when the code that runs may "
+       "differ from the code Redex sees, or may depend on where it runs. "
+       "Annotating a class does not set `no_optimizations` on its methods.");
   bind("no_optimizations_blocklist", {}, string_vector_param,
        "Lists class descriptor prefixes such as `Lcom/example/legacy/`. "
-       "Methods in matching classes and their subclasses are marked to "
-       "be skipped by optimizations such as inlining into those methods.");
+       "Methods in matching classes and their subclasses are marked "
+       "`no_optimizations`, with the meaning that "
+       "`no_optimizations_annotations` describes.");
   bind("polymorphic_zero_constants", false, bool_param,
        "Keeps a `const 0` both the int 0 and null after an int or reference "
        "read, as Android's verifiers do, so passes still know the register "

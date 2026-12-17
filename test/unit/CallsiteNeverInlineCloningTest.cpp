@@ -877,9 +877,9 @@ TEST_F(CallsiteNeverInlineCloningTest, NoOutliningCalleeIsNotCloned) {
               ))"},
       },
       {&callee, &hot_caller, &cold_caller});
-  // ReachableNativesPass pins load-library entry points with this bit. It is
-  // the body-cloning constraint; dont-inline alone constrains only Redex's
-  // inliner.
+  // ReachableNativesPass sets this bit on load-library entry points, and the
+  // cloning pass refuses to clone a callee that has it. dont-inline alone does
+  // not stop cloning (see DontInlineOnlyCalleeIsCloned).
   callee->rstate.set_no_outlining();
 
   Scope scope{cls};

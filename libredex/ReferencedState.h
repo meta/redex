@@ -509,6 +509,63 @@ class ReferencedState {
     inner_struct.m_api_level = static_cast<int8_t>(api_level);
   }
 
+  // no_optimizations: Redex must treat the method's code as unknown and leave
+  // it as written. Every pass must keep these rules:
+  // - Do not inline anything into it, and do not rewrite its code except in
+  //   these ways. Register allocation may rework its registers, adding or
+  //   removing register moves. Reference resolution may rewrite a method or
+  //   field reference to name the definition it already resolves to, as
+  //   ResolveRefsPass::resolve_refs does to establish NoResolvablePureRefs.
+  //   That changes how the reference is spelled, not what it refers to. When
+  //   an invoke-virtual resolves to an interface method, reference
+  //   resolution may also change its opcode to invoke-interface; the call
+  //   still refers to the same method. A pass that generates the body of a
+  //   placeholder method may write that body. Some static fields hold ids
+  //   that Redex may renumber at build time, such as dependency-injection
+  //   ids. Redex may replace a read of such a field with the id's final
+  //   value, which still selects the same target. Once no code references
+  //   the field, the mark does not prevent Redex from removing it, even
+  //   while the marked method remains.
+  // - Do not copy the method's body into other code or into a new method.
+  // - Learn nothing from its body for use elsewhere: not what a call to it
+  //   returns, whether it returns or what side effects it has, and not which
+  //   values it writes to fields.
+  // - While the method exists, keep every class, method and field it still
+  //   references after the rewrites above. Names may change, but field
+  //   types, parameter and return types, and whether a member is static must
+  //   stay the same. Optimizing the code of a method it calls is fine.
+  //
+  // The code that runs may differ from the code Redex sees: a build step after
+  // Redex may patch the body, or a later pass may fill in an empty placeholder.
+  // Or the code may depend on where it runs, like caller-sensitive hidden-API
+  // and reflection code, or early-startup code.
+  //
+  // A pass that rewrites, copies or learns from a method body beyond what
+  // these rules allow must check `method::is_optimizable` (or this flag)
+  // first; a pass that breaks one of these rules has a bug. Set from the
+  // `no_optimizations_annotations` and `no_optimizations_blocklist` options
+  // (keep_rules::process_no_optimizations_rules), and by some passes on
+  // methods whose code they create or rely on.
+  //
+  // Two of those passes can clear the flag on methods they marked, even if
+  // an option marked them too:
+  // - ClinitBatchingPass marks its placeholder method, the orchestrator, so
+  //   that earlier passes do not discard calls to it just because its body
+  //   is empty. It moves the body of each static initializer it batches into
+  //   a new method, and fills the orchestrator with calls to those methods.
+  //   After batching, ClinitBatchingPass clears the flag, even if it added
+  //   no calls. If its analysis reports an unknown target for a call that
+  //   may run before the orchestrator, it skips batching and leaves the
+  //   flag set.
+  // - When enabled, InstrumentPass marks the profiling callbacks named in
+  //   `analysis_method_names` on `analysis_class_name`. This keeps other
+  //   passes from moving pieces of those callbacks into separate methods.
+  //   After adding tracing or hit counting, it looks up the listed names
+  //   again and clears the flag on the methods it finds. The shrinker runs
+  //   local cleanup optimizations on every method with code, even methods
+  //   that still have the flag. InstrumentPass then sets the flag again on
+  //   methods matching the listed names. Its `methods_replacement` strategy
+  //   skips that cleanup without clearing the flag.
   [[nodiscard]] bool no_optimizations() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_no_optimizations;
@@ -535,6 +592,25 @@ class ReferencedState {
     always_assert(inner_struct.is_method());
     inner_struct.m_force_inline = true;
   }
+  // dont_inline: no pass may inline the method's body into another method, or
+  // use the body to decide what a call to it returns or does. dont_inline alone
+  // does not forbid optimizing the method's own code, or an otherwise allowed
+  // clone of the whole method as a separate method that keeps this flag.
+  // `method::is_optimizable` does not check this flag, so a pass that inlines
+  // a callee's body, or uses it to decide what a call returns or does, must
+  // check it too; a pass that breaks this rule has a bug.
+  //
+  // The inliner's `is_inlinable` rejects such a callee. If the callee is also
+  // marked force_inline, `is_inlinable` skips this check; that is a gap, not
+  // permission to inline. `call_graph::invoke_is_dynamic` returns true for a
+  // call that resolves to such a method; constant propagation and type
+  // analysis treat that call's result as unknown where they consult
+  // `invoke_is_dynamic`.
+  // Unless its `dedup_fill_in_stack_trace` option is set, DedupBlocks keeps
+  // blocks separate when they contain calls that resolve to such a method. Set
+  // from the inliner's `no_inline_annos` and `no_inline_blocklist` options
+  // (InlinerConfig::populate), and by passes on methods that must stay separate
+  // calls.
   [[nodiscard]] bool dont_inline() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_dont_inline;

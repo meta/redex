@@ -263,8 +263,10 @@ The pass also honors Redex's shared transformation constraints. A callee marked
 body-copying gate also used by HotColdMethodSpecializingPass and the outlining
 passes. The target class must be renamable, following PartialApplicationPass's
 same-class-helper rule: adding a generated method to a kept class can change the
-declared-method set visible through reflection. A plain `dont_inline` marker is
-not a cloning prohibition -- it only constrains Redex's own inliner. The
+declared-method set visible through reflection. A callee marked only
+`dont_inline` may be cloned: `dont_inline` forbids inlining the body and
+using it to decide what a call returns or does, not cloning the whole method
+into a separate method that keeps the mark. The
 configured class-prefix `blocklist` remains available for app-specific cases
 that are not represented by these shared semantic flags.
 

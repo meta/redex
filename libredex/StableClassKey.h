@@ -23,6 +23,7 @@
 #include "DexAccess.h"
 
 class DexClass;
+class DexType;
 using Scope = std::vector<DexClass*>;
 
 /*
@@ -335,16 +336,57 @@ std::optional<StableName> compute(const Renderer& renderer,
 UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
 
 /*
- * The lines of `redex-stable-class-keys.txt` for the output `scope`, sorted by
- * class: each output class whose deobfuscated name has a compiler ordinal, with
- * the stable name `names` gives it (`Lcom/x/Feed#...;`), or `-` if `names` has
- * none, as for a class Redex created (`Lcom/redex/Outlined$0$1$2;`). A
- * deobfuscated name that several output classes share gets no line: a join by
- * name cannot tell them apart. Names stay in the modified UTF-8 Redex holds;
- * `write_key_file` converts them.
+ * Records that `member` was merged into `survivor` and removed, so that a
+ * survivor carries its members' stable names. Called by `ModelMerger` (class,
+ * anonymous class and intra-dex class merging) and `VerticalMergingPass`
+ * (both directions); a class `ModelMerger` keeps for its static members still
+ * exists and is not recorded. `SingleImplPass` and
+ * `KotlinLambdaDeduplicationPass` record nothing: the first removes an
+ * interface whose loads its implementation's loads already cover, and the
+ * second removes no class, it only redirects references to one of several
+ * identical lambdas. Merges carry over: if A merges into B and B into C, C's
+ * members are A and B, also when B is a class Redex created. `member` must
+ * not be recorded twice, and `survivor` must exist and not be merged itself.
+ * Thread-safe; each `RedexContext` keeps its own record while it lives, and
+ * `g_redex` selects it.
+ */
+void record_merge(const DexType* survivor, const DexClass* member);
+
+// The classes `survivor` absorbed, ordered by `compare_dexclasses`; empty if
+// none.
+std::vector<const DexClass*> merged_members(const DexType* survivor);
+
+// Return the current survivor for a recorded merge, or nullptr if this
+// context has no record for `member`. After A merges into B and B into C,
+// `merger_of(A)` returns C.
+const DexType* merger_of(const DexClass* member);
+
+/*
+ * The lines of `redex-stable-class-keys.txt` for the output `scope`:
+ * (output class, value) pairs sorted by class; the class is a deobfuscated
+ * descriptor. `names` and `input_classes` describe the input
+ * (`ConfigFiles::compute_stable_names`).
+ * - A class's first value is its own: its stable name (`Lcom/x/Feed#...;`),
+ *   else its descriptor if it is an input class without an ordinal whose
+ *   input name no other input class has, else `-`. So `-` says that the class
+ *   has no identifiable input value, not that Redex created it.
+ * - Later values are the distinct identifiable values of the input classes
+ *   it absorbed (`record_merge`), other than its own, in UTF-8 order, never
+ *   `-`.
+ * - A class without an ordinal gets lines only if at least one absorbed
+ *   input class has an identifiable value.
+ * Names that several output classes share get no lines: a join by name
+ * cannot tell them apart. Nor does a name without an ordinal that parses as
+ * a stable name (a Kotlin class named `Feed#` and 86 base32 characters), as
+ * an absorbed class or as a survivor, so every value
+ * `StableName::parse_descriptor` accepts is a stable name. Names keep the
+ * bytes Redex holds them in (from a dex, modified UTF-8); `write_key_file`
+ * writes them in UTF-8.
  */
 std::vector<std::pair<std::string, std::string>> key_file_lines(
-    const Scope& scope, const UnorderedMap<const DexClass*, StableName>& names);
+    const Scope& scope,
+    const UnorderedMap<const DexClass*, StableName>& names,
+    const UnorderedSet<const DexClass*>& input_classes);
 
 /*
  * Writes `lines` as `<class>\t<value>\n` in standard UTF-8, for Python and Hive

@@ -22,6 +22,7 @@
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Resolver.h"
+#include "StableClassKey.h"
 #include "TypeUtil.h"
 #include "VerticalMerging.h"
 
@@ -547,4 +548,20 @@ TEST_F(VerticalMergingMethodHandleTest, annotationHandleKeepsMergedSubclass) {
 
   EXPECT_EQ(run_pass(base, impl), 3);
   EXPECT_NE(DexMethod::get_method("LImpl;.run:()V"), nullptr);
+}
+
+// Vertical merging records the removed base class under its surviving
+// subclass. The key file writer can use that relationship.
+TEST_F(VerticalMergingMethodHandleTest, mergeIsRecordedForStableNames) {
+  auto* base = make_base(ACC_PUBLIC | ACC_ABSTRACT);
+  auto* impl = make_impl();
+  make_user(kNewImpl);
+
+  ASSERT_EQ(run_pass(base, impl), 2);
+  // The abstract base merges into its implementation, which survives.
+  EXPECT_EQ(stable_class_key::merger_of(base), impl->get_type());
+  EXPECT_EQ(stable_class_key::merger_of(impl), nullptr);
+  EXPECT_EQ(stable_class_key::merged_members(impl->get_type()),
+            (std::vector<const DexClass*>{base}));
+  EXPECT_TRUE(stable_class_key::merged_members(base->get_type()).empty());
 }

@@ -1659,15 +1659,17 @@ void collect_classes_for_full_jsonl(const DexStore& store,
 /*
  * Writes `meta/redex-stable-class-keys.txt` in UTF-8
  * (`stable_class_key::write_key_file`), beside `redex-class-id-map.txt`, whose
- * class names it joins with. Unnumbered outputs are not listed. A numbered
- * output whose ID-map name is shared is also omitted. A `-` row is different:
- * it identifies one numbered output but supplies no input stable name.
+ * class names it joins with. The first value identifies the listed output's own
+ * input, or is `-` if that input has no identifiable value. Later lines can
+ * still name inputs it absorbed. `stable_class_key::key_file_lines` defines
+ * which outputs get lines.
  */
 void write_stable_class_keys(const ConfigFiles& conf, const Scope& scope) {
   always_assert_log(conf.stable_names_computed(),
                     "Stable class keys need ConfigFiles::compute_stable_names "
                     "on the input");
-  auto lines = stable_class_key::key_file_lines(scope, conf.get_stable_names());
+  auto lines = stable_class_key::key_file_lines(
+      scope, conf.get_stable_names(), conf.get_stable_name_input_classes());
   std::ofstream out(conf.metafile("redex-stable-class-keys.txt"),
                     std::ios::binary);
   always_assert_log(out.good(), "Failed to open stable class keys metafile");

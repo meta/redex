@@ -296,6 +296,13 @@ struct ConfigFiles {
   // matched.
   bool stable_names_computed() const { return m_stable_names_computed; }
 
+  // Every class of the input scope `compute_stable_names` saw; empty when it
+  // did not compute stable names. `stable_class_key::key_file_lines` uses it
+  // to tell input classes from classes Redex created later.
+  const UnorderedSet<const DexClass*>& get_stable_name_input_classes() const {
+    return m_stable_name_input_classes;
+  }
+
   bool emit_outgoing_hashes() const;
 
   bool create_init_class_insns() const;
@@ -365,6 +372,7 @@ struct ConfigFiles {
   mutable std::unique_ptr<method_profiles::MethodProfiles> m_method_profiles;
   UnorderedMap<std::string, DeadClassLoadCounts> m_dead_classes;
   UnorderedMap<const DexClass*, stable_class_key::StableName> m_stable_names;
+  UnorderedSet<const DexClass*> m_stable_name_input_classes;
   bool m_stable_names_computed{false};
 
   // limits the output instruction size of any DexMethod to 2^n

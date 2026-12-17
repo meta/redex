@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <utility>
 
@@ -26,6 +27,7 @@
 #include "IRInstruction.h"
 #include "IROpcode.h"
 #include "MethodUtil.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "StableHash.h"
@@ -1569,28 +1571,167 @@ UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope) {
   return result;
 }
 
+namespace {
+
+// The merges recorded in one RedexContext.
+struct MergeRecord {
+  UnorderedMap<const DexType*, std::vector<const DexClass*>> members;
+  UnorderedMap<const DexClass*, const DexType*> merger;
+};
+
+// One record per live context, so that switching `g_redex` keeps each
+// context's merges. A record is erased when its context is destroyed, so a
+// new context at the same address starts empty.
+struct MergeRecords {
+  std::mutex mutex;
+  UnorderedMap<const RedexContext*, MergeRecord> by_context;
+
+  // The record of `g_redex`. Requires `mutex`.
+  MergeRecord& current();
+};
+
+MergeRecords& merge_records() {
+  static MergeRecords records;
+  return records;
+}
+
+MergeRecord& MergeRecords::current() {
+  const RedexContext* context = g_redex;
+  auto [it, inserted] = by_context.try_emplace(context);
+  if (inserted && g_redex != nullptr) {
+    g_redex->add_destruction_task([context] {
+      auto& records = merge_records();
+      std::lock_guard<std::mutex> lock(records.mutex);
+      records.by_context.erase(context);
+    });
+  }
+  return it->second;
+}
+
+} // namespace
+
+void record_merge(const DexType* survivor, const DexClass* member) {
+  assert_log(survivor != member->get_type(), "%s absorbs itself", SHOW(member));
+  auto& records = merge_records();
+  std::lock_guard<std::mutex> lock(records.mutex);
+  auto& record = records.current();
+  assert_log(record.merger.count(member) == 0, "%s is merged twice",
+             SHOW(member));
+  const auto* survivor_cls = type_class(survivor);
+  assert_log(survivor_cls != nullptr && record.merger.count(survivor_cls) == 0,
+             "%s absorbs %s after being merged itself", SHOW(survivor),
+             SHOW(member));
+  std::vector<const DexClass*> inherited;
+  auto it = record.members.find(member->get_type());
+  if (it != record.members.end()) {
+    inherited = std::move(it->second);
+    record.members.erase(member->get_type());
+  }
+  auto& absorbed = record.members[survivor];
+  for (const auto* cls : inherited) {
+    absorbed.push_back(cls);
+    record.merger[cls] = survivor;
+  }
+  absorbed.push_back(member);
+  record.merger[member] = survivor;
+}
+
+std::vector<const DexClass*> merged_members(const DexType* survivor) {
+  std::vector<const DexClass*> result;
+  {
+    auto& records = merge_records();
+    std::lock_guard<std::mutex> lock(records.mutex);
+    auto& record = records.current();
+    auto it = record.members.find(survivor);
+    if (it != record.members.end()) {
+      result = it->second;
+    }
+  }
+  std::sort(result.begin(), result.end(), compare_dexclasses);
+  return result;
+}
+
+const DexType* merger_of(const DexClass* member) {
+  auto& records = merge_records();
+  std::lock_guard<std::mutex> lock(records.mutex);
+  auto& record = records.current();
+  auto it = record.merger.find(member);
+  return it == record.merger.end() ? nullptr : it->second;
+}
+
 std::vector<std::pair<std::string, std::string>> key_file_lines(
     const Scope& scope,
-    const UnorderedMap<const DexClass*, StableName>& names) {
-  InsertOnlyConcurrentMap<std::string, std::string> by_class;
+    const UnorderedMap<const DexClass*, StableName>& names,
+    const UnorderedSet<const DexClass*>& input_classes) {
+  // A name without an ordinal can still read as a stable name (a Kotlin
+  // class can be named `Feed#` and 86 base32 characters with backticks); as
+  // a value, a reader would take it for one.
+  auto reads_as_stable_name = [](std::string_view name) {
+    return StableName::parse_descriptor(name).has_value();
+  };
+  // An input class without an ordinal is named by its input name, which
+  // identifies it only when no other input class has that name.
+  UnorderedMap<std::string_view, size_t> input_names;
+  for (const auto* c : UnorderedIterable(input_classes)) {
+    ++input_names[deobfuscated_name(c)];
+  }
+  auto value_of = [&](const DexClass* c) -> std::optional<std::string> {
+    auto it = names.find(c);
+    if (it != names.end()) {
+      return it->second.descriptor();
+    }
+    auto name = deobfuscated_name(c);
+    if (!input_classes.contains(c) || has_compiler_ordinal(name) ||
+        reads_as_stable_name(name) || input_names.at(name) != 1) {
+      return std::nullopt;
+    }
+    return std::string(name);
+  };
+  InsertOnlyConcurrentMap<std::string, std::vector<std::string>> by_class;
+  InsertOnlyConcurrentSet<std::string> seen;
   InsertOnlyConcurrentSet<std::string> shared;
   walk::parallel::classes(scope, [&](DexClass* cls) {
     auto name = deobfuscated_name(cls);
-    if (!has_compiler_ordinal(name)) {
-      return;
-    }
-    auto it = names.find(cls);
-    auto value = it == names.end() ? std::string("-") : it->second.descriptor();
-    if (!by_class.emplace(std::string(name), std::move(value)).second) {
+    // Count every output class's name, even one with no lines; otherwise a
+    // class that shares its name would be credited with the other class's
+    // values.
+    if (!seen.insert(std::string(name)).second) {
       shared.insert(std::string(name));
     }
+    std::vector<std::string> member_values;
+    for (const auto* member : merged_members(cls->get_type())) {
+      if (auto value = value_of(member)) {
+        member_values.push_back(std::move(*value));
+      }
+    }
+    if (!has_compiler_ordinal(name) &&
+        (member_values.empty() || reads_as_stable_name(name))) {
+      return;
+    }
+    // `-`: no identifiable input value, as for a class Redex created.
+    auto own = value_of(cls).value_or("-");
+    // In the order of their UTF-8 text, as the key file is.
+    std::sort(member_values.begin(), member_values.end(),
+              [](const std::string& a, const std::string& b) {
+                return mutf8_to_utf8(a) < mutf8_to_utf8(b);
+              });
+    member_values.erase(std::unique(member_values.begin(), member_values.end()),
+                        member_values.end());
+    std::erase(member_values, own);
+    std::vector<std::string> values{std::move(own)};
+    values.insert(values.end(), std::make_move_iterator(member_values.begin()),
+                  std::make_move_iterator(member_values.end()));
+    by_class.emplace(std::string(name), std::move(values));
   });
   std::vector<std::pair<std::string, std::string>> lines;
-  for (auto& [cls, value] :
+  for (auto& [cls, values] :
        unordered_to_ordered(by_class, [](const auto& a, const auto& b) {
          return a.first < b.first;
        })) {
-    if (shared.count(cls) == 0) {
+    if (shared.count(cls) != 0) {
+      continue;
+    }
+    for (auto& value : values) {
       lines.emplace_back(cls, std::move(value));
     }
   }

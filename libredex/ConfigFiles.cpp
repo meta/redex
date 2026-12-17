@@ -832,6 +832,7 @@ void ConfigFiles::compute_stable_names(const Scope& scope) {
   if (emit_stable_class_keys()) {
     Timer t("Computing stable names");
     m_stable_names = stable_class_key::compute_all(scope);
+    m_stable_name_input_classes.insert(scope.begin(), scope.end());
     m_stable_names_computed = true;
   }
 }

@@ -204,24 +204,32 @@ TEST_F(ConfigFilesTest, stable_class_keys_follow_the_output_dexes) {
 TEST_F(ConfigFilesTest, stable_names_computed_only_with_the_option) {
   ClassCreator cc(DexType::make_type("LCfg$1;"));
   cc.set_super(type::java_lang_Object());
-  Scope scope{cc.create()};
+  // An input class without an ordinal has no stable name, but the key file
+  // still needs to know it came from the input.
+  ClassCreator plain(DexType::make_type("LCfgPlain;"));
+  plain.set_super(type::java_lang_Object());
+  Scope scope{cc.create(), plain.create()};
   Json::Value json_cfg;
   ConfigFiles off(json_cfg);
   off.compute_stable_names(scope);
   EXPECT_FALSE(off.stable_names_computed());
   EXPECT_TRUE(off.get_stable_names().empty());
+  EXPECT_TRUE(off.get_stable_name_input_classes().empty());
   json_cfg["emit_stable_class_keys"] = true;
   ConfigFiles on(json_cfg);
   on.compute_stable_names(scope);
   EXPECT_TRUE(on.stable_names_computed());
   ASSERT_EQ(on.get_stable_names().size(), 1u);
   EXPECT_EQ(on.get_stable_names().at(scope[0]).prefix, "Cfg");
+  EXPECT_EQ(on.get_stable_name_input_classes().size(), 2u);
+  EXPECT_TRUE(on.get_stable_name_input_classes().contains(scope[1]));
   // With `preserve_input_dexes`, no names are computed.
   json_cfg["preserve_input_dexes"] = true;
   ConfigFiles preserved(json_cfg);
   preserved.compute_stable_names(scope);
   EXPECT_FALSE(preserved.stable_names_computed());
   EXPECT_TRUE(preserved.get_stable_names().empty());
+  EXPECT_TRUE(preserved.get_stable_name_input_classes().empty());
 }
 
 TEST_F(ConfigFilesTest, parallel_dex_writing_rejects_nonpositive_batch_size) {

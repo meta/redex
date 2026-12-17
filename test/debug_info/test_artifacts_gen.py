@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import itertools
 import json
 import os
 import re
@@ -22,10 +23,11 @@ from .artifacts_test_fixture import ArtifactsTestFixture
 # `a`, `o`), base32 site (32 bits, 7), host (64 bits, 13) and sketch (256 bits,
 # 52), most significant bit first, unused leading bits zero. The prefix is
 # nonempty `/`-separated segments without the characters `is_class_name_prefix`
-# forbids.
+# forbids. The writer gives no other value this form, and `#` alone does not
+# make a stable name: `Lp/Feed#x;` is an ordinary descriptor.
 _SEGMENT = r"[^/#.;\[():, \n\x00]+"
 STABLE_NAME = re.compile(
-    rf"L{_SEGMENT}(?:/{_SEGMENT})*#[a-p][a-z2-7]{{12}}[dkao][a-d][a-z2-7]{{6}}"
+    rf"L({_SEGMENT}(?:/{_SEGMENT})*)#[a-p][a-z2-7]{{12}}[dkao][a-d][a-z2-7]{{6}}"
     r"[a-p][a-z2-7]{12}[ab][a-z2-7]{51};"
 )
 
@@ -134,23 +136,36 @@ class TestArtifactsGeneration(ArtifactsTestFixture):
         path = os.path.join(self.tmp, "redex-stable-class-keys.txt.zst")
         with open(path, "rb") as f:
             data = zstandard.ZstdDecompressor().decompressobj().decompress(f.read())
-        # Sorted by the bytes of their UTF-8 text.
-        raw_lines = data.splitlines()
-        self.assertEqual(raw_lines, sorted(raw_lines))
+        # Classes sorted by the bytes of their UTF-8 text.
+        raw_classes = [line.split(b"\t")[0] for line in data.splitlines()]
+        self.assertEqual(raw_classes, sorted(raw_classes))
         # Standard UTF-8: Redex transcodes the modified UTF-8 of DEX names.
         lines = data.decode("utf-8").splitlines()
         stable_names = 0
-        for line in lines:
-            cls, value = line.split("\t")
-            self.assertTrue(cls.startswith("L") and cls.endswith(";"), line)
-            if value == "-":
-                continue
-            # The value is a stable name, and the class name starts with its
-            # prefix followed by `$`.
-            self.assertTrue(is_stable_name_descriptor(value), line)
-            prefix = value[1 : value.index("#")]
-            self.assertTrue(cls[1:].startswith(prefix + "$"), line)
-            stable_names += 1
+        groups = itertools.groupby(
+            (line.split("\t") for line in lines), key=lambda row: row[0]
+        )
+        for cls, rows in groups:
+            self.assertTrue(cls.startswith("L") and cls.endswith(";"), cls)
+            # The class's own value, then the distinct values of the input
+            # classes it absorbed, sorted.
+            own, *members = [value for _, value in rows]
+            self.assertEqual(members, sorted(set(members)), cls)
+            self.assertNotIn(own, members, cls)
+            stable = STABLE_NAME.fullmatch(own)
+            if own == "-":
+                pass
+            elif stable:
+                # A class's own stable name starts with the class's name up to
+                # a `$`.
+                self.assertTrue(cls[1:].startswith(stable.group(1) + "$"), cls)
+                stable_names += 1
+            else:
+                # An input class without a compiler ordinal names itself.
+                self.assertEqual(own, cls)
+            for value in members:
+                # Each member value is descriptor-shaped.
+                self.assertTrue(value.startswith("L") and value.endswith(";"), cls)
         self.assertGreater(stable_names, 0)
 
     def test_resource_mapping_compression(self):

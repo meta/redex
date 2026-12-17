@@ -24,6 +24,7 @@
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "SourceBlocksUtils.h"
+#include "StableClassKey.h"
 #include "TypeReference.h"
 #include "TypeStringRewriter.h"
 #include "TypeTagUtils.h"
@@ -945,7 +946,11 @@ std::vector<DexClass*> ModelMerger::merge_model(
                          redex_assert(CONSTP(cls)->get_vmethods().empty());
                          if ((cls->get_clinit() == nullptr) &&
                              cls->get_sfields().empty()) {
-                           // Purge merged cls w/o static fields.
+                           // Purge merged cls w/o static fields. Record it as
+                           // absorbed; a class kept for its static members
+                           // (below) still exists and is not recorded.
+                           stable_class_key::record_merge(
+                               mergeable_to_merger.at(cls->get_type()), cls);
                            return true;
                          } else {
                            // Purge dmethods other than the clinit.

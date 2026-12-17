@@ -27,6 +27,7 @@
 #include "RClass.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "Trace.h"
 #include "TypeReference.h"
 #include "TypeStringRewriter.h"
@@ -1259,6 +1260,7 @@ void VerticalMergingPass::merge_classes(const Scope& scope,
       update_implements(mergeable, merger);
     }
     update_map[mergeable->get_type()] = merger->get_type();
+    stable_class_key::record_merge(merger->get_type(), mergeable);
     // Combine mergeable classes annotation and reference state with those
     // of merger classes. Relies on L09: the merger may gain system annotations
     // that describe the mergeable class rather than itself.

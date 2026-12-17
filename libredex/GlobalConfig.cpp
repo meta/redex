@@ -792,11 +792,20 @@ void GlobalConfig::bind_config() {
       "emit_stable_class_keys", false, bool_param,
       "When true, compute the stable name of every input class whose name "
       "carries a compiler ordinal (`Feed$1`, `Feed$$ExternalSyntheticLambda0`) "
-      "and write one line per such output class, with its stable name or `-` "
-      "for a class Redex created, to `meta/redex-stable-class-keys.txt` "
-      "(UTF-8) beside the final output dexes; a name several output classes "
-      "share gets no line. With `preserve_input_dexes`, compute and write "
-      "nothing. Changes no output dex.");
+      "and write `meta/redex-stable-class-keys.txt` (UTF-8) beside the final "
+      "output dexes, as lines that pair an output class, by its deobfuscated "
+      "name, with a value. An input class's value is its stable name or, for "
+      "a class without an ordinal, its own deobfuscated name when no other "
+      "input class has that name; a class Redex created has none. An output "
+      "class with an ordinal gets a line with its value, or `-` when it has "
+      "none. A class that absorbed input classes in a merge gets its own line "
+      "first (its value or `-`), then one line per distinct value of the "
+      "classes it absorbed, other than its own; but a merger without an "
+      "ordinal gets no lines unless one of those classes has a value. A "
+      "deobfuscated name several output classes share gets no line. A class "
+      "without an ordinal whose name reads as a stable name gives no line, as "
+      "an absorbed class or as a merger. With `preserve_input_dexes`, compute "
+      "and write nothing. Changes no output dex.");
   bind("enable_check_cast_value_preservation", false, bool_param,
        "When true, constant propagation keeps a `check-cast` operand's value "
        "across the cast, instead of carrying only null");

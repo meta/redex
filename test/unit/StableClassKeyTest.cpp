@@ -1864,15 +1864,16 @@ TEST_F(StableClassKeyTest, key_file_lines_name_numbered_output_classes) {
   ASSERT_EQ(names.size(), 5u);
   const auto* renamed = DexString::make_string("LX/r;");
   g_redex->set_type_name(a->get_type(), renamed);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
   auto* created = make_class(runnable("LKeys$9;"));
   const std::vector<std::pair<std::string, std::string>> expected{
       {"LKeys$1;", names.at(a).descriptor()},
       {"LKeys$2;", names.at(obfuscated).descriptor()},
       {"LKeys$9;", "-"}};
   Scope output{created, obfuscated, plain, shared2, a, shared1};
-  EXPECT_EQ(key_file_lines(output, names), expected);
+  EXPECT_EQ(key_file_lines(output, names, input_classes), expected);
   Scope reversed(output.rbegin(), output.rend());
-  EXPECT_EQ(key_file_lines(reversed, names), expected);
+  EXPECT_EQ(key_file_lines(reversed, names, input_classes), expected);
 }
 
 // In memory, the prefix and the line keep U+10400 as modified UTF-8's six bytes
@@ -1884,7 +1885,8 @@ TEST_F(StableClassKeyTest, key_file_lines_keep_modified_utf8) {
   auto names = compute_all(scope);
   ASSERT_EQ(names.size(), 1u);
   EXPECT_EQ(names.at(cls).prefix, deseret);
-  EXPECT_EQ(key_file_lines(scope, names),
+  UnorderedSet<const DexClass*> input_classes{cls};
+  EXPECT_EQ(key_file_lines(scope, names, input_classes),
             (std::vector<std::pair<std::string, std::string>>{
                 {"L" + deseret + "$1;", names.at(cls).descriptor()}}));
   EXPECT_EQ(StableName::parse_descriptor(names.at(cls).descriptor()),
@@ -1901,7 +1903,7 @@ TEST_F(StableClassKeyTest, key_file_line_of_a_name_dex_forbids_parses_back) {
   auto names = compute_all(scope);
   ASSERT_EQ(names.size(), 1u);
   EXPECT_EQ(names.at(cls).prefix, "p/Odd!$bind");
-  auto lines = key_file_lines(scope, names);
+  auto lines = key_file_lines(scope, names, {cls});
   ASSERT_EQ(lines.size(), 1u);
   EXPECT_EQ(lines[0].first, "Lp/Odd!$bind$1;");
   EXPECT_EQ(StableName::parse_descriptor(lines[0].second), names.at(cls));
@@ -1917,9 +1919,10 @@ TEST_F(StableClassKeyTest, key_file_is_utf8) {
   Scope scope{cls};
   auto names = compute_all(scope);
   ASSERT_EQ(names.size(), 1u);
+  UnorderedSet<const DexClass*> input_classes(scope.begin(), scope.end());
   auto suffix = names.at(cls).str().substr(mutf8.size());
   std::ostringstream out;
-  write_key_file(out, key_file_lines(scope, names));
+  write_key_file(out, key_file_lines(scope, names, input_classes));
   EXPECT_EQ(out.str(), "L" + utf8 + "$1;\tL" + utf8 + suffix + ";\n");
 }
 
@@ -1930,12 +1933,215 @@ TEST_F(StableClassKeyTest, key_file_is_sorted_as_utf8) {
   auto* bmp = make_class(runnable("L\xef\xbc\xa1$1;"));
   auto* supplementary = make_class(runnable("L\xed\xa0\x81\xed\xb0\x80$1;"));
   Scope scope{bmp, supplementary};
+  UnorderedSet<const DexClass*> input_classes(scope.begin(), scope.end());
   std::ostringstream out;
-  write_key_file(out, key_file_lines(scope, compute_all(scope)));
+  write_key_file(out, key_file_lines(scope, compute_all(scope), input_classes));
   auto text = out.str();
   auto first = text.find("L\xef\xbc\xa1$1;\t");
   auto second = text.find("L\xf0\x90\x90\x80$1;\t");
   ASSERT_NE(first, std::string::npos) << text;
   ASSERT_NE(second, std::string::npos) << text;
   EXPECT_LT(first, second) << text;
+}
+
+TEST_F(StableClassKeyTest, merges_name_input_classes) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* b = make_class(runnable("LOuter$2;"));
+  auto* shape = make_class(runnable("LShape;"));
+  auto* top = make_class(runnable("LTop;"));
+  EXPECT_TRUE(merged_members(shape->get_type()).empty());
+  EXPECT_EQ(merger_of(a), nullptr);
+
+  record_merge(shape->get_type(), b);
+  record_merge(shape->get_type(), a);
+  EXPECT_EQ(merged_members(shape->get_type()),
+            (std::vector<const DexClass*>{a, b}));
+  EXPECT_EQ(merger_of(a), shape->get_type());
+
+  // When `top` absorbs `shape`, it inherits both classes that `shape` absorbed.
+  record_merge(top->get_type(), shape);
+  EXPECT_TRUE(merged_members(shape->get_type()).empty());
+  EXPECT_EQ(merged_members(top->get_type()),
+            (std::vector<const DexClass*>{a, b, shape}));
+  EXPECT_EQ(merger_of(a), top->get_type());
+  EXPECT_EQ(merger_of(shape), top->get_type());
+}
+
+// The first column names output classes, including ones Redex created; the
+// member lines list the distinct values of the input classes each absorbed,
+// after its own line.
+TEST_F(StableClassKeyTest, key_file_lines_list_input_members) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* twin = make_class(runnable("LOuter$2;"));
+  auto* c = make_class(runnable("LOuter$3;", "other"));
+  auto* plain = make_class(runnable("LPlain;"));
+  auto* d = make_class(runnable("LOuter$4;", "fourth"));
+  Scope input{a, twin, c, plain, d};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  // Created by Redex: an unnumbered shape, then a numbered top merger.
+  auto* shape = make_class(runnable("LShape;"));
+  auto* top = make_class(runnable("LTop$1;"));
+  record_merge(shape->get_type(), a);
+  record_merge(shape->get_type(), twin);
+  record_merge(top->get_type(), shape);
+  record_merge(top->get_type(), plain);
+  record_merge(top->get_type(), c);
+
+  std::vector<std::string> members{names.at(a).descriptor(),
+                                   names.at(c).descriptor(), "LPlain;"};
+  std::sort(members.begin(), members.end());
+  std::vector<std::pair<std::string, std::string>> expected{{"LTop$1;", "-"}};
+  for (const auto& m : members) {
+    expected.emplace_back("LTop$1;", m);
+  }
+  EXPECT_EQ(names.at(a), names.at(twin));
+  EXPECT_EQ(key_file_lines({top}, names, input_classes), expected);
+  // An unnumbered merger Redex created has `-` too, so no reader takes it
+  // for an input class.
+  auto* shape2 = make_class(runnable("LShape2;"));
+  record_merge(shape2->get_type(), d);
+  EXPECT_EQ(key_file_lines({shape2}, names, input_classes),
+            (decltype(expected){{"LShape2;", "-"},
+                                {"LShape2;", names.at(d).descriptor()}}));
+  // An unnumbered input class that absorbed an input class has its
+  // descriptor; one that absorbed only classes Redex created has no line.
+  auto* host = make_class(runnable("LHost;"));
+  auto* e = make_class(runnable("LOuter$5;", "fifth"));
+  auto* lone = make_class(runnable("LLone;"));
+  Scope input2{host, e, lone};
+  auto names2 = compute_all(input2);
+  UnorderedSet<const DexClass*> input2_classes(input2.begin(), input2.end());
+  record_merge(host->get_type(), e);
+  auto* created = make_class(runnable("LCreated;"));
+  record_merge(lone->get_type(), created);
+  EXPECT_EQ(key_file_lines({host, lone}, names2, input2_classes),
+            (decltype(expected){{"LHost;", "LHost;"},
+                                {"LHost;", names2.at(e).descriptor()}}));
+  // A numbered class that absorbed its twin: its own line only.
+  auto* t1 = make_class(runnable("LOuter$6;"));
+  auto* t2 = make_class(runnable("LOuter$7;"));
+  Scope input3{t1, t2};
+  auto names3 = compute_all(input3);
+  UnorderedSet<const DexClass*> input3_classes(input3.begin(), input3.end());
+  ASSERT_EQ(names3.at(t1), names3.at(t2));
+  record_merge(t1->get_type(), t2);
+  EXPECT_EQ(key_file_lines({t1}, names3, input3_classes),
+            (decltype(expected){{"LOuter$6;", names3.at(t1).descriptor()}}));
+}
+
+// Each RedexContext has its own merge record. Querying in a second context
+// and destroying it leaves the first context's merges intact.
+TEST_F(StableClassKeyTest, merges_belong_to_their_context) {
+  auto* a = make_class(runnable("LOuter$1;"));
+  auto* shape = make_class(runnable("LShape;"));
+  record_merge(shape->get_type(), a);
+  auto* first = g_redex;
+  {
+    RedexContext second;
+    g_redex = &second;
+    EXPECT_TRUE(merged_members(shape->get_type()).empty());
+    EXPECT_EQ(merger_of(a), nullptr);
+    g_redex = first;
+  }
+  EXPECT_EQ(merger_of(a), shape->get_type());
+  EXPECT_EQ(merged_members(shape->get_type()),
+            (std::vector<const DexClass*>{a}));
+}
+
+// Two input classes the map gives one name, `Lp/Base;`, absorbed by two
+// survivors: the name identifies neither, so neither survivor lists it.
+TEST_F(StableClassKeyTest, key_file_lines_input_name_of_two_inputs) {
+  auto* first = make_class(runnable("Lp/a;"));
+  auto* second = make_class(runnable("Lp/b;", "other"));
+  first->set_deobfuscated_name("Lp/Base;");
+  second->set_deobfuscated_name("Lp/Base;");
+  auto* s1 = make_class(runnable("LS1;"));
+  auto* s2 = make_class(runnable("LS2;", "s2"));
+  Scope input{first, second, s1, s2};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(s1->get_type(), first);
+  record_merge(s2->get_type(), second);
+  EXPECT_TRUE(key_file_lines({s1, s2}, names, input_classes).empty());
+}
+
+// Two inputs map to `LImpl;`; only one survives and absorbs the uniquely
+// named `LBase;`. `LImpl;` identifies neither input, so its own value is `-`,
+// and `LBase;` keeps its line.
+TEST_F(StableClassKeyTest, key_file_lines_merger_without_an_own_value) {
+  auto* impl = make_class(runnable("Lp/a;"));
+  auto* gone = make_class(runnable("Lp/b;", "other"));
+  impl->set_deobfuscated_name("LImpl;");
+  gone->set_deobfuscated_name("LImpl;");
+  auto* base = make_class(runnable("LBase;", "base"));
+  Scope input{impl, gone, base};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(impl->get_type(), base);
+  EXPECT_EQ(key_file_lines({impl}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LImpl;", "-"}, {"LImpl;", "LBase;"}}));
+}
+
+// A merger's member lines are in the order of their UTF-8 text: U+FF21
+// before U+10400, which modified UTF-8 orders the other way.
+TEST_F(StableClassKeyTest, key_file_lines_members_in_utf8_order) {
+  auto* bmp = make_class(runnable("L\xef\xbc\xa1;"));
+  auto* supplementary =
+      make_class(runnable("L\xed\xa0\x81\xed\xb0\x80;", "other"));
+  auto* host = make_class(runnable("LHost;", "host"));
+  Scope input{bmp, supplementary, host};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(host->get_type(), supplementary);
+  record_merge(host->get_type(), bmp);
+  EXPECT_EQ(key_file_lines({host}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LHost;", "LHost;"},
+                {"LHost;", "L\xef\xbc\xa1;"},
+                {"LHost;", "L\xed\xa0\x81\xed\xb0\x80;"}}));
+}
+
+// Two output classes share the deobfuscated name `LImpl;`: one absorbed
+// `LBase;`, the other absorbed nothing and so has no line of its own. The
+// name still has no line, in either order: a join by name would credit
+// `LBase;` to both.
+TEST_F(StableClassKeyTest, key_file_lines_shared_name_without_lines) {
+  auto* impl = make_class(runnable("LImpl;"));
+  auto* base = make_class(runnable("LBase;"));
+  auto* other = make_class(runnable("Lp/a;", "other"));
+  other->set_deobfuscated_name("LImpl;");
+  Scope input{impl, base, other};
+  auto names = compute_all(input);
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(impl->get_type(), base);
+  EXPECT_TRUE(key_file_lines({impl, other}, names, input_classes).empty());
+  EXPECT_TRUE(key_file_lines({other, impl}, names, input_classes).empty());
+}
+
+// A ProGuard map can restore a Kotlin class name that parses as a stable name
+// (`Feed#` plus 86 base32 characters). It gets no line, as an absorbed class
+// or as a survivor, so readers never mistake it for one.
+TEST_F(StableClassKeyTest, key_file_lines_leave_out_names_read_as_stable) {
+  auto* e = make_class(runnable("LOuter$1;"));
+  auto* f = make_class(runnable("LOuter$2;", "second"));
+  auto* host = make_class(runnable("LHost;"));
+  auto* odd = make_class(runnable("Lv/a;", "odd"));
+  auto* odd_host = make_class(runnable("Lv/b;", "odd host"));
+  Scope input{e, f, host, odd, odd_host};
+  auto names = compute_all(input);
+  ASSERT_EQ(names.size(), 2u);
+  auto looks = names.at(e);
+  looks.prefix = "p/Feed";
+  odd->set_deobfuscated_name(looks.descriptor());
+  looks.body ^= 1;
+  odd_host->set_deobfuscated_name(looks.descriptor());
+  UnorderedSet<const DexClass*> input_classes(input.begin(), input.end());
+  record_merge(host->get_type(), e);
+  record_merge(host->get_type(), odd);
+  record_merge(odd_host->get_type(), f);
+  EXPECT_EQ(key_file_lines({host, odd_host}, names, input_classes),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"LHost;", "LHost;"}, {"LHost;", names.at(e).descriptor()}}));
 }

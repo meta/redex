@@ -14,6 +14,7 @@
 #include "IRCode.h"
 #include "ScopeHelper.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "TypeUtil.h"
 
 using namespace class_merging_test;
@@ -163,6 +164,17 @@ TEST_F(ClassMergingDefaultMethodTest, Dex035MergesOnlyClassesOverridingAlike) {
   EXPECT_EQ(metrics["Dflt_default_method_split_groups"], 1);
   EXPECT_EQ(metrics["Dflt_default_method_dropped"], 1);
   EXPECT_EQ(interface_invoke_supers(), std::vector<std::string>{});
+
+  // The merger carries both members for the stable-class-key file.
+  const auto* merger = stable_class_key::merger_of(m_a);
+  ASSERT_NE(merger, nullptr);
+  EXPECT_EQ(stable_class_key::merger_of(m_b), merger);
+  auto members = stable_class_key::merged_members(merger);
+  EXPECT_EQ(members.size(), 2u);
+  EXPECT_NE(std::find(members.begin(), members.end(), m_a), members.end());
+  EXPECT_NE(std::find(members.begin(), members.end(), m_b), members.end());
+  // The class the pass left unmerged is no member.
+  EXPECT_EQ(stable_class_key::merger_of(m_c), nullptr);
 }
 
 TEST_F(ClassMergingDefaultMethodTest, Dex037FallsBackToTheDefaultMethod) {
@@ -178,6 +190,28 @@ TEST_F(ClassMergingDefaultMethodTest, Dex037FallsBackToTheDefaultMethod) {
   ASSERT_EQ(invoke_supers.size(), 1);
   EXPECT_NE(invoke_supers[0].find(kReversed), std::string::npos)
       << invoke_supers[0];
+}
+
+// A mergeable with a static field keeps its class for that field. Its
+// constructor moves into the merger, but the class still exists, so it is not
+// recorded as absorbed.
+TEST_F(ClassMergingDefaultMethodTest, ClassKeptForItsStaticPartIsNoMember) {
+  m_input_dex_version = dex_version::kDefaultMethods;
+  auto* count_ref = DexField::make_field("Lcom/dm/C;.count:I");
+  auto* count = count_ref->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  m_c->add_field(count);
+
+  run_merging({model()});
+
+  EXPECT_FALSE(contains_class(m_a));
+  EXPECT_TRUE(contains_class(m_c));
+  // Its instance part moved into the merger: its constructor is gone.
+  EXPECT_TRUE(m_c->get_ctors().empty());
+  const auto* merger = stable_class_key::merger_of(m_a);
+  ASSERT_NE(merger, nullptr);
+  EXPECT_EQ(stable_class_key::merger_of(m_c), nullptr);
+  auto members = stable_class_key::merged_members(merger);
+  EXPECT_EQ(std::find(members.begin(), members.end(), m_c), members.end());
 }
 
 // The same comparators, but their superclass implements Comparator without

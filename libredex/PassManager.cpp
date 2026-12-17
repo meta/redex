@@ -1253,6 +1253,40 @@ namespace {
   return v == 0;
 }
 
+// Frees preserved analyses that no later pass requires, so the following
+// leak check scans less live heap. The producing pass's own fresh result is
+// kept: freeing it here would report its memory as that pass's leaks.
+// ASan builds only, so production optimization behavior is unchanged
+// (tolerant readers such as LocalDce keep seeing the result there).
+void free_dead_analyses(const std::vector<Pass*>& passes,
+                        size_t current,
+                        Pass* current_pass,
+                        UnorderedMap<AnalysisID, Pass*>* preserved) {
+  if constexpr (!sanitizers::kIsAsan) {
+    return;
+  }
+  if (preserved->empty()) {
+    return;
+  }
+  UnorderedSet<AnalysisID> needed;
+  for (size_t j = current + 1; j < passes.size(); ++j) {
+    AnalysisUsage au;
+    passes[j]->set_analysis_usage(au);
+    insert_unordered_iterable(needed, au.get_required_passes());
+  }
+  UnorderedSet<AnalysisID> erase_list;
+  for (const auto& entry : UnorderedIterable(*preserved)) {
+    if (entry.second == current_pass || needed.count(entry.first) != 0u) {
+      continue;
+    }
+    entry.second->destroy_analysis_result();
+    erase_list.emplace(entry.first);
+  }
+  for (const auto& id : UnorderedIterable(erase_list)) {
+    preserved->erase(id);
+  }
+}
+
 void timed_lsan_leak_check([[maybe_unused]] const std::string& context,
                            bool always_check = true) {
   if constexpr (sanitizers::kIsAsan) {
@@ -1551,6 +1585,9 @@ class PassManager::RunPassesContext {
     jemalloc_stats.process_jemalloc_stats_for_pass(pass, pass_run);
 
     mgr.set_metric("~redex_context.leaked_methods", g_redex->leaked_methods());
+
+    free_dead_analyses(mgr.m_activated_passes, i, pass,
+                       &mgr.m_preserved_analysis_passes);
 
     timed_lsan_leak_check("LSan leak check (" + pass->name() + " " +
                               std::to_string(pass_run) + ")",

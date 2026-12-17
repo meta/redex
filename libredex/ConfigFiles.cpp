@@ -19,10 +19,12 @@
 #include "ClassUtil.h"
 #include "Debug.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "FrameworkApi.h"
 #include "GlobalConfig.h"
 #include "MethodProfiles.h"
 #include "ProguardMap.h"
+#include "Show.h"
 #include "StableClassKey.h"
 #include "Timer.h"
 #include "Trace.h"
@@ -537,7 +539,7 @@ ConfigFiles::get_dead_class_list() {
   return m_dead_classes;
 }
 
-const std::vector<std::string>& ConfigFiles::get_halfnosis_block_list() {
+const HalfnosisBlockList& ConfigFiles::get_halfnosis_block_list() {
   build_halfnosis_block_list();
   return m_halfnosis_block_list;
 }
@@ -624,10 +626,50 @@ void ConfigFiles::build_halfnosis_block_list() {
                                 [](auto c) { return c > ' '; })
                        .base(),
                    line.end());
-        m_halfnosis_block_list.push_back(line);
+        m_halfnosis_block_list.prefixes.push_back(line);
       }
     }
   }
+}
+
+bool HalfnosisBlockList::is_blocked(const DexClass* cls) const {
+  // Entries are source names: match the deobfuscated name, which survives
+  // renames, or the current name when there is none.
+  if (is_blocked_by_prefix(show_deobfuscated(cls))) {
+    return true;
+  }
+  // Read merges at lookup time, so merges made after the list was read count.
+  for (const auto* member : stable_class_key::merged_members(cls->get_type())) {
+    if (is_blocked_by_prefix(show_deobfuscated(member))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HalfnosisBlockList::is_blocked(const std::string& internal_name) const {
+  // If the descriptor still resolves, check the class and its recorded merge
+  // inputs. Otherwise only the supplied name can be checked.
+  const auto* type = DexType::get_type(internal_name);
+  const auto* named = type == nullptr ? nullptr : type_class(type);
+  if (named != nullptr) {
+    return is_blocked(named);
+  }
+  return is_blocked_by_prefix(internal_name);
+}
+
+bool HalfnosisBlockList::is_blocked_by_prefix(
+    const std::string& internal_name) const {
+  for (const auto& blocker : prefixes) {
+    // The internal name is 2 chars longer than the external name: L and ;.
+    if (blocker.length() + 2 <= internal_name.length()) {
+      auto external_name = java_names::internal_to_external(internal_name);
+      if (external_name.compare(0, blocker.length(), blocker) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 const method_profiles::MethodProfiles& ConfigFiles::get_method_profiles()

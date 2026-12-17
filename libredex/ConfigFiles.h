@@ -52,6 +52,28 @@ namespace method_profiles {
 class MethodProfiles;
 } // namespace method_profiles
 
+/*
+ * Dotted source-name prefixes that prevent selection and relocation based on
+ * load counts. `com.x.Feed` matches `com.x.Feed`, `com.x.Feed$1` and
+ * `com.x.Feedback`.
+ */
+struct HalfnosisBlockList {
+  std::vector<std::string> prefixes;
+
+  // Whether `cls` is blocked: its deobfuscated name (else its current name)
+  // starts with an entry, or it absorbed such a class, including merges made
+  // after the list was read.
+  bool is_blocked(const DexClass* cls) const;
+  // Overload for an internal descriptor, such as a dead-class list key. If it
+  // resolves to a class of the build (Redex keeps old names of renamed types),
+  // checks that class and its merges. Otherwise matches the descriptor's
+  // dotted spelling only.
+  bool is_blocked(const std::string& internal_name) const;
+
+ private:
+  bool is_blocked_by_prefix(const std::string& internal_name) const;
+};
+
 /**
  * ConfigFiles should be a readonly structure
  */
@@ -159,7 +181,7 @@ struct ConfigFiles {
   };
 
   const UnorderedMap<std::string, DeadClassLoadCounts>& get_dead_class_list();
-  const std::vector<std::string>& get_halfnosis_block_list();
+  const HalfnosisBlockList& get_halfnosis_block_list();
 
   void clear_dead_class_list() {
     m_dead_class_list_attempted = false;
@@ -364,7 +386,7 @@ struct ConfigFiles {
   std::mutex m_coldstart_methods_mutex;
   bool m_coldstart_methods_loaded{false};
   std::vector<std::string> m_extra_baseline_profile_classes;
-  std::vector<std::string> m_halfnosis_block_list;
+  HalfnosisBlockList m_halfnosis_block_list;
   UnorderedMap<std::string, std::vector<std::string>> m_class_lists;
   bool m_dead_class_list_attempted{false};
   bool m_halfnosis_block_list_attempted{false};

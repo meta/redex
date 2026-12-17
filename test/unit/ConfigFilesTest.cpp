@@ -22,6 +22,7 @@
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "SourceBlocksViolations.h"
+#include "StableClassKey.h"
 #include "TypeUtil.h"
 
 class ConfigFilesTest : public RedexTest {
@@ -685,4 +686,67 @@ TEST_F(ConfigFilesTest, agg_method_stats_ignore_split_methods) {
             std::make_pair(true, true));
   EXPECT_EQ(stats_after_creating_methods("LIgnored;", true),
             std::make_pair(false, true));
+}
+
+namespace {
+
+DexClass* make_named(const std::string& name) {
+  auto* type = DexType::make_type(name);
+  ClassCreator cc(type);
+  cc.set_super(type::java_lang_Object());
+  return cc.create();
+}
+
+ConfigFiles make_config(const std::string& key, const std::string& path) {
+  Json::Value json_cfg;
+  std::istringstream temp_json("{\"redex\":{\"passes\":[]}}");
+  temp_json >> json_cfg;
+  json_cfg[key] = path;
+  return ConfigFiles(json_cfg);
+}
+
+} // namespace
+
+// An entry blocks the classes whose source name starts with it, matched by
+// the deobfuscated name that survives a rename (else the current name), and
+// the classes they were merged into.
+TEST_F(ConfigFilesTest, halfnosis_block_list_name_entries) {
+  auto path = write_temp_dead_class_file("com.x.Named\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  auto* named = make_named("Lcom/x/Named;");
+  auto* inner = make_named("Lcom/x/Named$1;");
+  auto* other = make_named("Lcom/y/Other;");
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  EXPECT_TRUE(blocklist.is_blocked(named));
+  EXPECT_TRUE(blocklist.is_blocked(inner));
+  EXPECT_FALSE(blocklist.is_blocked(other));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Named$2;"));
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/y/Other$1;"));
+  // After a rename, by the class and by its new name.
+  const auto* renamed = DexString::make_string("LX/2;");
+  g_redex->set_type_name(named->get_type(), renamed);
+  EXPECT_TRUE(blocklist.is_blocked(named));
+  EXPECT_TRUE(blocklist.is_blocked("LX/2;"));
+  // A class without a deobfuscated name, by its current name.
+  auto* raw = make_named("Lcom/x/NamedRaw;");
+  raw->set_deobfuscated_name("");
+  ASSERT_TRUE(raw->get_deobfuscated_name_or_empty().empty());
+  EXPECT_TRUE(blocklist.is_blocked(raw));
+  // `holder` becomes blocked when it absorbs `inner`, even though the
+  // blocklist was read before the merge.
+  auto* holder = make_named("Lcom/y/Holder;");
+  EXPECT_FALSE(blocklist.is_blocked(holder));
+  stable_class_key::record_merge(holder->get_type(), inner);
+  EXPECT_TRUE(blocklist.is_blocked(holder));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/y/Holder;"));
+  // A survivor obfuscated before Redex that absorbed a blocked class is found
+  // by its input name and by its later name.
+  auto* merger = make_named("LX/m;");
+  merger->set_deobfuscated_name("Lcom/y/Merger;");
+  stable_class_key::record_merge(merger->get_type(), raw);
+  const auto* merger_renamed = DexString::make_string("LX/3;");
+  g_redex->set_type_name(merger->get_type(), merger_renamed);
+  EXPECT_TRUE(blocklist.is_blocked("LX/m;"));
+  EXPECT_TRUE(blocklist.is_blocked("LX/3;"));
+  std::remove(path.c_str());
 }

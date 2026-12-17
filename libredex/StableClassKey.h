@@ -336,8 +336,9 @@ std::optional<StableName> compute(const Renderer& renderer,
 UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
 
 /*
- * Records that `member` was merged into `survivor` and removed, so that a
- * survivor carries its members' stable names. Called by `ModelMerger` (class,
+ * Records that `member` was merged into `survivor` and removed, so callers
+ * can look up the classes a survivor absorbed (for their stable names, or to
+ * check their names against a blocklist). Called by `ModelMerger` (class,
  * anonymous class and intra-dex class merging) and `VerticalMergingPass`
  * (both directions); a class `ModelMerger` keeps for its static members still
  * exists and is not recorded. `SingleImplPass` and

@@ -3093,9 +3093,10 @@ void drop_casts_of_declared_types(const DexMethod* caller,
   });
 }
 
-// Whether inlining the callee amounts to deleting the call: the callee does
-// nothing but load its parameters and return. Without branching instructions it
-// follows a single path from its entry, which must reach a return-void; an
+// Whether the callee only loads its parameters and returns void. Inlining such
+// a callee copies none of its code, though the call may still have to
+// initialize a class. Without branching instructions the callee follows a
+// single path from its entry. To count, that path must reach a return-void; an
 // empty infinite loop never does, even when an unreachable return block is left
 // over in the cfg.
 bool is_trivial_callee(const cfg::ControlFlowGraph& cfg) {
@@ -3297,7 +3298,16 @@ bool inline_with_cfg(DexMethod* caller_method,
   if (is_trivial_callee(callee_cfg)) {
     // no need to go through expensive general inlining, which would also add
     // unnecessary or even dubious positions
-    caller_cfg.remove_insn(callsite_it);
+    // This path copies none of the callee's code, so the call needs no
+    // receiver cast: that cast only makes copied code verify. The call may
+    // still have to initialize a class.
+    if (needs_init_class != nullptr) {
+      caller_cfg.replace_insn(
+          callsite_it,
+          (new IRInstruction(IOPCODE_INIT_CLASS))->set_type(needs_init_class));
+    } else {
+      caller_cfg.remove_insn(callsite_it);
+    }
     return true;
   }
 

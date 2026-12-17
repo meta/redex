@@ -649,6 +649,73 @@ TEST_F(MethodInlineTest, test_intra_dex_inlining_init_class) {
   }
 }
 
+// javac and d8 keep a call to an empty static method:
+//
+//   class Bar { static { Log.d("Bar", "init"); } static void empty() {} }
+//   class Baz { static void empty() {} }
+//   class Foo { static void main() { Bar.empty(); Baz.empty(); } }
+//
+// Inlining `empty` removes the call, but the call also initializes the
+// callee's class. The static initializer of `Bar` has an effect outside `Bar`,
+// so an init-class of `Bar` replaces the call to `Bar.empty()`. `Baz` has no
+// static initializer to keep, so the call to `Baz.empty()` is deleted with no
+// replacement.
+// Exercises L02: the log of `Bar` must not be lost.
+TEST_F(MethodInlineTest, trivial_callee_keeps_init_class) {
+  auto* foo_cls = create_a_class("Lfoo;");
+  auto* bar_cls = create_a_class("Lbar;");
+  auto* baz_cls = create_a_class("Lbaz;");
+  bar_cls->add_method(assembler::method_from_string(R"(
+    (method (public static constructor) "Lbar;.<clinit>:()V"
+      (
+        (const-string "Bar")
+        (move-result-pseudo-object v0)
+        (const-string "init")
+        (move-result-pseudo-object v1)
+        (invoke-static (v0 v1) "Landroid/util/Log;.d:(Ljava/lang/String;Ljava/lang/String;)I")
+        (return-void)
+      )
+    )
+  )"));
+  auto* bar_empty = make_a_method_calls_others(bar_cls, "empty", {});
+  auto* baz_empty = make_a_method_calls_others(baz_cls, "empty", {});
+  auto* foo_main =
+      make_a_method_calls_others(foo_cls, "main", {bar_empty, baz_empty});
+
+  DexStoresVector stores;
+  {
+    DexStore store("root");
+    store.add_classes({});
+    store.add_classes({foo_cls, bar_cls, baz_cls});
+    stores.push_back(std::move(store));
+  }
+  UnorderedSet<DexMethod*> candidates{bar_empty, baz_empty};
+  auto scope = build_class_scope(stores);
+  walk::parallel::code(scope, [&](auto*, IRCode& code) { code.build_cfg(); });
+  api::LevelChecker::init(0, scope);
+  inliner::InlinerConfig inliner_config;
+  inliner_config.populate(scope);
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ true);
+  ConcurrentMethodResolver concurrent_method_resolver;
+  MultiMethodInliner inliner(scope, init_classes_with_side_effects, stores,
+                             conf, candidates,
+                             std::ref(concurrent_method_resolver),
+                             inliner_config, /* min_sdk */ 0, InterDex);
+  inliner.inline_methods();
+  EXPECT_EQ(inliner.get_inlined().count(bar_empty), 1);
+  EXPECT_EQ(inliner.get_inlined().count(baz_empty), 1);
+
+  foo_main->get_code()->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (init-class "Lbar;")
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(expected.get(), foo_main->get_code());
+}
+
 TEST_F(MethodInlineTest, redex_options_architecture_round_trip) {
   for (auto architecture :
        {Architecture::UNKNOWN, Architecture::ARM, Architecture::ARMV7,

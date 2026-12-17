@@ -117,6 +117,12 @@ void add_call_site_casts(const DexMethod* caller,
  * supertypes lead to one: with java.lang.Object loaded as a framework class,
  * as in an app, it allows no cast at all.
  *
+ * If `needs_init_class` is not null, inlining emits an init-class of that class
+ * after the parameter setup and before the callee's own code, or in place of
+ * the call when the callee does nothing. This keeps a class initialization that
+ * may have side effects. `needs_init_class` may be a superclass of the callee's
+ * class.
+ *
  * Relies on L03: inlining drops the call's implicit receiver null check. On a
  * null receiver, the NullPointerException may come later or not at all.
  */

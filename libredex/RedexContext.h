@@ -73,6 +73,8 @@ struct RedexContext {
    * Change the name of a type, but do not remove the old name from the mapping
    */
   void set_type_name(DexType* type, const DexString* new_name);
+  // How many times `set_type_name` has run; never decreases.
+  uint64_t type_renames() const { return m_type_renames.load(); }
   /**
    * Add an additional name to refer to a type (a deobfuscated name for example)
    */
@@ -502,6 +504,7 @@ struct RedexContext {
 
   // DexType
   AtomicMap<const DexString*, DexType*> s_type_map;
+  std::atomic<uint64_t> m_type_renames{0};
 
   // DexFieldRef
   AtomicMap<DexFieldSpec, DexFieldRef*> s_field_map;

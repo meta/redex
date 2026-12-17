@@ -270,7 +270,9 @@ void InterDex::get_movable_coldstart_classes(
     UnorderedMap<const DexClass*, std::string>& move_coldstart_classes) {
   auto class_freqs = m_conf.get_class_frequencies();
   const std::vector<std::string>& interactions = m_conf.get_interactions();
-  always_assert_log(!class_freqs.empty(), "empty class freqs map");
+  // Rows that resolve to no class (stable names) may leave the map empty.
+  always_assert_log(m_conf.get_class_frequency_row_count() > 0,
+                    "empty class freqs map");
   // all betamaps should have a ColdStart section, so this is a sanity check
   auto coldstart_it =
       std::find(interactions.begin(), interactions.end(), "ColdStart");

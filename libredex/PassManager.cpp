@@ -584,6 +584,18 @@ class JNINativeContextHelper {
   UnorderedSet<DexMethod*> m_java_method_no_impl_on_input;
 };
 
+// Reports the counts recorded since the last report as metrics of the current
+// pass (`stable_names.<list>.<count>`). Called after each pass's evaluation and
+// run, so counts go to the pass during which the list was resolved.
+void report_stable_name_resolution(PassManager& mgr, const ConfigFiles& conf) {
+  for (const auto& [list, counts] : conf.take_unreported_stable_name_counts()) {
+    for (const auto& [name, value] : counts.items()) {
+      mgr.incr_metric("stable_names." + list + "." + name,
+                      static_cast<int64_t>(value));
+    }
+  }
+}
+
 void process_method_profiles(PassManager& mgr, ConfigFiles& conf) {
   // New methods might have been introduced by this pass; process previously
   // unresolved methods to see if we can match them now (so that future passes
@@ -1552,6 +1564,8 @@ class PassManager::RunPassesContext {
 
     process_method_profiles(mgr, conf);
 
+    report_stable_name_resolution(mgr, conf);
+
     set_pass_timing_metrics(mgr, cpu_time, wall_time);
 
     mgr.m_current_pass_info = nullptr;
@@ -1578,6 +1592,8 @@ class PassManager::RunPassesContext {
       Timer t(pass->name() + " (eval)");
       mgr.m_current_pass_info = &mgr.m_pass_info[i];
       pass->eval_pass(stores, conf, mgr);
+      // Lists a pass reads while it evaluates report on that pass.
+      report_stable_name_resolution(mgr, conf);
       mgr.m_current_pass_info = nullptr;
     }
   }

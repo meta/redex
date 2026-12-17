@@ -18,6 +18,7 @@
 #include "Creators.h"
 #include "DexOutput.h"
 #include "GlobalConfig.h"
+#include "IRAssembler.h"
 #include "MethodProfiles.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -202,7 +203,7 @@ TEST_F(ConfigFilesTest, stable_class_keys_follow_the_output_dexes) {
   EXPECT_FALSE(ConfigFiles(json_cfg).emit_stable_class_keys());
 }
 
-TEST_F(ConfigFilesTest, stable_names_computed_only_with_the_option) {
+TEST_F(ConfigFilesTest, stable_name_emission_without_list_rows) {
   ClassCreator cc(DexType::make_type("LCfg$1;"));
   cc.set_super(type::java_lang_Object());
   // An input class without an ordinal has no stable name, but the key file
@@ -224,7 +225,8 @@ TEST_F(ConfigFilesTest, stable_names_computed_only_with_the_option) {
   EXPECT_EQ(on.get_stable_names().at(scope[0]).prefix, "Cfg");
   EXPECT_EQ(on.get_stable_name_input_classes().size(), 2u);
   EXPECT_TRUE(on.get_stable_name_input_classes().contains(scope[1]));
-  // With `preserve_input_dexes`, no names are computed.
+  // With `preserve_input_dexes`, no names are computed when no list needs them
+  // (`stable_names_for_list_rows_without_emission`).
   json_cfg["preserve_input_dexes"] = true;
   ConfigFiles preserved(json_cfg);
   preserved.compute_stable_names(scope);
@@ -748,5 +750,348 @@ TEST_F(ConfigFilesTest, halfnosis_block_list_name_entries) {
   g_redex->set_type_name(merger->get_type(), merger_renamed);
   EXPECT_TRUE(blocklist.is_blocked("LX/m;"));
   EXPECT_TRUE(blocklist.is_blocked("LX/3;"));
+  std::remove(path.c_str());
+}
+
+namespace {
+
+// `Lcom/x/Outer$N;` classes with a `run()` that returns the constant `value`,
+// numbered as javac numbers anonymous classes.
+DexClass* make_numbered(const std::string& name, int value) {
+  auto* type = DexType::make_type(name);
+  ClassCreator cc(type);
+  cc.set_super(type::java_lang_Object());
+  auto* run = assembler::method_from_string(R"((method (public) ")" + name +
+                                            R"(.run:()I"
+        ((load-param-object v0) (const v1 )" +
+                                            std::to_string(value) +
+                                            R"() (return v1))))");
+  cc.add_method(run);
+  return cc.create();
+}
+
+std::string stable_name_of(const Scope& scope, const DexClass* cls) {
+  return stable_class_key::compute_all(scope).at(cls).descriptor();
+}
+
+// `com/x/Outer$1` is unique; `$2` and `$3` are twins.
+struct Program {
+  DexClass* unique = make_numbered("Lcom/x/Outer$1;", 1);
+  DexClass* twin1 = make_numbered("Lcom/x/Outer$2;", 2);
+  DexClass* twin2 = make_numbered("Lcom/x/Outer$3;", 2);
+  DexClass* named = make_named("Lcom/x/Named;");
+  Scope scope{unique, twin1, twin2, named};
+};
+
+} // namespace
+
+// A name row and a stable-name row for one class: element-wise maximum.
+TEST_F(ConfigFilesTest, class_frequencies_stable_name_rows) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(
+      "ColdStart Other\nLcom/x/Outer$1;,5 1\n" + unique + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& freqs = conf.get_class_frequencies();
+  const auto* outer = DexString::make_string("Lcom/x/Outer$1;");
+  EXPECT_EQ(freqs.at(outer), (std::vector<uint8_t>{5, 7}));
+  std::remove(path.c_str());
+}
+
+// A class renamed before the frequencies are read: its name row keeps the
+// name it lists; its stable-name row counts for its name now.
+TEST_F(ConfigFilesTest, class_frequencies_of_a_renamed_class) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(
+      "ColdStart Other\nLcom/x/Outer$1;,5 1\n" + unique + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto* renamed = DexString::make_string("LX/3;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  const auto& freqs = conf.get_class_frequencies();
+  EXPECT_EQ(freqs.size(), 2);
+  const auto* listed = DexString::make_string("Lcom/x/Outer$1;");
+  ASSERT_NE(freqs.find(listed), freqs.end());
+  EXPECT_EQ(freqs.at(listed), (std::vector<uint8_t>{5, 1}));
+  ASSERT_NE(freqs.find(renamed), freqs.end());
+  EXPECT_EQ(freqs.at(renamed), (std::vector<uint8_t>{3, 7}));
+  std::remove(path.c_str());
+}
+
+// A class renamed between two reads: the second read has its stable-name
+// row's frequencies under its name now.
+TEST_F(ConfigFilesTest, class_frequencies_read_rename_read) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file(
+      "ColdStart Other\nLcom/x/Outer$1;,5 1\n" + unique + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto* listed = DexString::make_string("Lcom/x/Outer$1;");
+  EXPECT_EQ(conf.get_class_frequencies().at(listed),
+            (std::vector<uint8_t>{5, 7}));
+  const auto* renamed = DexString::make_string("LX/5;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  const auto& freqs = conf.get_class_frequencies();
+  EXPECT_EQ(freqs.size(), 2);
+  ASSERT_NE(freqs.find(listed), freqs.end());
+  EXPECT_EQ(freqs.at(listed), (std::vector<uint8_t>{5, 1}));
+  ASSERT_NE(freqs.find(renamed), freqs.end());
+  EXPECT_EQ(freqs.at(renamed), (std::vector<uint8_t>{3, 7}));
+  std::remove(path.c_str());
+}
+
+// A ProGuard map can restore a literal Kotlin name such as `Feed#x`. Its `#x`
+// lacks the suffix pattern, so it stays a name row and no stable names are
+// computed.
+TEST_F(ConfigFilesTest, class_frequencies_name_with_a_hash) {
+  Program p;
+  auto path =
+      write_temp_dead_class_file("ColdStart Other\nLcom/x/Feed#x;,5 1\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_FALSE(conf.stable_names_computed());
+  conf.load(p.scope);
+  const auto& freqs = conf.get_class_frequencies();
+  ASSERT_EQ(freqs.size(), 1);
+  EXPECT_EQ(freqs.at(DexString::make_string("Lcom/x/Feed#x;")),
+            (std::vector<uint8_t>{5, 1}));
+  std::remove(path.c_str());
+}
+
+// Name rows for a renamed class's old and new names stay two entries.
+TEST_F(ConfigFilesTest, class_frequencies_name_rows_of_a_renamed_class) {
+  Program p;
+  auto path = write_temp_dead_class_file(
+      "ColdStart Other\nLcom/x/Outer$1;,5 1\nLX/4;,3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.load(p.scope);
+  const auto* renamed = DexString::make_string("LX/4;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  const auto& freqs = conf.get_class_frequencies();
+  EXPECT_EQ(freqs.size(), 2);
+  EXPECT_EQ(freqs.at(DexString::make_string("Lcom/x/Outer$1;")),
+            (std::vector<uint8_t>{5, 1}));
+  EXPECT_EQ(freqs.at(renamed), (std::vector<uint8_t>{3, 7}));
+  std::remove(path.c_str());
+}
+
+// Two classes with one mapped name and one stable name come in input dex-name
+// order, even when a pass renamed the first before the list was read: the index
+// is built when the names are computed.
+TEST_F(ConfigFilesTest, twins_resolve_in_input_order_after_a_rename) {
+  auto* first = make_numbered("Lcom/x/a;", 2);
+  first->set_deobfuscated_name("Lcom/x/Outer$2;");
+  auto* second = make_numbered("Lcom/x/b;", 2);
+  second->set_deobfuscated_name("Lcom/x/Outer$2;");
+  Scope scope{first, second};
+  auto row = stable_name_of(scope, first);
+  ASSERT_EQ(row, stable_name_of(scope, second));
+  auto path = write_temp_dead_class_file("ColdStart Other\n" + row + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  const auto* renamed = DexString::make_string("Lcom/x/z;");
+  g_redex->set_type_name(first->get_type(), renamed);
+  auto resolutions = conf.resolve_stable_names(
+      "twins", {row}, stable_class_key::ResolveMode::ALL_STEPS);
+  EXPECT_EQ(resolutions.at(row).classes,
+            (std::vector<const DexClass*>{first, second}));
+  std::remove(path.c_str());
+}
+
+// An empty list resolves to nothing and records no counts.
+TEST_F(ConfigFilesTest, resolve_no_stable_name_rows) {
+  Program p;
+  auto conf = make_config("class_frequencies", "");
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.resolve_stable_names(
+                      "empty", {}, stable_class_key::ResolveMode::ALL_STEPS)
+                  .empty());
+  EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
+}
+
+// After a matched class is merged, the next read gives its frequencies to the
+// merger.
+TEST_F(ConfigFilesTest, class_frequencies_after_a_merge) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path =
+      write_temp_dead_class_file("ColdStart Other\n" + unique + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_frequencies().size(), 1);
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.unique);
+  const auto& freqs = conf.get_class_frequencies();
+  const auto* shape_name = DexString::make_string("Lcom/x/Shape;");
+  EXPECT_EQ(freqs.at(shape_name), (std::vector<uint8_t>{3, 7}));
+  EXPECT_EQ(conf.get_class_frequency_row_count(), 1);
+  std::remove(path.c_str());
+}
+
+// Two stable-name rows with the same text: the later one wins, as for two
+// name rows. Every row counts in `rows`, each distinct row once in the steps.
+TEST_F(ConfigFilesTest, class_frequencies_repeated_stable_name_row) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("ColdStart Other\n" + unique +
+                                         ",9 1\n" + unique + ",2 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& freqs = conf.get_class_frequencies();
+  const auto* outer = DexString::make_string("Lcom/x/Outer$1;");
+  EXPECT_EQ(freqs.at(outer), (std::vector<uint8_t>{2, 7}));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "class_frequencies");
+  EXPECT_EQ(counts[0].second.rows, 2);
+  EXPECT_EQ(counts[0].second.distinct, 1);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  std::remove(path.c_str());
+}
+
+// Rows that all resolve to nothing leave the map empty, but the file still
+// has rows.
+TEST_F(ConfigFilesTest, class_frequencies_all_unmatched) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto unmatched = "Lcom/y/Other" + unique.substr(unique.find('#'));
+  auto path =
+      write_temp_dead_class_file("ColdStart Other\n" + unmatched + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_TRUE(conf.get_class_frequencies().empty());
+  EXPECT_EQ(conf.get_class_frequency_row_count(), 1);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.unmatched, 1);
+  std::remove(path.c_str());
+}
+
+// A class-frequency row is a stable-name row exactly when its class field is a
+// whole stable name (`is_stable_name_row`, also without `L` and `;`). A field
+// that only looks like one, with `#` and 86 base32 characters, names a class:
+// a wrong kind letter, a 65th body bit, a prefix ending in `/`, an empty
+// segment. Valid rows resolve.
+TEST_F(ConfigFilesTest, class_frequencies_near_miss_rows_are_class_names) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto hash = unique.find('#');
+  auto suffix = unique.substr(hash, unique.size() - hash - 1);
+  auto bad_kind = unique;
+  bad_kind[hash + 1 + stable_class_key::BODY_WIDTH] = 'z';
+  auto wide_body = unique;
+  wide_body[hash + 1] = 'z';
+  std::vector<std::string> near_misses{bad_kind, wide_body,
+                                       "La/Owner/" + suffix + ";",
+                                       "Lcom//x/Outer" + suffix + ";"};
+  std::string file = "ColdStart Other\n";
+  for (const auto& row : near_misses) {
+    ASSERT_TRUE(stable_class_key::text_contains_stable_name(row)) << row;
+    ASSERT_FALSE(stable_class_key::StableName::parse_descriptor(row)) << row;
+    file += row + ",4 4\n";
+  }
+  file += unique + ",3 7\n" + unique.substr(1, unique.size() - 2) + ",5 1\n";
+  auto path = write_temp_dead_class_file(file);
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& freqs = conf.get_class_frequencies();
+  EXPECT_EQ(freqs.size(), near_misses.size() + 1);
+  for (const auto& row : near_misses) {
+    const auto* name = DexString::make_string(row);
+    ASSERT_EQ(freqs.count(name), 1u) << row;
+    EXPECT_EQ(freqs.at(name), (std::vector<uint8_t>{4, 4})) << row;
+  }
+  // The bare spelling is the same stable name as the descriptor; the later row
+  // wins, as for two rows with the same text.
+  EXPECT_EQ(freqs.at(DexString::make_string("Lcom/x/Outer$1;")),
+            (std::vector<uint8_t>{5, 1}));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 2);
+  EXPECT_EQ(counts[0].second.distinct, 1);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 0);
+  std::remove(path.c_str());
+}
+
+// A list with a stable-name row needs stable names, also in a run that writes
+// no output dexes and so no key file.
+TEST_F(ConfigFilesTest, stable_names_for_list_rows_without_emission) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path =
+      write_temp_dead_class_file("ColdStart Other\n" + unique + ",3 7\n");
+  Json::Value json_cfg;
+  json_cfg["class_frequencies"] = path;
+  json_cfg["emit_stable_class_keys"] = true;
+  json_cfg["preserve_input_dexes"] = true;
+  ConfigFiles conf(json_cfg);
+  conf.parse_global_config();
+  EXPECT_FALSE(conf.emit_stable_class_keys());
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// Without computed stable names, as in redex-opt, a stable-name row matches
+// nothing and is counted.
+TEST_F(ConfigFilesTest, class_frequencies_without_computed_names) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path =
+      write_temp_dead_class_file("ColdStart Other\n" + unique + ",3 7\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.load(p.scope);
+  EXPECT_FALSE(conf.stable_names_computed());
+  EXPECT_TRUE(conf.get_class_frequencies().empty());
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.unmatched, 1);
+  std::remove(path.c_str());
+}
+
+// The scan finds no stable name in `# generated`, so no names are computed.
+TEST_F(ConfigFilesTest, comment_is_no_stable_name) {
+  Program p;
+  EXPECT_FALSE(stable_class_key::text_contains_stable_name("# generated"));
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto bare = unique.substr(1, unique.size() - 2);
+  EXPECT_TRUE(stable_class_key::text_contains_stable_name(bare));
+  EXPECT_TRUE(stable_class_key::text_contains_stable_name(bare + ".class"));
+  EXPECT_FALSE(stable_class_key::text_contains_stable_name(bare + "a.class"));
+  // A `#` after a space counts too, though `parse_descriptor` rejects that
+  // prefix: these assertions test the scan, not how the frequency reader treats
+  // the field.
+  auto spaced = "Lcom/x/Outer$old #" + unique.substr(unique.find('#') + 1);
+  EXPECT_FALSE(
+      stable_class_key::StableName::parse_descriptor(spaced).has_value());
+  EXPECT_TRUE(stable_class_key::text_contains_stable_name(spaced + ",3 7"));
+  auto path = write_temp_dead_class_file(
+      "ColdStart Other\n# generated\nLcom/x/Outer$1;,5 1\n");
+  auto conf = make_config("class_frequencies", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_FALSE(conf.stable_names_computed());
   std::remove(path.c_str());
 }

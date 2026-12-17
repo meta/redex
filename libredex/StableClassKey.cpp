@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <ostream>
 #include <utility>
 
 #include "ConcurrentContainers.h"
@@ -17,6 +18,7 @@
 #include "DexAnnotation.h"
 #include "DexCallSite.h"
 #include "DexClass.h"
+#include "DexEncoding.h"
 #include "DexInstruction.h"
 #include "DexMethodHandle.h"
 #include "DexUtil.h"
@@ -1565,6 +1567,53 @@ UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope) {
   result.reserve(names.size());
   insert_unordered_iterable(result, names);
   return result;
+}
+
+std::vector<std::pair<std::string, std::string>> key_file_lines(
+    const Scope& scope,
+    const UnorderedMap<const DexClass*, StableName>& names) {
+  InsertOnlyConcurrentMap<std::string, std::string> by_class;
+  InsertOnlyConcurrentSet<std::string> shared;
+  walk::parallel::classes(scope, [&](DexClass* cls) {
+    auto name = deobfuscated_name(cls);
+    if (!has_compiler_ordinal(name)) {
+      return;
+    }
+    auto it = names.find(cls);
+    auto value = it == names.end() ? std::string("-") : it->second.descriptor();
+    if (!by_class.emplace(std::string(name), std::move(value)).second) {
+      shared.insert(std::string(name));
+    }
+  });
+  std::vector<std::pair<std::string, std::string>> lines;
+  for (auto& [cls, value] :
+       unordered_to_ordered(by_class, [](const auto& a, const auto& b) {
+         return a.first < b.first;
+       })) {
+    if (shared.count(cls) == 0) {
+      lines.emplace_back(cls, std::move(value));
+    }
+  }
+  return lines;
+}
+
+void write_key_file(
+    std::ostream& out,
+    const std::vector<std::pair<std::string, std::string>>& lines) {
+  std::vector<std::pair<std::string, std::string>> utf8;
+  utf8.reserve(lines.size());
+  for (const auto& [cls, value] : lines) {
+    utf8.emplace_back(mutf8_to_utf8(cls), mutf8_to_utf8(value));
+  }
+  // Sort after transcoding: modified UTF-8 puts a character outside the Basic
+  // Multilingual Plane (a surrogate pair, `ED ...`) before U+E000..U+FFFF, and
+  // UTF-8 puts it after. Lines of one class keep their input order.
+  std::stable_sort(utf8.begin(), utf8.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first;
+  });
+  for (const auto& [cls, value] : utf8) {
+    out << cls << '\t' << value << '\n';
+  }
 }
 
 } // namespace stable_class_key

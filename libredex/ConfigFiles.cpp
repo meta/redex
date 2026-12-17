@@ -23,6 +23,8 @@
 #include "GlobalConfig.h"
 #include "MethodProfiles.h"
 #include "ProguardMap.h"
+#include "StableClassKey.h"
+#include "Timer.h"
 #include "Trace.h"
 
 using namespace std::string_literals;
@@ -826,6 +828,14 @@ void ConfigFiles::load(const Scope& scope, Architecture architecture) {
   inliner_config->populate(scope);
 }
 
+void ConfigFiles::compute_stable_names(const Scope& scope) {
+  if (emit_stable_class_keys()) {
+    Timer t("Computing stable names");
+    m_stable_names = stable_class_key::compute_all(scope);
+    m_stable_names_computed = true;
+  }
+}
+
 void ConfigFiles::process_unresolved_method_profile_lines() {
   ensure_agg_method_stats_loaded();
   m_method_profiles->process_unresolved_lines();
@@ -866,6 +876,11 @@ bool ConfigFiles::preserve_count_integrity() const {
 
 bool ConfigFiles::emit_incoming_hashes() const {
   return m_json.get("emit_incoming_hashes", false);
+}
+
+bool ConfigFiles::emit_stable_class_keys() const {
+  return m_json.get("emit_stable_class_keys", false) &&
+         !m_json.get("preserve_input_dexes", false);
 }
 
 bool ConfigFiles::emit_outgoing_hashes() const {

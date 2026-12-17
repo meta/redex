@@ -87,6 +87,7 @@
 #include "SanitizersConfig.h"
 #include "ScopedMemStats.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "ThreadPool.h"
 #include "Timer.h"
 #include "ToolsCommon.h"
@@ -1603,6 +1604,19 @@ void redex_frontend(ConfigFiles& conf, /* input */
   // The message argument is evaluated only when the assertion fails.
   always_assert_type_log(!class_hierarchy_errors, RedexError::INVALID_DEX, "%s",
                          class_hierarchy_errors->c_str());
+  // Remove an earlier run's key file even when this run writes none
+  // (`--stop-pass`, `preserve_input_dexes`, option off), so no reader gets
+  // stale keys.
+  {
+    std::error_code ec;
+    std::filesystem::remove(conf.metafile("redex-stable-class-keys.txt"), ec);
+    always_assert_log(!ec,
+                      "Cannot remove an earlier stable class keys file: %s",
+                      ec.message().c_str());
+  }
+  // Before reachability analysis, which builds and clears a CFG for every
+  // method with code and so can reorder it.
+  conf.compute_stable_names(scope);
   Timer::scope("No Optimizations Rules", [&] {
     // this will change rstate of methods
     keep_rules::process_no_optimizations_rules(
@@ -1706,6 +1720,28 @@ void collect_classes_for_full_jsonl(const DexStore& store,
       full_map_root->emplace_back(std::move(class_entry));
     }
   }
+}
+
+/*
+ * Writes `meta/redex-stable-class-keys.txt` in UTF-8
+ * (`stable_class_key::write_key_file`), beside `redex-class-id-map.txt`, whose
+ * class names it joins with. Unnumbered outputs are not listed. A numbered
+ * output whose ID-map name is shared is also omitted. A `-` row is different:
+ * it identifies one numbered output but supplies no input stable name.
+ */
+void write_stable_class_keys(const ConfigFiles& conf, const Scope& scope) {
+  always_assert_log(conf.stable_names_computed(),
+                    "Stable class keys need ConfigFiles::compute_stable_names "
+                    "on the input");
+  auto lines = stable_class_key::key_file_lines(scope, conf.get_stable_names());
+  std::ofstream out(conf.metafile("redex-stable-class-keys.txt"),
+                    std::ios::binary);
+  always_assert_log(out.good(), "Failed to open stable class keys metafile");
+  stable_class_key::write_key_file(out, lines);
+  // A write error may surface only when close flushes the buffer, so check
+  // after closing.
+  out.close();
+  always_assert_log(!out.fail(), "Failed to write stable class keys metafile");
 }
 
 /**
@@ -1866,6 +1902,11 @@ void redex_backend(ConfigFiles& conf,
         ofs << "\n";
       }
     });
+
+    if (conf.emit_stable_class_keys()) {
+      Timer t("Writing stable class keys");
+      write_stable_class_keys(conf, build_class_scope(stores));
+    }
   }
 
   sanitizers::lsan_do_recoverable_leak_check();

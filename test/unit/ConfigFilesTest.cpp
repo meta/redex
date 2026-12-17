@@ -190,6 +190,40 @@ TEST_F(ConfigFilesTest, parallel_dex_writing_is_opt_in) {
                   ->parallel_dex_writing);
 }
 
+// With `preserve_input_dexes` the option is off: the key file describes output
+// classes, which such a run does not write.
+TEST_F(ConfigFilesTest, stable_class_keys_follow_the_output_dexes) {
+  Json::Value json_cfg;
+  EXPECT_FALSE(ConfigFiles(json_cfg).emit_stable_class_keys());
+  json_cfg["emit_stable_class_keys"] = true;
+  EXPECT_TRUE(ConfigFiles(json_cfg).emit_stable_class_keys());
+  json_cfg["preserve_input_dexes"] = true;
+  EXPECT_FALSE(ConfigFiles(json_cfg).emit_stable_class_keys());
+}
+
+TEST_F(ConfigFilesTest, stable_names_computed_only_with_the_option) {
+  ClassCreator cc(DexType::make_type("LCfg$1;"));
+  cc.set_super(type::java_lang_Object());
+  Scope scope{cc.create()};
+  Json::Value json_cfg;
+  ConfigFiles off(json_cfg);
+  off.compute_stable_names(scope);
+  EXPECT_FALSE(off.stable_names_computed());
+  EXPECT_TRUE(off.get_stable_names().empty());
+  json_cfg["emit_stable_class_keys"] = true;
+  ConfigFiles on(json_cfg);
+  on.compute_stable_names(scope);
+  EXPECT_TRUE(on.stable_names_computed());
+  ASSERT_EQ(on.get_stable_names().size(), 1u);
+  EXPECT_EQ(on.get_stable_names().at(scope[0]).prefix, "Cfg");
+  // With `preserve_input_dexes`, no names are computed.
+  json_cfg["preserve_input_dexes"] = true;
+  ConfigFiles preserved(json_cfg);
+  preserved.compute_stable_names(scope);
+  EXPECT_FALSE(preserved.stable_names_computed());
+  EXPECT_TRUE(preserved.get_stable_names().empty());
+}
+
 TEST_F(ConfigFilesTest, parallel_dex_writing_rejects_nonpositive_batch_size) {
   for (bool enabled : {false, true}) {
     for (int size : {0, -1}) {

@@ -788,6 +788,15 @@ void GlobalConfig::bind_config() {
        "`meta/outgoing_hashes.txt` after the optimization passes. "
        "Compare reports to spot changes in optimized code before it is "
        "written to dex.");
+  bind(
+      "emit_stable_class_keys", false, bool_param,
+      "When true, compute the stable name of every input class whose name "
+      "carries a compiler ordinal (`Feed$1`, `Feed$$ExternalSyntheticLambda0`) "
+      "and write one line per such output class, with its stable name or `-` "
+      "for a class Redex created, to `meta/redex-stable-class-keys.txt` "
+      "(UTF-8) beside the final output dexes; a name several output classes "
+      "share gets no line. With `preserve_input_dexes`, compute and write "
+      "nothing. Changes no output dex.");
   bind("enable_check_cast_value_preservation", false, bool_param,
        "When true, constant propagation keeps a `check-cast` operand's value "
        "across the cast, instead of carrying only null");

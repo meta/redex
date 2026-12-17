@@ -1490,6 +1490,12 @@ def _is_preserve_input_dexes(args: argparse.Namespace) -> bool:
     return False
 
 
+STABLE_CLASS_KEY_FILES = (
+    "redex-stable-class-keys.txt",
+    "redex-stable-class-keys.txt.zst",
+)
+
+
 def get_compression_list() -> typing.List[CompressionEntry]:
     return [
         CompressionEntry(
@@ -1684,6 +1690,20 @@ def get_compression_list() -> typing.List[CompressionEntry]:
             CompressionLevel.BETTER,  # Usually small.
         ),
         CompressionEntry(
+            "Redex Stable Class Keys",
+            lambda args: not _is_preserve_input_dexes(args),
+            # Keep only the compressed copy when compression succeeds.
+            True,
+            # Only written with emit_stable_class_keys.
+            [],
+            [STABLE_CLASS_KEY_FILES[0]],
+            STABLE_CLASS_KEY_FILES[1],
+            None,
+            # Tens of MB on the build's critical path: DEFAULT packs it much
+            # faster than BETTER, for a larger file.
+            CompressionLevel.DEFAULT,
+        ),
+        CompressionEntry(
             "Redex Line Number Map",
             lambda args: not _is_preserve_input_dexes(args),
             # Many services still expect the uncompressed file.
@@ -1798,6 +1818,12 @@ def finalize_redex(state: State) -> None:
             )
 
     with timed_scope("Arranging output dir"):
+        # An output directory used again keeps only this run's key file:
+        # packed, plain (packing unavailable) or none.
+        for name in STABLE_CLASS_KEY_FILES:
+            stale = join(os.path.dirname(state.args.out), name)
+            if isfile(stale):
+                os.remove(stale)
         compress_entries(
             get_compression_list(),
             meta_file_dir,

@@ -16,6 +16,7 @@
 #include "DeterministicContainers.h"
 #include "JsonWrapper.h"
 #include "RedexOptions.h"
+#include "StableClassKey.h"
 
 class DexClass;
 class DexMethodRef;
@@ -260,9 +261,40 @@ struct ConfigFiles {
   void load(const Scope& scope,
             Architecture architecture = Architecture::UNKNOWN);
 
+  /**
+   * Computes the stable names of `scope`'s compiler-numbered classes
+   * (StableClassKey.h) when `emit_stable_class_keys` is set. Call once on
+   * freshly decoded input, before building a control-flow graph. Converting the
+   * graph back to an instruction list can change the instruction numbers used
+   * for branch targets in a stable name. `redex-all` therefore calls this after
+   * loading the dexes and before reachability analysis.
+   */
+  void compute_stable_names(const Scope& scope);
+
   bool force_single_dex() const;
 
   bool emit_incoming_hashes() const;
+
+  // Whether to compute the input's stable names (`compute_stable_names`) for
+  // `redex-stable-class-keys.txt`: true when the `emit_stable_class_keys`
+  // option is set and `preserve_input_dexes` is not. The key file describes
+  // output classes, and a run that preserves its input dexes writes none (nor
+  // `redex-class-id-map.txt`, which the key file is joined with).
+  bool emit_stable_class_keys() const;
+
+  // Stable names of the input classes whose names carry a compiler ordinal,
+  // computed by `compute_stable_names` when `emit_stable_class_keys` is set.
+  // Empty until then, and also after it when no class name has an ordinal
+  // (`stable_names_computed` tells which). A class keeps its entry when a pass
+  // renames it.
+  const UnorderedMap<const DexClass*, stable_class_key::StableName>&
+  get_stable_names() const {
+    return m_stable_names;
+  }
+
+  // True once `compute_stable_names` ran with the option on, even if no class
+  // matched.
+  bool stable_names_computed() const { return m_stable_names_computed; }
 
   bool emit_outgoing_hashes() const;
 
@@ -332,6 +364,8 @@ struct ConfigFiles {
   std::string m_printseeds; // Filename to dump computed seeds.
   mutable std::unique_ptr<method_profiles::MethodProfiles> m_method_profiles;
   UnorderedMap<std::string, DeadClassLoadCounts> m_dead_classes;
+  UnorderedMap<const DexClass*, stable_class_key::StableName> m_stable_names;
+  bool m_stable_names_computed{false};
 
   // limits the output instruction size of any DexMethod to 2^n
   // 0 when limit is not present

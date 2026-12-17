@@ -101,7 +101,9 @@ using Scope = std::vector<DexClass*>;
  *   without a definition keeps its own name.
  * - Normalized member names (`normalize_member_name`): a numbered synthetic
  *   member (`lambda$f$N`, `$r8$lambda$...`, `...$lambda$N`, `...$lambda-N`,
- *   `access$N`) ends in `#`. D8's `lambda$f$N$<owner>` and kotlinc's
+ *   `access$N`) ends in `#`; a kotlinc lambda nested in other lambdas also
+ *   has their numbers replaced by `#` (`f$lambda$2$lambda$1` becomes
+ *   `f$lambda$#$lambda$#`). D8's `lambda$f$N$<owner>` and kotlinc's
  *   `f$lambda$N$<part>` lose the suffix naming their own class, tried as the
  *   dex or deobfuscated name, whole or simple, but only when what is left is
  *   numbered. A Kotlin module suffix becomes `$MOD` only on a known instance
@@ -212,8 +214,10 @@ using MethodKindOf = std::function<MethodKind(std::string_view)>;
 // Returns `name`, a method's simple name, with compiler ordinals and Kotlin
 // module suffixes normalized. A numbered synthetic member (`lambda$f$N`,
 // `...$lambda$N`, `...$lambda-N`, `access$N`) has its number replaced by `#`;
-// any `$r8$lambda$...` becomes `$r8$lambda$#`. A trailing `$<owner>` (`/`
-// spelled `-`, as in D8's `lambda$f$N$<owner>` or kotlinc's multifile
+// any `$r8$lambda$...` becomes `$r8$lambda$#`. A kotlinc lambda nested in
+// other lambdas also carries their numbers, and each becomes `#`:
+// `f$lambda$2$lambda$1` becomes `f$lambda$#$lambda$#`. A trailing `$<owner>`
+// (`/` spelled `-`, as in D8's `lambda$f$N$<owner>` or kotlinc's multifile
 // `f$lambda$N$<part>`) is stripped first, when what is left is still numbered.
 // Otherwise a Kotlin module suffix becomes `$MOD`.
 //
@@ -233,14 +237,17 @@ using MethodKindOf = std::function<MethodKind(std::string_view)>;
 // is an instance method. `UNKNOWN` or no `kind_of` keeps the suffix. JLS 3.8
 // recommends reserving `$` for generated names. Redex cannot tell who wrote a
 // name: a handwritten instance method matching the rule also gets `$MOD`.
-// `owner`: the spelling of the member's class that a suffix may name, or empty
-// when unknown.
+// Renderers pass only method names here, never field names, so javac's
+// captured-variable fields `val$a` and `val$b` stay apart.
+// `owner`: the spelling of the member's class that a trailing `$<owner>` may
+// name, or empty when unknown. An empty `owner` strips no owner suffix, so
+// `lambda$f$0$com-x-Feed$Inner` keeps its `0`.
 std::string normalize_member_name(std::string_view name,
                                   std::string_view owner = {},
                                   const MethodKindOf& kind_of = {});
 
 // Whether `name`, of a member of `owner` (as for `normalize_member_name`), is a
-// numbered synthetic member or a `$r8$lambda$` bridge, whose suffix
+// numbered synthetic member or a `$r8$lambda$` bridge, whose numbers or suffix
 // `normalize_member_name` replaces with `#`.
 bool is_numbered_synthetic_member(std::string_view name,
                                   std::string_view owner = {});

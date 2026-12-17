@@ -16,38 +16,22 @@
 
 #include "SourceBlocks.h"
 
-namespace method_profiles {
-class MethodProfiles;
-} // namespace method_profiles
-
 class MetricsSink;
 struct ViolationsTrackingConfig;
 
 namespace source_blocks {
 
-void fix_chain_violations(ControlFlowGraph* cfg);
+void fix_chain_violations(cfg::ControlFlowGraph* cfg);
 
-void fix_idom_violations(ControlFlowGraph* cfg);
+void fix_idom_violations(cfg::ControlFlowGraph* cfg);
 
-void fix_hot_method_cold_entry_violations(ControlFlowGraph* cfg);
+void fix_hot_method_cold_entry_violations(cfg::ControlFlowGraph* cfg);
 
 size_t compute_method_violations(const call_graph::Graph& call_graph,
                                  const Scope& scope);
 
 void track_source_block_coverage(MetricsSink& sm,
                                  const DexStoresVector& stores);
-
-// [count-integrity] Interprocedural exact-call cap assessment. For each covered
-// block that makes an exact single-target call (invoke-static/-direct/-super)
-// to a profiled callee, per interaction slot the block's synthetic execution
-// count must not exceed the callee's profiled call_count -- a block cannot run
-// more often than a method it unconditionally calls. Sound in both the 0/1 and
-// count worlds. Read-only; emits `~count~overflow~exact~call` and a max-ratio
-// metric.
-void track_exact_call_cap_violations(
-    ScopedMetrics& sm,
-    const DexStoresVector& stores,
-    const method_profiles::MethodProfiles& profiles);
 
 /*
  * Names one source block, or every source block attributed to one method.

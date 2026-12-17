@@ -260,12 +260,8 @@ using CalleeCallerClasses =
 // instructions we should exclude, and how many classes calls are distributed
 // over.
 void gather_caller_callees(
-    const ProfileGuidanceConfig& profile_guidance_config,
+    const OutlineabilityContext& outlineability,
     const Scope& scope,
-    const UnorderedSet<size_t>& throughput_interaction_indices,
-    const UnorderedSet<DexMethod*>& throughput_methods,
-    const UnorderedSet<DexMethod*>& sufficiently_warm_methods,
-    const UnorderedSet<DexMethod*>& sufficiently_hot_methods,
     const GetCalleeFunction& get_callee_fn,
     ConcurrentMethodToMethodOccurrences* callee_caller,
     ConcurrentMethodToMethodOccurrences* caller_callee,
@@ -279,17 +275,13 @@ void gather_caller_callees(
       return;
     }
     always_assert(code.cfg_built());
-    CanOutlineBlockDecider block_decider(
-        profile_guidance_config, throughput_interaction_indices,
-        throughput_methods.count(caller) != 0u,
-        sufficiently_warm_methods.count(caller) != 0u,
-        sufficiently_hot_methods.count(caller) != 0u);
     MoveAwareChains move_aware_chains(code.cfg());
     const auto use_def_chains = move_aware_chains.get_use_def_chains();
     const auto def_use_chains = move_aware_chains.get_def_use_chains();
     for (auto& big_block : big_blocks::get_big_blocks(code.cfg())) {
-      auto can_outline = block_decider.can_outline_from_big_block(big_block) ==
-                         CanOutlineBlockDecider::Result::CanOutline;
+      auto can_outline =
+          outlineability.can_outline_from_big_block(caller, big_block) ==
+          OutlineabilityContext::Result::CanOutline;
       for (auto& mie : big_blocks::InstructionIterable(big_block)) {
         auto* insn = mie.insn;
         auto* callee = get_callee_fn(caller, insn);
@@ -712,23 +704,21 @@ class CalleeInvocationSelector {
   // expected savings.
   void select_invokes(std::atomic<size_t>* total_estimated_savings,
                       InvokeCallSiteSummaries* selected_invokes) {
-    size_t partial_application_methods{0};
-    uint32_t callee_estimated_savings = 0;
-    UnorderedSet<const CallSiteSummary*> selected;
+    UnorderedMap<const CallSiteSummary*, int32_t> selected_net_savings;
     while (!m_pq.empty()) {
       const auto* css = m_pq.front();
       auto net_savings = get_net_savings(css);
       m_pq.erase(css);
       always_assert(net_savings > 0);
-      selected.insert(css);
-      callee_estimated_savings += net_savings;
-      partial_application_methods++;
+      selected_net_savings.emplace(css, net_savings);
       TRACE(PA, 3, "[PartialApplication] Selected %s(%s) with net savings %d",
             SHOW(m_callee), css->get_key().c_str(), net_savings);
     }
-    auto is_selected = [&selected](const CallSiteSummary* css) {
-      return selected.count(css) != 0u;
+    auto is_selected = [&selected_net_savings](const CallSiteSummary* css) {
+      return selected_net_savings.count(css) != 0u;
     };
+
+    UnorderedSet<const CallSiteSummary*> used_csses;
 
     for (auto& p : m_call_site_invoke_summaries) {
       const auto* invoke_insn = p.first;
@@ -753,15 +743,22 @@ class CalleeInvocationSelector {
           }) == aev.end()) {
         continue;
       }
+      used_csses.insert(reduced_css);
       selected_invokes->emplace(invoke_insn, reduced_css);
     }
 
+    // Only summaries that actually ended up serving an invoke will cause a
+    // helper method to be created, so only those contribute savings.
+    uint32_t callee_estimated_savings = 0;
+    for (const auto* css : UnorderedIterable(used_csses)) {
+      callee_estimated_savings += selected_net_savings.at(css);
+    }
     if (callee_estimated_savings > 0) {
       TRACE(PA, 2,
             "[PartialApplication] Selected %s(...) for %zu constant argument "
             "combinations across %zu invokes with net savings %u",
-            SHOW(m_callee), partial_application_methods,
-            selected_invokes->size(), callee_estimated_savings);
+            SHOW(m_callee), used_csses.size(), selected_invokes->size(),
+            callee_estimated_savings);
       *total_estimated_savings += callee_estimated_savings;
     }
   }
@@ -1338,11 +1335,12 @@ void PartialApplicationPass::run_pass(DexStoresVector& stores,
   ConcurrentMethodToMethodOccurrences caller_callee;
   InsnsArgExclusivity arg_exclusivity;
   CalleeCallerClasses callee_caller_classes;
-  gather_caller_callees(
-      m_profile_guidance_config, scope, throughput_interaction_indices,
-      throughput_methods, sufficiently_warm_methods, sufficiently_hot_methods,
-      get_callee_fn, &callee_caller, &caller_callee, &arg_exclusivity,
-      &excluded_invoke_insns, &callee_caller_classes);
+  const OutlineabilityContext outlineability(
+      m_profile_guidance_config, throughput_interaction_indices,
+      throughput_methods, sufficiently_warm_methods, sufficiently_hot_methods);
+  gather_caller_callees(outlineability, scope, get_callee_fn, &callee_caller,
+                        &caller_callee, &arg_exclusivity,
+                        &excluded_invoke_insns, &callee_caller_classes);
 
   TRACE(PA, 1, "[PartialApplication] %zu callers, %zu callees",
         caller_callee.size(), callee_caller.size());

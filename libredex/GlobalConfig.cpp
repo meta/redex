@@ -35,6 +35,10 @@ void InlinerConfig::bind_config() {
   bind("max_cost_for_constant_propagation", max_cost_for_constant_propagation,
        max_cost_for_constant_propagation);
   bind("max_reduced_size", max_reduced_size, max_reduced_size);
+  bind("max_partially_inlined_code_units", max_partially_inlined_code_units,
+       max_partially_inlined_code_units,
+       "Maximum estimated code units of the hot prefix retained when partially "
+       "inlining a callee.");
   bind("multiple_callers", multiple_callers, multiple_callers);
   bind("use_call_site_summaries", use_call_site_summaries,
        use_call_site_summaries);
@@ -191,9 +195,6 @@ void AssessorConfig::bind_config() {
   bind("run_initially", run_initially, run_initially);
   bind("run_finally", run_finally, run_finally);
   bind("run_sb_consistency", run_sb_consistency, run_sb_consistency);
-  bind("run_count_integrity_after_each_pass",
-       run_count_integrity_after_each_pass,
-       run_count_integrity_after_each_pass);
 }
 
 void CheckUniqueDeobfuscatedNamesConfig::bind_config() {
@@ -360,14 +361,13 @@ void GlobalConfig::bind_config() {
   bind("default_coldstart_classes", "", string_param);
   bind("disable_violation_fixes", false, bool_param);
   bind("emit_class_method_info_map", false, bool_param);
+  bind("emit_dexvt", false, bool_param);
   bind("iodi_layer_mode", "full", string_param,
        "IODI layer mode. One of \"full\", \"skip-layer-0-at-api-26\" or "
        "\"always-skip-layer-0\"");
   bind("force_single_dex", false, bool_param);
   bind("emit_incoming_hashes", false, bool_param);
   bind("emit_outgoing_hashes", false, bool_param);
-  bind("enable_low6bits_constant_propagation", true, bool_param,
-       "When true, enable low 6 bit constant propagation");
   bind("enable_object_domain_null_check_elim", true, bool_param,
        "When true, enable null check elimination for object domains "
        "(NewObjectDomain, SingletonObjectDomain, ObjectWithImmutAttrDomain)");

@@ -14,39 +14,28 @@
 #include "SourceBlocks.h"
 #include "Trace.h"
 
-namespace {
-// TODO: Make configurable.
-const uint32_t MAX_PARTIALLY_INLINED_CODE_UNITS = 10;
-
-// Computes all blocks backwards-reachable from return instructions. (All other
-// blocks must eventually throw.)
-UnorderedSet<cfg::Block*> get_normal_blocks(const cfg::ControlFlowGraph& cfg) {
-  UnorderedSet<cfg::Block*> res;
-  std::queue<cfg::Block*> work_queue;
-  for (auto* block : cfg.blocks()) {
-    if (block->branchingness() == opcode::BRANCH_RETURN) {
-      work_queue.push(block);
-    }
-  }
-  while (!work_queue.empty()) {
-    auto* block = work_queue.front();
-    work_queue.pop();
-    if (!res.insert(block).second) {
-      continue;
-    }
-    for (auto* edge : block->preds()) {
-      work_queue.push(edge->src());
-    }
-  }
-  return res;
-}
-
-} // namespace
-
 namespace inliner {
 
+IROpcode get_fallback_invoke_opcode(const DexMethod* method) {
+  if (is_static(method)) {
+    return OPCODE_INVOKE_STATIC;
+  }
+  if (!method->is_virtual()) {
+    return OPCODE_INVOKE_DIRECT;
+  }
+  auto* cls = type_class(method->get_class());
+  // Callers reach this only for an inliner candidate, which is concrete and
+  // defined by a class in scope. A null here means a non-scope or external
+  // method got through, and guessing invoke-virtual for it would emit a wrong
+  // opcode rather than surface the bug -- `is_interface` would also just
+  // dereference the null.
+  always_assert_log(cls != nullptr, "%s has no DexClass\n", SHOW(method));
+  return is_interface(cls) ? OPCODE_INVOKE_INTERFACE : OPCODE_INVOKE_VIRTUAL;
+}
+
 PartialCode get_partially_inlined_code(const DexMethod* method,
-                                       const cfg::ControlFlowGraph& cfg) {
+                                       const cfg::ControlFlowGraph& cfg,
+                                       uint32_t max_code_units) {
   if (!source_blocks::is_hot(cfg.entry_block())) {
     // No hot entry block? That suggests that something went wrong with our
     // source-blocks. Anyway, we are not going to fight that here.
@@ -59,7 +48,7 @@ PartialCode get_partially_inlined_code(const DexMethod* method,
     return PartialCode();
   }
 
-  auto normal_blocks = get_normal_blocks(cfg);
+  auto normal_blocks = cfg.blocks_reaching_return();
   if (normal_blocks.count(cfg.entry_block()) == 0u) {
     // We are not interested in methods that always throw. Those certainly
     // exist.
@@ -119,7 +108,7 @@ PartialCode get_partially_inlined_code(const DexMethod* method,
     }
     inline_blocks.insert(block);
     code_units += block->estimate_code_units();
-    if (code_units > MAX_PARTIALLY_INLINED_CODE_UNITS) {
+    if (code_units > max_code_units) {
       // Too large
       return PartialCode();
     }
@@ -192,12 +181,9 @@ PartialCode get_partially_inlined_code(const DexMethod* method,
   partial_cfg.insert_before(entry_block->to_cfg_instruction_iterator(insert_it),
                             arg_copy_insns);
 
-  auto* invoke_insn =
-      (new IRInstruction(is_static(method)      ? OPCODE_INVOKE_STATIC
-                         : method->is_virtual() ? OPCODE_INVOKE_VIRTUAL
-                                                : OPCODE_INVOKE_DIRECT))
-          ->set_method(const_cast<DexMethod*>(method))
-          ->set_srcs_size(arg_copy_insns.size());
+  auto* invoke_insn = (new IRInstruction(get_fallback_invoke_opcode(method)))
+                          ->set_method(const_cast<DexMethod*>(method))
+                          ->set_srcs_size(arg_copy_insns.size());
   for (src_index_t i = 0; i < arg_copies.size(); i++) {
     invoke_insn->set_src(i, arg_copies[i]);
   }

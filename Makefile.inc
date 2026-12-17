@@ -25,7 +25,6 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/check_breadcrumbs \
 	-I$(top_srcdir)/opt/class-merging \
 	-I$(top_srcdir)/opt/class-reordering \
-	-I$(top_srcdir)/opt/class-splitting \
 	-I$(top_srcdir)/opt/clinit-batching \
 	-I$(top_srcdir)/opt/constant-propagation \
 	-I$(top_srcdir)/opt/copy-propagation \
@@ -74,7 +73,6 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/remove-apilevel-checks \
 	-I$(top_srcdir)/opt/remove-builders \
 	-I$(top_srcdir)/opt/remove_empty_classes \
-	-I$(top_srcdir)/opt/remove-interfaces \
 	-I$(top_srcdir)/opt/remove-nullcheck-string-arg \
 	-I$(top_srcdir)/opt/remove-recursive-locks \
 	-I$(top_srcdir)/opt/remove_redundant_check_casts \
@@ -89,7 +87,6 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/resource-value-merging-pass \
 	-I$(top_srcdir)/opt/result-propagation \
 	-I$(top_srcdir)/opt/shrinker \
-	-I$(top_srcdir)/opt/shorten-srcstrings \
 	-I$(top_srcdir)/opt/singleimpl \
 	-I$(top_srcdir)/opt/split_huge_switches \
 	-I$(top_srcdir)/opt/split_resource_tables \
@@ -118,7 +115,6 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/service/branch-prefix-hoisting \
 	-I$(top_srcdir)/service/class-init \
 	-I$(top_srcdir)/service/class-merging \
-	-I$(top_srcdir)/service/class-splitting \
 	-I$(top_srcdir)/service/constant-propagation \
 	-I$(top_srcdir)/service/copy-propagation \
 	-I$(top_srcdir)/service/cross-dex-ref-minimizer \

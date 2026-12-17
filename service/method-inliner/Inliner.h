@@ -185,11 +185,6 @@ struct CallerInsns {
   bool empty() const { return caller_insns.empty() && !other_call_sites; }
 };
 
-struct Callee {
-  DexMethod* method;
-  bool true_virtual;
-};
-
 using CalleeCallerInsns = UnorderedMap<DexMethod*, CallerInsns>;
 
 class ReducedCode {
@@ -433,7 +428,32 @@ class MultiMethodInliner {
   bool get_needs_constructor_fence(const DexMethod* caller,
                                    const DexMethod* callee) const;
 
-  std::optional<Callee> get_callee(DexMethod* caller, IRInstruction* insn);
+  /**
+   * The method that `insn` invokes, or std::nullopt if we must not inline at
+   * `insn` at all. For a callsite that the true-virtual analysis registered,
+   * that is the unique implementation it found. Otherwise it is the resolved
+   * method, which is inlinable only if it is also in `caller`'s callee set,
+   * where plain resolution puts overrideless candidates alone. Either way the
+   * result is the implementation that actually runs, which is what makes it
+   * sound to inline (part of) its body.
+   */
+  std::optional<DexMethod*> get_callee(DexMethod* caller, IRInstruction* insn);
+
+  /**
+   * The type the true-virtual analysis recorded for `insn`'s receiver to be
+   * cast to on the way into the inlined code, or nullptr if it recorded none.
+   */
+  const DexType* get_recorded_receiver_cast(IRInstruction* insn) const;
+
+  /**
+   * Whether a plain invocation of `callee`, as the partially inlined code's
+   * fallback performs it, can stand in for `insn`. It must dispatch the same
+   * way, and, as it names `callee` where `insn` names its own method ref, the
+   * receiver must be an instance of the callee's class by the time it reaches
+   * the fallback.
+   */
+  bool can_invoke_callee_directly(IRInstruction* insn,
+                                  const DexMethod* callee) const;
 
   size_t inline_inlinables(DexMethod* caller,
                            const std::vector<Inlinable>& inlinables);
@@ -581,11 +601,11 @@ class MultiMethodInliner {
       PartialCode* partial_code = nullptr);
 
   /**
-   * Whether we should partially inline a particular callee.
+   * Whether we should, and legally can, partially inline a particular callee
+   * at a particular callsite.
    */
   bool should_partially_inline(cfg::Block* block,
                                IRInstruction* insn,
-                               bool true_virtual,
                                DexMethod* callee,
                                PartialCode* partial_code);
 
@@ -786,6 +806,9 @@ class MultiMethodInliner {
   // Mapping from callers to auxiliary data for contained true virtual callees
   UnorderedMap<const DexMethod*, CallerVirtualCallees> m_caller_virtual_callees;
 
+  // Casts that a partially-inlined fallback invocation needs, keyed by invoke
+  // instruction. Flattened from the per-callee CallerInsns, so each callee
+  // contributes its whole map once, not once per caller.
   UnorderedMap<IRInstruction*, const DexType*> m_inlined_invokes_need_cast;
 
   UnorderedSet<const DexMethod*> m_true_virtual_callees_with_other_call_sites;

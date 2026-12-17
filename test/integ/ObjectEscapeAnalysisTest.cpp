@@ -15,6 +15,7 @@
 #include "BranchPrefixHoistingPass.h"
 #include "Debug.h"
 #include "DexClass.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "IRList.h"
@@ -22,14 +23,14 @@
 #include "MethodUtil.h"
 #include "ObjectEscapeAnalysis.h"
 #include "RedexTest.h"
-#include "VirtualScope.h"
+#include "TypeUtil.h"
 
 class ObjectEscapeAnalysisTest : public RedexIntegrationTest {
  public:
   ObjectEscapeAnalysisTest() {
-    // Calling get_vmethods under the hood initializes the object-class, which
-    // we need in the tests to create a proper scope
-    virt_scope::get_vmethods(type::java_lang_Object());
+    // The tests need java.lang.Object to resolve to a DexClass to build a
+    // proper scope.
+    create_object_class();
 
     auto* object_ctor = method::java_lang_Object_ctor();
     object_ctor->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
@@ -807,6 +808,21 @@ TEST_F(ObjectEscapeAnalysisTest, nothingToReduce) {
    (
       (invoke-static () "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$Q;.allocator:()Lcom/facebook/redextest/ObjectEscapeAnalysisTest$Q;")
       (return-void)
+    )
+)");
+  ASSERT_EQ(actual.str(), assembler::to_s_expr(expected.get()).str());
+}
+
+TEST_F(ObjectEscapeAnalysisTest, reduceInstanceOfInterface) {
+  run();
+
+  auto actual = get_s_expr(
+      "Lcom/facebook/redextest/"
+      "ObjectEscapeAnalysisTest;.reduceInstanceOfInterface:()Z");
+  auto expected = assembler::ircode_from_string(R"(
+   (
+      (const v1 1)
+      (return v1)
     )
 )");
   ASSERT_EQ(actual.str(), assembler::to_s_expr(expected.get()).str());

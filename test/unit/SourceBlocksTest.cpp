@@ -32,7 +32,6 @@
 #include "RedexContext.h"
 #include "RedexTest.h"
 #include "Show.h"
-#include "SourceBlocksViolations.h"
 
 using namespace cfg;
 using namespace source_blocks;
@@ -749,6 +748,44 @@ B5: LBar;.bar:()V@2(0.1:0.3)
 B6: LBar;.bar:()V@1(0.2:0.2))");
 }
 
+// The kChainAndDom magnitude check compares a block against its immediate
+// dominator, guarded on the block's sole inflow BEING that dominator. The
+// guard reads `state.dom_block`, which the walk must set to whichever
+// dominator supplied the SourceBlock it compares against.
+//
+// The existing integ fixture (IDomBlockCounting.idom) is a single top-level
+// if/else, so its arms' immediate dominator IS the entry block -- the one case
+// the walk always handled. This pins the ordinary case: an inner `if` whose
+// branch block is NOT the entry. B3 below has exactly one predecessor, the
+// inner branch block that dominates it, and runs twice as often, which cannot
+// happen and must be reported.
+TEST_F(SourceBlocksTest, chain_and_dom_magnitude_fires_below_entry_block) {
+  auto* method = create_method("LChainDom");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param v0)
+      (.src_block "LChainDom;.bar:()V" 0 (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LChainDom;.bar:()V" 1 (1.0 1.0))
+      (if-eqz v0 :end)
+
+      (.src_block "LChainDom;.bar:()V" 2 (2.0 1.0))
+      (const v1 0)
+
+      (:end)
+      (.src_block "LChainDom;.bar:()V" 3 (1.0 1.0))
+      (return-void)
+    )
+  )"));
+  method->get_code()->build_cfg();
+
+  auto violations = source_blocks::compute(
+      source_blocks::ViolationsHelper::Violation::kChainAndDom,
+      method->get_code()->cfg());
+  EXPECT_EQ(violations, 1u);
+}
+
 // The whole-CFG scale is a SHARE of the dominated block's executions, so it is
 // at most 1. A dominating value larger than the dominated one -- incomplete
 // tracking, or a denominator pinned to a positive-magnitude floor -- must not
@@ -878,44 +915,6 @@ TEST_F(SourceBlocksTest,
   source_blocks::normalize::normalize(&sb2, 0, 1e-6f);
   ASSERT_TRUE(sb2.get_val(0).has_value());
   EXPECT_FLOAT_EQ(*sb2.get_val(0), 1e-6f);
-}
-
-// The kChainAndDom magnitude check compares a block against its immediate
-// dominator, guarded on the block's sole inflow BEING that dominator. The
-// guard reads `state.dom_block`, which the walk must set to whichever
-// dominator supplied the SourceBlock it compares against.
-//
-// The existing integ fixture (IDomBlockCounting.idom) is a single top-level
-// if/else, so its arms' immediate dominator IS the entry block -- the one case
-// the walk always handled. This pins the ordinary case: an inner `if` whose
-// branch block is NOT the entry. B3 below has exactly one predecessor, the
-// inner branch block that dominates it, and runs twice as often, which cannot
-// happen and must be reported.
-TEST_F(SourceBlocksTest, chain_and_dom_magnitude_fires_below_entry_block) {
-  auto* method = create_method("LChainDom");
-  method->set_code(assembler::ircode_from_string(R"(
-    (
-      (load-param v0)
-      (.src_block "LChainDom;.bar:()V" 0 (1.0 1.0))
-      (if-eqz v0 :end)
-
-      (.src_block "LChainDom;.bar:()V" 1 (1.0 1.0))
-      (if-eqz v0 :end)
-
-      (.src_block "LChainDom;.bar:()V" 2 (2.0 1.0))
-      (const v1 0)
-
-      (:end)
-      (.src_block "LChainDom;.bar:()V" 3 (1.0 1.0))
-      (return-void)
-    )
-  )"));
-  method->get_code()->build_cfg();
-
-  auto violations = source_blocks::compute(
-      source_blocks::ViolationsHelper::Violation::kChainAndDom,
-      method->get_code()->cfg());
-  EXPECT_EQ(violations, 1u);
 }
 
 TEST_F(SourceBlocksTest, serialize_exc_injected) {

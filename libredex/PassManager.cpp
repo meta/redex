@@ -1027,7 +1027,6 @@ struct PassVerifiers {
   const PassManagerConfig* pm_config;
   redex_properties::Manager* properties_manager;
   bool run_hasher_after_each_pass;
-  ConfigFiles& conf;
 
   // Runs verifiers before a pass; currently only the initial assessor run.
   void pre_pass(size_t i, const Scope& scope) {
@@ -1097,14 +1096,9 @@ struct PassVerifiers {
     bool run_assessor =
         assessor_config->run_after_each_pass ||
         (assessor_config->run_finally && i == pass_info.size() - 1);
-    // Twist B: cheap per-pass count-integrity gate. Runs ONLY the
-    // interprocedural exact-call cap check, without the full assessor bundle
-    // (no DexScopeAssessor, no CFG-rebuilding track_source_block_coverage).
-    bool run_count_integrity =
-        assessor_config->run_count_integrity_after_each_pass;
     bool run_type_checker = checker_conf.run_after_pass(pass);
 
-    if (run_hasher || run_assessor || run_count_integrity || run_type_checker ||
+    if (run_hasher || run_assessor || run_type_checker ||
         check_unique_deobfuscated.m_after_each_pass) {
       auto scope = build_class_scope(stores);
 
@@ -1116,13 +1110,6 @@ struct PassVerifiers {
         ::run_assessor(mgr, scope);
         ScopedMetrics sm(mgr);
         source_blocks::track_source_block_coverage(sm, stores);
-        source_blocks::track_exact_call_cap_violations(
-            sm, stores, conf.get_method_profiles());
-      }
-      if (run_count_integrity && !run_assessor) {
-        ScopedMetrics sm(mgr);
-        source_blocks::track_exact_call_cap_violations(
-            sm, stores, conf.get_method_profiles());
       }
       if (run_type_checker) {
         // It's OK to overwrite the `this` register if we are not yet at the
@@ -1324,8 +1311,7 @@ class PassManager::RunPassesContext {
                   check_unique_deobfuscated,
                   pm_config,
                   mgr.m_properties_manager,
-                  run_hasher_after_each_pass,
-                  conf},
+                  run_hasher_after_each_pass},
         pass_profiling{profiler_info, profiler_all_info, profiler_info_pass,
                        malloc_profile_pass, violations_tracking} {
     // Clear stale data. Make sure we start fresh.

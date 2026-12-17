@@ -103,11 +103,15 @@ class SimpleFastDominators {
 // post-dominators instead of repeating the verbose adaptor at every call site
 // (e.g. the std::conditional_t form in SourceBlockConsistencyCheck.h).
 //
-// For `cfg::GraphInterface`, callers that construct the analysis through
-// `cfg::ControlFlowGraph` must call `calculate_exit_block()` first; the graph
-// interface's exit node is the root of the reversed traversal. Only nodes that
-// can reach that exit are included, so check `has_idom()` before `get_idom()`
-// for nodes that may be unreachable from it.
+// PRECONDITION: the GraphInterface must expose an exit node. For
+// `cfg::GraphInterface` that means the underlying `cfg::ControlFlowGraph` must
+// have had `calculate_exit_block()` called. If it wasn't, the exit is nullptr
+// and the constructor will dereference it (crash) or otherwise produce garbage
+// — a recurring pitfall on freshly-built or freshly-mutated CFGs. Call
+// `cfg.calculate_exit_block()` BEFORE constructing the post-dominators.
+//
+// Only nodes that can reach the exit are included; query get_idom() only
+// for those (it throws std::out_of_range otherwise).
 template <class GraphInterface>
 using SimpleFastPostDominators = SimpleFastDominators<
     sparta::BackwardsFixpointIterationAdaptor<GraphInterface>>;

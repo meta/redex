@@ -168,12 +168,14 @@ check_PROGRAMS = \
     peephole_test \
     position_interning_test \
     position_join_test \
+    position_map_reader_test \
     position_map_trailer_test \
     print_kotlin_stats_test \
     proguard_lexer_test \
     proguard_map_test \
     proguard_matcher_test \
     proguard_parser_test \
+    proguard_print_configuration_test \
     proguard_regex_test \
     pure_analysis_test \
     random_forest_test \
@@ -243,9 +245,7 @@ check_PROGRAMS = \
     unreachable_lowering_pass_test \
     up_code_motion_test \
     used_vars_test \
-    virt_scope_test \
     virtual_merging_test \
-    virtual_scopes_differential_test \
     virtual_scopes_test \
     walkers_test \
     work_queue_test \
@@ -629,6 +629,10 @@ position_interning_test_SOURCES = PositionInterningTest.cpp
 
 position_join_test_SOURCES = PositionJoinTest.cpp
 
+position_map_reader_test_SOURCES = PositionMapReaderTest.cpp \
+	$(top_srcdir)/tools/debug-info/PositionMap.cpp
+position_map_reader_test_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tools/debug-info
+
 position_map_trailer_test_SOURCES = PositionMapTrailerTest.cpp
 
 print_kotlin_stats_test_SOURCES = PrintKotlinStatsTest.cpp
@@ -642,6 +646,8 @@ proguard_matcher_test_SOURCES = ProguardMatcherTest.cpp
 
 proguard_parser_test_SOURCES = ProguardParserTest.cpp
 proguard_parser_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+proguard_print_configuration_test_SOURCES = ProguardPrintConfigurationTest.cpp
 
 proguard_regex_test_SOURCES = ProguardRegexTest.cpp
 
@@ -799,13 +805,7 @@ up_code_motion_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 used_vars_test_SOURCES = object-sensitive-dce/UsedVarsTest.cpp
 used_vars_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
-virt_scope_test_SOURCES = VirtScopeTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
-virt_scope_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
-
 virtual_merging_test_SOURCES = VirtualMergingTest.cpp
-
-virtual_scopes_differential_test_SOURCES = VirtualScopesDifferentialTest.cpp ScopeHelper.cpp
-virtual_scopes_differential_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 virtual_scopes_test_SOURCES = VirtualScopesTest.cpp ScopeHelper.cpp
 virtual_scopes_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

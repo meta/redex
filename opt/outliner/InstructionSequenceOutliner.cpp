@@ -983,7 +983,7 @@ struct FindCandidatesStats {
 static MethodCandidates find_method_candidates(
     const Config& config,
     const RefChecker& ref_checker,
-    const CanOutlineBlockDecider& block_decider,
+    const OutlineabilityContext& outlineability,
     DexMethod* method,
     cfg::ControlFlowGraph& cfg,
     const CandidateInstructionCoresSet& recurring_cores,
@@ -1159,36 +1159,37 @@ static MethodCandidates find_method_candidates(
             lstats.res_type_illegal++;
             return;
           }
-          auto result = block_decider.can_outline_from_big_block(big_block);
-          if (result != CanOutlineBlockDecider::Result::CanOutline) {
+          auto result =
+              outlineability.can_outline_from_big_block(method, big_block);
+          if (result != OutlineabilityContext::Result::CanOutline) {
             // We could bail out on this way earlier, but doing it last gives us
             // better statistics on what the damage really is
             switch (result) {
-            case CanOutlineBlockDecider::Result::WarmLoop:
+            case OutlineabilityContext::Result::WarmLoop:
               lstats.loop++;
               return;
-            case CanOutlineBlockDecider::Result::WarmLoopExceedsThresholds:
+            case OutlineabilityContext::Result::WarmLoopExceedsThresholds:
               lstats.block_warm_loop_exceeds_thresholds++;
               return;
-            case CanOutlineBlockDecider::Result::WarmLoopNoSourceBlocks:
+            case OutlineabilityContext::Result::WarmLoopNoSourceBlocks:
               lstats.block_warm_loop_no_source_blocks++;
               return;
-            case CanOutlineBlockDecider::Result::Throughput:
+            case OutlineabilityContext::Result::Throughput:
               lstats.block_throughput++;
               return;
-            case CanOutlineBlockDecider::Result::ThroughputExceedsThresholds:
+            case OutlineabilityContext::Result::ThroughputExceedsThresholds:
               lstats.block_throughput_exceeds_thresholds++;
               return;
-            case CanOutlineBlockDecider::Result::ThroughputNoSourceBlocks:
+            case OutlineabilityContext::Result::ThroughputNoSourceBlocks:
               lstats.block_throughput_no_source_blocks++;
               return;
-            case CanOutlineBlockDecider::Result::Hot:
+            case OutlineabilityContext::Result::Hot:
               lstats.block_hot++;
               return;
-            case CanOutlineBlockDecider::Result::HotExceedsThresholds:
+            case OutlineabilityContext::Result::HotExceedsThresholds:
               lstats.block_hot_exceeds_thresholds++;
               return;
-            case CanOutlineBlockDecider::Result::HotNoSourceBlocks:
+            case OutlineabilityContext::Result::HotNoSourceBlocks:
               lstats.block_hot_no_source_blocks++;
               return;
             default:
@@ -1254,36 +1255,23 @@ static bool can_outline_from_method(DexMethod* method) {
 // Gather set of recurring small (MIN_INSNS_SIZE) adjacent instruction
 // sequences that are outlinable. Note that all longer recurring outlinable
 // instruction sequences must be comprised of shorter recurring ones.
-static void get_recurring_cores(
-    const Config& config,
-    PassManager& mgr,
-    const Scope& scope,
-    const UnorderedSet<size_t>& throughput_interaction_indices,
-    const UnorderedSet<DexMethod*>& throughput_methods,
-    const UnorderedSet<DexMethod*>& sufficiently_warm_methods,
-    const UnorderedSet<DexMethod*>& sufficiently_hot_methods,
-    const RefChecker& ref_checker,
-    CandidateInstructionCoresSet* recurring_cores,
-    InsertOnlyConcurrentMap<DexMethod*, CanOutlineBlockDecider>*
-        block_deciders) {
+static void get_recurring_cores(const Config& config,
+                                PassManager& mgr,
+                                const Scope& scope,
+                                const OutlineabilityContext& outlineability,
+                                const RefChecker& ref_checker,
+                                CandidateInstructionCoresSet* recurring_cores) {
   AtomicMap<CandidateInstructionCores, size_t, CandidateInstructionCoresHasher>
       concurrent_cores;
   walk::parallel::code(
       scope,
-      [&config, &ref_checker, &throughput_interaction_indices,
-       &throughput_methods, &sufficiently_warm_methods,
-       &sufficiently_hot_methods, &concurrent_cores,
-       block_deciders](DexMethod* method, IRCode& code) {
+      [&config, &ref_checker, &outlineability,
+       &concurrent_cores](DexMethod* method, IRCode& code) {
         if (!can_outline_from_method(method)) {
           return;
         }
         always_assert(code.cfg_built());
         code.cfg().calculate_exit_block();
-        CanOutlineBlockDecider block_decider(
-            config.profile_guidance, throughput_interaction_indices,
-            throughput_methods.count(method) != 0u,
-            sufficiently_warm_methods.count(method) != 0u,
-            sufficiently_hot_methods.count(method) != 0u);
         auto& cfg = code.cfg();
         OptionalUninitializedObjectEnvironments uninitialized_receiver_envs;
         if (method::is_init(method)) {
@@ -1293,8 +1281,8 @@ static void get_recurring_cores(
                   uninitialized_objects::TrackedObjects::ConstructorReceiver);
         }
         for (auto& big_block : big_blocks::get_big_blocks(cfg)) {
-          if (block_decider.can_outline_from_big_block(big_block) !=
-              CanOutlineBlockDecider::Result::CanOutline) {
+          if (outlineability.can_outline_from_big_block(method, big_block) !=
+              OutlineabilityContext::Result::CanOutline) {
             continue;
           }
           CandidateInstructionCoresBuilder cores_builder;
@@ -1311,7 +1299,6 @@ static void get_recurring_cores(
             }
           }
         }
-        block_deciders->emplace(method, std::move(block_decider));
       });
   size_t singleton_cores{0};
   for (auto& p : UnorderedIterable(concurrent_cores)) {
@@ -1586,8 +1573,7 @@ static void get_beneficial_candidates(
     const Scope& dex,
     const RefChecker& ref_checker,
     const CandidateInstructionCoresSet& recurring_cores,
-    const InsertOnlyConcurrentMap<DexMethod*, CanOutlineBlockDecider>&
-        block_deciders,
+    const OutlineabilityContext& outlineability,
     const ReusableOutlinedMethods* outlined_methods,
     std::vector<CandidateWithInfo>* candidates_with_infos,
     UnorderedMap<DexMethod*, UnorderedSet<CandidateId>>*
@@ -1596,14 +1582,14 @@ static void get_beneficial_candidates(
       concurrent_candidates;
   FindCandidatesStats stats;
   walk::parallel::code(dex, [&config, &ref_checker, &recurring_cores,
-                             &concurrent_candidates, &block_deciders,
+                             &concurrent_candidates, &outlineability,
                              &stats](DexMethod* method, IRCode& code) {
     if (!can_outline_from_method(method)) {
       return;
     }
-    auto method_candidates = find_method_candidates(
-        config, ref_checker, block_deciders.at_unsafe(method), method,
-        code.cfg(), recurring_cores, &stats);
+    auto method_candidates =
+        find_method_candidates(config, ref_checker, outlineability, method,
+                               code.cfg(), recurring_cores, &stats);
     for (auto& p : UnorderedIterable(method_candidates)) {
       std::vector<CandidateMethodLocation>& cmls = p.second;
       concurrent_candidates.update(p.first,
@@ -2727,9 +2713,16 @@ UnorderedMap<const DexMethodRef*, double> get_methods_global_order(
           "[instruction sequence outliner] Interaction [%s] gets index %zu",
           interaction_id.c_str(), index);
     for (const auto& q : UnorderedIterable(method_stats)) {
-      auto& global_order = methods_global_order[q.first];
-      global_order = std::min(global_order, static_cast<double>(index * 100) +
-                                                q.second.order_percent);
+      // Seed the running minimum with infinity, as reorder_with_method_profiles
+      // does. operator[] would default-construct 0.0, and every candidate here
+      // is non-negative (index >= 0 and order_percent in [0, 100]), so the
+      // minimum would be 0.0 for every method no matter what the profile says.
+      auto it =
+          methods_global_order
+              .try_emplace(q.first, std::numeric_limits<double>::infinity())
+              .first;
+      it->second = std::min(it->second, static_cast<double>(index * 100) +
+                                            q.second.order_percent);
     }
   }
   auto ordered_methods = unordered_to_ordered_keys(
@@ -3137,7 +3130,14 @@ class OutlinedMethodBodySetter {
 ////////////////////////////////////////////////////////////////////////////////
 // reorder_all_methods
 ////////////////////////////////////////////////////////////////////////////////
-size_t update_method_profiles(
+struct MethodProfileUpdate {
+  // Name matches offered to MethodProfiles, i.e. (mdt, outlined method) pairs.
+  // This is an upper bound on what gets resolved, not a count of resolutions.
+  size_t name_matches{0};
+  method_profiles::MethodProfiles::ResolutionStats resolution;
+};
+
+MethodProfileUpdate update_method_profiles(
     ConfigFiles& config,
     const OutlinedMethodsToReorder& outlined_methods_to_reorder) {
   // Outlined methods have rather unique method names of the form
@@ -3178,8 +3178,8 @@ size_t update_method_profiles(
       }
     }
   }
-  method_profiles.resolve_method_descriptor_tokens(map);
-  return count;
+  return MethodProfileUpdate{
+      count, method_profiles.resolve_method_descriptor_tokens(map)};
 }
 
 std::vector<DexStore*> get_stores(DexStoresVector& stores,
@@ -3189,15 +3189,48 @@ std::vector<DexStore*> get_stores(DexStoresVector& stores,
   for (auto& store : stores) {
     res.emplace_back(&store);
   }
-  std::sort(res.begin(), res.end(), [&xstores](DexStore* s, DexStore* t) {
-    if (xstores.get_transitive_resolved_dependencies(t).count(s) != 0u) {
-      return true;
+  // Order dependencies before dependents.
+  //
+  // Answering "is s a transitive dependency of t" directly and falling back to
+  // name order is not a strict weak ordering: dependency is a partial order,
+  // and interleaving it with a total order on the incomparable pairs admits
+  // cycles. std::sort on an intransitive comparator is undefined behaviour.
+  //
+  // Sorting by transitive dependency count preserves the intent. The closure
+  // built by build_transitive_resolved_dependencies is transitive and
+  // necessarily acyclic, so `s in deps(t)` implies `deps(s)` is a subset of
+  // `deps(t)` that does not contain s, hence `|deps(s)| < |deps(t)|`. Name and
+  // then original position break the remaining ties, which makes this a total
+  // order and leaves nothing for the unstable sort to decide.
+  UnorderedMap<const DexStore*, size_t> original_position;
+  for (size_t i = 0; i < res.size(); ++i) {
+    original_position.emplace(res[i], i);
+  }
+  std::sort(res.begin(), res.end(), [&](DexStore* s, DexStore* t) {
+    auto s_deps = xstores.get_transitive_resolved_dependencies(s).size();
+    auto t_deps = xstores.get_transitive_resolved_dependencies(t).size();
+    if (s_deps != t_deps) {
+      return s_deps < t_deps;
     }
-    if (xstores.get_transitive_resolved_dependencies(s).count(t) != 0u) {
-      return false;
+    if (s->get_name() != t->get_name()) {
+      return s->get_name() < t->get_name();
     }
-    return s->get_name() < t->get_name();
+    return original_position.at(s) < original_position.at(t);
   });
+  // The dependency-count argument above is a proof about the closure, not a
+  // check of it. Verify the property it is standing in for: no store precedes
+  // one of its own transitive dependencies. Quadratic, but there are a few
+  // dozen stores, and it is compiled out in opt builds.
+  if (debug) {
+    for (size_t i = 0; i < res.size(); ++i) {
+      const auto& deps = xstores.get_transitive_resolved_dependencies(res[i]);
+      for (size_t j = i + 1; j < res.size(); ++j) {
+        assert_log(deps.count(res[j]) == 0u,
+                   "store %s was ordered before its dependency %s",
+                   res[i]->get_name().c_str(), res[j]->get_name().c_str());
+      }
+    }
+  }
   return res;
 }
 
@@ -3367,6 +3400,9 @@ void InstructionSequenceOutliner::run_pass(DexStoresVector& stores,
                   sufficiently_warm_methods.size());
   mgr.incr_metric("num_sufficiently_hot_methods",
                   sufficiently_hot_methods.size());
+  const OutlineabilityContext outlineability(
+      m_config.profile_guidance, throughput_interaction_indices,
+      throughput_methods, sufficiently_warm_methods, sufficiently_hot_methods);
   auto methods_global_order = get_methods_global_order(config, m_config);
   mgr.incr_metric("num_ordered_methods", methods_global_order.size());
   XStoreRefs xstores(stores, config.normal_primary_dex());
@@ -3407,17 +3443,13 @@ void InstructionSequenceOutliner::run_pass(DexStoresVector& stores,
                                  }) == dex.end());
       RefChecker ref_checker{&xstores, store_idx, min_sdk_api};
       CandidateInstructionCoresSet recurring_cores;
-      InsertOnlyConcurrentMap<DexMethod*, CanOutlineBlockDecider>
-          block_deciders;
-      get_recurring_cores(m_config, mgr, dex, throughput_interaction_indices,
-                          throughput_methods, sufficiently_warm_methods,
-                          sufficiently_hot_methods, ref_checker,
-                          &recurring_cores, &block_deciders);
+      get_recurring_cores(m_config, mgr, dex, outlineability, ref_checker,
+                          &recurring_cores);
       std::vector<CandidateWithInfo> candidates_with_infos;
       UnorderedMap<DexMethod*, UnorderedSet<CandidateId>>
           candidate_ids_by_methods;
       get_beneficial_candidates(m_config, mgr, store, store_dependencies, dex,
-                                ref_checker, recurring_cores, block_deciders,
+                                ref_checker, recurring_cores, outlineability,
                                 &outlined_methods, &candidates_with_infos,
                                 &candidate_ids_by_methods);
 
@@ -3451,9 +3483,20 @@ void InstructionSequenceOutliner::run_pass(DexStoresVector& stores,
     mgr.incr_metric("num_derived_method_profile_stats",
                     derived_method_profile_stats);
   }
-  size_t resolved_method_profiles =
+  auto method_profile_update =
       update_method_profiles(config, outlined_methods_to_reorder);
-  mgr.incr_metric("num_resolved_method_profiles", resolved_method_profiles);
+  // Kept under its historical name for continuity with existing redex-stats
+  // comparisons, even though it counts name matches rather than resolutions.
+  mgr.incr_metric("num_resolved_method_profiles",
+                  method_profile_update.name_matches);
+  const auto& resolution = method_profile_update.resolution;
+  mgr.incr_metric("num_method_profile_lines_resolved",
+                  resolution.lines_resolved);
+  mgr.incr_metric("num_method_profile_rows_added", resolution.rows_added);
+  mgr.incr_metric("num_baseline_method_profile_lines_resolved",
+                  resolution.baseline_lines_resolved);
+  mgr.incr_metric("num_baseline_method_profile_rows_added",
+                  resolution.baseline_rows_added);
   mgr.incr_metric("num_reused_methods", num_reused_methods);
 
   // Position interning. These are cumulative manager state rather than

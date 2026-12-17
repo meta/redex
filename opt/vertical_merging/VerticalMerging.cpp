@@ -23,6 +23,7 @@
 #include "Trace.h"
 #include "TypeReference.h"
 #include "TypeStringRewriter.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
 
 namespace {

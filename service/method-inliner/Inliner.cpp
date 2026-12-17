@@ -60,6 +60,26 @@ float block_max_count(cfg::Block* block) {
 }
 
 /*
+ * Whether an invocation naming `callee` verifies at `insn` as far as the
+ * receiver goes, which a static callee trivially does.
+ */
+bool has_receiver_of_callee_class(const IRInstruction* insn,
+                                  const DexMethod* callee) {
+  return is_static(callee) ||
+         type::check_cast(insn->get_method()->get_class(), callee->get_class());
+}
+
+/*
+ * The type the receiver of `insn` must be cast to for an invocation naming
+ * `callee` to verify, or nullptr if no cast is needed.
+ */
+const DexType* get_needs_receiver_cast(const IRInstruction* insn,
+                                       const DexMethod* callee) {
+  return has_receiver_of_callee_class(insn, callee) ? nullptr
+                                                    : callee->get_class();
+}
+
+/*
  * Given a method, gather all resolved init-class instruction types. This
  * gathering-logic mimics (the first part of) what
  * DexStructure::resolve_init_classes does.
@@ -208,10 +228,9 @@ MultiMethodInliner::MultiMethodInliner(
                             .second;
         always_assert(emplaced);
       }
-      insert_unordered_iterable(
-          m_inlined_invokes_need_cast,
-          callee_callers.second.inlined_invokes_need_cast);
     }
+    insert_unordered_iterable(m_inlined_invokes_need_cast,
+                              callee_callers.second.inlined_invokes_need_cast);
   }
   if (mode == IntraDex) {
     m_x_dex = std::make_unique<XDexMethodRefs>(stores);
@@ -363,7 +382,7 @@ void MultiMethodInliner::inline_methods() {
         m_shrinker, m_callee_caller, m_caller_callee,
         [this](DexMethod* caller, IRInstruction* insn) -> DexMethod* {
           auto callee_opt = this->get_callee(caller, insn);
-          return callee_opt ? callee_opt->method : nullptr;
+          return callee_opt.value_or(nullptr);
         },
         [this](DexMethod* callee) -> bool {
           return (m_recursive_callees.count(callee) != 0u) || root(callee) ||
@@ -412,8 +431,8 @@ void MultiMethodInliner::inline_methods() {
   info.waited_seconds = m_scheduler.get_thread_pool().get_waited_seconds();
 }
 
-std::optional<Callee> MultiMethodInliner::get_callee(DexMethod* caller,
-                                                     IRInstruction* insn) {
+std::optional<DexMethod*> MultiMethodInliner::get_callee(DexMethod* caller,
+                                                         IRInstruction* insn) {
   if (!opcode::is_an_invoke(insn->opcode())) {
     return std::nullopt;
   }
@@ -421,7 +440,7 @@ std::optional<Callee> MultiMethodInliner::get_callee(DexMethod* caller,
       m_concurrent_resolver(insn->get_method(), opcode_to_search(insn), caller);
   auto it = m_caller_virtual_callees.find(caller);
   if (it == m_caller_virtual_callees.end()) {
-    return std::make_optional<Callee>({callee, /* true_virtual */ false});
+    return callee;
   }
   const auto& cvc = it->second;
   auto it2 = cvc.insns.find(insn);
@@ -430,9 +449,9 @@ std::optional<Callee> MultiMethodInliner::get_callee(DexMethod* caller,
     // it's not exclusive to matching true virtuals.
     return cvc.exclusive_callees.count(callee) != 0u
                ? std::nullopt
-               : std::make_optional<Callee>({callee, /* true_virtual */ true});
+               : std::make_optional(callee);
   }
-  return std::make_optional<Callee>({it2->second, /* true_virtual */ false});
+  return it2->second;
 }
 
 void MultiMethodInliner::inline_callees(DexMethod* caller,
@@ -455,8 +474,7 @@ void MultiMethodInliner::inline_callees(DexMethod* caller,
         if (!callee_opt) {
           continue;
         }
-        auto* callee = callee_opt->method;
-        auto true_virtual = callee_opt->true_virtual;
+        auto* callee = *callee_opt;
         if (callees.count(callee) == 0u) {
           continue;
         }
@@ -480,7 +498,7 @@ void MultiMethodInliner::inline_callees(DexMethod* caller,
             no_return = false;
             reduced_code = nullptr;
             insn_size = get_callee_insn_size(callee);
-          } else if (should_partially_inline(block, insn, true_virtual, callee,
+          } else if (should_partially_inline(block, insn, callee,
                                              &partial_code)) {
             partial = true;
             reduced_code = partial_code.reduced_code;
@@ -512,9 +530,7 @@ void MultiMethodInliner::inline_callees(DexMethod* caller,
           }
         }
 
-        auto it2 = m_inlined_invokes_need_cast.find(insn);
-        const auto* needs_receiver_cast =
-            it2 == m_inlined_invokes_need_cast.end() ? nullptr : it2->second;
+        const auto* needs_receiver_cast = get_recorded_receiver_cast(insn);
         inlinables.push_back((Inlinable){callee, insn, no_return, partial,
                                          for_speed, std::move(reduced_code),
                                          insn_size, needs_receiver_cast});
@@ -538,11 +554,9 @@ size_t MultiMethodInliner::inline_callees(
       if (!callee_opt) {
         continue;
       }
-      auto* callee = callee_opt->method;
+      auto* callee = *callee_opt;
       always_assert(callee->is_concrete());
-      auto it2 = m_inlined_invokes_need_cast.find(insn);
-      const auto* needs_receiver_cast =
-          it2 == m_inlined_invokes_need_cast.end() ? nullptr : it2->second;
+      const auto* needs_receiver_cast = get_recorded_receiver_cast(insn);
       inlinables.push_back((Inlinable){callee, insn, false, false, false,
                                        nullptr, get_callee_insn_size(callee),
                                        needs_receiver_cast});
@@ -566,12 +580,7 @@ size_t MultiMethodInliner::inline_callees(
     auto* callee = it->second;
     always_assert(callee->is_concrete());
     always_assert(opcode::is_an_invoke(insn->opcode()));
-    auto* needs_receiver_cast =
-        is_static(callee) ||
-                type::check_cast(mie.insn->get_method()->get_class(),
-                                 callee->get_class())
-            ? nullptr
-            : callee->get_class();
+    const auto* needs_receiver_cast = get_needs_receiver_cast(insn, callee);
     inlinables.push_back((Inlinable){callee, insn, false, false, false, nullptr,
                                      get_callee_insn_size(callee),
                                      needs_receiver_cast});
@@ -639,7 +648,8 @@ void MultiMethodInliner::make_partial(const DexMethod* method,
       (m_hot_methods.count_unsafe(method) != 0u) &&
       inlined_cost->reduced_code) {
     inlined_cost->partial_code = inliner::get_partially_inlined_code(
-        method, inlined_cost->reduced_code->cfg());
+        method, inlined_cost->reduced_code->cfg(),
+        m_config.max_partially_inlined_code_units);
   }
   inlined_cost->reduced_code.reset();
 }
@@ -1371,15 +1381,17 @@ PartialCode MultiMethodInliner::get_callee_partial_code(
     return PartialCode();
   }
   if (!m_callee_partial_code) {
-    return inliner::get_partially_inlined_code(callee,
-                                               callee->get_code()->cfg());
+    return inliner::get_partially_inlined_code(
+        callee, callee->get_code()->cfg(),
+        m_config.max_partially_inlined_code_units);
   }
   return *m_callee_partial_code
               ->get_or_create_and_assert_equal(
                   callee,
                   [&](const auto&) {
                     return inliner::get_partially_inlined_code(
-                        callee, callee->get_code()->cfg());
+                        callee, callee->get_code()->cfg(),
+                        m_config.max_partially_inlined_code_units);
                   })
               .first;
 }
@@ -2110,24 +2122,62 @@ bool MultiMethodInliner::should_inline_at_call_site(
   return true;
 }
 
+const DexType* MultiMethodInliner::get_recorded_receiver_cast(
+    IRInstruction* insn) const {
+  auto it = m_inlined_invokes_need_cast.find(insn);
+  return it == m_inlined_invokes_need_cast.end() ? nullptr : it->second;
+}
+
+bool MultiMethodInliner::can_invoke_callee_directly(
+    IRInstruction* insn, const DexMethod* callee) const {
+  auto op = insn->opcode();
+  auto fallback_op = inliner::get_fallback_invoke_opcode(callee);
+  if (fallback_op == OPCODE_INVOKE_STATIC) {
+    return op == OPCODE_INVOKE_STATIC;
+  }
+  // A virtual fallback re-resolves the callee against the receiver's runtime
+  // class. An invoke-interface original does the same, so devirtualizing it is
+  // fine; an invoke-super or invoke-direct original deliberately does not.
+  //
+  // Invoke-super is excluded for cost, not for soundness. The peeled-off code
+  // is spliced into the very caller the instruction sat in, and invoke-super is
+  // interpreted relative to the enclosing class, so an invoke-super fallback
+  // would reach the same target without any further analysis. Taking it needs a
+  // second variant of the peeled-off code per callee, which means keying both
+  // the `get_callee_partial_code` cache and `InlinedCost::partial_code` by
+  // variant, and it leaves a live invoke-super in inlined code, where
+  // `CFGInliner::rewrite_invoke_supers` is waiting to rewrite it.
+  bool dispatches_alike =
+      fallback_op == OPCODE_INVOKE_VIRTUAL
+          ? (op == OPCODE_INVOKE_VIRTUAL || op == OPCODE_INVOKE_INTERFACE)
+          : op == fallback_op;
+  if (!dispatches_alike) {
+    return false;
+  }
+  const auto* recorded_cast = get_recorded_receiver_cast(insn);
+  if (recorded_cast != nullptr) {
+    // The receiver gets cast ahead of the inlined code, so the fallback sees
+    // the cast value rather than the original one.
+    return type::check_cast(recorded_cast, callee->get_class());
+  }
+  return has_receiver_of_callee_class(insn, callee);
+}
+
 bool MultiMethodInliner::should_partially_inline(cfg::Block* block,
                                                  IRInstruction* insn,
-                                                 bool true_virtual,
                                                  DexMethod* callee,
                                                  PartialCode* partial_code) {
   always_assert(opcode::is_an_invoke(insn->opcode()));
   always_assert(insn->has_method());
-  // We don't want to partially inline true virtuals.
-  // To avoid dealing with inserting additional casts, we also avoid callees
-  // which don't match the formal method given by the instruction exactly. We
-  // also don't want to attempt to partially inline an invoke-super instruction,
-  // as this would make it necessary to track different versions of
-  // partially-inlined code based on the invoke-instruction, as then the
-  // fallback invocation that's contained in the partial code may have to be
-  // either invoke-super or invoke-virtual depending on the context.
-  if (!m_config.partial_hot_hot_inline || true_virtual ||
-      insn->get_method() != callee || insn->opcode() == OPCODE_INVOKE_SUPER ||
-      !source_blocks::is_hot(block)) {
+  // Partial inlining peels off the callee's hot prefix and lets the peeled-off
+  // code fall back to a plain invocation of the callee, which must be a valid
+  // stand-in for the instruction it replaces.
+  //
+  // That the peeled-off prefix is the code that would actually run at this
+  // callsite is not established here: everything `get_callee` hands out is the
+  // implementation that the receiver dispatches to.
+  if (!m_config.partial_hot_hot_inline || !source_blocks::is_hot(block) ||
+      !can_invoke_callee_directly(insn, callee)) {
     return false;
   }
   // If we don't already have pre-computed partially inlined code for this

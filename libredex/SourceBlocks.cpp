@@ -15,24 +15,17 @@
 
 #include <sparta/S_Expression.h>
 
-#include "CallGraph.h"
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "DexClass.h"
-#include "DexUtil.h"
 #include "Dominators.h"
 #include "IRList.h"
 #include "IROpcode.h"
-#include "Macros.h"
-#include "MethodOverrideGraph.h"
 #include "RedexContext.h"
 #include "ScopedCFG.h"
-#include "ScopedMetrics.h"
 #include "Show.h"
-#include "ShowCFG.h"
 #include "SourceBlockConsistencyCheck.h"
-#include "Timer.h"
 #include "Trace.h"
 #include "Walkers.h"
 
@@ -1177,126 +1170,6 @@ void scale_source_blocks(cfg::Block* block) {
   }
   source_blocks::foreach_source_block(block,
                                       [&](auto* sb) { sb->min(limit_sb); });
-}
-
-static void process_source_blocks_for_violations(SourceBlock* first_sb,
-                                                 std::vector<bool>& hit_tracker,
-                                                 bool update_hit_before_fix) {
-  for (auto* sb = first_sb; sb != nullptr; sb = sb->next.get()) {
-    for (size_t i = 0; i < sb->vals_size; i++) {
-      always_assert(i < hit_tracker.size());
-      bool is_hit = sb->get_val(i).value_or(0) > 0;
-
-      if (update_hit_before_fix && is_hit) {
-        hit_tracker[i] = true;
-      }
-
-      if (hit_tracker[i] && sb->get_val(i).value_or(0) <= 0) {
-        sb->set_at(i, SourceBlock::Val(1, sb->get_appear100(i).value_or(1)));
-      }
-
-      if (!update_hit_before_fix && is_hit) {
-        hit_tracker[i] = true;
-      }
-    }
-  }
-}
-
-void fix_chain_violations(ControlFlowGraph* cfg) {
-  impl::visit_in_order(
-      cfg,
-      [&](Block* cur) {
-        uint32_t vals_size =
-            source_blocks::get_first_source_block(cur)->vals_size;
-        // Iterate over the source blocks in reverse order
-        // If a source block is hit for an interaction, then all
-        // source blocks preceding it must be hit for that interaction
-        std::vector<bool> any_hit_rev(vals_size, false);
-        for (auto mie_it = cur->rbegin(); mie_it != cur->rend(); mie_it++) {
-          auto& mie = *mie_it;
-          if (mie.type == MFLOW_SOURCE_BLOCK) {
-            process_source_blocks_for_violations(
-                mie.src_block.get(), any_hit_rev,
-                /* update_hit_before_fix= */ false);
-          }
-        }
-        // Iterate over the source blocks in forward order
-        // If a source block is hit for an interaction, then all
-        // source blocks after it must be hit for that interaction
-        // unless it is separated by a throwing instruction
-        std::vector<bool> any_hit_for(vals_size, false);
-        for (auto& mie : *cur) {
-          if (mie.type == MFLOW_OPCODE &&
-              opcode::can_throw(mie.insn->opcode())) {
-            std::fill(any_hit_for.begin(), any_hit_for.end(), false);
-          } else if (mie.type == MFLOW_SOURCE_BLOCK) {
-            process_source_blocks_for_violations(
-                mie.src_block.get(), any_hit_for,
-                /* update_hit_before_fix= */ true);
-          }
-        }
-      },
-      [&](Block* /* cur */, const Edge* /* e */) {}, [&](Block* /* cur */) {});
-}
-
-void fix_idom_violation(
-    Block* cur,
-    uint32_t vals_index,
-    const dominators::SimpleFastDominators<cfg::GraphInterface>& dom) {
-  bool first_source_block_changed = true;
-  if (source_blocks::get_first_source_block(cur)
-          ->get_val(vals_index)
-          .value_or(0) > 0) {
-    first_source_block_changed = false;
-  }
-  foreach_source_block(cur, [&](auto& sb) {
-    if (sb->get_val(vals_index).value_or(0) <= 0) {
-      sb->set_at(
-          vals_index,
-          SourceBlock::Val(1, sb->get_appear100(vals_index).value_or(1)));
-    }
-  });
-  auto* idom = dom.get_idom(cur);
-  if (first_source_block_changed && idom != cur) {
-    fix_idom_violation(idom, vals_index, dom);
-  }
-}
-
-void fix_idom_violations(ControlFlowGraph* cfg) {
-  dominators::SimpleFastDominators<cfg::GraphInterface> dom{*cfg};
-  impl::visit_in_order(
-      cfg,
-      [&](Block* cur) {
-        auto* first_sb = source_blocks::get_first_source_block(cur);
-        auto* idom = dom.get_idom(cur);
-        if (idom != cur) {
-          uint32_t vals_size = first_sb->vals_size;
-          for (uint32_t i = 0; i < vals_size; i++) {
-            if (first_sb->get_val(i).value_or(0) > 0) {
-              fix_idom_violation(idom, i, dom);
-            }
-          }
-        }
-      },
-      [&](Block* /* cur */, const Edge* /* e */) {}, [&](Block* /* cur */) {});
-}
-
-void fix_hot_method_cold_entry_violations(ControlFlowGraph* cfg) {
-  auto* entry_block = cfg->entry_block();
-  if (entry_block == nullptr) {
-    return;
-  }
-  auto* sb = get_first_source_block(entry_block);
-  if (sb == nullptr) {
-    return;
-  }
-  uint32_t vals_size = sb->vals_size;
-  for (uint32_t i = 0; i < vals_size; i++) {
-    if (sb->get_val(i).value_or(0) <= 0 &&
-        sb->get_appear100(i).value_or(0) > 0) {
-      sb->set_at(i, SourceBlock::Val(1, sb->get_appear100(i).value_or(1)));
-    }
-  };
 }
 
 bool has_source_block_positive_val(const SourceBlock* sb) {

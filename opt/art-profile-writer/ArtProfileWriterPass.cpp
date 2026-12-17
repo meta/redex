@@ -125,6 +125,7 @@ void never_inline(bool attach_annotations,
   std::atomic<size_t> callees_too_large = 0;
   std::atomic<size_t> callees_always_throw = 0;
   std::atomic<size_t> callees_annotation_attached = 0;
+  std::atomic<size_t> callees_annotated = 0;
   size_t callees_min_hot_callsites = 0;
   UnorderedMap<DexMethod*, size_t> min_hot_callsites_callees;
   const never_inline_analysis::NeverInlineCriteria criteria{
@@ -172,6 +173,15 @@ void never_inline(bool attach_annotations,
     }
     const bool min_hot_callsites_rule_met = verdict.min_hot_callsites_rule_met;
 
+    // Counts callees that PASSED every gate, whether or not an annotation is
+    // then attached -- deliberately, because it is what makes an estimate-mode
+    // run
+    // (`never_inline_estimate` without `attach_annotations`) report what the
+    // pass would do without touching bytecode. The name predates that use and
+    // reads as a count of attachments, so `never_inline_callees_annotated`
+    // below is the one to read for those; this one is kept under its old name
+    // because it is a published metric and renaming it would silently empty
+    // whatever consumes it.
     callees_annotation_attached.fetch_add(1);
     if (min_hot_callsites_rule_met) {
       ++callees_min_hot_callsites;
@@ -181,6 +191,7 @@ void never_inline(bool attach_annotations,
     if (!attach_annotations) {
       return;
     }
+    callees_annotated.fetch_add(1);
     if (method->get_anno_set() != nullptr) {
       method->get_anno_set()->combine_with(anno_set);
       return;
@@ -205,6 +216,7 @@ void never_inline(bool attach_annotations,
                   callees_always_throw.load());
   mgr.incr_metric("never_inline_callees_annotation_attached",
                   callees_annotation_attached.load());
+  mgr.incr_metric("never_inline_callees_annotated", callees_annotated.load());
   // Callees that pass the gates solely through `min_hot_callsites`.
   mgr.incr_metric("never_inline_callees_min_hot_callsites",
                   callees_min_hot_callsites);
@@ -448,6 +460,7 @@ ClassWriteStats write_classes(const baseline_profiles::BaselineProfile& bp,
   os << "# " << bp.unmatched_classes.size()
      << " classes from unresolved types\n";
   std::vector<std::string_view> unmatched;
+  unmatched.reserve(bp.unmatched_classes.size());
   unordered_transform(bp.unmatched_classes, std::back_inserter(unmatched),
                       [](const auto& str) { return std::string_view(str); });
   std::sort(unmatched.begin(), unmatched.end());

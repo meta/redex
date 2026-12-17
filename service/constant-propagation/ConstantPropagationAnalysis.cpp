@@ -581,6 +581,12 @@ bool PrimitiveAnalyzer::analyze_instance_of(const IRInstruction* insn,
     env->set(RESULT_REGISTER, SignedConstantDomain(0));
     return true;
   }
+  if (const DexType* src_type = get_object_constant_type(src)) {
+    if (auto res = type::evaluate_type_check(src_type, insn->get_type())) {
+      env->set(RESULT_REGISTER, SignedConstantDomain(*res));
+      return true;
+    }
+  }
   return analyze_default(insn, env);
 }
 
@@ -1325,6 +1331,37 @@ bool StringAnalyzer::analyze_invoke(const StringAnalyzerState* state,
       int64_t res = arg0->java_hashcode();
       env->set(RESULT_REGISTER, SignedConstantDomain(res));
       return true;
+    }
+  } else if (method == method::java_lang_String_length()) {
+    always_assert(insn->srcs_size() == 1);
+    if (const auto* arg0 = maybe_string(0)) {
+      int64_t res = arg0->length();
+      env->set(RESULT_REGISTER, SignedConstantDomain(res));
+      return true;
+    }
+  } else if (method == method::java_lang_String_isEmpty()) {
+    always_assert(insn->srcs_size() == 1);
+    if (const auto* arg0 = maybe_string(0)) {
+      int64_t res = arg0->length() == 0 ? 1 : 0;
+      env->set(RESULT_REGISTER, SignedConstantDomain(res));
+      return true;
+    }
+  } else if (method == method::java_lang_String_charAt()) {
+    always_assert(insn->srcs_size() == 2);
+    if (const auto* arg0 = maybe_string(0)) {
+      auto idx_const =
+          env->get<SignedConstantDomain>(insn->src(1)).get_constant();
+      if (idx_const) {
+        int64_t i = *idx_const;
+        // Only fold for ASCII-only strings where MUTF-8 byte index
+        // equals UTF-16 code unit index.
+        if (arg0->is_simple() && i >= 0 &&
+            i < static_cast<int64_t>(arg0->length())) {
+          int64_t ch = static_cast<uint8_t>(arg0->c_str()[i]);
+          env->set(RESULT_REGISTER, SignedConstantDomain(ch));
+          return true;
+        }
+      }
     }
   }
 

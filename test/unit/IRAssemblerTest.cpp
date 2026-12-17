@@ -109,6 +109,9 @@ TEST_F(IRAssemblerTest, empty) {
   EXPECT_EQ(code->get_registers_size(), 0);
 }
 
+// The assembler preserves the authored source-block id verbatim: it does not
+// renumber (DFS renumbering only happens in insert_source_blocks). Cover a
+// mid-range id, 0, and the reserved kSyntheticId (UINT32_MAX).
 // A register index that is missing, non-numeric, only partially numeric, or
 // out of range must be rejected rather than assembled against an arbitrary
 // register. All of these tokens lex as a single s-expression symbol, so they
@@ -132,9 +135,6 @@ TEST_F(IRAssemblerTest, getOpcodeNameReturnsTheAssemblerSpelling) {
   EXPECT_EQ(assembler::get_opcode_name(OPCODE_CONST_STRING), "const-string");
 }
 
-// The assembler preserves the authored source-block id verbatim: it does not
-// renumber (DFS renumbering only happens in insert_source_blocks). Cover a
-// mid-range id, 0, and the reserved kSyntheticId (UINT32_MAX).
 TEST_F(IRAssemblerTest, sourceBlockIdRoundTrips) {
   for (uint32_t want_id : {0u, 7u, SourceBlock::kSyntheticId}) {
     auto s = std::string("((.src_block \"LFoo;.bar:()V\" ") +

@@ -171,6 +171,7 @@ libredex_la_SOURCES = \
 	libredex/InstructionLowering.cpp \
 	libredex/InteractiveDebugging.cpp \
 	libredex/IODIMetadata.cpp \
+	libredex/IODIPlan.cpp \
 	libredex/IRAssembler.cpp \
 	libredex/IRCode.cpp \
 	libredex/IRInstruction.cpp \
@@ -255,7 +256,6 @@ libredex_la_SOURCES = \
 	libredex/UninitializedObjects.cpp \
 	libredex/UniqueMethodTracker.cpp \
 	libredex/UnknownVirtuals.cpp \
-	libredex/VirtualScope.cpp \
 	libredex/VirtualScopes.cpp \
 	libredex/Warning.cpp \
 	libredex/WorkQueue.cpp \
@@ -274,7 +274,6 @@ libredex_la_SOURCES = \
 	service/class-merging/ModelMethodMerger.cpp \
 	service/class-merging/Model.cpp \
 	service/class-merging/TypeTagUtils.cpp \
-	service/class-splitting/ClassSplitting.cpp \
 	service/cross-dex-ref-minimizer/CrossDexRefMinimizer.cpp \
 	service/constant-propagation/ConstantPropagation.cpp \
 	service/constant-propagation/ConstantPropagationAnalysis.cpp \
@@ -442,7 +441,6 @@ libopt_la_SOURCES = \
 	opt/class-merging/IntraDexClassMergingPass.cpp \
 	opt/class-merging/ModelSpecGenerator.cpp \
 	opt/class-reordering/ClassReorderingPass.cpp \
-	opt/class-splitting/ClassSplittingPass.cpp \
 	opt/clinit-batching/ClinitBatchingPass.cpp \
 	opt/clinit-batching/EarlyClassLoadsAnalysis.cpp \
 	opt/clinit-batching/StaticFieldDependencyGraph.cpp \
@@ -512,7 +510,6 @@ libopt_la_SOURCES = \
 	opt/regalloc-fast/FastRegAlloc.cpp \
 	opt/remove-builders/RemoveBuilders.cpp \
 	opt/remove-builders/RemoveBuildersHelper.cpp \
-	opt/remove-interfaces/RemoveInterfacePass.cpp \
 	opt/remove-recursive-locks/RemoveRecursiveLocks.cpp \
 	opt/remove_redundant_check_casts/RemoveRedundantCheckCasts.cpp \
 	opt/remove-unreachable/RemoveUnreachable.cpp \
@@ -535,7 +532,6 @@ libopt_la_SOURCES = \
 	opt/resources-inlining-pass/ResourcesInliningPass.cpp \
 	opt/resource-value-merging-pass/ResourceValueMergingPass.cpp \
 	opt/resource-value-merging-pass/Styles.cpp \
-	opt/shorten-srcstrings/Shorten.cpp \
 	opt/shrinker/ShrinkerPass.cpp \
 	opt/shrinker/TailDuplicationPass.cpp \
 	opt/unreachable/UnreachableLoweringPass.cpp \

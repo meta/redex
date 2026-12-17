@@ -185,6 +185,7 @@ libredex_la_SOURCES = \
 	libredex/JsonWrapper.cpp \
 	libredex/KeepReason.cpp \
 	libredex/KotlinLambdaAnalyzer.cpp \
+	libredex/LibraryJars.cpp \
 	libredex/LoopInfo.cpp \
 	libredex/Match.cpp \
 	libredex/MatchFlow.cpp \

@@ -59,9 +59,9 @@
 #include "GlobalConfig.h"
 #include "IODIMetadata.h"
 #include "InstructionLowering.h"
-#include "JarLoader.h"
 #include "JemallocUtil.h"
 #include "KeepReason.h"
+#include "LibraryJars.h"
 #include "Macros.h"
 #include "MallocDebug.h"
 #include "MethodProfiles.h"
@@ -1349,74 +1349,15 @@ void process_proguard_rules(
 
 void load_library_jars(Arguments& args,
                        Scope& external_classes,
-                       const std::set<std::string>& library_jars,
-                       const std::string& base_dir) {
+                       const std::set<std::string>& library_jars) {
   args.entry_data["jars"] = Json::arrayValue;
   if (library_jars.empty()) {
     return;
   }
-
-  auto load = [&](const auto& allowed_fn) {
-    for (const auto& library_jar : library_jars) {
-      TRACE(MAIN, 1, "LIBRARY JAR: %s", library_jar.c_str());
-      if (load_jar_file(DexLocation::make_location("", library_jar),
-                        &external_classes, /*attr_hook=*/nullptr, allowed_fn)) {
-        auto abs_path = boost::filesystem::absolute(library_jar);
-        args.entry_data["jars"].append(abs_path.string());
-        continue;
-      }
-
-      // Try again with the basedir
-      std::string basedir_path = base_dir + "/" + library_jar;
-      if (load_jar_file(DexLocation::make_location("", basedir_path),
-                        /*classes=*/nullptr, /*attr_hook=*/nullptr,
-                        allowed_fn)) {
-        args.entry_data["jars"].append(basedir_path);
-        continue;
-      }
-
-      std::cerr << "error: library jar could not be loaded: " << library_jar
-                << '\n';
-      _exit(EXIT_FAILURE);
-    }
-  };
-
-  // We cannot use GlobalConfig here, it is too early.
-  JarLoaderConfig jar_conf{};
-  if (args.config.isMember("jar_loader")) {
-    jar_conf.parse_config(
-        JsonWrapper(args.config.get("jar_loader", Json::nullValue)));
-  }
-
   Timer t("Load library jars");
-
-  if (jar_conf.legacy_mode) {
-    load(jar_loader::default_duplicate_allow_fn);
-  } else {
-    load([&](auto* c, auto& jar_name [[maybe_unused]]) {
-      auto sv = c->get_name()->str();
-      for (const auto& prefix : jar_conf.allowed_prefixes) {
-        if (sv.substr(0, prefix.size()) == prefix) {
-          return true;
-        }
-      }
-      return false;
-    });
-  }
-}
-
-template <typename C>
-void split_string(const std::string& str, C& out) {
-  std::istringstream in_stream(str);
-  std::string val;
-  constexpr char kDelim =
-#if IS_WINDOWS
-      ';';
-#else
-      ':';
-#endif
-  while (std::getline(in_stream, val, kDelim)) {
-    out.emplace(val);
+  for (const auto& path :
+       library_jars::load(library_jars, args.config, &external_classes)) {
+    args.entry_data["jars"].append(path);
   }
 }
 
@@ -1540,15 +1481,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
     stats["proguard"] = d;
   }
 
-  // Initialize with PG config libraryjars. The parser separated out any list
-  // items.
-  std::set<std::string> library_jars{pg_config.libraryjars.begin(),
-                                     pg_config.libraryjars.end()};
-  // For command line jar paths we accept lists delimited with an OS-specific
-  // separator.
-  for (const auto& jar_path : args.jar_paths) {
-    split_string(jar_path, library_jars);
-  }
+  auto library_jars = library_jars::collect(
+      {pg_config.libraryjars.begin(), pg_config.libraryjars.end()},
+      {args.jar_paths.begin(), args.jar_paths.end()});
   TRACE(MAIN, 2, "Library jars: %s", to_string(library_jars).c_str());
 
   DexStore root_store("classes");
@@ -1576,8 +1511,7 @@ void redex_frontend(ConfigFiles& conf, /* input */
   });
 
   Scope external_classes;
-  load_library_jars(args, external_classes, library_jars,
-                    pg_config.basedirectory);
+  load_library_jars(args, external_classes, library_jars);
 
   Timer::scope("Deobfuscating dex elements", [&] {
     for (auto& store : stores) {

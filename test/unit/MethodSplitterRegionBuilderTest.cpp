@@ -220,6 +220,15 @@ TEST_F(MethodSplitterRegionBuilderTest, ColdBlockBecomesSplitAndLaunchpad) {
   auto* launchpad = launchpad_of(host, split);
   ASSERT_NE(launchpad, nullptr) << show(host->get_code()->cfg());
   EXPECT_EQ(launchpad->goes_to(), rejoin);
+  // The entry block runs whenever the launchpad calls the split, so it
+  // carries the launchpad's source block.
+  const auto* entry_sb =
+      source_blocks::get_first_source_block(split_cfg.entry_block());
+  const auto* launchpad_sb = source_blocks::get_first_source_block(launchpad);
+  ASSERT_NE(entry_sb, nullptr) << show(split_cfg);
+  ASSERT_NE(launchpad_sb, nullptr) << show(host->get_code()->cfg());
+  EXPECT_TRUE(source_blocks::vals_equal(*entry_sb, *launchpad_sb))
+      << show(split_cfg);
   // Nothing reaches the cold block any more.
   host->get_code()->cfg().simplify();
   EXPECT_EQ(count_fields(host, "cold_"), 0u) << show(host->get_code()->cfg());

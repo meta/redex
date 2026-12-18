@@ -1187,6 +1187,15 @@ SplitMethod SplitMethod::create_region_split(
         entry, entry->get_first_non_param_loading_insn(),
         DexPosition::make_synthetic_entry_position(split_method));
   }
+  // The entry block runs whenever the split is called, as the launchpad that
+  // calls it does, so it carries the launchpad's source block, as the entry
+  // block of a suffix split does.
+  if (auto sb = g_redex->disable_violation_fixes
+                    ? nullptr
+                    : make_synthetic_sb(launchpad_template, split_method,
+                                        splittable_closure.hot_split_kind)) {
+    split_entry_block->insert_before(split_entry_block->end(), std::move(sb));
+  }
   // Give the synthesized blocks SourceBlocks now that `split_method` can be
   // named as the `src` ref.
   if (dispatcher) {

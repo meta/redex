@@ -210,6 +210,7 @@ TEST_F(HotColdMethodSpecializingTest, BasicHotColdSpecialization) {
         (.src_block "LFoo;.bar:(I)I" 4294967295 (0 0))
         (invoke-static (v1) "LFoo;.bar$hcms$42:(I)I")
         (move-result v2)
+        (.src_block "LFoo;.bar:(I)I" 4294967295 (0 0))
         (return v2)
     ))";
   const auto* cold_after = R"(
@@ -284,6 +285,7 @@ TEST_F(HotColdMethodSpecializingTest, MutableHeapReadingHotColdSpecialization) {
         (.src_block "LFoo;.bar:(I)I" 4294967295 (0 0))
         (invoke-static (v1) "LFoo;.bar$hcms$42:(I)I")
         (move-result v2)
+        (.src_block "LFoo;.bar:(I)I" 4294967295 (0 0))
         (return v2)
     ))";
   const auto* cold_after = R"(

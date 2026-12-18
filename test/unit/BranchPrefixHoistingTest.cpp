@@ -114,9 +114,10 @@ TEST_F(BranchPrefixHoistingTest, hoisted_prefix_carries_this_blocks_count) {
   branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses);
 
   auto sbs = source_blocks::gather_source_blocks(cfg.entry_block());
-  // The block's own SourceBlock, plus exactly one for the hoisted prefix --
-  // not one per arm.
-  ASSERT_EQ(sbs.size(), 2u);
+  // The block's own SourceBlock, exactly one for the hoisted prefix -- not
+  // one per arm -- and the copy of it that covers the branch after the hoisted
+  // `sget`, which may throw.
+  ASSERT_EQ(sbs.size(), 3u);
   auto v = sbs.back()->get_val(0);
   ASSERT_TRUE(v.has_value());
   EXPECT_FLOAT_EQ(*v, 10.0f);
@@ -167,10 +168,11 @@ TEST_F(BranchPrefixHoistingTest, hoisted_prefix_falls_back_to_a_single_copy) {
   });
   branch_prefix_hoisting_impl::process_cfg(cfg, constant_uses);
 
-  // Exactly one. Leaving the fallback's guard unset let the next arm's
-  // SourceBlock annotate the prefix a second time.
+  // Exactly one, and its copy that covers the branch after the hoisted `sget`.
+  // Leaving the fallback's guard unset let the next arm's SourceBlock annotate
+  // the prefix a second time.
   auto sbs = source_blocks::gather_source_blocks(cfg.entry_block());
-  EXPECT_EQ(sbs.size(), 1u);
+  EXPECT_EQ(sbs.size(), 2u);
 }
 
 TEST_F(BranchPrefixHoistingTest, simple_insn_hoisting) {

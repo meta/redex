@@ -27,7 +27,9 @@ namespace {
 //   static void run() { Object[] items = p.Box.make(); }
 //
 // Returns how many type checks the transform inserts into `run` in `host`.
-size_t type_checks_inserted_in(DexClass* box, const char* host) {
+size_t type_checks_inserted_in(DexClass* box,
+                               const char* host,
+                               bool no_optimizations = false) {
   auto* run = assembler::method_from_string(std::string(R"(
     (method (public static) ")") + host + R"(.run:()V"
       (
@@ -38,6 +40,9 @@ size_t type_checks_inserted_in(DexClass* box, const char* host) {
     )
   )");
   run->rstate.set_root();
+  if (no_optimizations) {
+    run->rstate.set_no_optimizations();
+  }
   ClassCreator user(run->get_class());
   user.set_super(type::java_lang_Object());
   user.add_method(run);
@@ -102,4 +107,11 @@ TEST_F(TypeAnalysisRuntimeAssertTest,
        no_check_of_an_inaccessible_external_class) {
   auto* box_cls = make_box(/* hidden_is_external */ true);
   EXPECT_EQ(type_checks_inserted_in(box_cls, "Lq/User;"), 0u);
+}
+
+TEST_F(TypeAnalysisRuntimeAssertTest, no_check_in_a_no_optimizations_method) {
+  auto* box_cls = make_box(/* hidden_is_external */ false);
+  EXPECT_EQ(type_checks_inserted_in(box_cls, "Lp/User;",
+                                    /* no_optimizations */ true),
+            0u);
 }

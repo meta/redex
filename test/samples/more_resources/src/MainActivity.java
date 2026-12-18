@@ -50,6 +50,8 @@ public class MainActivity extends Activity {
       int size = resources.getDimensionPixelSize(R.dimen.text_size);
       android.util.Log.w(LOG_TAG, "Text size (in pixels): " + size);
 
+      // Reads a bool resource as an integer on purpose.
+      //noinspection ResourceType
       int bool_int = resources.getInteger(R.bool.should_log);
       android.util.Log.w(LOG_TAG, "bool_int: " + Integer.toHexString(bool_int));
 

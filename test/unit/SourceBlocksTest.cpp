@@ -951,6 +951,50 @@ TEST_F(SourceBlocksTest, uncovered_throw_delineated_blocks_counts_segments) {
             0u);
 }
 
+// Instrumented builds chain consecutive source blocks. The invoke may throw,
+// so SB1 may run less often than SB0, but nothing separates SB2 from SB1: hot
+// SB1 followed by cold SB2 is a violation inside the chain, and the only one
+// here. The violation printout must mark what the counter counts.
+TEST_F(SourceBlocksTest, chain_and_dom_printout_marks_chain_after_throw) {
+  ScopedConsecutiveStyle style(IRList::ConsecutiveStyle::kChain);
+
+  auto* method = create_method("LChainThrow");
+  method->set_code(assembler::ircode_from_string(R"(
+    (
+      (.src_block "LChainThrow;.bar:()V" 0 (2.0 1.0))
+      (invoke-static () "LChainThrow;.callee:()V")
+      (.src_block "LChainThrow;.bar:()V" 1 (1.0 1.0))
+      (.src_block "LChainThrow;.bar:()V" 2 (0.0 1.0))
+      (return-void)
+    )
+  )"));
+  auto* code = method->get_code();
+  code->build_cfg();
+
+  const SourceBlock* chain_head = nullptr;
+  for (const auto& mie : *code->cfg().entry_block()) {
+    if (mie.type == MFLOW_SOURCE_BLOCK && mie.src_block->id == 1) {
+      chain_head = mie.src_block.get();
+    }
+  }
+  ASSERT_NE(chain_head, nullptr);
+  ASSERT_NE(chain_head->next, nullptr);
+  EXPECT_EQ(compute(ViolationsHelper::Violation::kChainAndDom, code->cfg()),
+            1u);
+  code->clear_cfg();
+
+  ::Scope scope{type_class(method->get_class())};
+  ViolationsHelper::Params params;
+  params.kinds = {ViolationsHelper::Violation::kChainAndDom};
+  params.to_vis = {show(method)};
+  ViolationsHelper vh(params, scope);
+
+  testing::internal::CaptureStderr();
+  vh.process(nullptr);
+  auto printout = testing::internal::GetCapturedStderr();
+  EXPECT_NE(printout.find(" !!! IN_CHAIN 1\n"), std::string::npos) << printout;
+}
+
 // The whole-CFG scale is a SHARE of the dominated block's executions, so it is
 // at most 1. A dominating value larger than the dominated one -- incomplete
 // tracking, or a denominator pinned to a positive-magnitude floor -- must not

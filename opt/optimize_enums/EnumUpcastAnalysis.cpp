@@ -989,9 +989,9 @@ bool boxing_may_change_instance_of(const DexType* type, const DexType* test) {
   if (type::is_primitive(test)) {
     return false;
   }
-  auto as_enum = type::is_instance_of_if_known(type, test);
+  auto as_enum = type::is_instance_on_device_if_known(type, test);
   auto as_integer =
-      type::is_instance_of_if_known(type::java_lang_Integer(), test);
+      type::is_instance_on_device_if_known(type::java_lang_Integer(), test);
   return !as_enum || !as_integer || *as_enum != *as_integer;
 }
 

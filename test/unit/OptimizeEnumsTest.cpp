@@ -6866,6 +6866,86 @@ TEST_F(OptimizeEnumsTest, enumWithInterfaceStaysEnumWhenOptionIsOff) {
   EXPECT_EQ(metrics["reason.HasInterfaces"], 1);
 }
 
+// Models the build SDK: `Bar` implements the external interface `Channel`,
+// which does not extend the external `AutoCloseable`. A newer device could add
+// that parent, as API 36 made `ExecutorService` extend `AutoCloseable`. Also
+// adds `String` and a method `User.test` to `store`. At `use`, `v1` holds
+// `Bar.Y` or a string, and `use` must leave a boolean in `v3`, which
+// `User.test` returns. When `use` tests `v1` against `AutoCloseable`,
+// `User.test` is:
+//
+//   static boolean test(boolean b) {
+//     Object o = Bar.Y;
+//     if (b) o = "s";
+//     return o instanceof AutoCloseable;
+//   }
+//
+// A `use` may also set `v3` without testing `v1`.
+void add_external_interface_user(DexStore& store, const std::string& use) {
+  auto* channel = DexType::make_type("Llib/Channel;");
+  auto* auto_closeable = DexType::make_type("Ljava/lang/AutoCloseable;");
+  for (auto* intf : {channel, auto_closeable}) {
+    ClassCreator creator(intf);
+    creator.set_super(type::java_lang_Object());
+    creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    creator.set_external();
+    creator.create();
+  }
+  type_class(DexType::get_type("LBar;"))
+      ->set_interfaces(DexTypeList::make_type_list({channel}));
+  ClassCreator sc(type::java_lang_String());
+  sc.set_super(type::java_lang_Object());
+  sc.set_access(ACC_PUBLIC | ACC_FINAL);
+  store.add_classes({sc.create()});
+  ClassCreator uc(DexType::make_type("LUser;"));
+  uc.set_super(type::java_lang_Object());
+  uc.set_access(ACC_PUBLIC);
+  uc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LUser;.test:(Z)Z"
+      ((load-param v0)
+       (sget-object "LBar;.Y:LBar;")
+       (move-result-pseudo-object v1)
+       (if-eqz v0 :use)
+       (const-string "s")
+       (move-result-pseudo-object v1)
+       (:use)
+  )" + use + R"(
+       (return v3)))
+  )"));
+  store.add_classes({uc.create()});
+}
+
+// Control: without a type test on `Bar.Y`, OptimizeEnums still boxes `Bar`.
+TEST_F(OptimizeEnumsTest,
+       enumImplementingAnExternalInterfaceIsBoxedWithoutATypeTest) {
+  auto store = create_enum_store();
+  add_external_interface_user(store, "(const v3 0)");
+  auto* bar = type_class(DexType::get_type("LBar;"));
+
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_interfaces", true));
+
+  EXPECT_FALSE(is_enum(bar));
+  EXPECT_EQ(metrics["reason.UsageUsedInInstanceOf"], 0);
+}
+
+// On a device where `Channel` extends `AutoCloseable`, the `instanceof` holds
+// for `Bar.Y` but not for its boxed `Integer`, so `Bar` must stay an enum.
+TEST_F(OptimizeEnumsTest,
+       instanceOfATypeThatAnExternalInterfaceMayGainKeepsTheEnum) {
+  auto store = create_enum_store();
+  add_external_interface_user(store, R"(
+       (instance-of v1 "Ljava/lang/AutoCloseable;")
+       (move-result-pseudo v3))");
+  auto* bar = type_class(DexType::get_type("LBar;"));
+
+  auto metrics = run_optimize_enums(
+      std::move(store), pass_option("box_enums_with_interfaces", true));
+
+  EXPECT_TRUE(is_enum(bar));
+  EXPECT_EQ(metrics["reason.UsageUsedInInstanceOf"], 1);
+}
+
 // The opcodes of the method of `LOuter;` whose name starts with `prefix`.
 std::vector<IROpcode> outer_method_opcodes(const std::string& prefix) {
   for (auto* m : type_class(DexType::get_type("LOuter;"))->get_all_methods()) {

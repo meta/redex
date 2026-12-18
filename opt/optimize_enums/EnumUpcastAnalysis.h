@@ -119,11 +119,37 @@ class EnumFixpointIterator final
  * `type`, a candidate enum or an array of one. Boxing replaces an enum
  * constant with an `Integer`, and an enum array with an `Integer` array of the
  * same rank. Returns true when the two give different results for `test`, or
- * when a class or interface needed to decide either result is missing from the
- * input. For example, `Number` and `Enum` tell an enum constant from an
- * `Integer`, while `Object`, `Comparable` and `String` do not. For a
- * one-dimensional enum array, only its `Integer[]` replacement passes a
- * `Number[]` test; neither array passes a `Number` test.
+ * when either result is unknown: a class or interface needed to decide it is
+ * missing from the input, or Redex cannot rule out a match through a supertype
+ * that a newer device could add. At runtime, `Number` matches only the
+ * `Integer`, and `Enum` matches only the enum constant; `Object` and
+ * `Comparable` match both, and `String` matches neither. Even when the runtime
+ * results agree, this function returns true if Redex cannot prove that they
+ * agree. For a one-dimensional enum array, only its `Integer[]` replacement
+ * passes a `Number[]` test; neither array passes a `Number` test.
+ *
+ * When a subtype comparison is needed, this function calls
+ * `type::is_instance_on_device_if_known` for each result. For a `test` that is
+ * not part of the app, a miss in the build SDK need not rule out a match on a
+ * newer device. Take `enum E { X }`. In the build SDK, neither `E.X` nor an
+ * `Integer` is a `List`, but a newer device could make `Number`, the
+ * superclass of `Integer`, implement `List`. The query therefore answers
+ * unknown for `Integer`, and this function returns true.
+ *
+ * The query assumes instead that a well-known type whose definition is a final
+ * class, such as `String` or `Void`, stays final, and no class can extend a
+ * final class. Consider a test against `String` or `Void`. If its loaded
+ * definition is final, and `E`, `Integer` and their superclass chains are
+ * loaded too, neither `E.X` nor its `Integer` matches, so this function returns
+ * false. Without the definition of the target, the query cannot rely on
+ * finality. Even with a loaded final target, a search that finds no match and
+ * visits a type missing from the input answers unknown.
+ *
+ * When both queries answer true, this function returns false on the strength
+ * of the loaded SDK definitions, and an older device could lack a supertype
+ * that they list. Through API 36, the only supertypes that an enum and an
+ * `Integer` share are `Object`, `Comparable` and `Serializable`, and both have
+ * had all three since API 1.
  */
 bool boxing_may_change_instance_of(const DexType* type, const DexType* test);
 

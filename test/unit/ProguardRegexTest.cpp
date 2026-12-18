@@ -235,13 +235,23 @@ TEST(ProguardRegexTest, types) {
     std::string_view proguard_regex = "...";
     auto descriptor = proguard_parser::convert_wildcard_type(proguard_regex);
     auto r = proguard_parser::form_type_regex(descriptor);
-    EXPECT_EQ("(?:\\[*(?:(?:B|S|I|J|Z|F|D|C)|L.*;))*", r);
+    EXPECT_EQ("(?:\\[*(?:(?:B|S|I|J|Z|F|D|C)|L[^\\[;]*;))*", r);
     boost::regex matcher(r);
     EXPECT_TRUE(boost::regex_match("Ljava/lang/String;", matcher));
     EXPECT_TRUE(boost::regex_match("I", matcher));
     EXPECT_TRUE(boost::regex_match("I[ILjava/lang/String;S", matcher));
     EXPECT_TRUE(boost::regex_match("Ljava/util/List;IZ", matcher));
     EXPECT_FALSE(boost::regex_match("(Ljava/util/List;IZ)I", matcher));
+  }
+
+  { // `...` as a whole argument list matches any number of arguments.
+    auto r = proguard_parser::form_type_regex("(...)V");
+    boost::regex matcher(r);
+    EXPECT_TRUE(boost::regex_match("()V", matcher));
+    EXPECT_TRUE(boost::regex_match("(Ljava/lang/String;)V", matcher));
+    EXPECT_TRUE(
+        boost::regex_match("(Ljava/lang/String;Ljava/util/List;)V", matcher));
+    EXPECT_TRUE(boost::regex_match("(IILjava/lang/String;)V", matcher));
   }
 
   { // Check matching of nesting class types using $.

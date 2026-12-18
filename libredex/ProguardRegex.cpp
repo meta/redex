@@ -51,6 +51,9 @@ std::string form_member_regex(const std::string& proguard_regex) {
 
 namespace {
 const std::string L_STAR_REGEX = "L**;";
+// One class type: its name may cross package separators but stops at the `;`
+// that ends the type.
+constexpr std::string_view ANY_CLASS_TYPE = "L[^\\[;]*;";
 } // namespace
 
 std::string form_type_regex(const std::string& proguard_regex) {
@@ -120,8 +123,11 @@ std::string form_type_regex(const std::string& proguard_regex) {
     if (ch == '.') {
       if ((i != regex.size() - 1) && (regex[i + 1] == '.')) {
         if ((i != regex.size() - 2) && (regex[i + 2] == '.')) {
-          // ...: Match any sequence of types.
-          r += "(?:\\[*(?:(?:B|S|I|J|Z|F|D|C)|L.*;))*";
+          // ...: Match any sequence of argument types. Each repetition
+          // consumes one complete non-void argument type.
+          r += "(?:\\[*(?:(?:B|S|I|J|Z|F|D|C)|";
+          r += ANY_CLASS_TYPE;
+          r += "))*";
           i = i + 2;
           continue;
         }

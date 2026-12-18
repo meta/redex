@@ -29,6 +29,12 @@ struct InlinerConfig;
 /*
  * Use the CFG instead of IRCode to do the inlining. Return true on
  * success. Registers starting with next_caller_reg must be available
+ *
+ * If `needs_init_class` is not null, inlining emits an init-class of that class
+ * after the parameter setup and before the callee's own code, or in place of
+ * the call when the callee does nothing. This keeps a class initialization that
+ * may have side effects. `needs_init_class` may be a superclass of the callee's
+ * class.
  */
 bool inline_with_cfg(DexMethod* caller_method,
                      DexMethod* callee_method,

@@ -24,6 +24,7 @@
 #include "DexEncoding.h"
 #include "DexUtil.h"
 #include "IRInstruction.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "RedundantCheckCastRemover.h"
 #include "Show.h"
@@ -1809,7 +1810,7 @@ class alignas(CACHE_LINE_SIZE) PeepholeOptimizer {
   }
 
   void run_method(DexMethod* m) {
-    if (m->get_code() != nullptr) {
+    if (method::is_optimizable(m)) {
       peephole(m);
     }
   }

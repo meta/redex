@@ -19,7 +19,8 @@
 
 class PeepholeTest : public RedexTest {
  public:
-  ::sparta::s_expr run_peephole_pass(const std::string& code) {
+  ::sparta::s_expr run_peephole_pass(const std::string& code,
+                                     bool no_optimizations = false) {
     auto class_name = next_class();
     ClassCreator creator(DexType::make_type(class_name));
     creator.set_super(type::java_lang_Object());
@@ -27,6 +28,9 @@ class PeepholeTest : public RedexTest {
     auto* method = DexMethod::make_method(signature)->make_concrete(
         ACC_PUBLIC | ACC_STATIC, false);
     method->set_code(assembler::ircode_from_string(code));
+    if (no_optimizations) {
+      method->rstate.set_no_optimizations();
+    }
     creator.add_method(method);
 
     PeepholePass peephole_pass;
@@ -253,4 +257,48 @@ TEST_F(PeepholeNPETest, ThrowNPEBasicBlock) {
      )
     )";
   ASSERT_TRUE(run_test(original_code, original_code_reordered));
+}
+
+class PeepholeNoOptimizationsTest : public PeepholeTest {};
+
+TEST_F(PeepholeNoOptimizationsTest, AddLitZero) {
+  const auto* original_code = R"(
+     (
+      (const v1 5)
+      (add-int/lit v0 v1 0)
+      (return-void)
+     )
+    )";
+  const auto* expected_code = R"(
+     (
+      (const v1 5)
+      (move v0 v1)
+      (return-void)
+     )
+    )";
+  ASSERT_TRUE(run_test(original_code, expected_code));
+  EXPECT_EQ(run_peephole_pass(original_code, /* no_optimizations */ true).str(),
+            get_s_expr(original_code).str());
+}
+
+TEST_F(PeepholeNoOptimizationsTest, RedundantCheckCast) {
+  const auto* original_code = R"(
+     (
+      (invoke-static () "LBar;.make:()LBar;")
+      (move-result-object v0)
+      (check-cast v0 "LBar;")
+      (move-result-pseudo-object v0)
+      (return-void)
+     )
+    )";
+  const auto* expected_code = R"(
+     (
+      (invoke-static () "LBar;.make:()LBar;")
+      (move-result-object v0)
+      (return-void)
+     )
+    )";
+  ASSERT_TRUE(run_test(original_code, expected_code));
+  EXPECT_EQ(run_peephole_pass(original_code, /* no_optimizations */ true).str(),
+            get_s_expr(original_code).str());
 }

@@ -52,8 +52,8 @@ namespace {
 // splits a duplicated block's count across its predecessors by share -- so a
 // compare that should be an equality at the boundary can land a ulp the wrong
 // way. Covers FLOAT NOISE ONLY: it is orders of magnitude below any real count
-// difference, and is shared with the backward conservation check so the two
-// magnitude checks in this file agree on what counts as noise.
+// difference, and every magnitude compare between counts in this file uses it,
+// so they all agree on what counts as noise. NFC on 0/1 coverage data.
 constexpr float kCountMagnitudeRelEps = 1e-3f;
 
 // The single source of truth for violation kind names, in both directions.
@@ -580,8 +580,10 @@ ViolationsAndPotentialViolations hot_all_children_cold(Block* block,
     }
     // This means that for this current hot block (with respect to the last
     // source block of the hot block), the sum of the hit values of its children
-    // must be greater or equal to its hit values
-    if (summed_values[i] < last_sb_before_throw->get_val(i).value_or(0)) {
+    // must be greater or equal to its hit values. The sum is a float sum, so,
+    // as in `hot_no_hot_pred`, it is compared with `kCountMagnitudeRelEps`
+    if (summed_values[i] * (1.0f + kCountMagnitudeRelEps) <
+        last_sb_before_throw->get_val(i).value_or(0)) {
       return {1, 1};
     }
   }
@@ -802,8 +804,9 @@ void chain_and_dom_update(
     // header it dominates, so a magnitude `<` compare would false-positive on
     // every hot loop once vals are execution counts. Within-block compares
     // (state.last = previous SB in this block) stay magnitude -- they are
-    // count-correct. Thread kMaxInteraction through so the `.cold_start`
-    // (impl<1>) variant still restricts to slot 0.
+    // count-correct -- with the same float tolerance as every other magnitude
+    // compare. Thread kMaxInteraction through so the `.cold_start` (impl<1>)
+    // variant still restricts to slot 0.
     bool cold_precedes_hot =
         first_in_block
             ? (dom_cold_block_hot(state.last, sb, kMaxInteraction,
@@ -813,10 +816,11 @@ void chain_and_dom_update(
                                            ignore_undefined,
                                            kCountMagnitudeRelEps)))
             : is_less_than_for_any_value(state.last, sb, kMaxInteraction,
-                                         ignore_undefined);
+                                         ignore_undefined,
+                                         kCountMagnitudeRelEps);
     bool hot_precedes_cold =
         is_less_than_for_any_value(sb, state.last, kMaxInteraction,
-                                   ignore_undefined) &&
+                                   ignore_undefined, kCountMagnitudeRelEps) &&
         !first_in_block && !prev_insn_can_throw;
     if (cold_precedes_hot || hot_precedes_cold) {
       state.violations++;

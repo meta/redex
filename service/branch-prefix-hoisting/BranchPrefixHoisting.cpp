@@ -418,6 +418,12 @@ size_t hoist_insns_for_block(
   };
   // The hoisted prefix needs at most one SourceBlock, not one per successor.
   bool hoisted_source_block_inserted = false;
+  // Per successor, in `succs` order: the last SourceBlock entry passed so far
+  // in front of the hoisted instructions, and the last one that a hoisted
+  // instruction that can throw followed. The SourceBlock fix-up below rewrites
+  // that one and every SourceBlock before it.
+  std::vector<const MethodItemEntry*> last_prefix_sbs(succs.size(), nullptr);
+  std::vector<const MethodItemEntry*> last_separated_sbs(succs.size(), nullptr);
   for (const auto& insn : insns_to_hoist) {
     // Check if any source blocks or positions precede instructions.
     if (!opcode::is_move_result_any(insn.opcode())) {
@@ -441,6 +447,7 @@ size_t hoist_insns_for_block(
           // TODO: Deal with duplication.
           switch (it->type) {
           case MFLOW_SOURCE_BLOCK:
+            last_prefix_sbs.at(succ_idx) = &*it;
             // The situation is complicated (besides not tracking control flow
             // correctly, being approximative), as inlining may have produced
             // straight code where avoiding that duplication is not obvious. For
@@ -525,6 +532,9 @@ size_t hoist_insns_for_block(
         }
         redex_assert(it != CONSTP(b)->end());
       }
+      if (opcode::can_throw(insn.opcode())) {
+        last_separated_sbs = last_prefix_sbs;
+      }
     }
 
     if (opcode::may_throw(insn.opcode()) && (last_position != nullptr)) {
@@ -589,44 +599,55 @@ size_t hoist_insns_for_block(
     }
   }
 
-  // For each succ block, we need to omit extraneous Source Blocks
-  // For example, consider the following
-  // SB1 - T1 | SB2 - NT1
-  // It will be transformed into
-  // SB1 - SB2 - NT1
-  // If T1 throws, we will have created an impossible state because
-  // we have a hot source block flowing into a cold source block
-  // In order to fix this, we should change adjacent source blocks
-  // and hoisted source blocks only separated from another source blocks by a
-  // non-throwing instruction to have the values of the other source block.
-  // In the case above, SB1 would have the value of SB2
+  // A SourceBlock that a hoisted instruction that can throw followed now
+  // flows into the successor's remaining code with nothing in between that
+  // can leave the block:
+  //
+  //   SB1 - T1 | SB2 - NT1   becomes   SB1 - SB2 - NT1
+  //
+  // SB1 counted every entry into the successor, including those where T1
+  // threw; the successor now runs only when T1 did not, as often as SB2. So
+  // each such SourceBlock, chained ones included, takes the counts of the
+  // SourceBlock right after it, which leaves no new disagreement between
+  // neighbors even where the profile is inconsistent; going backward, all of
+  // them take the counts of the first SourceBlock after them (SB2 here). When
+  // no SourceBlock follows them before the successor's first instruction that
+  // can throw, as in `SB1 - T1 - SB2 - T2 | T3` with T1 and T2 hoisted, the
+  // last of them (SB2) keeps its counts, the closest count left: it counted
+  // the runs that reached T2, which bound those that got past it. A
+  // SourceBlock that no hoisted throwing instruction followed keeps its
+  // counts: the hoist did not change how often its code runs.
   if (g_redex->disable_violation_fixes) {
     return insns_to_hoist.size();
   }
-  for (const auto& p : succs) {
-    const auto& end = p.second;
-    std::unique_ptr<SourceBlock> last_sb_before_throw = nullptr;
-    bool after_hoist = true;
-    for (auto it = std::prev(p.first->end()); it != p.first->begin(); --it) {
-      if (it->type == MFLOW_SOURCE_BLOCK) {
-        always_assert(it->src_block != nullptr);
-        if (last_sb_before_throw == nullptr) {
-          last_sb_before_throw = std::make_unique<SourceBlock>(*it->src_block);
-        } else if (!after_hoist) {
-          for (uint32_t i = 0; i < last_sb_before_throw->vals_size; i++) {
-            const auto& val = last_sb_before_throw->get_at(i);
-            it->src_block->set_at(i, val);
-          }
+  for (size_t succ_idx = 0; succ_idx < succs.size(); ++succ_idx) {
+    const auto* last_separated = last_separated_sbs.at(succ_idx);
+    if (last_separated == nullptr) {
+      continue;
+    }
+    // The successor's SourceBlocks in front of its first instruction that can
+    // throw, chains in order; the first `separated` of them are those that a
+    // hoisted throwing instruction followed.
+    std::vector<SourceBlock*> sbs;
+    size_t separated = 0;
+    for (auto& mie : *succs[succ_idx].first) {
+      if (mie.type == MFLOW_OPCODE && opcode::can_throw(mie.insn->opcode())) {
+        break;
+      }
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        for (auto* sb = mie.src_block.get(); sb != nullptr;
+             sb = sb->next.get()) {
+          sbs.push_back(sb);
         }
-      } else if (it->type == MFLOW_OPCODE) {
-        always_assert(it->insn != nullptr);
-        if (opcode::may_throw(it->insn->opcode())) {
-          last_sb_before_throw = nullptr;
+        if (&mie == last_separated) {
+          separated = sbs.size();
         }
       }
-      if (it == end) {
-        after_hoist = false;
-      }
+    }
+    // The separated SourceBlocks precede every instruction left in the block.
+    redex_assert(separated > 0);
+    for (size_t i = std::min(separated, sbs.size() - 1); i-- > 0;) {
+      source_blocks::set_vals(*sbs[i], *sbs[i + 1]);
     }
   }
 

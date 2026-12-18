@@ -1482,26 +1482,22 @@ bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b) {
   return gather_source_blocks(a).size() == gather_source_blocks(b).size();
 }
 
-bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
+bool add_source_blocks_pairwise(cfg::Block* into,
+                                const std::vector<const cfg::Block*>& froms) {
   auto into_sbs = gather_source_blocks(into);
-  auto from_sbs = gather_source_blocks(from);
-  if (into_sbs.size() != from_sbs.size()) {
-    return false;
+  // For each of `into`'s source blocks, the ones at its position in `froms`.
+  std::vector<std::vector<const SourceBlock*>> copies(into_sbs.size());
+  for (const auto* from : froms) {
+    auto from_sbs = gather_source_blocks(from);
+    if (from_sbs.size() != into_sbs.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < into_sbs.size(); i++) {
+      copies[i].push_back(from_sbs[i]);
+    }
   }
   for (size_t i = 0; i < into_sbs.size(); i++) {
-    into_sbs.at(i)->add(*from_sbs.at(i));
-  }
-  return true;
-}
-
-bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
-  auto into_sbs = gather_source_blocks(into);
-  auto from_sbs = gather_source_blocks(from);
-  if (into_sbs.size() != from_sbs.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < into_sbs.size(); i++) {
-    into_sbs.at(i)->max(*from_sbs.at(i));
+    into_sbs[i]->add(copies[i]);
   }
   return true;
 }

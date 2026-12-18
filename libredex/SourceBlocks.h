@@ -344,18 +344,15 @@ inline std::vector<SourceBlock*> gather_source_blocks(cfg::Block* b) {
 bool have_same_source_block_counts(const cfg::Block* a, const cfg::Block* b);
 
 /**
- * Adds each source block of `from` to the source block at the same position in
- * `into` (see `SourceBlock::add`), as when `into` takes over the executions of
- * an identical block. Returns false, changing nothing, when the two blocks
- * carry different numbers of source blocks.
+ * Adds the source blocks of all `froms` to the source block at the same
+ * position in `into`, as when `into` takes over the executions of identical
+ * blocks. Each position adds all its copies at once (see the `SourceBlock::add`
+ * of several), so the result does not depend on the order of `froms`. Returns
+ * false, changing nothing, when one of `froms` carries a different number of
+ * source blocks than `into`.
  */
-bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
-
-/**
- * Like `add_source_blocks_pairwise`, but takes the larger of each pair of
- * values (see `SourceBlock::max`).
- */
-bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from);
+bool add_source_blocks_pairwise(cfg::Block* into,
+                                const std::vector<const cfg::Block*>& froms);
 
 template <typename Fn>
 inline void foreach_source_block(cfg::Block* b, const Fn& fn) {

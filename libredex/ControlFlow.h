@@ -455,10 +455,24 @@ class Block final {
                      std::unique_ptr<Remark> remark);
   void insert_after(const IRList::iterator& it, std::unique_ptr<Remark> remark);
 
+  // Whether this block and `other` have the same number of instructions and
+  // each pair, in order, matches under `instruction_equals`. The default,
+  // `IRInstruction::operator==`, compares opcodes, registers and operands
+  // exactly: `const v0, 1` and `const v1, 1` differ. Edges and
+  // non-instruction entries (such as debug positions, source blocks and
+  // remarks) are not compared. `other` must be non-null; this is not checked.
   bool structural_equals(const Block* other) const;
   bool structural_equals(const Block* other,
                          const InstructionEquality& instruction_equals) const;
 
+  // Whether `structural_equals(other, instruction_equals)` holds and the edge
+  // counts match: for each edge type except `EDGE_GHOST`, both blocks have the
+  // same number of incoming edges and the same number of outgoing edges.
+  // Nothing else about the edges is compared here. For blocks reachable from
+  // the entry, `ControlFlowGraph::structural_equals` also checks that
+  // corresponding non-ghost edges lead to paired blocks, matching switch cases
+  // by key and catch types in handler order. `other` must be non-null; this is
+  // not checked.
   bool extended_structural_equals(
       const Block* other, const InstructionEquality& instruction_equals) const;
 
@@ -1222,6 +1236,33 @@ class ControlFlowGraph {
     return std::move(m_removed_insns);
   }
 
+  // Whether this graph and `other` have the same structure.
+  // Both graphs must have an entry block; this is not checked.
+  //
+  // Starting from the two entry blocks and following every edge except
+  // `EDGE_GHOST` (see `calculate_exit_block()`), the blocks each entry reaches
+  // must pair up one to one. Each pair must pass
+  // `Block::extended_structural_equals` with `instruction_equals` (by default
+  // `IRInstruction::operator==`), and their non-ghost outgoing edges must lead
+  // to paired blocks:
+  // - the goto edge (a plain jump or fall-through, including an `if`'s false
+  //   branch and a switch's default);
+  // - the throw edges, in handler order, with equal catch types;
+  // - the branch edges, matched by case key (an `if` has a single branch edge,
+  //   without a key).
+  // So a switch `{0 -> A, 1 -> B}` differs from a switch `{1 -> A, 2 -> B}`:
+  // on input 1, the first goes to B and the second to A.
+  //
+  // Both graphs must also have the same number of blocks and edges, not
+  // counting a ghost exit block (see `calculate_exit_block()`) and its ghost
+  // edges. Blocks the entry cannot reach, and their edges, still count toward
+  // these totals. Those blocks are not paired, their instructions are not
+  // compared, and their outgoing edges are not followed. An edge from an
+  // unreachable block into a reachable block counts only toward the total edge
+  // count and the reachable block's incoming edge count for its type.
+  //
+  // Debug positions, source blocks, other non-instruction entries and the
+  // graph's register count (`get_registers_size()`) are never compared.
   bool structural_equals(const ControlFlowGraph& other) const;
 
   bool structural_equals(const ControlFlowGraph& other,

@@ -36,7 +36,16 @@ class UpCodeMotionPass : public Pass {
     return "Removes a jump by moving simple assignments before an `if` when "
            "the other path overwrites the same registers before reading "
            "them. For example, it can set `x = 0` before the branch and "
-           "overwrite it with `x = 1` only on the other path.";
+           "overwrite it with `x = 1` only on the other path. It then deletes "
+           "the block that held `x = 0`. When Redex runs with "
+           "`--enable-instrument-pass`, the pass leaves that block and its "
+           "assignments in place if the block holds a source block, a "
+           "profiling marker. Deleting the block would drop that marker, so "
+           "the profile could show the code after the `if` running without "
+           "showing which path led there. `InstrumentPass` lifts this rule "
+           "once it has inserted its profiling code. If it only replaces "
+           "method calls (its `methods_replacement` strategy), or does not "
+           "run at all, the rule lasts until Redex finishes.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

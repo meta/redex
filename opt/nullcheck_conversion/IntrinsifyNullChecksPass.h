@@ -7,7 +7,11 @@
 
 #pragma once
 
+#include <vector>
+
+#include "ConcurrentContainers.h"
 #include "DexClass.h"
+#include "IRList.h"
 #include "Pass.h"
 #include "PassManager.h"
 #include "Trace.h"
@@ -76,8 +80,15 @@ to getClass().
  private:
   /* Create a helper class for null check.*/
   void create_null_check_class(DexStoresVector* stores);
+  /* Gives the null-check method source blocks from the calls that
+   * `convert_getClass` redirected to it. */
+  void insert_null_check_source_blocks();
 
   Stats m_stats;
+  // Per caller, the source block covering each call `convert_getClass`
+  // redirected to the null-check method.
+  InsertOnlyConcurrentMap<const DexMethod*, std::vector<SourceBlock*>>
+      m_call_site_sbs;
   DexMethodRef* m_getClass_ref;
   DexMethodRef* m_NPE_ref;
   DexMethodRef* m_null_check_ref;

@@ -134,6 +134,7 @@ check_PROGRAMS = \
     int_type_patcher_test \
     interdex_reshuffle_test \
     interprocedural_constant_propagation_test \
+    intrinsify_null_checks_test \
     ipcp_stringbuilder_append_chain_test \
     intraprocedural_constant_propagation_test \
     ir_assembler_test \
@@ -583,6 +584,8 @@ instruction_sequence_outliner_test_SOURCES = InstructionSequenceOutlinerTest.cpp
 instrument_test_SOURCES = InstrumentTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 interdex_reshuffle_test_SOURCES = InterDexReshuffleTest.cpp
+
+intrinsify_null_checks_test_SOURCES = IntrinsifyNullChecksTest.cpp
 
 interprocedural_constant_propagation_test_SOURCES = constant-propagation/IPConstantPropagationTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 

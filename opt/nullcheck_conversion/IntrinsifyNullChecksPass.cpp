@@ -14,7 +14,10 @@
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "IRCode.h"
+#include "RedexContext.h"
 #include "Show.h"
+#include "SourceBlocks.h"
+#include "SourceBlocksUtils.h"
 #include "Walkers.h"
 
 using namespace dex_asm;
@@ -96,7 +99,28 @@ void IntrinsifyNullChecksPass::run_pass(DexStoresVector& stores,
   always_assert(m_null_check_ref);
   m_stats = walk::parallel::methods<Stats>(
       scope, [&](DexMethod* method) { return convert_getClass(method); });
+  insert_null_check_source_blocks();
   m_stats.report(mgr);
+}
+
+// The null-check method runs once per redirected call, so its entry block gets
+// the sum of those calls' source blocks. The calls do not tell how often the
+// checked value is null, so its other blocks get source blocks without values.
+// With no redirected call that has a source block, as when
+// InsertSourceBlocksPass did not run, or with `disable_violation_fixes`, it
+// gets none, as before.
+void IntrinsifyNullChecksPass::insert_null_check_source_blocks() {
+  if (!g_redex->disable_violation_fixes) {
+    std::vector<SourceBlock*> call_site_sbs;
+    for (const auto* caller :
+         unordered_to_ordered_keys(m_call_site_sbs, compare_dexmethods)) {
+      const auto& sbs = m_call_site_sbs.at(caller);
+      call_site_sbs.insert(call_site_sbs.end(), sbs.begin(), sbs.end());
+    }
+    source_blocks::insert_source_blocks_summing_call_sites_at_entry(
+        m_null_check_ref->as_def(), call_site_sbs);
+  }
+  m_call_site_sbs.clear();
 }
 
 IntrinsifyNullChecksPass::Stats IntrinsifyNullChecksPass::convert_getClass(
@@ -108,6 +132,7 @@ IntrinsifyNullChecksPass::Stats IntrinsifyNullChecksPass::convert_getClass(
   }
   always_assert(code->cfg_built());
   auto& cfg = code->cfg();
+  std::vector<SourceBlock*> call_site_sbs;
   for (auto* block : cfg.blocks()) {
     for (auto& mie : InstructionIterable(block)) {
       auto* insn = mie.insn;
@@ -134,7 +159,15 @@ IntrinsifyNullChecksPass::Stats IntrinsifyNullChecksPass::convert_getClass(
             SHOW(method->get_name()));
       insn->set_opcode(OPCODE_INVOKE_STATIC);
       insn->set_method(m_null_check_ref);
+      auto* sb =
+          source_blocks::get_last_source_block_before(block, cfg_it.unwrap());
+      if (sb != nullptr) {
+        call_site_sbs.push_back(sb);
+      }
     }
+  }
+  if (!call_site_sbs.empty()) {
+    m_call_site_sbs.emplace(method, std::move(call_site_sbs));
   }
   return stats;
 }

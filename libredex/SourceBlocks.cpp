@@ -1255,6 +1255,17 @@ std::vector<double> predecessor_totals(const cfg::Block* b, size_t n_slots) {
       pred_total[i] += psb->get_val(i).value_or(0.0f);
     }
   }
+  // The entry block also runs once per call of the method, an inflow that no
+  // edge carries: the part of its own count that its predecessors do not
+  // deliver. It belongs in the total like a predecessor's count. Taking the
+  // larger of the two adds nothing when the predecessors deliver it all.
+  if (b == b->cfg().entry_block()) {
+    const auto* sb = source_blocks::get_first_source_block(b);
+    for (size_t i = 0; sb != nullptr && i < n_slots; ++i) {
+      pred_total[i] = std::max(
+          pred_total[i], static_cast<double>(sb->get_val(i).value_or(0.0f)));
+    }
+  }
   return pred_total;
 }
 

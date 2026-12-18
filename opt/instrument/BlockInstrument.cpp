@@ -1822,12 +1822,6 @@ void BlockInstrumentHelper::do_basic_block_tracing(
         "[InstrumentPass] error: basic block profiling currently only "
         "supports num_shard = 1 and num_stats_per_method = 0");
   }
-  if (options.analysis_method_names.size() < 3) {
-    always_assert_log(
-        false,
-        "[InstrumentPass] error: basic block profiling must have "
-        "two analysis methods: [onMethodBegin, onMethodExit, onBlockHit]");
-  }
 
   const size_t max_num_blocks = options.max_num_blocks;
 
@@ -1880,7 +1874,7 @@ void BlockInstrumentHelper::do_basic_block_tracing(
     always_assert(nonLoopBlockHit_code->cfg_built());
   }
 
-  DexMethod* binaryIncrementer;
+  DexMethod* binaryIncrementer = nullptr;
   for (const auto& m : analysis_cls->get_dmethods()) {
     const auto name = m->get_name()->str();
     if ("binaryIncrementer" != name) {
@@ -1897,6 +1891,10 @@ void BlockInstrumentHelper::do_basic_block_tracing(
     binaryIncrementer = m;
     break;
   }
+  always_assert_log(
+      binaryIncrementer != nullptr,
+      "[InstrumentPass] error: cannot find binaryIncrementer in %s",
+      SHOW(analysis_cls));
   IRCode* binaryIncrementer_code = binaryIncrementer->get_code();
   always_assert(binaryIncrementer_code->cfg_built());
 
@@ -2034,34 +2032,28 @@ void BlockInstrumentHelper::do_basic_block_tracing(
   InstrumentPass::patch_array_size(analysis_cls, field_name,
                                    static_cast<int>(method_offset));
 
-  auto* field = analysis_cls->find_field_from_simple_deobfuscated_name(
-      "sNumStaticallyInstrumented");
-  always_assert(field != nullptr);
+  auto* field = InstrumentPass::get_required_field(
+      analysis_cls, "sNumStaticallyInstrumented");
   InstrumentPass::patch_static_field(
       analysis_cls, field->get_name()->str(),
       static_cast<int>(instrumented_methods.size()));
 
-  field =
-      analysis_cls->find_field_from_simple_deobfuscated_name("sProfileType");
-  always_assert(field != nullptr);
+  field = InstrumentPass::get_required_field(analysis_cls, "sProfileType");
   InstrumentPass::patch_static_field(
       analysis_cls, field->get_name()->str(),
       static_cast<int>(ProfileTypeFlags::BasicBlockTracing));
 
   if (options.instrumentation_strategy == "basic_block_hit_count") {
-    field = analysis_cls->find_field_from_simple_deobfuscated_name("sHitStats");
+    field = InstrumentPass::get_required_field(analysis_cls, "sHitStats");
     InstrumentPass::patch_array_size(analysis_cls, field->get_name()->str(),
                                      static_cast<int>(hit_offset));
 
-    field = analysis_cls->find_field_from_simple_deobfuscated_name(
-        "sNumStaticallyHitsInstrumented");
-    always_assert(field != nullptr);
+    field = InstrumentPass::get_required_field(
+        analysis_cls, "sNumStaticallyHitsInstrumented");
     InstrumentPass::patch_static_field(analysis_cls, field->get_name()->str(),
                                        static_cast<int>(hit_offset - 8));
 
-    field =
-        analysis_cls->find_field_from_simple_deobfuscated_name("sProfileType");
-    always_assert(field != nullptr);
+    field = InstrumentPass::get_required_field(analysis_cls, "sProfileType");
     InstrumentPass::patch_static_field(
         analysis_cls, field->get_name()->str(),
         static_cast<int>(ProfileTypeFlags::BasicBlockHitCount));

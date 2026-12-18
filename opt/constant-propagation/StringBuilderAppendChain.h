@@ -196,12 +196,18 @@ size_t merge_adjacent_constant_appends(
  * -- the chain costs an allocation, a backing array and two invocations,
  * where the result costs a resolved string reference.
  *
- * The other reductions in this file preserve the identity of the produced
- * String; this one does not. `toString()` returns a fresh String, whereas a
- * `const-string` of a literal resolves to the interned instance, so a `==`
- * comparison against an equal literal changes from false to true, as does
- * anything else keyed on object identity, such as `IdentityHashMap` or
- * `synchronized`. Content-wise the two are always equal.
+ * This reduction changes the identity of the produced String. `toString()`
+ * returns a fresh String, whereas a `const-string` of a literal resolves to
+ * the interned instance. So a `==` comparison against an equal literal
+ * changes from false to true, and anything else keyed on object identity,
+ * such as `IdentityHashMap` or `synchronized`, can behave differently. The
+ * text of the String stays the same.
+ *
+ * Of the other reductions in this file, `reduce_two_append_concats` can
+ * return an existing String too: `String.concat` may return one of its
+ * operands, as `a.concat("")` returns `a`. `merge_adjacent_constant_appends`
+ * leaves the builder's `toString()` in place, so its result is still a fresh
+ * String.
  *
  * Relies on L14: drops the String that toString() allocated.
  * Relies on L19: adds the content as a literal.

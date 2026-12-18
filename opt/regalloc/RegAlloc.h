@@ -44,6 +44,9 @@ class RegAllocPass : public Pass {
     return {
         {DexLimitsObeyed, Preserves},
         {NoInitClassInstructions, Preserves},
+        // Allocates the registers of every method, including those marked
+        // no_optimizations; passes after it may rewrite them too.
+        {NoOptimizationsCodeUnchanged, Destroys},
         {NoResolvablePureRefs, Preserves},
         {NoUnreachableInstructions, Preserves},
         {RenameClass, Preserves},

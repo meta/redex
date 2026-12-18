@@ -24,7 +24,11 @@ class FastRegAllocPass : public Pass {
       const override {
     using namespace redex_properties::interactions;
     using namespace redex_properties::names;
-    return {};
+    return {
+        // Allocates the registers of every method, including those marked
+        // no_optimizations, as RegAllocPass does.
+        {NoOptimizationsCodeUnchanged, Destroys},
+    };
   }
 
   void eval_pass(DexStoresVector& stores,

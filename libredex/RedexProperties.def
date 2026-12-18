@@ -28,6 +28,8 @@ REDEX_PROPS(NeedsAreEqualRefReservation,   true,     false,          false,     
 REDEX_PROPS(NeedsEverythingPublic,         true,     false,          false,        false)
 REDEX_PROPS(NeedsInjectionIdLowering,      true,     false,          false,        false)
 REDEX_PROPS(NoInitClassInstructions,       false,    true,           true,         false)
+// Methods marked `no_optimizations` keep their code; its checker only reports.
+REDEX_PROPS(NoOptimizationsCodeUnchanged,  false,    true,           false,        true)
 REDEX_PROPS(NoResolvablePureRefs,          false,    false,          false,        false)
 REDEX_PROPS(NoSpuriousGetClassCalls,       false,    false,          false,        false)
 REDEX_PROPS(NoUnreachableInstructions,     false,    true,           true,         false)

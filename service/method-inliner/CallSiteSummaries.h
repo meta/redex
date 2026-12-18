@@ -151,6 +151,16 @@ class CallSiteSummarizer {
    * summaries of all its call sites when all of them are known (and skips
    * the method when none of them is reachable), and with top otherwise;
    * env_with_params makes an instance method's receiver non-null either way.
+   *
+   * When `caller` is marked `no_optimizations`, the code that runs for it
+   * need not be the bytecode Redex sees. So this function runs no constant
+   * propagation there, and trusts neither the values `caller` passes nor
+   * which of its blocks look unreachable. Every invoke in `caller` of a
+   * method in `callees` gets a summary with top (unknown) arguments, even in
+   * a block that looks unreachable. For a non-void callee, the summary also
+   * assumes that the result is used. Leaving such invokes out would be
+   * wrong: the callee's other call sites would then look like all of its
+   * call sites.
    */
   InvokeCallSiteSummariesAndDeadBlocks get_invoke_call_site_summaries(
       DexMethod* caller,

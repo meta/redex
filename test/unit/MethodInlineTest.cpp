@@ -2032,86 +2032,152 @@ TEST_F(MethodInlineTest, caller_caller_callee_call_site) {
   EXPECT_CODE_EQ(outer_caller_actual, outer_caller_expected.get());
 }
 
-// static void inner(int x) { for 10 times: callee(x); }
-// static int callee(int x) { if (x == 0) { Bar.effect(); ... } return x; }
-// Every invoke of `inner` passes 1, but a method handle (tool-generated here)
-// of `inner` can call it with 0, so the call-site summaries do not assume that
-// `x` is 1 in `inner`, and its calls keep running `effect` when `x` is 0.
-TEST_F(MethodInlineTest, call_site_summaries_do_not_specialize_handle_callee) {
-  auto* foo_cls = create_a_class("LFoo;");
-  auto make = [&](const char* name, const std::string& code) {
+namespace {
+
+// A new class `LFoo;` with these methods; a test adds more methods with
+// `make`. Every call is repeated ten times, which makes `callee` too large to
+// inline unless its `x == 0` case is removed.
+//   static void outer() { for 10 times: inner(1); }
+//   static void inner(int x) { for 10 times: callee(x); }
+//   static int callee(int x) {
+//     if (x == 0) { for 10 times: Bar.effect(); }
+//     return x;
+//   }
+struct SpecializableInner {
+  DexClass* foo_cls{create_a_class("LFoo;")};
+
+  DexMethod* make(const char* name, const std::string& code) const {
     auto* method = DexMethod::make_method(name)->make_concrete(
         ACC_PUBLIC | ACC_STATIC, assembler::ircode_from_string(code),
         /* is_virtual */ false);
     foo_cls->add_method(method);
     return method;
-  };
-  auto repeat = [](const std::string& code) {
+  }
+
+  static std::string repeat(const std::string& code) {
     std::string result;
     for (int i = 0; i < 10; i++) {
       result += code;
     }
     return result;
-  };
-  make("LFoo;.outer:()V",
-       "((const v0 1)" + repeat(R"((invoke-static (v0) "LFoo;.inner:(I)V"))") +
-           "(return-void))");
-  auto* inner = make("LFoo;.inner:(I)V",
-                     "((load-param v0)" +
-                         repeat(R"((invoke-static (v0) "LFoo;.callee:(I)I"))") +
-                         "(return-void))");
-  auto* callee = make("LFoo;.callee:(I)I",
-                      "((load-param v0) (if-nez v0 :exit)" +
-                          repeat(R"((invoke-static () "LBar;.effect:()V"))") +
-                          "(:exit) (return v0))");
-  make("LFoo;.handle:()V", R"((
+  }
+
+  DexMethod* outer{make(
+      "LFoo;.outer:()V",
+      "((const v0 1)" + repeat(R"((invoke-static (v0) "LFoo;.inner:(I)V"))") +
+          "(return-void))")};
+  DexMethod* inner{
+      make("LFoo;.inner:(I)V",
+           "((load-param v0)" +
+               repeat(R"((invoke-static (v0) "LFoo;.callee:(I)I"))") +
+               "(return-void))")};
+  DexMethod* callee{
+      make("LFoo;.callee:(I)I",
+           "((load-param v0) (if-nez v0 :exit)" +
+               repeat(R"((invoke-static () "LBar;.effect:()V"))") +
+               "(:exit) (return v0))")};
+
+  // Runs the inliner with call-site summaries, with `inner` and `callee` as
+  // its candidates, and returns how many calls of `effect` or `callee` are
+  // left in `inner`.
+  size_t inline_and_count_calls_in_inner() const {
+    ConcurrentMethodResolver concurrent_method_resolver;
+    DexStoresVector stores;
+    {
+      DexStore store("root");
+      store.add_classes({});
+      store.add_classes({foo_cls});
+      stores.push_back(std::move(store));
+    }
+    UnorderedSet<DexMethod*> candidates{inner, callee};
+    auto scope = build_class_scope(stores);
+    api::LevelChecker::init(0, scope);
+    inliner::InlinerConfig inliner_config;
+    inliner_config.populate(scope);
+    inliner_config.multiple_callers = true;
+    inliner_config.use_call_site_summaries = true;
+    inliner_config.throws_inline = true;
+    inliner_config.shrinker.run_local_dce = true;
+    inliner_config.shrinker.run_const_prop = true;
+    inliner_config.shrinker.compute_pure_methods = false;
+    walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
+    {
+      ConfigFiles conf(Json::nullValue);
+      init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+          scope, /* create_init_class_insns */ false);
+      MultiMethodInliner inliner(
+          scope, init_classes_with_side_effects, stores, conf, candidates,
+          std::ref(concurrent_method_resolver), inliner_config,
+          /* min_sdk */ 0, InterDex,
+          /* true_virtual_callers */ {},
+          /* inline_for_speed */ nullptr,
+          /* analyze_and_prune_inits */ false, {});
+      inliner.inline_methods();
+    }
+    walk::code(scope, [](auto*, IRCode& code) { code.clear_cfg(); });
+
+    size_t calls = 0;
+    for (const auto& mie : InstructionIterable(inner->get_code())) {
+      if (mie.insn->has_method()) {
+        const auto name = mie.insn->get_method()->get_name()->str();
+        calls += static_cast<size_t>(name == "effect" || name == "callee");
+      }
+    }
+    return calls;
+  }
+};
+
+} // namespace
+
+// Every invoke of `inner` passes 1, but a method handle (tool-generated here)
+// of `inner` can call it with 0, so the call-site summaries do not assume that
+// `x` is 1 in `inner`, and its calls keep running `effect` when `x` is 0.
+TEST_F(MethodInlineTest, call_site_summaries_do_not_specialize_handle_callee) {
+  SpecializableInner foo;
+  foo.make("LFoo;.handle:()V", R"((
     (const-method-handle invoke-static "LFoo;.inner:(I)V")
     (move-result-pseudo-object v0)
     (return-void)
   ))");
 
-  ConcurrentMethodResolver concurrent_method_resolver;
-  DexStoresVector stores;
-  {
-    DexStore store("root");
-    store.add_classes({});
-    store.add_classes({foo_cls});
-    stores.push_back(std::move(store));
-  }
-  UnorderedSet<DexMethod*> candidates{inner, callee};
-  auto scope = build_class_scope(stores);
-  api::LevelChecker::init(0, scope);
-  inliner::InlinerConfig inliner_config;
-  inliner_config.populate(scope);
-  inliner_config.multiple_callers = true;
-  inliner_config.use_call_site_summaries = true;
-  inliner_config.throws_inline = true;
-  inliner_config.shrinker.run_local_dce = true;
-  inliner_config.shrinker.run_const_prop = true;
-  inliner_config.shrinker.compute_pure_methods = false;
-  walk::code(scope, [](auto*, IRCode& code) { code.build_cfg(); });
-  {
-    init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
-        scope, /* create_init_class_insns */ false);
-    MultiMethodInliner inliner(
-        scope, init_classes_with_side_effects, stores, conf, candidates,
-        std::ref(concurrent_method_resolver), inliner_config,
-        /* min_sdk */ 0, InterDex,
-        /* true_virtual_callers */ {},
-        /* inline_for_speed */ nullptr,
-        /* analyze_and_prune_inits */ false, {});
-    inliner.inline_methods();
-  }
-  walk::code(scope, [](auto*, IRCode& code) { code.clear_cfg(); });
+  EXPECT_GT(foo.inline_and_count_calls_in_inner(), 0u);
+}
 
-  size_t calls = 0;
-  for (const auto& mie : InstructionIterable(inner->get_code())) {
-    if (mie.insn->has_method()) {
-      const auto name = mie.insn->get_method()->get_name()->str();
-      calls += static_cast<size_t>(name == "effect" || name == "callee");
-    }
-  }
-  EXPECT_GT(calls, 0u);
+// Adds `static void other() { inner(1); }`, so that skipping `outer` would
+// still leave a caller that passes 1. Every invoke of `inner` that Redex sees
+// passes 1, but `outer` is marked `no_optimizations`: another build of `outer`
+// may run and pass 0. Then `inner(0)` must still reach `Bar.effect()`.
+TEST_F(MethodInlineTest,
+       call_site_summaries_do_not_trust_no_optimizations_caller) {
+  SpecializableInner foo;
+  foo.outer->rstate.set_no_optimizations();
+  foo.make("LFoo;.other:()V", R"((
+    (const v0 1)
+    (invoke-static (v0) "LFoo;.inner:(I)V")
+    (return-void)
+  ))");
+
+  EXPECT_GT(foo.inline_and_count_calls_in_inner(), 0u);
+}
+
+// Adds `static void guarded() { int x = 0; if (x != 0) { inner(x); } }`.
+// The bytecode of `guarded` never reaches its call of `inner`, and the calls
+// in `outer` pass 1. But `guarded` is marked `no_optimizations`: another build
+// of `guarded` may run and call `inner(0)`, which must still reach
+// `Bar.effect()`.
+TEST_F(MethodInlineTest,
+       call_site_summaries_do_not_skip_no_optimizations_call_in_dead_block) {
+  SpecializableInner foo;
+  auto* guarded = foo.make("LFoo;.guarded:()V", R"((
+    (const v0 0)
+    (if-eqz v0 :skip)
+    (invoke-static (v0) "LFoo;.inner:(I)V")
+    (:skip)
+    (return-void)
+  ))");
+  guarded->rstate.set_no_optimizations();
+
+  EXPECT_GT(foo.inline_and_count_calls_in_inner(), 0u);
 }
 
 TEST_F(MethodInlineTest,

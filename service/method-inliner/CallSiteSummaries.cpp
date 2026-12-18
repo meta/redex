@@ -303,6 +303,20 @@ CallSiteSummarizer::get_invoke_call_site_summaries(
 
   InvokeCallSiteSummariesAndDeadBlocks res;
   auto& cfg = code->cfg();
+  if (caller->rstate.no_optimizations()) {
+    for (const auto& mie : cfg::InstructionIterable(cfg)) {
+      auto* insn = mie.insn;
+      auto* callee = m_get_callee_fn(caller, insn);
+      if ((callee != nullptr) && (callees.count(callee) != 0u)) {
+        CallSiteSummary call_site_summary{
+            CallSiteArguments::top(),
+            /* result_used */ !callee->get_proto()->is_void()};
+        res.invoke_call_site_summaries.emplace_back(
+            insn, internalize_call_site_summary(call_site_summary));
+      }
+    }
+    return res;
+  }
   constant_propagation::intraprocedural::FixpointIterator intra_cp(
       cfg,
       constant_propagation::ConstantPrimitiveAndBoxedAnalyzer(

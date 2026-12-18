@@ -69,6 +69,7 @@ check_PROGRAMS = \
     debug_info_test \
     debug_test \
     dedup_blocks_test \
+    dedup_strings_test \
     deobfuscated_alias_test \
     deterministic_containers_test \
     dex_annotation_test \
@@ -365,6 +366,8 @@ debug_info_test_SOURCES = DebugInfoTest.cpp
 debug_test_SOURCES = DebugTest.cpp
 
 dedup_blocks_test_SOURCES = DedupBlocksTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
+
+dedup_strings_test_SOURCES = DedupStringsTest.cpp
 
 deobfuscated_alias_test_SOURCES = DeobfuscatedAliasTest.cpp
 

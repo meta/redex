@@ -1312,6 +1312,14 @@ SourceBlock* get_any_first_source_block_of_methods(
 void insert_synthetic_source_blocks_in_method(
     DexMethod* method,
     const std::function<std::unique_ptr<SourceBlock>()>& source_block_creator) {
+  insert_synthetic_source_blocks_in_method(
+      method, [&](cfg::Block*) { return source_block_creator(); });
+}
+
+void insert_synthetic_source_blocks_in_method(
+    DexMethod* method,
+    const std::function<std::unique_ptr<SourceBlock>(cfg::Block*)>&
+        source_block_creator) {
   auto* code = method->get_code();
   cfg::ScopedCFG cfg(code);
 
@@ -1320,7 +1328,7 @@ void insert_synthetic_source_blocks_in_method(
       // Special handling.
       continue;
     }
-    auto new_sb = source_block_creator();
+    auto new_sb = source_block_creator(block);
     auto it = block->get_first_insn();
     if (it != block->end() && opcode::is_move_result_any(it->insn->opcode())) {
       block->insert_after(it, std::move(new_sb));
@@ -1330,7 +1338,7 @@ void insert_synthetic_source_blocks_in_method(
   }
 
   auto* block = cfg->entry_block();
-  auto new_sb = source_block_creator();
+  auto new_sb = source_block_creator(block);
   auto it = block->get_first_non_param_loading_insn();
   block->insert_before(it, std::move(new_sb));
 }

@@ -1508,6 +1508,26 @@ std::unique_ptr<SourceBlock> clone_as_synthetic_summing(
   return new_sb;
 }
 
+void add_call_site_source_block(SourceBlock& into,
+                                const SourceBlock& call_site) {
+  const size_t len = std::min(into.vals_size, call_site.vals_size);
+  for (size_t i = 0; i != len; ++i) {
+    const auto& other = call_site.get_at(i);
+    if (!other) {
+      continue;
+    }
+    const float appear100 = other->val > 0 ? other->appear100 : 0;
+    into.apply_at(i, [&](auto& val) {
+      if (!val) {
+        val = SourceBlock::Val(other->val, appear100);
+      } else {
+        val->val += other->val;
+        val->appear100 = std::max(val->appear100, appear100);
+      }
+    });
+  }
+}
+
 void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks) {
@@ -1516,10 +1536,19 @@ void insert_source_blocks_summing_call_sites(
   }
   always_assert_log(method->get_code() != nullptr, "%s has no code",
                     SHOW(method));
-  insert_synthetic_source_blocks_in_method(method, [&]() {
-    return clone_as_synthetic_summing(call_site_source_blocks.front(), method,
-                                      call_site_source_blocks);
-  });
+  std::unique_ptr<SourceBlock> summed;
+  if (g_redex->disable_violation_fixes) {
+    summed = clone_as_synthetic_summing(call_site_source_blocks.front(), method,
+                                        call_site_source_blocks);
+  } else {
+    summed = clone_as_synthetic(call_site_source_blocks.front(), method,
+                                SourceBlock::Val::none());
+    for (const auto* call_site : call_site_source_blocks) {
+      add_call_site_source_block(*summed, *call_site);
+    }
+  }
+  insert_synthetic_source_blocks_in_method(
+      method, [&]() { return std::make_unique<SourceBlock>(*summed); });
 }
 
 void adjust_block_hits_with_appear100_threshold(

@@ -3185,6 +3185,79 @@ TEST_F(DedupBlocksTest, splitPostfixSourceBlockRestorationSkipsLeadingRemark) {
   code_ref.clear_cfg();
 }
 
+// A method that starts with a loop whose entry code equals the loop latch
+// (`i = start - 1` and `i--`), both going to the loop header: split_postfix
+// splits the entry after its load-param and folds the rest into the latch. A
+// position comes before the entry's source block, where InsertSourceBlocks
+// puts it behind a block's leading position. The entry keeps its own source
+// block, with its values and its unknown interaction, which counts the
+// method's entries and is what the inliner scales an inlined copy by.
+// `disable_violation_fixes` keeps the old behavior, which copies no source
+// block back into the entry.
+TEST_F(DedupBlocksTest, splitPostfixKeepsSourceBlockBehindPosition) {
+  size_t run = 0;
+  for (bool position : {true, false}) {
+    for (bool disable_fixes : {false, true}) {
+      g_redex->disable_violation_fixes = disable_fixes;
+      ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+      std::string ir = R"(
+      (method (public static) "LFoo;.loopRUN:(I)I"
+        (
+          (load-param v1)
+          POS_ENTRY
+          (.src_block "LFoo;.m:(I)I" 0 (1.0 100.0) ())
+          (add-int/lit v1 v1 -1)
+          (:loop)
+          (.src_block "LFoo;.m:(I)I" 1 (1.0 100.0) (1.0 100.0))
+          (if-ltz v1 :done)
+          POS_LATCH
+          (.src_block "LFoo;.m:(I)I" 2 (0.0 0.0) (0.0 0.0))
+          (add-int/lit v1 v1 -1)
+          (goto :loop)
+          (:done)
+          (.src_block "LFoo;.m:(I)I" 3 (1.0 100.0) (1.0 100.0))
+          (return v1)
+        )
+      ))";
+      auto replace = [&ir](const std::string& from, const std::string& to) {
+        ir.replace(ir.find(from), from.size(), to);
+      };
+      replace("RUN", std::to_string(run++));
+      replace("POS_ENTRY",
+              position ? R"((.pos:dbg_0 "LFoo;.m:(I)I" "Foo.java" 10))" : "");
+      replace("POS_LATCH",
+              position ? R"((.pos:dbg_1 "LFoo;.m:(I)I" "Foo.java" 10))" : "");
+      auto* method = assembler::method_from_string(ir);
+      auto* code = method->get_code();
+      code->build_cfg();
+      auto& cfg = code->cfg();
+
+      dedup_blocks_impl::Config config;
+      dedup_blocks_impl::DedupBlocks impl(&config, method);
+      impl.run();
+
+      size_t decrements = 0;
+      for (const auto& mie : cfg::InstructionIterable(cfg)) {
+        decrements += mie.insn->opcode() == OPCODE_ADD_INT_LIT ? 1 : 0;
+      }
+      ASSERT_EQ(decrements, 1u)
+          << "the entry code was not folded into the latch";
+
+      auto* entry_sb = source_blocks::get_first_source_block(cfg.entry_block());
+      if (disable_fixes) {
+        EXPECT_EQ(entry_sb, nullptr) << "position " << position;
+      } else {
+        ASSERT_NE(entry_sb, nullptr) << "position " << position;
+        EXPECT_EQ(entry_sb->id, 0u);
+        EXPECT_EQ(entry_sb->get_val(0).value_or(-1.0f), 1.0f);
+        EXPECT_EQ(entry_sb->get_appear100(0).value_or(-1.0f), 100.0f);
+        EXPECT_FALSE(entry_sb->get_val(1));
+      }
+      code->clear_cfg();
+    }
+  }
+}
+
 namespace {
 
 // The position in effect at the first instruction that can throw, which is the

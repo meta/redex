@@ -1268,10 +1268,11 @@ class DedupBlocksImpl {
     }
   }
 
-  // When the first entry moved to the split block is a source block, it was
-  // originally in the predecessor block covering a throw-delineated segment.
-  // Clone it back into the original block so both blocks retain the original
-  // source block id and values.
+  // When the split block begins with a source block, that source block counts
+  // the split point, where the original block now ends. Clone it back into the
+  // original block, which keeps its id and values, and make the split block's
+  // copy synthetic: an entry block split right after its load-params keeps the
+  // source block that counts the method's entries.
   void copy_first_source_block(cfg::Block* block, cfg::Block* split_block) {
     auto* sb = source_blocks::get_first_source_block(split_block);
     if (sb == nullptr) {
@@ -1290,13 +1291,31 @@ class DedupBlocksImpl {
     sb->next = nullptr;
   }
 
+  // Whether a source block comes before every instruction of `block`. Entries
+  // that are not instructions (remarks, positions, debug info) execute
+  // nothing, so a source block behind them still counts the block's start.
+  // `disable_violation_fixes` looks only at the first entry that is not a
+  // remark, as before.
+  bool begins_with_source_block(cfg::Block* block) {
+    if (g_redex->disable_violation_fixes) {
+      auto head = first_non_remark(block);
+      return head != block->end() && head->type == MFLOW_SOURCE_BLOCK;
+    }
+    for (const auto& mie : *block) {
+      if (mie.type == MFLOW_SOURCE_BLOCK) {
+        return true;
+      }
+      if (mie.type == MFLOW_OPCODE) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   // After a postfix split, keep a source block in both halves for coverage.
-  // A leading remark is transparent, so skip it when checking whether the
-  // split block already begins with a source block.
   void restore_source_blocks_after_split(cfg::Block* block,
                                          cfg::Block* split_block) {
-    auto head = first_non_remark(split_block);
-    if (head == split_block->end() || head->type != MFLOW_SOURCE_BLOCK) {
+    if (!begins_with_source_block(split_block)) {
       insert_split_entry_source_block(block, split_block);
     } else if (!g_redex->disable_violation_fixes) {
       copy_first_source_block(block, split_block);

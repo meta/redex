@@ -147,7 +147,7 @@ TEST_F(TailDuplicationTest, basic) {
 // re-merged block's synthetic SB carries the sum of the copies' vals (e.g.
 // 1 + 1 = 2), not their max. This is binary-NFC (support unchanged); the exact
 // round-trip magnitude would need duplicate-side SPLIT (standalone follow-up).
-// This applies to the *_shrink_undo_hot_hot / specialize / specialize2 tests.
+// This applies to the *_shrink_undo_hot_hot / specialize tests.
 TEST_F(TailDuplicationTest, basic_shrink_undo_hot_hot) {
   // When there is nothing to specialize, shrinking will effectively undo the
   // duplication.
@@ -352,7 +352,8 @@ TEST_F(TailDuplicationTest, specialize2) {
         (const v0 1)
 
         (:common)
-        (.src_block "LTail;.duplication:(I)V" 4294967295 (2.0 1.0))
+        ; No source block counts the runs in which the calls return.
+        (.src_block "LTail;.duplication:(I)V" 4294967295 ())
         (return v0)
 
         (:true)

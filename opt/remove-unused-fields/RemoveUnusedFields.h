@@ -37,7 +37,8 @@
  * The pass rewrites field instructions, not method handles of the fields; a
  * rewritten static access can leave an `init-class`. It then shrinks each
  * method it changed. The code of methods marked `no_optimizations` is left
- * alone.
+ * alone; the pass counts the field accesses in it but learns no stored value
+ * from it (see `field_op_tracker::FieldWrites`).
  *
  * This pass relies on RemoveUnreachablePass running afterward to remove the
  * definitions of those fields entirely.

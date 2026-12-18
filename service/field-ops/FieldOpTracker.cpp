@@ -15,6 +15,7 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "Lazy.h"
+#include "MethodUtil.h"
 #include "ReachingDefinitions.h"
 #include "Resolver.h"
 #include "ScopedCFG.h"
@@ -86,8 +87,18 @@ class WritesAnalyzer {
   // elements, passed as the first argument to a constructor, or escape
   // otherwise. We also record writing a non-zero value to a field / array
   // element with a (relevant) lifetime type as an "other" escape.
+  //
+  // A method marked `no_optimizations` may run other code than the code that
+  // Redex sees, so the analysis treats each put in that code as storing an
+  // unknown value of the field's type: a reference stored there may keep an
+  // object alive, and a marked constructor may share the object it
+  // initializes with other code. Relies on L07, L08: Redex assumes the app
+  // protects runtime-only accesses with a keep rule without `allowshrinking`.
+  // RemoveUnusedFieldsPass rewrites a field's accesses only if it may both
+  // delete and rename the field.
   InstructionEscapes compute_insn_escapes(const DexMethod* method) const {
     const auto& cfg = method->get_code()->cfg();
+    const bool code_is_known = method::is_optimizable(method);
     Lazy<type_inference::TypeInference> type_inference([&cfg, method] {
       auto res = std::make_unique<type_inference::TypeInference>(cfg);
       res->run(method);
@@ -154,19 +165,29 @@ class WritesAnalyzer {
               const auto& inferred_type = type_env.get_dex_type(reg);
               return !inferred_type || this->has_lifetime(*inferred_type);
             };
-        // A method handle that puts a field can put any value; the
-        // instruction that holds it stands for that value.
+        // A method handle that puts a field can put any value, and so can any
+        // put in the code of a method marked `no_optimizations`. For a store in
+        // a marked method, the store instruction represents the unknown value;
+        // for a field-writing handle, the instruction carrying the handle does.
         for_each_field_access(insn, [&](IROpcode access_op,
-                                        DexFieldRef* /*field_ref*/,
+                                        DexFieldRef* field_ref,
                                         const DexMethodHandle* method_handle) {
-          if (method_handle == nullptr || !(opcode::is_an_iput(access_op) ||
-                                            opcode::is_an_sput(access_op))) {
+          if (!opcode::is_an_iput(access_op) &&
+              !opcode::is_an_sput(access_op)) {
             return;
           }
-          auto* field = resolve_field_handle(method_handle);
+          if (method_handle == nullptr && code_is_known) {
+            return;
+          }
+          auto* field = method_handle == nullptr
+                            ? resolve_field(field_ref)
+                            : resolve_field_handle(method_handle);
           escape(sparta::PatriciaTreeSet<IRInstruction*>{insn}, field, nullptr,
                  field == nullptr);
         });
+        if (!code_is_known) {
+          continue;
+        }
         auto op = insn->opcode();
         if (opcode::is_an_iput(op) || opcode::is_an_sput(op)) {
           auto non_zero_value_defs = get_non_zero_defs(insn->src(0));
@@ -245,6 +266,12 @@ class WritesAnalyzer {
           continue;
         }
       }
+    }
+    if (!code_is_known && method::is_init(method)) {
+      escape(
+          sparta::PatriciaTreeSet<IRInstruction*>{
+              cfg.get_first_param_instruction()},
+          nullptr, nullptr, true);
     }
     return insn_escapes;
   }

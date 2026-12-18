@@ -3709,3 +3709,35 @@ TEST_F(ControlFlowTest, insert_after_param_loads) {
   )");
   EXPECT_CODE_EQ(without_params.get(), expected_without_params.get());
 }
+
+TEST_F(ControlFlowTest, isUniquelyReachedViaPred) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (:entry)
+      (const v0 7)
+      (:header)
+      (invoke-static (v0) "LFoo;.use:(I)Z")
+      (move-result v1)
+      (if-nez v1 :header)
+      (invoke-static () "LFoo;.again:()Z")
+      (move-result v0)
+      (if-nez v0 :entry)
+      (return v0)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  // The method's start and the backedge both enter the entry block.
+  auto* entry = cfg.entry_block();
+  ASSERT_EQ(1u, entry->preds().size());
+  EXPECT_FALSE(entry->is_uniquely_reached_via_pred());
+
+  auto* header = entry->goes_to();
+  ASSERT_EQ(2u, header->preds().size());
+  EXPECT_FALSE(header->is_uniquely_reached_via_pred());
+
+  auto* latch = header->goes_to();
+  ASSERT_EQ(1u, latch->preds().size());
+  EXPECT_TRUE(latch->is_uniquely_reached_via_pred());
+}

@@ -17,6 +17,7 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "IRList.h"
+#include "MethodUtil.h"
 #include "ReachableClasses.h"
 #include "Resolver.h"
 #include "ScopedCFG.h"
@@ -35,6 +36,11 @@
 //
 // For determinism, currently not understand the fields defined in internal
 // super classes.
+//
+// A marked (`no_optimizations`) constructor's runtime body may differ from its
+// build-time body. The analysis therefore records no relationship between its
+// arguments and field values, and a constructor that calls it with
+// `this(...)` inherits no field-to-argument relationship from that call.
 
 namespace {
 using ParamIdxDomain = sparta::ConstantAbstractDomain<size_t>;
@@ -257,6 +263,9 @@ void analyze_constructors(const Scope& scope,
     }
     auto ctors = cls->get_ctors();
     for (auto* ctor : ctors) {
+      if (!method::is_optimizable(ctor)) {
+        continue;
+      }
       for (const auto& pair : analyze_initializer(ctor, *state, fields)) {
         const auto& attr = pair.first;
         auto attr_param_idx = pair.second;

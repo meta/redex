@@ -1068,3 +1068,108 @@ TEST_F(ImmutableTest, enum_constructor) {
   )");
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
+
+// A constructor excluded from optimization may run other code than the code
+// Redex sees, so its body says nothing about how it initializes the object.
+TEST_F(ImmutableTest, constructor_excluded_from_optimization_unknown) {
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LX;.<init>:(I)V"
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (iput v1 v0 "LX;.f:I")
+      (return-void)
+    )
+    )
+  )");
+  ctor->rstate.set_no_optimizations();
+  ctor->get_code()->build_cfg();
+  auto creator = ClassCreator(ctor->get_class());
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(ACC_PUBLIC | ACC_FINAL);
+  creator.add_field(
+      DexField::make_field("LX;.f:I")->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  creator.add_method(ctor);
+  auto* cls = creator.create();
+  cp::ImmutableAttributeAnalyzerState state;
+  cp::immutable_state::analyze_constructors({cls}, &state);
+  EXPECT_EQ(state.method_initializers.count(ctor), 0);
+
+  std::string code_str = R"(
+  (
+    (const v0 7)
+    (new-instance "LX;")
+    (move-result-pseudo-object v1)
+    (invoke-direct (v1 v0) "LX;.<init>:(I)V")
+    (iget v1 "LX;.f:I")
+    (move-result-pseudo v2)
+    (return v2)
+  )
+  )";
+  auto code = assembler::ircode_from_string(code_str);
+  do_const_prop(code.get(), ImmutableAnalyzer(nullptr, &state, nullptr),
+                m_config);
+  auto expected = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}
+
+// Calling the marked constructor with `this(...)` does not establish that `f`
+// equals the argument.
+TEST_F(ImmutableTest, constructor_delegating_to_excluded_constructor_unknown) {
+  auto* excluded = assembler::method_from_string(R"(
+    (method (public constructor) "LY;.<init>:(I)V"
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (iput v1 v0 "LY;.f:I")
+      (return-void)
+    )
+    )
+  )");
+  excluded->rstate.set_no_optimizations();
+  excluded->get_code()->build_cfg();
+  auto* delegating = assembler::method_from_string(R"(
+    (method (public constructor) "LY;.<init>:(IZ)V"
+    (
+      (load-param-object v0)
+      (load-param v1)
+      (load-param v2)
+      (invoke-direct (v0 v1) "LY;.<init>:(I)V")
+      (return-void)
+    )
+    )
+  )");
+  delegating->get_code()->build_cfg();
+  auto creator = ClassCreator(excluded->get_class());
+  creator.set_super(type::java_lang_Object());
+  creator.set_access(ACC_PUBLIC | ACC_FINAL);
+  creator.add_field(
+      DexField::make_field("LY;.f:I")->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  creator.add_method(excluded);
+  creator.add_method(delegating);
+  auto* cls = creator.create();
+  cp::ImmutableAttributeAnalyzerState state;
+  cp::immutable_state::analyze_constructors({cls}, &state);
+  EXPECT_EQ(state.method_initializers.count(excluded), 0);
+  EXPECT_EQ(state.method_initializers.count(delegating), 0);
+
+  std::string code_str = R"(
+  (
+    (const v0 7)
+    (const v3 0)
+    (new-instance "LY;")
+    (move-result-pseudo-object v1)
+    (invoke-direct (v1 v0 v3) "LY;.<init>:(IZ)V")
+    (iget v1 "LY;.f:I")
+    (move-result-pseudo v2)
+    (return v2)
+  )
+  )";
+  auto code = assembler::ircode_from_string(code_str);
+  do_const_prop(code.get(), ImmutableAnalyzer(nullptr, &state, nullptr),
+                m_config);
+  auto expected = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code.get(), expected.get());
+}

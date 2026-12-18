@@ -856,7 +856,8 @@ bool ConfigFiles::disable_violation_fixes() const {
 }
 
 bool ConfigFiles::preserve_count_integrity() const {
-  return m_json.get("preserve_count_integrity", false);
+  return m_json.get("preserve_count_integrity", false) &&
+         !disable_violation_fixes();
 }
 
 bool ConfigFiles::emit_incoming_hashes() const {

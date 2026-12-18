@@ -499,3 +499,22 @@ TEST_F(ConfigFilesTest, agg_method_stats_ignore_split_methods) {
   EXPECT_EQ(stats_after_creating_methods("LIgnored;", true),
             std::make_pair(false, true));
 }
+
+TEST_F(ConfigFilesTest,
+       disable_violation_fixes_clears_preserve_count_integrity) {
+  for (bool preserve : {false, true}) {
+    for (bool disable : {false, true}) {
+      SCOPED_TRACE(preserve);
+      SCOPED_TRACE(disable);
+      Json::Value json_cfg;
+      json_cfg["preserve_count_integrity"] = preserve;
+      json_cfg["disable_violation_fixes"] = disable;
+      ConfigFiles config(json_cfg);
+      EXPECT_EQ(config.disable_violation_fixes(), disable);
+      EXPECT_EQ(config.preserve_count_integrity(), preserve && !disable);
+    }
+  }
+  Json::Value json_cfg;
+  json_cfg["preserve_count_integrity"] = true;
+  EXPECT_TRUE(ConfigFiles(json_cfg).preserve_count_integrity());
+}

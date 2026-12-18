@@ -48,11 +48,7 @@ CFGMutation::ChangeSet* CFGMutation::primary_change_of_move_result(
   return primary_change;
 }
 
-bool CFGMutation::reduce_block_changes(cfg::Block* block,
-                                       Changes& changes,
-                                       bool* requires_slow_processing) {
-  bool throws_or_returns{false};
-  bool may_throw{false};
+bool CFGMutation::reduce_block_changes(cfg::Block* block, Changes& changes) {
   unordered_erase_if(changes, [&](auto& p) {
     auto& [insn, change] = p;
     if (opcode::is_move_result_any(insn->opcode())) {
@@ -69,30 +65,12 @@ bool CFGMutation::reduce_block_changes(cfg::Block* block,
         return true;
       }
     }
-    change->scan(&throws_or_returns, &may_throw);
     return false;
   });
-  if (changes.empty()) {
-    return false;
-  }
-
-  if (changes.size() == 1) {
-    auto& [insn, change] = *unordered_any(changes);
-    *requires_slow_processing =
-        opcode::is_move_result_any(insn->opcode()) &&
-        change->get_iterator() == block->get_first_insn();
-    return true;
-  }
-
-  *requires_slow_processing =
-      throws_or_returns ||
-      (may_throw &&
-       m_cfg.get_succ_edge_of_type(block, cfg::EDGE_THROW) != nullptr);
-  return true;
+  return !changes.empty();
 }
 
-bool CFGMutation::process_block_changes_slow(cfg::Block* block,
-                                             Changes& changes) {
+bool CFGMutation::process_block_changes(cfg::Block* block, Changes& changes) {
   always_assert(!changes.empty());
   auto ii = ir_list::InstructionIterable(block);
   for (auto it = ii.begin(); it != ii.end();) {
@@ -115,20 +93,6 @@ bool CFGMutation::process_block_changes_slow(cfg::Block* block,
   return false;
 }
 
-void CFGMutation::process_block_changes(cfg::Block* block, Changes& changes) {
-  always_assert(!changes.empty());
-  for (auto& [insn, change] : UnorderedIterable(changes)) {
-    auto& raw_it = change->get_iterator();
-    always_assert(raw_it->type == MFLOW_OPCODE);
-    always_assert(raw_it->insn == insn);
-    always_assert(raw_it != block->end());
-    ir_list::InstructionIterator it(raw_it, block->end());
-    bool iterators_invalidated = change->apply(m_cfg, block, it);
-    always_assert(!iterators_invalidated || changes.size() == 1);
-  }
-  changes.clear();
-}
-
 void CFGMutation::flush() {
   auto timer_scope = s_timer.scope();
 
@@ -141,13 +105,11 @@ void CFGMutation::flush() {
   struct OrderedChange {
     cfg::Block* block;
     Changes* changes;
-    bool slow;
   };
   std::vector<OrderedChange> ordered_changes;
   for (auto& [block, changes] : UnorderedIterable(m_changes)) {
-    bool slow{false};
-    if (reduce_block_changes(block, changes, &slow)) {
-      ordered_changes.push_back({block, &changes, slow});
+    if (reduce_block_changes(block, changes)) {
+      ordered_changes.push_back({block, &changes});
     }
   }
   std::sort(ordered_changes.begin(), ordered_changes.end(),
@@ -155,14 +117,8 @@ void CFGMutation::flush() {
 
   Changes remaining_changes;
   auto next_block_id = m_cfg.get_last_block()->id() + 1;
-  for (auto& [block, changes, slow] : ordered_changes) {
-    if (!slow) {
-      process_block_changes(block, *changes);
-      always_assert(changes->empty());
-      continue;
-    }
-
-    if (process_block_changes_slow(block, *changes)) {
+  for (auto& [block, changes] : ordered_changes) {
+    if (process_block_changes(block, *changes)) {
       always_assert(changes->empty());
       continue;
     }
@@ -178,19 +134,24 @@ void CFGMutation::flush() {
          next_block_id <= m_cfg.get_last_block()->id();
        next_block_id++) {
     auto* block = m_cfg.get_block(next_block_id);
-    process_block_changes_slow(block, remaining_changes);
+    process_block_changes(block, remaining_changes);
   }
 
   // The effect of one change can erase the anchor for another.  The changes
   // left behind are the ones whose anchors were removed. They will never be
   // applied so clear them.
   for (auto& [insn, change] : UnorderedIterable(remaining_changes)) {
+    const bool anchor_removed = m_cfg.find_insn(insn).is_end();
+    always_assert_log(
+        anchor_removed,
+        "Change anchored in a block that does not hold its anchor: %s",
+        SHOW(insn));
     change->dispose();
   }
   m_changes.clear();
 }
 
-bool CFGMutation::ChangeSet::apply(ControlFlowGraph& cfg,
+void CFGMutation::ChangeSet::apply(ControlFlowGraph& cfg,
                                    cfg::Block* block,
                                    ir_list::InstructionIterator& it) {
   always_assert_log(
@@ -289,46 +250,6 @@ bool CFGMutation::ChangeSet::apply(ControlFlowGraph& cfg,
     // any instructions.
     it = ir_list::InstructionIterable(block).end();
   }
-
-  return invalidated;
-}
-
-void CFGMutation::ChangeSet::scan(bool* throws_or_returns, bool* may_throw) {
-  auto scan_insn = [&](IRInstruction* insn) {
-    auto op = insn->opcode();
-    if (opcode::is_throw(op) || opcode::is_a_return(op)) {
-      *throws_or_returns = true;
-    } else if (opcode::may_throw(op)) {
-      *may_throw = true;
-    }
-  };
-
-  auto scan_insns = [&](const std::vector<IRInstruction*>& insns) {
-    for (auto* insn : insns) {
-      scan_insn(insn);
-    }
-  };
-
-  auto scan_variants =
-      [&](const std::vector<cfg::ControlFlowGraph::InsertVariant>&
-              insert_variants) {
-        for (const auto& insert_variant : insert_variants) {
-          if (std::holds_alternative<IRInstruction*>(insert_variant)) {
-            scan_insn(std::get<IRInstruction*>(insert_variant));
-          }
-        }
-      };
-
-  scan_insns(m_insert_before);
-  if (m_replace) {
-    scan_insns(*m_replace);
-  }
-  if (m_replace_var) {
-    scan_variants(*m_replace_var);
-  }
-  scan_insns(m_insert_after);
-  scan_variants(m_insert_before_var);
-  scan_variants(m_insert_after_var);
 }
 
 namespace {

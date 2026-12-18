@@ -191,8 +191,13 @@ class CFGMutation {
   void clear();
 
   /// Apply all the changes that have been added since the last flush or clear
-  /// (or since the mutation was created).  Changes are applied in the order
-  /// they are added to the mutation.
+  /// (or since the mutation was created).  Within one block, they apply in
+  /// instruction order, the order of their anchors in the block, because a
+  /// change can depend on the changes before it.  For example,
+  /// ControlFlowGraph::insert can copy the last source block before an
+  /// inserted instruction that may throw to the code after it, and an earlier
+  /// change may have added that source block or removed an instruction that
+  /// may throw between the two.
   void flush();
 
  private:
@@ -209,12 +214,9 @@ class CFGMutation {
     ///    after the anchor's initial position.
     ///  - Note the iterator may not be moved at all, even if the change is
     ///    applied.
-    /// Returns whether iterators were invalidated.
-    bool apply(ControlFlowGraph& cfg,
+    void apply(ControlFlowGraph& cfg,
                cfg::Block* block,
                ir_list::InstructionIterator& it);
-
-    void scan(bool* throws_or_returns, bool* may_throw);
 
     /// Accumulates changes for a specific instruction.
     /// Check \link CFGMutation::add_change \endlink for more details
@@ -285,17 +287,14 @@ class CFGMutation {
                                            ChangeSet& move_result_change);
 
   /// Removes (and logs) move-result-any* changes that overlap with primary
-  /// instruction changes. The return value indicates whether we need to do slow
-  /// (sequential) processing, as some changes may invalidate iterators or add
-  /// new blocks.
-  bool reduce_block_changes(cfg::Block* block,
-                            Changes& changes,
-                            bool* requires_slow_processing);
-  /// Apply changes by iterating over all instructions. The return value
-  /// indicates whether all changes were processed.
-  bool process_block_changes_slow(cfg::Block* block, Changes& changes);
-  /// Apply changes in any order.
-  void process_block_changes(cfg::Block* block, Changes& changes);
+  /// instruction changes. The return value indicates whether any change is
+  /// left.
+  bool reduce_block_changes(cfg::Block* block, Changes& changes);
+  /// Apply changes in instruction order, walking the block's instructions as
+  /// the changes apply. Returns whether all changes were processed. A change
+  /// is left behind when an earlier change removed its anchor or split the
+  /// block before it, and so is a change anchored in another block.
+  bool process_block_changes(cfg::Block* block, Changes& changes);
 
   cfg::ControlFlowGraph& m_cfg;
   UnorderedMap<cfg::Block*, Changes> m_changes;

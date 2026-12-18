@@ -1881,6 +1881,51 @@ bool takes_try_region_of_block_before(const Block* b) {
          b->cannot_throw() && !b->is_catch();
 }
 
+// A `TRY_END` that `insert_try_catch_markers` puts after the leading
+// move-result-pseudo of `b` makes that move-result a block of its own when the
+// linearized code becomes a CFG again: its primary instruction is in a try
+// region, so it ends its block, and a block ends after a `TRY_END`
+// (`end_of_block`). The new block runs exactly when the rest of `b` runs: its
+// only predecessor is the primary, it cannot throw, and it is the only
+// predecessor of the rest. So it gets a copy of the source block of the code
+// after the markers, the first one before an instruction that may throw: a
+// later one counts only the runs that got past that instruction. After only a
+// `TRY_START`, the move-result stays in its primary's block.
+void copy_source_block_between_move_result_and_try_marker(Block* b) {
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
+  auto first_it = b->get_first_insn();
+  if (first_it == b->end() ||
+      !opcode::is_a_move_result_pseudo(first_it->insn->opcode())) {
+    return;
+  }
+  auto marker = std::next(first_it);
+  auto after_markers = std::find_if(
+      marker, b->end(), [](const auto& mie) { return mie.type != MFLOW_TRY; });
+  if (std::none_of(marker, after_markers, [](const MethodItemEntry& mie) {
+        return mie.tentry->type == TRY_END;
+      })) {
+    return;
+  }
+  if (std::any_of(b->begin(), marker, [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_SOURCE_BLOCK;
+      })) {
+    return;
+  }
+  auto covering =
+      std::find_if(after_markers, b->end(), [](const MethodItemEntry& mie) {
+        return mie.type == MFLOW_SOURCE_BLOCK ||
+               (mie.type == MFLOW_OPCODE &&
+                opcode::may_throw(mie.insn->opcode()));
+      });
+  if (covering == b->end() || covering->type != MFLOW_SOURCE_BLOCK) {
+    return;
+  }
+  b->insert_after(first_it,
+                  source_blocks::clone_as_synthetic(covering->src_block.get()));
+}
+
 // The rule that decides whether a goto puts its target into the chain of its
 // source (see `build_chains`). Whether a block takes the try region of the
 // block before it needs a scan of its instructions, and the rule asks that for
@@ -2299,6 +2344,7 @@ void ControlFlowGraph::insert_try_catch_markers(
         insert_try_marker_between(prev, new_end, b);
       }
       active_catch = new_catch;
+      copy_source_block_between_move_result_and_try_marker(b);
     }
   }
   if (active_catch != nullptr) {

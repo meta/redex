@@ -5340,3 +5340,313 @@ TEST_F(ControlFlowTest, isUniquelyReachedViaPred) {
   ASSERT_EQ(1u, latch->preds().size());
   EXPECT_TRUE(latch->is_uniquely_reached_via_pred());
 }
+
+namespace {
+
+// A field read covered by a try region, followed by a block that starts with
+// the read's move-result-pseudo and holds an `instance-of`, which may throw,
+// without a catch edge, as ReduceBooleanBranches leaves a null test it turns
+// into `instance-of Object`. `before` goes between the move-result and the
+// `const` that the `instance-of` replaces.
+std::unique_ptr<IRCode> build_untried_instance_of_after_move_result(
+    const std::string& before) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:()Z" 0 (1.0 1.0) (1.0 1.0))
+      (.try_start c0)
+      (.src_block "LFoo;.bar:()Z" 5 (3.0 0.5) (2.0 0.5))
+      (iget-object v0 "LFoo;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      )" + before + R"(
+      (const v2 1)
+      (return v2)
+      (.try_end c0)
+
+      (.catch (c0))
+      (.src_block "LFoo;.bar:()Z" 9 (0.0 0.0) (0.0 0.0))
+      (move-exception v3)
+      (throw v3)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto ii = cfg::InstructionIterable(cfg);
+  auto it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+    return mie.insn->opcode() == OPCODE_CONST;
+  });
+  always_assert(!it.is_end());
+  auto* instance_of = new IRInstruction(OPCODE_INSTANCE_OF);
+  instance_of->set_type(DexType::make_type("Ljava/lang/Object;"))
+      ->set_src(0, 1);
+  auto* move_result = new IRInstruction(IOPCODE_MOVE_RESULT_PSEUDO);
+  move_result->set_dest(2);
+  cfg.replace_insns(it, std::vector<IRInstruction*>{instance_of, move_result});
+  return code;
+}
+
+// The block that holds the field read's move-result-pseudo, which the round
+// trip cuts off from the `instance-of` after it.
+cfg::Block* move_result_block(ControlFlowGraph& cfg) {
+  for (auto* b : cfg.blocks()) {
+    auto first = b->get_first_insn();
+    if (first != b->end() &&
+        first->insn->opcode() == IOPCODE_MOVE_RESULT_PSEUDO_OBJECT) {
+      return b;
+    }
+  }
+  return nullptr;
+}
+
+// Counts every instruction of `b`, internal ones such as move-result-pseudo
+// included, unlike `Block::num_opcodes`.
+size_t count_insns(cfg::Block* b) {
+  return std::count_if(b->begin(), b->end(), [](const MethodItemEntry& mie) {
+    return mie.type == MFLOW_OPCODE;
+  });
+}
+
+size_t count_source_blocks(ControlFlowGraph& cfg) {
+  size_t count = 0;
+  for (auto* b : cfg.blocks()) {
+    source_blocks::foreach_source_block(b, [&](auto*) { ++count; });
+  }
+  return count;
+}
+
+} // namespace
+
+// The `instance-of` block does not take the read's try region, so linearizing
+// ends the region after the leading move-result-pseudo, and the rebuilt CFG
+// makes the move-result a block of its own. That block runs exactly when the
+// rest does, so it carries a copy of the rest's source block, unknown
+// interactions included, and a second round trip adds no further copy.
+TEST_F(ControlFlowTest, move_result_cut_off_by_try_end_keeps_source_block) {
+  auto code = build_untried_instance_of_after_move_result(
+      R"((.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) ()))");
+  {
+    auto& cfg = code->cfg();
+    auto* b = move_result_block(cfg);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(cfg.get_succ_edge_of_type(b, cfg::EDGE_THROW), nullptr);
+    EXPECT_NE(source_blocks::get_first_source_block(b), nullptr);
+  }
+
+  code->clear_cfg();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* b = move_result_block(cfg);
+  ASSERT_NE(b, nullptr);
+  // The cut happened: the move-result is the block's only instruction.
+  EXPECT_EQ(count_insns(b), 1u);
+  auto* copied = source_blocks::get_first_source_block(b);
+  ASSERT_NE(copied, nullptr);
+  EXPECT_EQ(copied->id, SourceBlock::kSyntheticId);
+  ASSERT_EQ(copied->vals_size, 2u);
+  EXPECT_EQ(copied->get_val(0), std::optional<float>(3.0f));
+  EXPECT_EQ(copied->get_appear100(0), std::optional<float>(0.5f));
+  EXPECT_EQ(copied->get_val(1), std::nullopt);
+  ASSERT_EQ(b->succs().size(), 1u);
+  auto* rest = b->goes_to();
+  ASSERT_NE(rest, nullptr);
+  EXPECT_EQ(rest->preds().size(), 1u);
+  auto* original = source_blocks::get_first_source_block(rest);
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->id, 1u);
+  for (auto* block : cfg.blocks()) {
+    if (count_insns(block) != 0) {
+      EXPECT_TRUE(source_blocks::has_source_blocks(block)) << SHOW(cfg);
+    }
+  }
+
+  auto count = count_source_blocks(cfg);
+  code->clear_cfg();
+  auto once = assembler::to_string(code.get());
+  code->build_cfg();
+  EXPECT_EQ(count_source_blocks(code->cfg()), count);
+  code->clear_cfg();
+  EXPECT_EQ(assembler::to_string(code.get()), once);
+}
+
+// Without a source block after the move-result, the cut-off block gets none:
+// nothing is made up.
+TEST_F(ControlFlowTest, move_result_cut_off_by_try_end_without_source_block) {
+  auto code = build_untried_instance_of_after_move_result("");
+  code->clear_cfg();
+  code->build_cfg();
+  auto* b = move_result_block(code->cfg());
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(count_insns(b), 1u);
+  EXPECT_EQ(source_blocks::get_first_source_block(b), nullptr);
+}
+
+// Code that cannot throw between the move-result and the source block runs
+// exactly when the source block's code does, so the copy is still taken.
+TEST_F(ControlFlowTest,
+       move_result_cut_off_by_try_end_source_block_after_non_throwing_code) {
+  auto code = build_untried_instance_of_after_move_result(
+      R"((const v4 7)
+         (.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) (2.0 0.25)))");
+  code->clear_cfg();
+  code->build_cfg();
+  auto* b = move_result_block(code->cfg());
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(count_insns(b), 1u);
+  auto* copied = source_blocks::get_first_source_block(b);
+  ASSERT_NE(copied, nullptr);
+  EXPECT_EQ(copied->id, SourceBlock::kSyntheticId);
+  EXPECT_EQ(copied->get_val(0), std::optional<float>(3.0f));
+  EXPECT_EQ(copied->get_val(1), std::optional<float>(2.0f));
+  EXPECT_EQ(copied->get_appear100(1), std::optional<float>(0.25f));
+}
+
+// With `disable_violation_fixes`, the cut-off block keeps no source block, as
+// before.
+TEST_F(ControlFlowTest, move_result_cut_off_by_try_end_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto code = build_untried_instance_of_after_move_result(
+      R"((.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) (2.0 0.5)))");
+  code->clear_cfg();
+  code->build_cfg();
+  auto* b = move_result_block(code->cfg());
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(count_insns(b), 1u);
+  EXPECT_EQ(source_blocks::get_first_source_block(b), nullptr);
+}
+
+namespace {
+
+// Puts the `instance-of` block that
+// `build_untried_instance_of_after_move_result` makes into a try region of its
+// own, with a catch type that differs from the field read's: the `instance-of`
+// ends its block and gets a catch edge. With `read_in_try` false, the field
+// read loses its catch edge, so linearizing starts a try region after the
+// move-result instead of switching regions.
+void give_instance_of_its_own_try_region(ControlFlowGraph& cfg,
+                                         bool read_in_try) {
+  auto ii = cfg::InstructionIterable(cfg);
+  auto it = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+    return mie.insn->opcode() == OPCODE_INSTANCE_OF;
+  });
+  always_assert(!it.is_end());
+  auto* b = it.block();
+  cfg.split_block(it);
+  cfg::Block* handler = nullptr;
+  for (auto* block : cfg.blocks()) {
+    if (block->is_catch()) {
+      handler = block;
+    }
+  }
+  always_assert(handler != nullptr);
+  cfg.add_edge(b, handler, DexType::make_type("Ljava/lang/RuntimeException;"),
+               0);
+  if (!read_in_try) {
+    auto* read = b->preds().front()->src();
+    cfg.delete_succ_edge_if(
+        read, [](const cfg::Edge* e) { return e->type() == cfg::EDGE_THROW; });
+  }
+}
+
+void expect_cut_off_move_result_has_copy(ControlFlowGraph& cfg) {
+  auto* b = move_result_block(cfg);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(count_insns(b), 1u);
+  EXPECT_EQ(cfg.get_succ_edge_of_type(b, cfg::EDGE_THROW), nullptr);
+  auto* copied = source_blocks::get_first_source_block(b);
+  ASSERT_NE(copied, nullptr) << SHOW(cfg);
+  EXPECT_EQ(copied->id, SourceBlock::kSyntheticId);
+  EXPECT_EQ(copied->get_val(0), std::optional<float>(3.0f));
+  EXPECT_EQ(copied->get_val(1), std::optional<float>(2.0f));
+  auto* rest = b->goes_to();
+  ASSERT_NE(rest, nullptr);
+  EXPECT_NE(cfg.get_succ_edge_of_type(rest, cfg::EDGE_THROW), nullptr);
+  auto* original = source_blocks::get_first_source_block(rest);
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->id, 1u);
+}
+
+} // namespace
+
+// The read and the `instance-of` are in different try regions: linearizing
+// puts both the `TRY_END` and the `TRY_START` after the move-result, and the
+// copy goes before both.
+TEST_F(ControlFlowTest, move_result_cut_off_between_try_regions) {
+  auto code = build_untried_instance_of_after_move_result(
+      R"((.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) (2.0 0.5)))");
+  give_instance_of_its_own_try_region(code->cfg(), /* read_in_try */ true);
+  code->clear_cfg();
+  code->build_cfg();
+  expect_cut_off_move_result_has_copy(code->cfg());
+}
+
+// The read is in no try region and the `instance-of` is: linearizing puts only
+// a `TRY_START` after the move-result. The read does not end its block then,
+// so the rebuilt CFG keeps the move-result in the read's block, and no copy is
+// made.
+TEST_F(ControlFlowTest, move_result_before_try_start_stays_with_read) {
+  auto code = build_untried_instance_of_after_move_result(
+      R"((.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) (2.0 0.5)))");
+  give_instance_of_its_own_try_region(code->cfg(), /* read_in_try */ false);
+  code->clear_cfg();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  EXPECT_EQ(move_result_block(cfg), nullptr) << SHOW(cfg);
+  auto ii = cfg::InstructionIterable(cfg);
+  auto read = std::find_if(ii.begin(), ii.end(), [](const auto& mie) {
+    return mie.insn->opcode() == OPCODE_IGET_OBJECT;
+  });
+  ASSERT_FALSE(read.is_end());
+  size_t source_blocks_in_read_block = 0;
+  source_blocks::foreach_source_block(
+      read.block(), [&](auto*) { ++source_blocks_in_read_block; });
+  EXPECT_EQ(source_blocks_in_read_block, 1u) << SHOW(cfg);
+  auto* rest = read.block()->goes_to();
+  ASSERT_NE(rest, nullptr);
+  auto* original = source_blocks::get_first_source_block(rest);
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->id, 1u);
+}
+
+// A source block that comes after an instruction that may throw counts only
+// the runs that got past it, so the cut-off move-result does not take it.
+TEST_F(ControlFlowTest,
+       move_result_cut_off_by_try_end_throw_before_source_block) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (.src_block "LFoo;.bar:()Z" 0 (1.0 1.0) (1.0 1.0))
+      (.try_start c0)
+      (.src_block "LFoo;.bar:()Z" 5 (3.0 0.5) (2.0 0.5))
+      (iget-object v0 "LFoo;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v1)
+      (.try_end c0)
+      (instance-of v1 "Ljava/lang/Object;")
+      (move-result-pseudo v2)
+      (.src_block "LFoo;.bar:()Z" 1 (3.0 0.5) (2.0 0.5))
+      (return v2)
+
+      (.catch (c0))
+      (.src_block "LFoo;.bar:()Z" 9 (0.0 0.0) (0.0 0.0))
+      (move-exception v3)
+      (throw v3)
+    )
+  )");
+  code->build_cfg();
+  {
+    // Building already cuts off the move-result; merge it back, as a pass that
+    // joins the two blocks would.
+    auto& cfg = code->cfg();
+    auto* b = move_result_block(cfg);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(count_insns(b), 1u);
+    cfg.merge_blocks(b, b->goes_to());
+    ASSERT_GT(count_insns(move_result_block(cfg)), 1u);
+  }
+  code->clear_cfg();
+  code->build_cfg();
+  auto* b = move_result_block(code->cfg());
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(count_insns(b), 1u);
+  EXPECT_EQ(source_blocks::get_first_source_block(b), nullptr);
+}

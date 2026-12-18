@@ -2190,70 +2190,38 @@ struct ViolationsHelper::ViolationsHelperImpl {
     }
     case Violation::kHotNoHotPred: {
       struct HotNoHotPred : ViolationVisitorBase<HotNoHotPred> {
-        dominators::SimpleFastDominators<cfg::GraphInterface> dom;
-
         using Base = ViolationVisitorBase<HotNoHotPred>;
 
         explicit HotNoHotPred(cfg::ControlFlowGraph& cfg, bool ignore_undefined)
-            : Base(cfg, ignore_undefined), dom(cfg) {}
+            : Base(cfg, ignore_undefined) {}
 
         explicit HotNoHotPred(cfg::ControlFlowGraph& cfg,
                               ViolationBlockMap* violating_blocks,
                               bool ignore_undefined)
-            : Base(cfg, violating_blocks, ignore_undefined), dom(cfg) {}
+            : Base(cfg, violating_blocks, ignore_undefined) {}
 
         void mie_after_impl(std::ostream& os,
                             const MethodItemEntry& mie,
                             bool ignore_undefined) {
-          if (mie.type != MFLOW_SOURCE_BLOCK) {
+          if (mie.type != MFLOW_SOURCE_BLOCK ||
+              mie.src_block.get() != get_first_source_block(cur)) {
             return;
           }
 
-          if (source_blocks::has_source_block_undefined_val(
-                  mie.src_block.get()) &&
-              ignore_undefined) {
-            os << " IGNORE UNDEFINED\n";
+          if (hot_no_hot_pred(cur, ignore_undefined).violations == 0) {
             return;
           }
 
-          if (!source_blocks::has_source_block_positive_val(
-                  mie.src_block.get())) {
-            os << " NOT HOT\n";
-            return;
-          }
-
-          bool violation_found = true;
-
-          if (cur->preds().empty()) {
-            violation_found = false;
-          }
-
-          std::vector<std::string> cold_preds;
-          for (auto* predecessor : cur->preds()) {
-            auto* first_sb_pred =
-                source_blocks::get_first_source_block(predecessor->src());
-            if (source_blocks::has_source_block_positive_val(first_sb_pred) ||
-                (ignore_undefined &&
-                 source_blocks::has_source_block_undefined_val(
-                     first_sb_pred))) {
-              violation_found = false;
-              break;
-            } else {
-              if (predecessor->src() != nullptr &&
-                  violating_blocks != nullptr) {
-                cold_preds.emplace_back(
-                    "B" + std::to_string(predecessor->src()->id()));
-              }
+          if (violating_blocks != nullptr) {
+            std::vector<std::string> preds;
+            for (auto* predecessor : cur->preds()) {
+              preds.emplace_back("B" +
+                                 std::to_string(predecessor->src()->id()));
             }
+            auto& map = (*violating_blocks)[mie.src_block.get()];
+            map[Violation::kHotNoHotPred] = std::move(preds);
           }
-
-          if (violation_found) {
-            if (violating_blocks != nullptr) {
-              auto& map = (*violating_blocks)[mie.src_block.get()];
-              map[Violation::kHotNoHotPred] = cold_preds;
-            }
-            os << " !!! HOT BLOCK NO HOT PRED\n";
-          }
+          os << " !!! HOT BLOCK NO HOT PRED\n";
         }
       };
       return handle_violation<HotNoHotPred>(m, print_violations,

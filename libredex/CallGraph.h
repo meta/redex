@@ -354,6 +354,10 @@ const MethodSet& resolve_callees_in_graph(const Graph& graph,
 const MethodBag& get_callee_to_callers(const Graph& graph,
                                        const DexMethod* callee);
 
+// Whether `insn` is a virtual or interface call of one of the graph's dynamic
+// methods (`Graph::get_dynamic_methods`).
+bool invoke_calls_dynamic_method(const Graph& graph, const IRInstruction* insn);
+
 bool invoke_is_dynamic(const Graph& graph, const IRInstruction* insn);
 
 struct CallgraphStats {

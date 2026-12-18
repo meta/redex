@@ -520,6 +520,14 @@ void apply_assume_field_return_value(const MemberSpecification& field_spec,
     always_assert(type::is_boolean(member->get_type()));
     g_redex->set_field_value(member, field_val);
     break;
+  case keep_rules::AssumeReturnValue::ValueNull:
+    // A primitive field cannot hold null; the rule gives it no value.
+    if (type::is_object(member->get_type())) {
+      g_redex->set_field_value(member, field_val);
+    } else {
+      g_redex->unset_field_value(member);
+    }
+    break;
   case keep_rules::AssumeReturnValue::ValueNone:
     g_redex->unset_field_value(member);
     break;
@@ -533,6 +541,15 @@ void apply_assume_method_return_value(const MemberSpecification& method_spec,
   case keep_rules::AssumeReturnValue::ValueBool:
     always_assert(type::is_boolean(member->get_proto()->get_rtype()));
     g_redex->set_return_value(member, return_val);
+    break;
+  case keep_rules::AssumeReturnValue::ValueNull:
+    // A method returning a primitive or void cannot return null; the rule
+    // gives it no value.
+    if (type::is_object(member->get_proto()->get_rtype())) {
+      g_redex->set_return_value(member, return_val);
+    } else {
+      g_redex->unset_return_value(member);
+    }
     break;
   case keep_rules::AssumeReturnValue::ValueNone:
     g_redex->unset_return_value(member);

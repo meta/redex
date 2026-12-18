@@ -213,6 +213,9 @@ std::ostream& operator<<(std::ostream& oss, const AssumeReturnValue& asr) {
   case AssumeReturnValue::ValueType::ValueBool:
     oss << " return " << (asr.value.v == 0 ? "false" : "true");
     break;
+  case AssumeReturnValue::ValueType::ValueNull:
+    oss << " return null";
+    break;
   }
   return oss;
 }

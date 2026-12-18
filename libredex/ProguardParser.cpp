@@ -660,6 +660,11 @@ bool parse_member_specification(TokenIndex& idx,
       member_specification.return_value.value.v = 0;
       idx.next();
     }
+    if (rident == "null") {
+      member_specification.return_value.value_type =
+          AssumeReturnValue::ValueType::ValueNull;
+      idx.next();
+    }
   }
   // Make sure member specification ends with a semicolon.
   if (!gobble_semicolon(idx)) {

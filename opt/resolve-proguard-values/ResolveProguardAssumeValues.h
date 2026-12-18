@@ -29,14 +29,16 @@ class ResolveProguardAssumeValuesPass : public Pass {
 
  public:
   // This pass replaces the values that Proguard `-assumenosideeffects` and
-  // `-assumevalues` rules assume with constants. Only boolean `return` values
-  // are supported (`apply_assume_field_return_value` and
-  // `apply_assume_method_return_value` record no other kind):
+  // `-assumevalues` rules assume with constants. Only boolean values and
+  // `return null` are supported (`apply_assume_field_return_value` and
+  // `apply_assume_method_return_value` record no other kind, and record null
+  // only on members of a reference type):
   // - an `invoke-static` of a method definition that is not external has its
   //   `move-result`, if any, replaced by a const of the method's assumed
-  //   value;
-  // - an `sget-boolean` gets the field's assumed value written to its
-  //   destination register right after its `move-result-pseudo`.
+  //   value (0 for null);
+  // - an `sget-boolean` or `sget-object` gets the field's assumed value
+  //   written to its destination register right after its
+  //   `move-result-pseudo`.
   // The invoke or sget itself stays: the pass replaces only the value it
   // produces.
   //
@@ -62,9 +64,10 @@ class ResolveProguardAssumeValuesPass : public Pass {
   ResolveProguardAssumeValuesPass() : Pass("ResolveProguardAssumeValuesPass") {}
 
   std::string get_config_doc() override {
-    return "Uses boolean values from ProGuard `-assumevalues` and "
+    return "Uses boolean and null values from ProGuard `-assumevalues` and "
            "`-assumenosideeffects` rules in place of results from static "
-           "calls to methods in the app and reads of static boolean fields. "
+           "calls to methods in the app and reads of static boolean and "
+           "reference fields. "
            "It leaves the calls and reads in place; later passes can fold "
            "branches that use the constant.";
   }

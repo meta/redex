@@ -130,6 +130,7 @@ check_PROGRAMS = \
     match_test \
     materialize_null_checks_test \
     method_inline_test \
+    method_profiles_test \
     method_splitting_test \
     method_splitter_test_fixture_test \
     method_splitter_region_no_live_out_test \
@@ -509,6 +510,8 @@ match_flow_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 materialize_null_checks_test_SOURCES = MaterializeNullChecksTest.cpp
 
 method_inline_test_SOURCES = MethodInlineTest.cpp
+
+method_profiles_test_SOURCES = MethodProfilesTest.cpp
 
 tail_duplication_test_SOURCES = TailDuplicationTest.cpp
 

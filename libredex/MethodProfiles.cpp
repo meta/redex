@@ -7,6 +7,8 @@
 
 #include "MethodProfiles.h"
 
+#include <array>
+#include <cstdio>
 #include <vector>
 
 #include "Debug.h"
@@ -625,16 +627,97 @@ bool MethodProfiles::parse_metadata(std::string_view line) {
     return false;
   }
   m_interaction_counts.emplace(m_interaction_id, interaction_count);
+  m_file_trace_count = interaction_count;
   // There should only be one line of metadata per file. Once we've processed
   // it, change the parsing mode back to NONE.
   m_mode = NONE;
   return true;
 }
 
+namespace {
+
+// Whether `printed` is what the legacy method-profile writer prints as
+// `appear100` for a method that ran in `appear_count` of `traces` traces: the
+// share computed in float, with four decimals.
+bool matches_legacy_appear100(std::string_view printed,
+                              uint64_t appear_count,
+                              uint32_t traces) {
+  const float share =
+      (static_cast<float>(appear_count) * 100) / static_cast<float>(traces);
+  std::array<char, 32> buf;
+  const int len =
+      std::snprintf(buf.data(), buf.size(), "%.4f", static_cast<double>(share));
+  always_assert(len > 0 && static_cast<size_t>(len) < buf.size());
+  return printed == std::string_view(buf.data(), len);
+}
+
+// Whether `printed` reads back as the float the current writer computes: the
+// share in double, rounded to float. The writer prints the fewest digits that
+// read back as that float, so its print always passes.
+bool matches_current_appear100(std::string_view printed,
+                               uint64_t appear_count,
+                               uint32_t traces) {
+  const auto share = static_cast<float>(static_cast<double>(appear_count) *
+                                        100 / static_cast<double>(traces));
+  return detail::reads_back_as(printed, share);
+}
+
+// The `appear#` cell as a count; none if it is not a non-negative integer.
+std::optional<uint64_t> parse_appear_count(std::string_view cell) {
+  uint64_t count{0};
+  // `from_chars` reads the range [first, last), not a null-terminated string.
+  const char* first = cell.data();
+  const char* last = first + cell.size();
+  const auto [ptr, ec] = std::from_chars(first, last, count);
+  if (ec != std::errc{} || ptr != last) {
+    return std::nullopt;
+  }
+  return count;
+}
+
+// Recomputes `stats.appear_percent` from `appear#` (`count_cell`) and the
+// file's trace count `traces` when `printed`, the row's `appear100`, agrees
+// with them. The legacy writer counts traces exactly but prints `appear100`
+// with four decimals: a method called 7 times in 1 of 4,000,000 traces prints
+// 0.0000, though it ran in 0.000025% of them.
+//
+// Recomputing needs a positive `traces` and an `appear#` count of at most
+// `traces`. `printed` agrees when it matches the legacy writer's text for
+// these counts or reads back as the current writer's float for them.
+// Otherwise `stats.appear_percent` keeps the value parsed from `printed`,
+// because a hand-written `appear100` need not match its `appear#`. Either
+// way, `parse_main` drops a row whose `appear_percent` is still 0 for a
+// method with a positive `avg_call`.
+void recover_appear_percent(Stats& stats,
+                            std::string_view printed,
+                            std::string_view count_cell,
+                            std::optional<uint32_t> traces) {
+  const auto count = parse_appear_count(count_cell);
+  if (!traces || *traces == 0 || !count || *count > *traces) {
+    return;
+  }
+  if (matches_legacy_appear100(printed, *count, *traces) ||
+      matches_current_appear100(printed, *count, *traces)) {
+    stats.appear_percent = 100.0 * static_cast<double>(*count) / *traces;
+  }
+}
+
+} // namespace
+
+bool method_profiles::detail::reads_back_as(std::string_view printed,
+                                            float value) {
+  const std::string text(printed);
+  char* end = nullptr;
+  const float read = strtof(text.c_str(), &end);
+  return end == text.c_str() + text.size() && read == value;
+}
+
 std::optional<MethodProfiles::ParsedMain> MethodProfiles::parse_main_internal(
     std::string_view line) {
   always_assert(m_mode == MAIN);
   ParsedMain result;
+  std::string_view appear100_cell;
+  std::string_view appear_count_cell;
   auto parse_cell = [&](std::string_view cell, uint32_t col) -> bool {
     switch (col) {
     case INDEX:
@@ -654,10 +737,10 @@ std::optional<MethodProfiles::ParsedMain> MethodProfiles::parse_main_internal(
       return true;
     case APPEAR100:
       result.stats.appear_percent = parse_double(cell);
+      appear100_cell = cell;
       return true;
     case APPEAR_NUMBER:
-      // Don't need this raw data. appear_percent is the same thing but
-      // normalized
+      appear_count_cell = cell;
       return true;
     case AVG_CALL:
       result.stats.call_count = parse_double(cell);
@@ -689,6 +772,13 @@ std::optional<MethodProfiles::ParsedMain> MethodProfiles::parse_main_internal(
   bool success = parse_cells(line, parse_cell);
   if (!success) {
     return std::nullopt;
+  }
+  // Only this file's metadata line gives the trace count, and only for its own
+  // interaction.
+  if (!result.line_interaction_id ||
+      *result.line_interaction_id == m_interaction_id) {
+    recover_appear_percent(result.stats, appear100_cell, appear_count_cell,
+                           m_file_trace_count);
   }
   return std::move(result);
 }
@@ -823,6 +913,17 @@ bool MethodProfiles::parse_main(const std::string& line,
   auto result = parse_main_internal(line);
   if (!result) {
     return false;
+  }
+  // A method with a positive `avg_call` ran in at least one trace, so a share
+  // that is still 0 here is unknown. Drop the row, as if the profile did not
+  // list the method.
+  if (result->stats.appear_percent == 0.0 && result->stats.call_count > 0.0) {
+    // Count it where the row would have counted toward the "No valid data
+    // found" check: a resolved row of a main profile.
+    if (result->ref != nullptr && !baseline_profile_variant) {
+      m_rows_omitted++;
+    }
+    return true;
   }
   (void)apply_main_internal_result(std::move(result.value()), interaction_id,
                                    baseline_profile_variant);
@@ -1280,12 +1381,14 @@ void MethodProfiles::initialize(
   Timer t("Parsing agg_method_stats_files");
   for (const std::string& csv_filename : csv_filenames) {
     m_interaction_id = "";
+    m_file_trace_count = std::nullopt;
     m_mode = NONE;
     bool success = parse_stats_file(csv_filename, false);
     always_assert_log(success,
                       "Failed to parse %s. See stderr for more details",
                       csv_filename.c_str());
-    always_assert_log(!m_method_stats.empty(),
+    // Rows dropped for an unknown share are data, deliberately left out.
+    always_assert_log(!m_method_stats.empty() || m_rows_omitted != 0,
                       "No valid data found in the profile %s. See stderr "
                       "for more details.",
                       csv_filename.c_str());
@@ -1293,12 +1396,13 @@ void MethodProfiles::initialize(
   // Parse csv files that are only used in baseline profile variants
   for (const std::string& csv_filename : baseline_profile_csv_filenames) {
     m_interaction_id = "";
+    m_file_trace_count = std::nullopt;
     m_mode = NONE;
     bool success = parse_stats_file(csv_filename, true);
     always_assert_log(success,
                       "Failed to parse %s. See stderr for more details",
                       csv_filename.c_str());
-    always_assert_log(!m_method_stats.empty(),
+    always_assert_log(!m_method_stats.empty() || m_rows_omitted != 0,
                       "No valid data found in the profile %s. See stderr "
                       "for more details.",
                       csv_filename.c_str());

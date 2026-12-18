@@ -1512,6 +1512,10 @@ def get_compression_list() -> typing.List[CompressionEntry]:
             "redex-instrument-metadata.zip",
             "redex-instrument-checksum.txt",
             CompressionLevel.BETTER,  # Not as time-sensitive.
+            # Same members, for consumers that read zstd. DEFAULT (zstd 12),
+            # not BETTER (22): higher levels cost far more build time for a
+            # small size gain.
+            [("redex-instrument-metadata.tar.zst", CompressionLevel.DEFAULT)],
         ),
         CompressionEntry(
             "Redex Class Sizes",

@@ -10,6 +10,7 @@
 
 import argparse
 import hashlib
+import io
 import logging
 import lzma
 import multiprocessing
@@ -50,19 +51,16 @@ class CompressionEntry(typing.NamedTuple):
     output_name: typing.Optional[str]
     checksum_name: typing.Optional[str]
     compression_level: CompressionLevel
+    # More archives of the same inputs, as (name, level) pairs. Each holds the
+    # same members as `output_name`, including the checksum member, in the
+    # format its extension names. They belong to one entry, not to entries of
+    # their own, because entries run in parallel: another entry could read the
+    # inputs after this one removed them. Requires `output_name`.
+    extra_outputs: typing.Sequence[typing.Tuple[str, CompressionLevel]] = ()
 
     # For pickling.
     def without_filter(self) -> "CompressionEntry":
-        return CompressionEntry(
-            self.name,
-            None,
-            self.remove_source,
-            self.file_list_must,
-            self.file_list_may,
-            self.output_name,
-            self.checksum_name,
-            self.compression_level,
-        )
+        return self._replace(filter_fn=None)
 
 
 class _Compressor(ABC):
@@ -248,6 +246,56 @@ class _ZstdCompressor(_Compressor):
         raise RuntimeError("Cannot add file content with zstd.")
 
 
+# Writes a tar archive compressed with zstandard, if available. The tar is
+# written as a stream (mode "w|"): the zstandard writer cannot seek.
+class _TarZstdCompressor(_Compressor):
+    def __init__(
+        self,
+        tar_zstd_path: str,
+        checksum_name: typing.Optional[str],
+        compression_level: CompressionLevel,
+    ) -> None:
+        super().__init__(checksum_name)
+        # Late import so Redex does not hard-depend on zstd
+        try:
+            import zstandard as zstd
+        except ImportError:
+            self._ok: bool = False
+            return
+        self._ok = True
+        level = _ZstdCompressor._get_compress_level(compression_level)
+        try:
+            cctx = zstd.ZstdCompressor(level=level, threads=-1)
+        except zstd.ZstdError:
+            # Sometimes the threads argument is unsupported. Try again without
+            cctx = zstd.ZstdCompressor(level=level)
+        # Closing the writer ends the zstd frame and closes the file.
+        self.writer: typing.BinaryIO = cctx.stream_writer(open(tar_zstd_path, "wb"))
+        self.tarfile: tarfile.TarFile = tarfile.open(fileobj=self.writer, mode="w|")
+
+    def ok(self) -> bool:
+        return self._ok
+
+    def _handle_file_impl(self, file_path: str, file_name: str) -> None:
+        assert self.ok()
+        with open(file_path, "rb") as f_in:
+            info = self.tarfile.gettarinfo(arcname=file_name, fileobj=f_in)
+            self.tarfile.addfile(info, fileobj=f_in)
+
+    def _finalize_impl(self) -> None:
+        assert self.ok()
+        # Closing a tarfile leaves a `fileobj` it was given open.
+        self.tarfile.close()
+        self.writer.close()
+
+    def _add_file_content(self, name: str, content: str) -> None:
+        assert self.ok()
+        data = content.encode("utf-8")
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        self.tarfile.addfile(info, fileobj=io.BytesIO(data))
+
+
 def _get_xz_compress_level(
     compression_level: CompressionLevel,
 ) -> typing.Tuple[str, int]:
@@ -297,6 +345,49 @@ def _warning_timer(name: str, threshold: float) -> typing.Generator[int, None, N
             LOGGER.debug("Needed %fs to compress.", end_time - start_time)
 
 
+# The compressor for the archive format `output_name`'s extension names, or
+# None when that format needs zstd and zstd is not available.
+def _make_archive_compressor(
+    trg_dir: str,
+    output_name: str,
+    checksum_name: typing.Optional[str],
+    compression_level: CompressionLevel,
+) -> typing.Optional[_Compressor]:
+    name = os.path.join(trg_dir, output_name)
+    if name.endswith(".tar.xz"):
+        return _TarXzCompressor(name, checksum_name, compression_level)
+    if name.endswith(".zip"):
+        return _ZipCompressor(name, checksum_name, compression_level)
+    if name.endswith(".tar.zst"):
+        compressor = _TarZstdCompressor(name, checksum_name, compression_level)
+    elif name.endswith(".zst"):
+        compressor = _ZstdCompressor(name, checksum_name, compression_level)
+    else:
+        raise RuntimeError(f"No archive format for {output_name}")
+    if not compressor.ok():
+        LOGGER.warning("zstd not available, skipping compression to %s", output_name)
+        return None
+    return compressor
+
+
+# Adds every input to every archive, in the same order. A directory input adds
+# the files directly in it.
+def _add_inputs(
+    compressors: typing.List[_Compressor], inputs: typing.List[str], src_dir: str
+) -> None:
+    for f in inputs:
+        f_full = os.path.join(src_dir, f)
+        if os.path.isdir(f_full):
+            # We do not support recursion.
+            with os.scandir(f_full) as it:
+                files = [(e.path, os.path.join(f, e.name)) for e in it if e.is_file()]
+        else:
+            files = [(f_full, f)]
+        for path, name in files:
+            for c in compressors:
+                c.handle_file(path, name)
+
+
 def _compress(
     data: typing.Tuple[CompressionEntry, str, str, argparse.Namespace],
 ) -> None:
@@ -317,45 +408,27 @@ def _compress(
         # one file.
 
         if item.output_name is not None:
-            name = os.path.join(trg_dir, item.output_name)
-            # Compress to archive.
-            compressor = None
-            if name.endswith(".tar.xz"):
-                compressor = _TarXzCompressor(
-                    name, item.checksum_name, item.compression_level
+            # Compress to archives. If the main archive needs zstd and zstd is
+            # missing, the entry is skipped and its inputs are kept; an extra
+            # archive that needs zstd is just not written.
+            compressor = _make_archive_compressor(
+                trg_dir, item.output_name, item.checksum_name, item.compression_level
+            )
+            if compressor is None:
+                return
+            compressors = [compressor]
+            for extra_name, extra_level in item.extra_outputs:
+                extra = _make_archive_compressor(
+                    trg_dir, extra_name, item.checksum_name, extra_level
                 )
-            elif name.endswith(".zip"):
-                compressor = _ZipCompressor(
-                    name, item.checksum_name, item.compression_level
-                )
-            elif name.endswith(".zst"):
-                compressor = _ZstdCompressor(
-                    name, item.checksum_name, item.compression_level
-                )
-                if not compressor.ok():
-                    LOGGER.warning(
-                        "zstd not available, skipping compression to %s",
-                        item.output_name,
-                    )
-                    return
-            assert compressor is not None
+                if extra is not None:
+                    compressors.append(extra)
 
-            for f in inputs:
-                f_full = os.path.join(src_dir, f)
-                if os.path.isdir(f_full):
-                    # We do not support recursion.
-                    with os.scandir(f_full) as it:
-                        for sub_f in it:
-                            if sub_f.is_file():
-                                compressor.handle_file(
-                                    sub_f.path,
-                                    os.path.join(f, sub_f.name),
-                                )
-                else:
-                    compressor.handle_file(f_full, f)
-
-            compressor.finalize()
+            _add_inputs(compressors, inputs, src_dir)
+            for c in compressors:
+                c.finalize()
         else:
+            assert not item.extra_outputs
             assert len(item.file_list_must) + len(item.file_list_may) == 1
             # Can also not use checksum.
             assert not item.checksum_name

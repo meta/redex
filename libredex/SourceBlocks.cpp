@@ -7,9 +7,11 @@
 
 #include "SourceBlocks.h"
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -1143,7 +1145,14 @@ void scale_source_blocks(cfg::Block* block) {
   // After duplicating hot successors, some originally hot blocks may no
   // longer be reachable from hot blocks. We'll mark them as cold here.
 
-  // Note that while the currently implemented "scaling" approach via min/max
+  // A block runs only when one of its predecessors hands control to it. So it
+  // runs at most as often as all of them together, and it appears in at most
+  // the sum of their appearances (capped at 100). The largest predecessor is no
+  // bound: predecessors that run in different traces add up. With
+  // `disable_violation_fixes` set, the largest predecessor bounds the block, as
+  // before.
+
+  // Note that while the currently implemented "scaling" approach via min/sum
   // works well when we only consider binary hit-count state values (0 = cold,
   // >0 = hot), and that it doesn't do actual proper scaling yet. A practical
   // problem for that is that we don't know the hotness of edges, and thus
@@ -1159,8 +1168,16 @@ void scale_source_blocks(cfg::Block* block) {
   SourceBlock limit_sb(*template_sb);
   limit_sb.fill(SourceBlock::Val(0, 0));
 
+  // Per interaction, the predecessors' values and appearances, summed below in
+  // ascending order, so that the bound does not depend on the order of the
+  // predecessors.
+  std::vector<std::vector<float>> vals(limit_sb.vals_size);
+  std::vector<std::vector<float>> appear100s(limit_sb.vals_size);
+  // A predecessor with several edges into `block` (switch cases sharing a
+  // target) still hands control to it at most once per execution.
+  UnorderedSet<cfg::Block*> counted_preds;
   for (auto* pred : block->preds()) {
-    if (pred->src() == nullptr) {
+    if (pred->src() == nullptr || !counted_preds.emplace(pred->src()).second) {
       continue;
     }
 
@@ -1170,9 +1187,32 @@ void scale_source_blocks(cfg::Block* block) {
       return;
     }
 
-    // `SourceBlock::max` is a bit dubious, as the appear100 values really
-    // represent a set
-    limit_sb.max(*pred_sb);
+    if (g_redex->disable_violation_fixes) {
+      limit_sb.max(*pred_sb);
+      continue;
+    }
+    const size_t len = std::min(limit_sb.vals_size, pred_sb->vals_size);
+    for (size_t i = 0; i != len; ++i) {
+      const auto& pred_val = pred_sb->get_at(i);
+      if (!pred_val) {
+        continue;
+      }
+      vals[i].push_back(pred_val->val);
+      appear100s[i].push_back(pred_val->appear100);
+    }
+  }
+  if (!g_redex->disable_violation_fixes) {
+    auto sum_ascending = [](std::vector<float>& xs) {
+      std::sort(xs.begin(), xs.end());
+      return std::accumulate(xs.begin(), xs.end(), 0.0);
+    };
+    for (size_t i = 0; i != limit_sb.vals_size; ++i) {
+      const double val_sum = sum_ascending(vals[i]);
+      const double appear100_sum = sum_ascending(appear100s[i]);
+      limit_sb.set_at(i, SourceBlock::Val(static_cast<float>(val_sum),
+                                          static_cast<float>(
+                                              std::min(100.0, appear100_sum))));
+    }
   }
   source_blocks::foreach_source_block(block,
                                       [&](auto* sb) { sb->min(limit_sb); });

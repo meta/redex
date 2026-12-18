@@ -504,6 +504,10 @@ size_t record_code_reference(const Scope& scope,
   AtomicStatCounter<size_t> type_like_string_refs{0};
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     auto& cfg = code.cfg();
+    // Counted per method and added once, as the other walks add once per
+    // field or annotation: an add per instruction to the shared counter makes
+    // every thread wait for its cache line.
+    size_t method_type_like_string_refs{0};
     // Built only for methods with a class literal, which most methods lack.
     Lazy<live_range::DefUseChains> def_use_chains([&cfg] {
       return live_range::MoveAwareChains(
@@ -596,7 +600,7 @@ size_t record_code_reference(const Scope& scope,
       // code loads by name.
       std::vector<const DexString*> strings;
       insn->gather_strings(strings);
-      type_like_string_refs += record_type_like_strings(
+      method_type_like_string_refs += record_type_like_strings(
           strings, record_type_like_string_refs, dont_merge_status);
       for_each_method_handle(insn, [&](const DexMethodHandle* method_handle) {
         record_method_handle_value(method_handle, method, dont_merge_status);
@@ -607,6 +611,9 @@ size_t record_code_reference(const Scope& scope,
         record_dont_merge_state(method->get_class(), kStrict,
                                 dont_merge_status);
       }
+    }
+    if (method_type_like_string_refs != 0) {
+      type_like_string_refs += method_type_like_string_refs;
     }
   });
   return type_like_string_refs.load();

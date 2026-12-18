@@ -265,3 +265,57 @@ TEST_F(ResolveProguardAssumeValuesTest, field_simple_bool_with_no_rule) {
   )";
   test(code_str, expected_str);
 }
+
+TEST_F(ResolveProguardAssumeValuesTest, method_null) {
+  DexClass* classA = create_class_local("LCls;");
+  auto* method = DexMethod::make_method("LCls;.config:()Ljava/lang/Object;")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  method->set_code(std::make_unique<IRCode>(method, 1));
+  classA->add_method(method);
+  keep_rules::AssumeReturnValue val;
+  val.value_type = keep_rules::AssumeReturnValue::ValueType::ValueNull;
+  g_redex->set_return_value(method, val);
+  const auto& code_str = R"(
+    (
+      (invoke-static () "LCls;.config:()Ljava/lang/Object;")
+      (move-result-object v0)
+      (return-object v0)
+    )
+  )";
+  const auto& expected_str = R"(
+    (
+      (invoke-static () "LCls;.config:()Ljava/lang/Object;")
+      (const v0 0)
+      (return-object v0)
+    )
+  )";
+  test(code_str, expected_str);
+}
+
+TEST_F(ResolveProguardAssumeValuesTest, field_null) {
+  DexClass* classA = create_class_local("LCls;");
+  auto* field = dynamic_cast<DexField*>(
+      DexField::make_field("LCls;.f:Ljava/lang/Object;"));
+  field->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                       DexEncodedValue::zero_for_type(field->get_type()));
+  classA->add_field(field);
+  keep_rules::AssumeReturnValue val;
+  val.value_type = keep_rules::AssumeReturnValue::ValueType::ValueNull;
+  g_redex->set_field_value(field, val);
+  const auto& code_str = R"(
+    (
+      (sget-object "LCls;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+    )
+  )";
+  const auto& expected_str = R"(
+    (
+      (sget-object "LCls;.f:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (const v0 0)
+      (return-object v0)
+    )
+  )";
+  test(code_str, expected_str);
+}

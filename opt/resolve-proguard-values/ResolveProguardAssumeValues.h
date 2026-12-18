@@ -46,7 +46,8 @@ class ResolveProguardAssumeValuesPass : public Pass {
   //    CONST v0, 0
   //
   // TODO: Extend this (with Proguard parsing) to support the following:
-  //  We currently support boolean return values only.  This could be extended.
+  //  We currently support boolean return values and `return null` only.  This
+  //  could be extended.
   //  We also does not support setting field values like
   //  -assumenosideeffects class
   //  kotlinx.coroutines.internal.MainDispatcherLoader {

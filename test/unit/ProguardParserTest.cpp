@@ -1030,6 +1030,34 @@ TEST(ProguardParserTest, assumenosideeffects_with_value) {
   }
 }
 
+TEST(ProguardParserTest, assume_rules_with_null_value) {
+  ProguardConfiguration config;
+  std::istringstream ss(R"(
+    -assumenosideeffects class * {
+      static androidx.compose.animation.LookaheadAnimationVisualDebugConfig *(...) return null;
+    }
+    -assumevalues class Foo { static java.lang.Object bar return null; }
+)");
+  auto stats = proguard_parser::parse(ss, &config);
+  ASSERT_TRUE(config.ok);
+  EXPECT_EQ(stats.parse_errors, 0u);
+
+  ASSERT_EQ(config.assumenosideeffects_rules.size(), 1);
+  const auto& methods = (*config.assumenosideeffects_rules.elements().begin())
+                            ->class_spec.methodSpecifications;
+  ASSERT_EQ(methods.size(), 1);
+  EXPECT_EQ(methods[0].return_value.value_type,
+            keep_rules::AssumeReturnValue::ValueNull);
+
+  ASSERT_EQ(config.assumevalues_rules.size(), 1);
+  const auto& fields = (*config.assumevalues_rules.elements().begin())
+                           ->class_spec.fieldSpecifications;
+  ASSERT_EQ(fields.size(), 1);
+  EXPECT_EQ(fields[0].name, "bar");
+  EXPECT_EQ(fields[0].return_value.value_type,
+            keep_rules::AssumeReturnValue::ValueNull);
+}
+
 TEST(ProguardParserTest, assumenosideeffects_with_field_value) {
   {
     ProguardConfiguration config;

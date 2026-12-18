@@ -234,3 +234,52 @@ TEST_F(ProguardMatcherTest, any_args_many_reference_params) {
   EXPECT_TRUE(config->rstate.assumenosideeffects());
   EXPECT_FALSE(other->rstate.assumenosideeffects());
 }
+
+// `return null` gives a member of a reference type the value null. A member of
+// a primitive type cannot hold null, so the rule gives it no value.
+TEST_F(ProguardMatcherTest, assume_null_value) {
+  constexpr auto rules =
+      "-assumenosideeffects class * {\n"
+      "  static androidx.compose.animation."
+      "LookaheadAnimationVisualDebugConfig *(...) return null;\n"
+      "}\n"
+      "-assumevalues class Foo {\n"
+      "  static int count() return null;\n"
+      "  static java.lang.Object obj return null;\n"
+      "}\n";
+  ProguardConfiguration pg_config;
+  std::istringstream rule_text(rules);
+  auto stats = proguard_parser::parse(rule_text, &pg_config);
+  ASSERT_EQ(stats.parse_errors, 0u);
+
+  ClassCreator cc{DexType::make_type("LFoo;")};
+  cc.set_super(type::java_lang_Object());
+  auto* config = DexMethod::make_method(
+                     "LFoo;.config:()Landroidx/compose/animation/"
+                     "LookaheadAnimationVisualDebugConfig;")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                                     /* is_virtual */ false);
+  auto* count = DexMethod::make_method("LFoo;.count:()I")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_NATIVE,
+                                    /* is_virtual */ false);
+  auto* obj = DexField::make_field("LFoo;.obj:Ljava/lang/Object;")
+                  ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  cc.add_method(config);
+  cc.add_method(count);
+  cc.add_field(obj);
+  Scope scope{cc.create()};
+
+  ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  process_proguard_rules(pg_map, scope, /* external_classes */ {}, pg_config,
+                         /* keep_all_annotation_classes */ true);
+
+  EXPECT_TRUE(config->rstate.assumenosideeffects());
+  auto* config_value = g_redex->get_return_value(config);
+  ASSERT_NE(config_value, nullptr);
+  EXPECT_EQ(config_value->value_type, keep_rules::AssumeReturnValue::ValueNull);
+  EXPECT_EQ(g_redex->get_return_value(count), nullptr);
+  auto* obj_value = g_redex->get_field_value(obj);
+  ASSERT_NE(obj_value, nullptr);
+  EXPECT_EQ(obj_value->value_type, keep_rules::AssumeReturnValue::ValueNull);
+}

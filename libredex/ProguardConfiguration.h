@@ -20,12 +20,14 @@
 
 namespace keep_rules {
 
-// To hold the value in -assumenosideeffects with value.
+// The value that a `return` clause of an -assumenosideeffects or -assumevalues
+// member specification gives: a boolean (`value.v` is 0 or 1), null, or none.
 struct AssumeReturnValue {
   AssumeReturnValue() : value_type(ValueNone) {}
   enum ValueType {
     ValueBool,
     ValueNone,
+    ValueNull,
   } value_type;
   union Value {
     int v;

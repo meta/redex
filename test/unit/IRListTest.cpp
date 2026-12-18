@@ -6,15 +6,20 @@
  */
 
 #include <gtest/gtest.h>
+#include <memory>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "CppUtil.h"
 #include "Debug.h"
 #include "DexInstruction.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "IRList.h"
 #include "IROpcode.h"
+#include "RedexContext.h"
 #include "RedexTest.h"
 
 class IRListTest : public RedexTest {};
@@ -280,4 +285,89 @@ TEST_F(IRListTest, reversed_instruction_iterable) {
 
   IRList empty;
   EXPECT_TRUE(InstructionIterable(empty).reversed().empty());
+}
+
+namespace {
+
+// A source block of `method` (a callee's copy or a caller's original).
+std::unique_ptr<SourceBlock> make_source_block(const char* method,
+                                               uint32_t id,
+                                               float val) {
+  return std::make_unique<SourceBlock>(
+      DexString::make_string(method), id,
+      std::vector<SourceBlock::Val>{SourceBlock::Val(val, 1)});
+}
+
+// The source blocks left after merging a source block with the one right
+// after it, as (method, id, count).
+std::vector<std::tuple<std::string, uint32_t, float>> merge_two(
+    std::unique_ptr<SourceBlock> first,
+    std::unique_ptr<SourceBlock> second,
+    IRList::ConsecutiveStyle style) {
+  IRList list;
+  list.push_back(*new MethodItemEntry(std::move(first)));
+  list.push_back(*new MethodItemEntry(std::move(second)));
+  list.push_back(*new MethodItemEntry(new IRInstruction(OPCODE_RETURN_VOID)));
+  list.chain_consecutive_source_blocks(style);
+  std::vector<std::tuple<std::string, uint32_t, float>> result;
+  for (auto& mie : list) {
+    if (mie.type == MFLOW_SOURCE_BLOCK) {
+      result.emplace_back(mie.src_block->src->str_copy(), mie.src_block->id,
+                          mie.src_block->get_val(0).value_or(-1));
+    }
+  }
+  list.insn_clear_and_dispose();
+  return result;
+}
+
+} // namespace
+
+// A synthetic copy merged with an original source block after it keeps the
+// original's identity, its method and id: `kMax` keeps the max of the counts,
+// and `kDrop` keeps the original whole.
+TEST_F(IRListTest, merging_copy_with_original_keeps_original_identity) {
+  using Style = IRList::ConsecutiveStyle;
+  using Result = std::vector<std::tuple<std::string, uint32_t, float>>;
+  constexpr auto kSynthetic = SourceBlock::kSyntheticId;
+  constexpr const char* kCallee = "LCallee;.f:()V";
+  constexpr const char* kCaller = "LCaller;.m:()V";
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.5f),
+                      make_source_block(kCaller, 2, 0.25f), Style::kMax),
+            (Result{{kCaller, 2, 0.5f}}));
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.5f),
+                      make_source_block(kCaller, 2, 0.25f), Style::kDrop),
+            (Result{{kCaller, 2, 0.25f}}));
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.25f),
+                      make_source_block(kCaller, 2, 0.5f), Style::kMax),
+            (Result{{kCaller, 2, 0.5f}}));
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.25f),
+                      make_source_block(kCaller, 2, 0.5f), Style::kDrop),
+            (Result{{kCaller, 2, 0.5f}}));
+  // An original first keeps its identity, as before.
+  EXPECT_EQ(merge_two(make_source_block(kCaller, 1, 0.5f),
+                      make_source_block(kCaller, 2, 0.25f), Style::kMax),
+            (Result{{kCaller, 1, 0.5f}}));
+  EXPECT_EQ(merge_two(make_source_block(kCaller, 1, 0.5f),
+                      make_source_block(kCallee, kSynthetic, 0.75f),
+                      Style::kMax),
+            (Result{{kCaller, 1, 0.75f}}));
+}
+
+// With `disable_violation_fixes`, the first source block keeps its identity
+// even when it is a synthetic copy, as before: `kDrop` keeps it whole, and
+// `kMax` keeps its identity with the max of the counts.
+TEST_F(IRListTest, merging_copy_with_original_without_fixes_keeps_the_first) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  using Style = IRList::ConsecutiveStyle;
+  using Result = std::vector<std::tuple<std::string, uint32_t, float>>;
+  constexpr auto kSynthetic = SourceBlock::kSyntheticId;
+  constexpr const char* kCallee = "LCallee;.f:()V";
+  constexpr const char* kCaller = "LCaller;.m:()V";
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.25f),
+                      make_source_block(kCaller, 2, 0.5f), Style::kMax),
+            (Result{{kCallee, kSynthetic, 0.5f}}));
+  EXPECT_EQ(merge_two(make_source_block(kCallee, kSynthetic, 0.25f),
+                      make_source_block(kCaller, 2, 0.5f), Style::kDrop),
+            (Result{{kCallee, kSynthetic, 0.25f}}));
 }

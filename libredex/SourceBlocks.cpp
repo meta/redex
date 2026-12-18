@@ -1183,8 +1183,8 @@ void scale_source_blocks(cfg::Block* block) {
   // predecessors.
   std::vector<std::vector<float>> vals(limit_sb.vals_size);
   std::vector<std::vector<float>> appear100s(limit_sb.vals_size);
-  // An interaction in which some predecessor has no value, because it is
-  // unknown or past the end of that predecessor's values, has no bound: that
+  // An interaction in which no source block of some predecessor has a value,
+  // because each is unknown or past the end of its values, has no bound: that
   // predecessor may hand control to `block` any number of times there.
   std::vector<bool> unbounded(limit_sb.vals_size, false);
   // A predecessor with several edges into `block` (switch cases sharing a
@@ -1205,10 +1205,23 @@ void scale_source_blocks(cfg::Block* block) {
       limit_sb.max(*pred_sb);
       continue;
     }
+    // Control enters a block only at its top, so each of its source blocks
+    // runs at least as often as any later one. In each interaction, the last
+    // of the predecessor's source blocks with a value there bounds what it
+    // hands to `block`; an unknown one after it says nothing.
+    auto pred_sbs = source_blocks::gather_source_blocks(pred->src());
+    // `pred_sb` heads the last entry; the rest of its chain is not read.
+    pred_sbs.erase(
+        std::next(std::find(pred_sbs.begin(), pred_sbs.end(), pred_sb)),
+        pred_sbs.end());
     for (size_t i = 0; i != limit_sb.vals_size; ++i) {
-      const SourceBlock::Val pred_val = i < pred_sb->vals_size
-                                            ? pred_sb->get_at(i)
-                                            : SourceBlock::Val::none();
+      SourceBlock::Val pred_val = SourceBlock::Val::none();
+      for (auto it = pred_sbs.rbegin(); it != pred_sbs.rend() && !pred_val;
+           ++it) {
+        if (i < (*it)->vals_size) {
+          pred_val = (*it)->get_at(i);
+        }
+      }
       if (!pred_val) {
         unbounded[i] = true;
         continue;

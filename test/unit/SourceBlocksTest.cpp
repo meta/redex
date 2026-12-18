@@ -1340,9 +1340,17 @@ namespace {
 
 // The values of a join's source block, initially `join`, after
 // `scale_source_blocks`, when it is reached from two arms whose source blocks
-// have the values `arm1` and `arm2`.
+// have the values `arm1` and `arm2`. A non-empty `arm1_tail` gives the first
+// arm a second source block, after its call, with those values.
 std::vector<SourceBlock::Val> scaled_join_after_two_arms(
-    const std::string& arm1, const std::string& arm2, const std::string& join) {
+    const std::string& arm1,
+    const std::string& arm2,
+    const std::string& join,
+    const std::string& arm1_tail = "") {
+  const std::string tail =
+      arm1_tail.empty()
+          ? ""
+          : R"((.src_block "LFoo;.bar:(I)V" 4 )" + arm1_tail + ")";
   auto code = assembler::ircode_from_string(
       R"((
         (load-param v0)
@@ -1351,6 +1359,8 @@ std::vector<SourceBlock::Val> scaled_join_after_two_arms(
         (.src_block "LFoo;.bar:(I)V" 1 )" +
       arm1 + R"()
         (invoke-static () "LFoo;.f:()V")
+        )" +
+      tail + R"(
         (goto :join)
         (:arm2)
         (.src_block "LFoo;.bar:(I)V" 2 )" +
@@ -1400,6 +1410,27 @@ TEST_F(SourceBlocksTest,
   ASSERT_EQ(vals.size(), 2u);
   EXPECT_EQ(vals[0], SourceBlock::Val(0, 0));
   EXPECT_EQ(vals[1], SourceBlock::Val(5, 100));
+}
+
+// A predecessor's source block after its call is unknown in both
+// interactions. In the first, the predecessor's entry is known cold, so it
+// hands control to the join at most 0 times there: the join is bounded by the
+// other arm alone. In the second, the other arm is unknown, so the join keeps
+// its value.
+TEST_F(SourceBlocksTest, scale_source_blocks_bounds_by_last_known_value) {
+  auto vals = scaled_join_after_two_arms("(0 0) (1 10)", "(1 20) ()",
+                                         "(5 100) (5 100)", "() ()");
+  ASSERT_EQ(vals.size(), 2u);
+  EXPECT_EQ(vals[0], SourceBlock::Val(1, 20));
+  EXPECT_EQ(vals[1], SourceBlock::Val(5, 100));
+}
+
+// A predecessor's last known value is its bound, not a larger earlier one.
+TEST_F(SourceBlocksTest, scale_source_blocks_reads_last_source_block_first) {
+  auto vals =
+      scaled_join_after_two_arms("(3 30)", "(1 20)", "(5 100)", "(1 10)");
+  ASSERT_EQ(vals.size(), 1u);
+  EXPECT_EQ(vals[0], SourceBlock::Val(2, 30));
 }
 
 // A predecessor with fewer values than the join has no value for the

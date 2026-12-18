@@ -625,3 +625,161 @@ TEST_F(TailDuplicationTest, no_explosion) {
   ))");
   EXPECT_CODE_EQ(method->get_code(), expected_code.get());
 }
+
+namespace {
+
+// A hot tail shared by a hot arm and a cold arm whose last source block, after
+// its call, has an unknown value. `cold_entry` is the cold arm's entry value.
+std::string tail_after_arm_with_unknown_end(const std::string& cold_entry) {
+  return R"(
+    (method (public static) "LTail;.duplication:(Z)Ljava/lang/Object;"
+      (
+        (load-param v0)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 0 (1.0 1.0))
+        (if-eqz v0 :cold)
+
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 1 (1.0 1.0))
+        (invoke-static () "LFoo;.hot:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 2 (1.0 1.0))
+
+        (:common)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 3 (1.0 1.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (1.0 1.0))
+        (return-object v1)
+
+        (:cold)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 5 )" +
+         cold_entry + R"()
+        (invoke-static () "LFoo;.cold:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 6 ())
+        (goto :common)
+      )
+    )
+  )";
+}
+
+} // namespace
+
+TEST_F(TailDuplicationTest, bound_by_cold_entry_of_remaining_pred) {
+  // The hot arm gets its own copy of the tail. The tail itself is left to the
+  // cold arm, whose entry ran 0 times, so its unknown end ran 0 times too: the
+  // tail is cold.
+  auto* method = assembler::method_from_string(
+      tail_after_arm_with_unknown_end("(0.0 0.0)"));
+
+  size_t new_blocks = make_hot_tails_unique(method);
+
+  ASSERT_EQ(new_blocks, 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+  (
+        (load-param v0)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 0 (1.0 1.0))
+        (if-eqz v0 :cold)
+
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 1 (1.0 1.0))
+        (invoke-static () "LFoo;.hot:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 2 (1.0 1.0))
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 3 (1.0 1.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (1.0 1.0))
+        (return-object v1)
+
+        (:cold)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 5 (0.0 0.0))
+        (invoke-static () "LFoo;.cold:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 6 ())
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 3 (0.0 0.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (0.0 0.0))
+        (return-object v1)
+  ))");
+  EXPECT_CODE_EQ(method->get_code(), expected_code.get());
+}
+
+TEST_F(TailDuplicationTest, shrink_keeps_cold_arm_end_cold) {
+  // Shrinking merges the cold arm with its tail, so the arm's unknown end and
+  // the tail's head fold into one source block, which takes the tail's known
+  // value. The tail must not still carry the hot arm's runs then.
+  auto* method = assembler::method_from_string(
+      tail_after_arm_with_unknown_end("(0.0 0.0)"));
+
+  size_t new_blocks = make_hot_tails_unique(method, /* shrink */ true);
+
+  ASSERT_EQ(new_blocks, 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+  (
+        (load-param v0)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 0 (1.0 1.0))
+        (if-eqz v0 :cold)
+
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 1 (1.0 1.0))
+        (invoke-static () "LFoo;.hot:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 2 (1.0 1.0))
+
+        (:common)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4294967295 (1.0 1.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (1.0 1.0))
+        (return-object v1)
+
+        (:cold)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 5 (0.0 0.0))
+        (invoke-static () "LFoo;.cold:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 6 (0.0 0.0))
+        (goto :common)
+  ))");
+  EXPECT_CODE_EQ(method->get_code(), expected_code.get());
+}
+
+TEST_F(TailDuplicationTest, no_bound_by_unknown_remaining_pred) {
+  // When none of the cold arm's source blocks has a value, it may hand control
+  // to the tail any number of times: the tail keeps its value.
+  auto* method =
+      assembler::method_from_string(tail_after_arm_with_unknown_end("()"));
+
+  size_t new_blocks = make_hot_tails_unique(method);
+
+  ASSERT_EQ(new_blocks, 1);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+  (
+        (load-param v0)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 0 (1.0 1.0))
+        (if-eqz v0 :cold)
+
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 1 (1.0 1.0))
+        (invoke-static () "LFoo;.hot:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 2 (1.0 1.0))
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 3 (1.0 1.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (1.0 1.0))
+        (return-object v1)
+
+        (:cold)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 5 ())
+        (invoke-static () "LFoo;.cold:()Ljava/lang/Object;")
+        (move-result-object v2)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 6 ())
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 3 (1.0 1.0))
+        (check-cast v2 "LBar;")
+        (move-result-pseudo-object v1)
+        (.src_block "LTail;.duplication:(Z)Ljava/lang/Object;" 4 (1.0 1.0))
+        (return-object v1)
+  ))");
+  EXPECT_CODE_EQ(method->get_code(), expected_code.get());
+}

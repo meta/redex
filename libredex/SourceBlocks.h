@@ -303,13 +303,16 @@ inline void set_vals(SourceBlock& dst, const SourceBlock& from) {
 }
 
 // Bounds every source block of `block`, per interaction, by what its
-// predecessors can hand to it: the sum of their last source blocks' values,
-// and of their appearances capped at 100. An interaction in which some
+// predecessors can hand to it: the sum of their values, and of their
+// appearances capped at 100. A predecessor's value is that of its last source
+// block with a known value in the interaction: a block runs each of its source
+// blocks at least as often as any later one, so an unknown last one does not
+// hide the bound of an earlier known one. An interaction in which some
 // predecessor has no known value gets no bound, and an unknown value of
 // `block` stays unknown. Does nothing to the entry block, or when a
 // predecessor has no source block. With `disable_violation_fixes`, the bound
-// is the largest predecessor's values instead, and the entry block is bounded
-// too.
+// is the largest of the predecessors' last source blocks' values instead, and
+// the entry block is bounded too.
 void scale_source_blocks(cfg::Block* block);
 
 inline bool has_source_blocks(const cfg::Block* b) {

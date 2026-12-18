@@ -43,8 +43,6 @@ constexpr SourceBlock::Val kXVal = SourceBlock::Val::none();
 
 static SourceBlockConsistencyCheck s_sbcc;
 
-const SourceBlock::Val global_default_val = SourceBlock::Val(1, 1);
-
 // Helper function to insert source blocks after throwing instructions
 template <typename ProfileFn>
 void insert_after_exceptions_impl(Block* cur,
@@ -491,11 +489,15 @@ struct CustomValueInsertHelper {
       fuzzing_values = generate_default_data_for_fuzzing(cur);
     }
     ret.reserve(interaction_size);
+    // What InsertSourceBlocksPass's `default_value` option gives every block:
+    // hit, in 100% of runs (`appear100` is a percentage, 0-100).
+    // `disable_violation_fixes` keeps the 1% of runs this replaced.
+    const auto default_val = g_redex->disable_violation_fixes
+                                 ? SourceBlock::Val(1, 1)
+                                 : SourceBlock::Val(1, 100);
 
     for (size_t i = 0; i < interaction_size; ++i) {
-      const auto& value_to_insert =
-          use_fuzzing ? fuzzing_values.at(i) : global_default_val;
-      ret.emplace_back(value_to_insert);
+      ret.emplace_back(use_fuzzing ? fuzzing_values.at(i) : default_val);
     }
     return ret;
   }

@@ -476,11 +476,66 @@ TEST_F(SourceBlocksTest, complex_deserialize_global_default) {
   EXPECT_EQ(res.serialized, "(0 g(1 g(2) t(3 g)) b(4 g))");
   EXPECT_TRUE(res.profile_success);
   EXPECT_EQ(get_blocks_as_txt({b, b1, b2, b3, b4}),
-            R"(B0: LFoo;.bar:()V@0(1:1)
-B1: LFoo;.bar:()V@1(1:1)
-B2: LFoo;.bar:()V@4(1:1)
-B3: LFoo;.bar:()V@2(1:1)
-B4: LFoo;.bar:()V@3(1:1))");
+            R"(B0: LFoo;.bar:()V@0(1:100)
+B1: LFoo;.bar:()V@1(1:100)
+B2: LFoo;.bar:()V@4(1:100)
+B3: LFoo;.bar:()V@2(1:100)
+B4: LFoo;.bar:()V@3(1:100))");
+}
+
+// `appear100` is a percentage of runs, so the global default must read as hot
+// under every `block_appear100_threshold` (0-100), not only those up to 1.
+TEST_F(SourceBlocksTest, global_default_is_hot_under_any_appear100_threshold) {
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  ASSERT_EQ(cfg.num_blocks(), 1u);
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  auto* b2 = cfg.create_block();
+  auto* b3 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+  cfg.add_edge(b, b2, EDGE_BRANCH);
+  cfg.add_edge(b1, b3, EDGE_GOTO);
+  cfg.add_edge(b2, b3, EDGE_GOTO);
+
+  auto profile = single_profile("(0:0 g(0:0 g(0:0)) b(0:0 g))");
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg, profile,
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/false);
+  adjust_block_hits_with_appear100_threshold(&cfg, 100);
+
+  for (auto* block : {b, b1, b2, b3}) {
+    EXPECT_TRUE(is_hot(block, 100)) << get_blocks_as_txt({block});
+  }
+}
+
+// With `disable_violation_fixes` set, the global default keeps `appear100` 1,
+// so a `block_appear100_threshold` of 50 zeroes every block, as before the fix.
+TEST_F(SourceBlocksTest, global_default_with_disable_violation_fixes) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* method = create_method();
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  ASSERT_EQ(cfg.num_blocks(), 1u);
+  auto* b = cfg.blocks()[0];
+  auto* b1 = cfg.create_block();
+  cfg.add_edge(b, b1, EDGE_GOTO);
+
+  auto profile = single_profile("(0:0 g(0:0))");
+  insert_custom_source_blocks(&method->get_deobfuscated_name(), &cfg, profile,
+                              /*serialize=*/false,
+                              /*insert_after_excs=*/false,
+                              /*enable_fuzzing=*/false);
+  EXPECT_EQ(get_blocks_as_txt({b, b1}), R"(B0: LFoo;.bar:()V@0(1:1)
+B1: LFoo;.bar:()V@1(1:1))");
+  adjust_block_hits_with_appear100_threshold(&cfg, 50);
+  EXPECT_EQ(get_blocks_as_txt({b, b1}), R"(B0: LFoo;.bar:()V@0(0:1)
+B1: LFoo;.bar:()V@1(0:1))");
 }
 
 // Fuzzing visits every block of the method and gives each one a value.

@@ -1702,11 +1702,18 @@ struct ViolationsHelper::ViolationsHelperImpl {
       }
     }
 
-    for (const auto& m_str : print) {
-      auto* m = DexMethod::get_method(m_str);
+    // The method each `print` entry resolves to, or nullptr if none. The walk
+    // below tells an entry's own method from its carriers by these, not by
+    // name: `RedexContext::set_type_name` keeps a renamed class's old name as
+    // an alias, so an entry can resolve to a method whose current name is a
+    // different string.
+    std::vector<const DexMethod*> named(print.size(), nullptr);
+    for (size_t i = 0; i != print.size(); ++i) {
+      auto* m = DexMethod::get_method(print[i]);
       if (m != nullptr) {
         redex_assert(m != nullptr && m->is_def());
         auto* m_def = m->as_def();
+        named[i] = m_def;
         for_each_kind(kinds, [&](Violation v) {
           log_cfg_violations(v, m_def, ignore_undefined);
         });
@@ -1720,7 +1727,7 @@ struct ViolationsHelper::ViolationsHelperImpl {
       // Nothing to hunt for, and the walk below is over the whole scope.
       return;
     }
-    walk::methods(scope, [this](DexMethod* m) {
+    walk::methods(scope, [this, &named](DexMethod* m) {
       auto* code = m->get_code();
       if (code == nullptr) {
         return;
@@ -1731,7 +1738,8 @@ struct ViolationsHelper::ViolationsHelperImpl {
         auto vec = gather_source_blocks(block);
         for (auto* sb : vec) {
           auto it = std::find(print.begin(), print.end(), sb->src->str());
-          if (it != std::end(print) && *it != cur_method_name) {
+          // The named method itself was logged above.
+          if (it != std::end(print) && named[it - print.begin()] != m) {
             TRACE(MMINL, 0, "### METHOD %s HAS SOURCE BLOCKS FROM %s ###",
                   cur_method_name.c_str(), (*it).c_str());
             auto* m_def = m->as_def();

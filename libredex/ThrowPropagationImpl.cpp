@@ -10,6 +10,7 @@
 #include "Debug.h"
 #include "DeterministicContainers.h"
 #include "MethodUtil.h"
+#include "RedexContext.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
@@ -118,7 +119,7 @@ void ThrowPropagator::insert_unreachable(
     new_block->insert_before(new_block_it, std::move(new_source_block));
 
     auto last_insn_it = block->get_last_insn();
-    if (last_insn_it != block->end()) {
+    if (last_insn_it != block->end() && !g_redex->disable_violation_fixes) {
       auto end_sb = source_blocks::clone_as_synthetic(
           template_source_block, m_method, SourceBlock::Val(0, 0));
       source_blocks::impl::BlockAccessor::insert_source_block_after(

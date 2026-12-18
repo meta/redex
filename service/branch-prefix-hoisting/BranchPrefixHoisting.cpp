@@ -600,6 +600,9 @@ size_t hoist_insns_for_block(
   // and hoisted source blocks only separated from another source blocks by a
   // non-throwing instruction to have the values of the other source block.
   // In the case above, SB1 would have the value of SB2
+  if (g_redex->disable_violation_fixes) {
+    return insns_to_hoist.size();
+  }
   for (const auto& p : succs) {
     const auto& end = p.second;
     std::unique_ptr<SourceBlock> last_sb_before_throw = nullptr;

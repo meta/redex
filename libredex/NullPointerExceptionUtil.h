@@ -8,6 +8,7 @@
 #pragma once
 
 #include "ControlFlow.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "SourceBlocksUtils.h"
@@ -36,6 +37,9 @@ class NullPointerExceptionCreator {
 
   std::vector<MethodItemEntry> get_insns(
       IRInstruction* implicitly_throwing_npe_insn, SourceBlock* sb = nullptr) {
+    if (g_redex->disable_violation_fixes) {
+      sb = nullptr;
+    }
     // clang-format off
     // const-string "<message>"
     // move-result-pseudo-object v1

@@ -1351,6 +1351,18 @@ bool add_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
   return true;
 }
 
+bool max_source_blocks_pairwise(cfg::Block* into, const cfg::Block* from) {
+  auto into_sbs = gather_source_blocks(into);
+  auto from_sbs = gather_source_blocks(from);
+  if (into_sbs.size() != from_sbs.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < into_sbs.size(); i++) {
+    into_sbs.at(i)->max(*from_sbs.at(i));
+  }
+  return true;
+}
+
 std::unique_ptr<SourceBlock> clone_as_synthetic(SourceBlock* sb,
                                                 const DexMethod* ref,
                                                 const SourceBlock::Val& val) {

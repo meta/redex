@@ -1867,6 +1867,23 @@ void insert_source_blocks_summing_call_sites(
       method, [&]() { return std::make_unique<SourceBlock>(*summed); });
 }
 
+void insert_source_blocks_summing_call_sites_at_entry(
+    DexMethod* method,
+    const std::vector<SourceBlock*>& call_site_source_blocks) {
+  if (call_site_source_blocks.empty()) {
+    return;
+  }
+  insert_source_blocks_summing_call_sites(method, call_site_source_blocks);
+  cfg::ScopedCFG cfg(method->get_code());
+  for (auto* block : cfg->blocks()) {
+    if (block == cfg->entry_block()) {
+      continue;
+    }
+    foreach_source_block(block,
+                         [](auto* sb) { sb->fill(SourceBlock::Val::none()); });
+  }
+}
+
 void insert_source_blocks_maxing(
     DexMethod* method, const std::vector<SourceBlock*>& source_blocks) {
   if (source_blocks.empty()) {

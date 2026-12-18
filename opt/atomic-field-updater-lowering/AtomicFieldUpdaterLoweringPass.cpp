@@ -41,9 +41,12 @@
 #include "MethodUtil.h"
 #include "PassManager.h"
 #include "ReachableClasses.h"
+#include "RedexContext.h"
 #include "ReflectionAnalysis.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "SourceBlocks.h"
+#include "SourceBlocksUtils.h"
 #include "Trace.h"
 #include "TypeInference.h"
 #include "TypeUtil.h"
@@ -671,6 +674,58 @@ struct Helpers {
   DexMethod* cas_object_retry{nullptr};
 };
 
+// Synthetic copies of the source blocks covering the places that run each
+// helper, taken before those places change: they tell how often it runs.
+struct HelperCallSites {
+  // Each read of `sUnsafe` can be the one that runs the holder's `<clinit>`.
+  std::vector<std::unique_ptr<SourceBlock>> unsafe_reads;
+  std::vector<std::unique_ptr<SourceBlock>> check_holder;
+  std::vector<std::unique_ptr<SourceBlock>> cas_object_retry;
+};
+
+// Appends a copy of the source block covering `it` in `block`, if any.
+void record_call_site(cfg::Block* block,
+                      const IRList::iterator& it,
+                      std::vector<std::unique_ptr<SourceBlock>>* out) {
+  auto* sb = source_blocks::get_last_source_block_before(block, it);
+  if (sb != nullptr) {
+    out->push_back(source_blocks::clone_as_synthetic(sb));
+  }
+}
+
+std::vector<SourceBlock*> source_block_ptrs(
+    const std::vector<std::unique_ptr<SourceBlock>>& sbs) {
+  std::vector<SourceBlock*> out;
+  out.reserve(sbs.size());
+  for (const auto& sb : sbs) {
+    out.push_back(sb.get());
+  }
+  return out;
+}
+
+// Gives the helpers source blocks from the places that run them; a helper
+// none of whose places has a source block, as when InsertSourceBlocksPass did
+// not run, gets none. The holder's `<clinit>` runs at most once, at the first
+// read of `sUnsafe`, so it gets the largest values among those reads rather
+// than their sum. With `disable_violation_fixes`, the helpers get none, as
+// before.
+void insert_helpers_source_blocks(const Helpers& helpers,
+                                  const HelperCallSites& call_sites) {
+  if (g_redex->disable_violation_fixes) {
+    return;
+  }
+  auto* clinit = type_class(helpers.s_unsafe->get_class())->get_clinit();
+  source_blocks::insert_source_blocks_maxing(
+      clinit, source_block_ptrs(call_sites.unsafe_reads));
+  source_blocks::insert_source_blocks_summing_call_sites_at_entry(
+      helpers.check_holder, source_block_ptrs(call_sites.check_holder));
+  if (helpers.cas_object_retry != nullptr) {
+    source_blocks::insert_source_blocks_summing_call_sites_at_entry(
+        helpers.cas_object_retry,
+        source_block_ptrs(call_sites.cas_object_retry));
+  }
+}
+
 // The JDK symbols the synthesized `<clinit>`s reach for. Interned in one place
 // rather than respelled at each use: two spellings of the same descriptor that
 // drift apart produce two distinct refs and a dex that fails verification only
@@ -951,7 +1006,8 @@ Helpers synthesize_unsafe_holder(DexStoresVector& stores, bool with_cas_retry) {
 // holder in the program into the initializer of whichever one ran first.
 void add_offsets_to_holders(std::vector<UpdaterInfo>& updaters,
                             DexField* s_unsafe,
-                            PassManager& mgr) {
+                            PassManager& mgr,
+                            HelperCallSites* call_sites) {
   auto* long_type = type::_long();
   auto* get_declared_field = class_get_declared_field();
   auto* object_field_offset = unsafe_object_field_offset();
@@ -1019,6 +1075,7 @@ void add_offsets_to_holders(std::vector<UpdaterInfo>& updaters,
         dasm(OPCODE_SPUT_WIDE, offset, {{VREG, off_reg}}),
     };
 
+    record_call_site(entry, first, &call_sites->unsafe_reads);
     cfg::CFGMutation mutation(cfg);
     mutation.insert_before(entry->to_cfg_instruction_iterator(first), init);
     mutation.flush();
@@ -1872,7 +1929,8 @@ struct EmitStats {
 // allocation and method ref interning off the parallel path entirely.
 EmitStats emit_rewrites(const Scope& scope,
                         const RewritePlan& rewrites,
-                        const Helpers& helpers) {
+                        const Helpers& helpers,
+                        HelperCallSites* call_sites) {
   EmitStats emitted;
   UnorderedSet<DexMethod*> forwarders_seen;
   walk::methods(scope, [&](DexMethod* method) {
@@ -1909,6 +1967,15 @@ EmitStats emit_rewrites(const Scope& scope,
         if (forwarder != nullptr && forwarders_seen.insert(forwarder).second) {
           emitted.forwarders_replaced.push_back(forwarder);
         }
+      }
+      // A site that calls the retry helper reads `sUnsafe` there.
+      record_call_site(it.block(), it.unwrap(), &call_sites->unsafe_reads);
+      if (rewrite.needs_guard) {
+        record_call_site(it.block(), it.unwrap(), &call_sites->check_holder);
+      }
+      if (rewrite.plan.retry_spurious_failure) {
+        record_call_site(it.block(), it.unwrap(),
+                         &call_sites->cas_object_retry);
       }
       mutation.replace(it, build_replacement(cfg, it, rewrite, helpers));
       emitted.rewritten++;
@@ -2359,8 +2426,10 @@ void AtomicFieldUpdaterLoweringPass::run_pass(DexStoresVector& stores,
               [](const Rewrite& r) { return r.plan.retry_spurious_failure; });
         });
     const Helpers helpers = synthesize_unsafe_holder(stores, needs_cas_retry);
-    add_offsets_to_holders(updaters, helpers.s_unsafe, mgr);
-    emitted = emit_rewrites(scope, rewrites, helpers);
+    HelperCallSites call_sites;
+    add_offsets_to_holders(updaters, helpers.s_unsafe, mgr, &call_sites);
+    emitted = emit_rewrites(scope, rewrites, helpers, &call_sites);
+    insert_helpers_source_blocks(helpers, call_sites);
     emitted.helper_profile_stats =
         derive_helper_profiles(conf, helpers, emitted);
     dce_rewritten_methods(scope, conf, rewrites);

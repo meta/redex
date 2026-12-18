@@ -26,6 +26,8 @@
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "ScopedCFG.h"
+#include "Show.h"
+#include "SourceBlocks.h"
 #include "TypeUtil.h"
 
 namespace {
@@ -1107,4 +1109,123 @@ TEST_F(AtomicFieldUpdaterLoweringTest, retryHelperIsALoopAroundTheSwap) {
   EXPECT_EQ(returned(swap), 1);
   EXPECT_EQ(taken(reread), swap);
   EXPECT_EQ(returned(reread), 0);
+}
+
+namespace {
+
+// A direct reference compare-and-set in `cls_name.name`, with source blocks
+// as InsertSourceBlocksPass puts them; the one covering the call has `val`
+// executions and `appear100`. Without `val`, no source blocks.
+DexMethod* make_profiled_cas_caller(const std::string& cls_name,
+                                    const std::string& name,
+                                    std::optional<float> val,
+                                    float appear100 = 0) {
+  const std::string src = cls_name + "." + name + ":(" + cls_name +
+                          "Ljava/lang/Object;Ljava/lang/Object;)Z";
+  auto sb = [&](int id) {
+    return val ? "(.src_block \"" + src + "\" " + std::to_string(id) + " (" +
+                     std::to_string(*val) + " " + std::to_string(appear100) +
+                     "))"
+               : std::string();
+  };
+  const std::string body =
+      "((load-param-object v0)"
+      "(load-param-object v1)"
+      "(load-param-object v2)" +
+      sb(0) +
+      "(sget-object \"$CLS.U:$UPD\")"
+      "(move-result-pseudo-object v3)" +
+      sb(1) +
+      "(invoke-virtual (v3 v0 v1 v2) "
+      "\"$UPD.compareAndSet:(Ljava/lang/Object;"
+      "Ljava/lang/Object;Ljava/lang/Object;)Z\")"
+      "(move-result v4)" +
+      sb(2) + "(return v4))";
+  auto* m = DexMethod::make_method(src)->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                                       false);
+  m->set_code(assembler::ircode_from_string(
+      ir(body, {{"$CLS", cls_name}, {"$UPD", REFERENCE_DESC}})));
+  m->set_deobfuscated_name(show(m));
+  return m;
+}
+
+DexMethod* helper_def(const std::string& desc) {
+  auto* ref = DexMethod::get_method(desc);
+  return ref != nullptr && ref->is_def() ? ref->as_def() : nullptr;
+}
+
+const std::string kCheckHolderDesc =
+    std::string(atomic_field_updaters::SYNTH_HOLDER_DESC) +
+    ".checkHolder:(Ljava/lang/Object;)V";
+const std::string kRetryHelperDesc =
+    kRetryHelper +
+    ":(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z";
+const std::string kUnsafeHolderClinitDesc =
+    std::string(atomic_field_updaters::SYNTH_HOLDER_DESC) + ".<clinit>:()V";
+
+} // namespace
+
+// The helpers run once per rewritten call, so their entry blocks get the sum
+// of the calls' counts and the largest of their appearances. The calls do not
+// tell which way a helper branches or how often the retry loops, so every
+// other block gets a source block without values. The holder's <clinit> runs
+// at most once, at the first read of `sUnsafe`, so it gets the largest count
+// rather than the sum.
+TEST_F(AtomicFieldUpdaterLoweringTest, helpersGetSourceBlocksOfTheirCalls) {
+  auto* hot = make_profiled_cas_caller("LCasS;", "hot", 5, 70);
+  auto* warm = make_profiled_cas_caller("LCasS;", "warm", 3, 40);
+  run("LCasS;", REFERENCE_DESC, "next", "Ljava/lang/Object;", {hot, warm});
+  ASSERT_EQ(metric("cas_retry_calls_emitted"), 2);
+  ASSERT_EQ(metric("null_checks_emitted"), 2);
+
+  for (const auto& desc : {kCheckHolderDesc, kRetryHelperDesc}) {
+    auto* helper = helper_def(desc);
+    ASSERT_NE(helper, nullptr) << desc;
+    cfg::ScopedCFG cfg(helper->get_code());
+    ASSERT_GT(cfg->num_blocks(), 1u) << desc;
+    for (auto* block : cfg->blocks()) {
+      auto* sb = source_blocks::get_first_source_block(block);
+      ASSERT_NE(sb, nullptr) << desc << " B" << block->id() << ":\n"
+                             << show(*cfg);
+      EXPECT_EQ(sb->id, SourceBlock::kSyntheticId);
+      ASSERT_EQ(sb->vals_size, 1u);
+      if (block == cfg->entry_block()) {
+        EXPECT_EQ(sb->get_at(0), SourceBlock::Val(5 + 3, 70)) << desc;
+      } else {
+        EXPECT_FALSE(sb->get_val(0).has_value())
+            << desc << " B" << block->id() << ":\n"
+            << show(*cfg);
+      }
+    }
+  }
+
+  auto* clinit = helper_def(kUnsafeHolderClinitDesc);
+  ASSERT_NE(clinit, nullptr);
+  cfg::ScopedCFG cfg(clinit->get_code());
+  for (auto* block : cfg->blocks()) {
+    auto* sb = source_blocks::get_first_source_block(block);
+    ASSERT_NE(sb, nullptr) << "B" << block->id() << ":\n" << show(*cfg);
+    ASSERT_EQ(sb->vals_size, 1u);
+    EXPECT_EQ(sb->get_at(0), SourceBlock::Val(5, 70));
+  }
+}
+
+// Calls without source blocks, as when InsertSourceBlocksPass did not run,
+// give the helpers none.
+TEST_F(AtomicFieldUpdaterLoweringTest,
+       helpersOfUnprofiledCallsHaveNoSourceBlocks) {
+  auto* caller = make_profiled_cas_caller("LCasT;", "plain", std::nullopt);
+  run("LCasT;", REFERENCE_DESC, "next", "Ljava/lang/Object;", {caller});
+  ASSERT_EQ(metric("cas_retry_calls_emitted"), 1);
+
+  for (const auto& desc :
+       {kCheckHolderDesc, kRetryHelperDesc, kUnsafeHolderClinitDesc}) {
+    auto* helper = helper_def(desc);
+    ASSERT_NE(helper, nullptr) << desc;
+    cfg::ScopedCFG cfg(helper->get_code());
+    for (auto* block : cfg->blocks()) {
+      EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr)
+          << desc << " B" << block->id();
+    }
+  }
 }

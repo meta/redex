@@ -86,6 +86,15 @@ void insert_source_blocks_summing_call_sites(
     DexMethod* method,
     const std::vector<SourceBlock*>& call_site_source_blocks);
 
+// Like `insert_source_blocks_summing_call_sites`, for a created method whose
+// code branches or loops: its entry block runs once per call, so its source
+// blocks get the sum, but the calls do not tell which way the method branches
+// or how often it loops, so the source blocks of its other blocks get no
+// values. Does nothing when `call_site_source_blocks` is empty.
+void insert_source_blocks_summing_call_sites_at_entry(
+    DexMethod* method,
+    const std::vector<SourceBlock*>& call_site_source_blocks);
+
 // Gives `method`, a generated method that runs at most once, at whichever of
 // several places that can make it run comes first (such as a `<clinit>`),
 // synthetic source blocks with the largest count among the given source blocks

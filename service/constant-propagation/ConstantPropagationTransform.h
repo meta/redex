@@ -54,6 +54,14 @@ struct TransformTestHelper;
  *   - removing dead branches
  *   - converting instructions to `const` when the values are known
  *   - removing a field write whose value the field is known to hold already
+ *   - replacing `Class.isInstance` and `Class.cast` calls when the analysis
+ *     proves that the receiver `c` is `Foo.class` and `can_add_type_ref` lets
+ *     the method refer to `Foo`. Then `c.isInstance(o)` becomes an
+ *     `instance-of` test of `o` against `Foo`, and `c.cast(o)` becomes a
+ *     `check-cast` of `o` to `Foo`. For a `Foo.class` literal,
+ *     `ConstantClassObjectAnalyzer` records `Foo`, the class that the
+ *     replacement names; `PrimitiveAnalyzer` records only that the literal is
+ *     non-null, which is not enough for this rewrite.
  */
 class Transform final {
  public:

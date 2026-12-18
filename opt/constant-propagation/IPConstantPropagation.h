@@ -78,6 +78,21 @@ class PassImpl : public Pass {
     return trim(R"(
 Runs the constant-propagation abstract interpretation over the whole program.
 
+The analysis tracks `Class` values, such as a `Foo.class` literal passed to
+another method. Where it proves that a `Class` receiver `c` is `Foo.class`, the
+pass can replace `c.isInstance(o)` with an `instance-of` test of `o` against
+`Foo`, and `c.cast(o)` with a `check-cast` of `o` to `Foo`.
+
+The method containing the call might not have named `Foo` before, so the pass
+replaces the call only where that method is allowed to refer to `Foo`. The store rules
+must allow the reference. For example, code in the root store (the primary and
+secondary dexes) may not refer to a class in a separately loaded module (a
+non-root store). Separately, `InterDexPass` assigns classes to dex files, and
+each dex can name only a limited number of distinct types. If
+`InterproceduralConstantPropagationPass` runs after `InterDexPass`, it replaces
+the call only where the method's dex already names `Foo`, even if that dex could
+name more types.
+
 #### Semantic changes in reduce_stringbuilder_concat
 
 The rewrite changes reference identity. `String.concat` returns its receiver

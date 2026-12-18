@@ -766,3 +766,212 @@ TEST_F(TypeUtilTest, is_subtype_at_min_sdk_cycle) {
 
   EXPECT_FALSE(type::is_subtype_at_min_sdk(a, unrelated, api));
 }
+
+namespace {
+
+// Gives `Enum` and its supertypes external definitions, as the build's library
+// jar does.
+DexType* make_enum_base() {
+  auto* object = type::java_lang_Object();
+  make_class("Ljava/lang/Object;", nullptr, {}, /* external */ true);
+  auto* comparable = make_class("Ljava/lang/Comparable;", object, {},
+                                /* external */ true, /* is_interface */ true);
+  auto* serializable = make_class("Ljava/io/Serializable;", object, {},
+                                  /* external */ true, /* is_interface */ true);
+  return make_class("Ljava/lang/Enum;", object, {comparable, serializable},
+                    /* external */ true);
+}
+
+} // namespace
+
+// A supertype that a definition lists proves a match: `Enum` implements
+// `Comparable` and `Serializable`, and extends `Object`.
+TEST_F(TypeUtilTest, is_instance_on_device_if_known_keeps_an_enums_supertypes) {
+  auto* enum_type = make_enum_base();
+  auto* e = make_class("LE;", enum_type, {}, /* external */ false);
+
+  EXPECT_EQ(type::is_instance_on_device_if_known(
+                e, DexType::get_type("Ljava/lang/Comparable;")),
+            true);
+  EXPECT_EQ(type::is_instance_on_device_if_known(
+                e, DexType::get_type("Ljava/io/Serializable;")),
+            true);
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, enum_type), true);
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, type::java_lang_Object()),
+            true);
+  // The fixture does not mark `String` final, so this answer does not rely on
+  // finality; a test below marks it final. `String` is a class other than
+  // `Object`, so the search follows only the superclass chain from `E`:
+  // `Enum`, then `Object`. `E` is a class of the app and the other two are
+  // well-known types, so the chain is complete, and `String` is not on it.
+  make_class("Ljava/lang/String;", type::java_lang_Object(), {},
+             /* external */ true);
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, type::java_lang_String()),
+            false);
+}
+
+// In API 35, `Executor` is the only superinterface that `ExecutorService`
+// declares; Android 16 (API 36) adds `AutoCloseable`. So on API 36, an enum
+// compiled against API 35 that implements `ExecutorService` is an
+// `AutoCloseable`. The fixture models the API 35 relationship, so for `E`
+// against `AutoCloseable` the ordinary query answers false. The on-device
+// query answers unknown because `ExecutorService` may have a superinterface
+// that the fixture does not list.
+//
+//   enum E implements ExecutorService { X; ... }
+TEST_F(TypeUtilTest,
+       is_instance_on_device_if_known_interface_may_gain_a_supertype) {
+  auto* enum_type = make_enum_base();
+  auto* object = type::java_lang_Object();
+  auto* executor = make_class("Ljava/util/concurrent/Executor;", object, {},
+                              /* external */ true, /* is_interface */ true);
+  auto* executor_service =
+      make_class("Ljava/util/concurrent/ExecutorService;", object, {executor},
+                 /* external */ true, /* is_interface */ true);
+  auto* auto_closeable =
+      make_class("Ljava/lang/AutoCloseable;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  auto* e = make_class("LE;", enum_type, {executor_service},
+                       /* external */ false);
+  ASSERT_FALSE(type::has_stable_supertypes(type_class(executor_service)));
+
+  EXPECT_EQ(type::is_instance_of_if_known(e, auto_closeable), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, auto_closeable),
+            std::nullopt);
+  // The superinterfaces that `ExecutorService` declares may be incomplete, but
+  // they already prove that it extends `Executor`.
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, executor), true);
+}
+
+// Isolates `ExecutorService` as the only cause of nullopt. `C` and `D` extend
+// `Object`, a well-known type. `D` reaches only `Object`, so its answer for
+// `AutoCloseable` is false. `C` also reaches the external `ExecutorService`.
+// The fixture gives it no superinterfaces, but Redex does not treat its list
+// as complete, so the answer for `C` is nullopt. The enum test above cannot
+// show this: through `Enum`, `E` also reaches `Comparable` and `Serializable`.
+// Neither is a well-known type, so `E`'s `AutoCloseable` answer would be
+// nullopt even without `ExecutorService`.
+//
+//   class C implements ExecutorService { ... }
+//   class D {}
+TEST_F(TypeUtilTest,
+       is_instance_on_device_if_known_unknown_only_through_executor_service) {
+  auto* object = type::java_lang_Object();
+  make_class("Ljava/lang/Object;", nullptr, {}, /* external */ true);
+  auto* executor_service =
+      make_class("Ljava/util/concurrent/ExecutorService;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  auto* auto_closeable =
+      make_class("Ljava/lang/AutoCloseable;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  auto* c = make_class("LC;", object, {executor_service}, /* external */ false);
+  auto* d = make_class("LD;", object, {}, /* external */ false);
+
+  EXPECT_EQ(type::is_instance_on_device_if_known(c, auto_closeable),
+            std::nullopt);
+  EXPECT_EQ(type::is_instance_on_device_if_known(d, auto_closeable), false);
+}
+
+// The app defines class `C` and interfaces `I` and `J`. `C` implements `J`,
+// not `I`, on every device.
+//
+//   interface I {}
+//   interface J {}
+//   class C implements J {}
+TEST_F(TypeUtilTest, is_instance_on_device_if_known_app_hierarchy_is_exact) {
+  auto* object = type::java_lang_Object();
+  make_class("Ljava/lang/Object;", nullptr, {}, /* external */ true);
+  auto* i = make_class("LI;", object, {}, /* external */ false,
+                       /* is_interface */ true);
+  auto* j = make_class("LJ;", object, {}, /* external */ false,
+                       /* is_interface */ true);
+  auto* c = make_class("LC;", object, {j}, /* external */ false);
+
+  EXPECT_EQ(type::is_instance_on_device_if_known(c, i), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(c, j), true);
+}
+
+// A newer device cannot make `ExecutorService` or `View` inherit
+// `AppListener` or `AppBase` from the app's dex. So visiting those external
+// classes does not by itself make the answer unknown for either app target.
+//
+//   interface AppListener {}
+//   class AppBase {}
+//   enum E implements ExecutorService { X; ... }
+//   class Widget extends android.view.View { ... }
+TEST_F(TypeUtilTest,
+       is_instance_on_device_if_known_app_target_with_external_ancestors) {
+  auto* enum_type = make_enum_base();
+  auto* object = type::java_lang_Object();
+  auto* executor_service =
+      make_class("Ljava/util/concurrent/ExecutorService;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  auto* view = make_class("Landroid/view/View;", object, {},
+                          /* external */ true);
+  auto* app_listener =
+      make_class("LAppListener;", object, {},
+                 /* external */ false, /* is_interface */ true);
+  auto* app_base = make_class("LAppBase;", object, {}, /* external */ false);
+  auto* e = make_class("LE;", enum_type, {executor_service},
+                       /* external */ false);
+  auto* widget = make_class("LWidget;", view, {}, /* external */ false);
+  ASSERT_FALSE(type::has_stable_supertypes(type_class(executor_service)));
+  ASSERT_FALSE(type::has_stable_supertypes(type_class(view)));
+
+  EXPECT_EQ(type::is_instance_on_device_if_known(e, app_listener), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(widget, app_listener), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(widget, app_base), false);
+  // The fixture's `View` does not implement `AutoCloseable`. Unlike
+  // `AppListener`, `AutoCloseable` is external, so a newer device could add it
+  // as a supertype of `View`.
+  auto* auto_closeable =
+      make_class("Ljava/lang/AutoCloseable;", object, {},
+                 /* external */ true, /* is_interface */ true);
+  EXPECT_EQ(type::is_instance_on_device_if_known(widget, auto_closeable),
+            std::nullopt);
+}
+
+// The fixture makes `Integer` extend the external class `Number` and marks
+// `String`, `Void` and `Optional` final. A newer device might change
+// `Number`'s supertypes, but the query assumes that the well-known classes
+// `String` and `Void` stay final, so neither can become a supertype of
+// `Integer`. `Optional` is not a well-known type, so the query does not trust
+// its `final` flag and answers unknown for `Integer` against `Optional`.
+// Tests against `Void` occur in real code: Kotlin's
+// `kotlin.collections.EmptySet` implements `Set<Nothing>`, and `Nothing` has
+// no values. `EmptySet.contains(element: Nothing)` compiles to a method that
+// takes a `java.lang.Void`, so the generated `contains(Object)` tests its
+// argument against `Void` before calling that method:
+//
+//   public boolean contains(Object o) {
+//     if (!(o instanceof Void)) return false;
+//     ...
+//   }
+TEST_F(TypeUtilTest,
+       is_instance_on_device_if_known_integer_against_final_external_classes) {
+  auto* object = type::java_lang_Object();
+  make_class("Ljava/lang/Object;", nullptr, {}, /* external */ true);
+  auto* number =
+      make_class("Ljava/lang/Number;", object, {}, /* external */ true);
+  auto make_final_class = [](const char* name, DexType* super_cls) {
+    auto* type = DexType::make_type(name);
+    ClassCreator cc(type);
+    cc.set_super(super_cls);
+    cc.set_access(ACC_PUBLIC | ACC_FINAL);
+    cc.set_external();
+    cc.create();
+    return type;
+  };
+  auto* integer = make_final_class("Ljava/lang/Integer;", number);
+  auto* string = make_final_class("Ljava/lang/String;", object);
+  auto* void_type = make_final_class("Ljava/lang/Void;", object);
+  auto* optional = make_final_class("Ljava/util/Optional;", object);
+  ASSERT_FALSE(type::has_stable_supertypes(type_class(number)));
+  ASSERT_TRUE(type::has_stable_supertypes(type_class(string)));
+  ASSERT_TRUE(type::has_stable_supertypes(type_class(void_type)));
+
+  EXPECT_EQ(type::is_instance_on_device_if_known(integer, string), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(integer, void_type), false);
+  EXPECT_EQ(type::is_instance_on_device_if_known(integer, optional),
+            std::nullopt);
+}

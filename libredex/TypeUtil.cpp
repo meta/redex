@@ -605,14 +605,18 @@ bool merge_can_lose_array_bound(const DexType* type) {
 namespace {
 
 /*
- * Walks `type` and the supertypes of it that Redex knows, over interfaces too
- * unless `superclasses_only`, and the null superclass of java.lang.Object.
- * Answers true if one satisfies `is_base`, false if none does and Redex knows
- * them all, and nullopt otherwise.
+ * Answers true if `is_base` holds for `type` or for a supertype that the walk
+ * reaches from it, over interfaces too unless `superclasses_only`. `is_base`
+ * also sees listed types missing from the input and the null superclass of
+ * java.lang.Object. On a miss, a visited non-null type without a definition
+ * gives nullopt. With `on_device`, a miss also gives nullopt if a visited
+ * definition fails `has_stable_supertypes`: it may omit a direct supertype.
+ * All other misses give false.
  */
 template <typename IsBase>
 std::optional<bool> is_instance_by_supertypes(const DexType* type,
                                               bool superclasses_only,
+                                              bool on_device,
                                               const IsBase& is_base) {
   // Each type is visited once: interface hierarchies can share ancestors.
   UnorderedSet<const DexType*> visited{type};
@@ -633,6 +637,9 @@ std::optional<bool> is_instance_by_supertypes(const DexType* type,
       known = false;
       continue;
     }
+    if (on_device && !has_stable_supertypes(cls)) {
+      known = false;
+    }
     auto visit = [&](const DexType* super) {
       if (visited.insert(super).second) {
         work.push_back(super);
@@ -648,10 +655,9 @@ std::optional<bool> is_instance_by_supertypes(const DexType* type,
   return known ? std::optional<bool>(false) : std::nullopt;
 }
 
-} // namespace
-
-std::optional<bool> is_instance_of_if_known(const DexType* type,
-                                            const DexType* base_type) {
+std::optional<bool> is_instance_if_known(const DexType* type,
+                                         const DexType* base_type,
+                                         bool on_device) {
   if (type == base_type) {
     return true;
   }
@@ -679,15 +685,16 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
       // A dex file can name an array type without its element type. No class
       // names that type as a supertype, so the answer is the same as for a
       // named type without a class, whether or not some other code names it.
-      return is_primitive(element) ? std::optional<bool>(false)
-                                   : is_instance_by_supertypes(
-                                         element, /* superclasses_only */ false,
-                                         [](const DexType*) { return false; });
+      return is_primitive(element)
+                 ? std::optional<bool>(false)
+                 : is_instance_by_supertypes(
+                       element, /* superclasses_only */ false, on_device,
+                       [](const DexType*) { return false; });
     }
     if (is_primitive(element) || is_primitive(base_element)) {
       return element == base_element;
     }
-    return is_instance_of_if_known(element, base_element);
+    return is_instance_if_known(element, base_element, on_device);
   }
   if (base_type != nullptr && is_array(base_type)) {
     // Only an array is an array.
@@ -698,9 +705,44 @@ std::optional<bool> is_instance_of_if_known(const DexType* type,
   const auto* base_cls = type_class(base_type);
   bool superclasses_only = base_cls != nullptr && !is_interface(base_cls) &&
                            base_type != type::java_lang_Object();
+  // On a newer device, an external class can gain a direct supertype. Redex
+  // assumes that such a supertype is never a class of the app: Android's boot
+  // class loader, which loads the framework, never looks in the app's dex. So
+  // only a `base_type` that is not part of the app (an external class, or one
+  // missing from the input) needs the `on_device` check. The walk still
+  // follows the supertypes that external classes list.
+  // With `superclasses_only`, it follows just their superclasses. A listed
+  // supertype can name a class of the app. For example, if
+  // `jar_loader.allowed_prefixes` allows a jar and the app's dex to define the
+  // same name, Redex keeps the app's definition.
+  const bool library_target = base_cls == nullptr || base_cls->is_external();
+  // If `base_type` stays final, no other class can become its subclass on a
+  // newer device. For an external `base_type`, this query trusts the jar's
+  // `final` flag only for a well-known type (`has_stable_supertypes`), such as
+  // `String` or `Void`.
+  const bool stays_final = on_device && library_target && superclasses_only &&
+                           is_final(base_cls) &&
+                           has_stable_supertypes(base_cls);
   return is_instance_by_supertypes(
-      type, superclasses_only,
+      type, superclasses_only, on_device && library_target && !stays_final,
       [base_type](const DexType* t) { return t == base_type; });
+}
+
+} // namespace
+
+bool has_stable_supertypes(const DexClass* cls) {
+  return !cls->is_external() ||
+         g_redex->pointers_cache().m_well_known_types.contains(cls->get_type());
+}
+
+std::optional<bool> is_instance_of_if_known(const DexType* type,
+                                            const DexType* base_type) {
+  return is_instance_if_known(type, base_type, /* on_device */ false);
+}
+
+std::optional<bool> is_instance_on_device_if_known(const DexType* type,
+                                                   const DexType* base_type) {
+  return is_instance_if_known(type, base_type, /* on_device */ true);
 }
 
 /*

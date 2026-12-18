@@ -116,14 +116,6 @@ bool is_inference_fallback_type(const DexType* type) {
   return type == type::java_lang_Throwable();
 }
 
-// Whether the supertypes that the definition `cls` lists are the ones it has
-// at runtime. The type hierarchies of the well known external types are assumed
-// to be stable across Android versions; other external ones may differ.
-bool has_stable_supertypes(const DexClass* cls) {
-  return !cls->is_external() ||
-         g_redex->pointers_cache().m_well_known_types.contains(cls->get_type());
-}
-
 /*
  * A class missing from the input, or an external class whose supertypes may
  * differ at runtime, leaves the hierarchy open. Therefore, be more lenient
@@ -150,7 +142,8 @@ bool check_cast_helper(const DexType* from, const DexType* to) {
   // Assume the type hierarchies of the well known external types are stable
   // across Android versions. When their class definitions present, perform the
   // regular type inheritance check.
-  if (!has_stable_supertypes(from_cls) || !has_stable_supertypes(to_cls)) {
+  if (!type::has_stable_supertypes(from_cls) ||
+      !type::has_stable_supertypes(to_cls)) {
     return true;
   }
   // A class above `from` may be missing from the input.
@@ -880,20 +873,22 @@ enum class VisitNext {
   kStop, // Stop the walk.
 };
 
-// Calls `visit` on the definition of every proper supertype of `cls`, each
-// once: its superclasses, the interfaces of `cls` and of its superclasses, and
-// their superinterfaces at any depth. Stops when `visit` returns
-// VisitNext::kStop. Returns false when the walk, up to where it stopped, may
-// have missed a supertype that it would have visited: one has no definition,
-// or has a definition whose own supertypes may differ at runtime (see
-// has_stable_supertypes).
+// Calls `visit` once on the definition of each supertype that it reaches from
+// `cls`. From a class it follows the superclass and interfaces; from an
+// interface, only its superinterfaces, not its dex superclass
+// java.lang.Object. After each `visit`, it continues from that definition,
+// unless `visit` returns VisitNext::kStop, which stops the walk. Before it
+// looks at the direct supertypes of `cls` or of a definition it continues
+// from, it checks type::has_stable_supertypes, even when that definition lists
+// none. Returns false if one of those checks failed or a supertype it tried to
+// visit is missing from the input; otherwise true.
 template <typename Visit>
 bool visit_supertypes(const DexClass* cls, const Visit& visit) {
   bool complete = true;
   UnorderedSet<const DexType*> visited;
   std::vector<const DexType*> pending;
   auto push_supertypes = [&](const DexClass* sub) {
-    if (!has_stable_supertypes(sub)) {
+    if (!type::has_stable_supertypes(sub)) {
       complete = false;
     }
     for (const auto* sub_intf : *sub->get_interfaces()) {
@@ -928,13 +923,16 @@ bool visit_supertypes(const DexClass* cls, const Visit& visit) {
 
 // Whether the interface `intf` is a superinterface of `type` at any depth: an
 // interface of `type` or of one of its superclasses, or a superinterface of one
-// of those. std::nullopt when `intf` is not found but a type the walk cannot
-// see completely, `type` itself included, could still have it above `type`.
-// Unlike type::is_instance_of_if_known, it does not trust the supertypes that
-// library definitions list (see has_stable_supertypes). Like
-// check_cast_helper, it relies on L10: a type missing from the input has no
-// app interface above it. An external class never has one either, so for an
-// app `intf` the answer is never unknown.
+// of those. A match found through an external class still counts. On a miss,
+// an interface of the app gives false. Like check_cast_helper, this relies on
+// L10 in specbreaker.md, which lets Redex assume that a type missing from the
+// input has no app interface above it; Redex also assumes that a newer device
+// adds no app interface above an external class.
+// For an external `intf` or one missing from the input, a miss gives
+// std::nullopt if `type` is missing from the input or the walk is incomplete
+// (see visit_supertypes), and false otherwise. Unlike
+// type::is_instance_of_if_known, the walk treats the supertypes that an
+// external class lists as complete only if type::has_stable_supertypes holds.
 std::optional<bool> is_superinterface(const DexType* type,
                                       const DexType* intf) {
   const auto* intf_cls = type_class(intf);

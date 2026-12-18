@@ -279,6 +279,56 @@ std::optional<int32_t> evaluate_type_check(const DexType* src_type,
 std::optional<bool> is_instance_of_if_known(const DexType* type,
                                             const DexType* base_type);
 
+/**
+ * Whether Redex treats the superclass and interfaces that `cls` declares as all
+ * of its direct supertypes on every device. `cls` must not be null. True for a
+ * class of the app and for Redex's well-known types: the entries of
+ * `g_redex->pointers_cache().m_well_known_types`, which `WELL_KNOWN_TYPES`
+ * (including `Object` and `Enum`) and `KOTLIN_JVM_INTERNAL_TYPES` in
+ * `WellKnownTypes.h` supply. False for any other external class: a newer device
+ * may give it a direct supertype that its definition does not list, as API 36
+ * made `ExecutorService` extend `AutoCloseable`. Where this holds for a final
+ * class, Redex also assumes that the class stays final on every device.
+ */
+bool has_stable_supertypes(const DexClass* cls);
+
+/**
+ * Like `is_instance_of_if_known`, but allows for supertypes that a newer device
+ * may add and the inputs do not list. Only a false answer of
+ * `is_instance_of_if_known` can differ, and only by becoming nullopt. When
+ * `type` is a class or interface:
+ *
+ * - When `base_type` is a class or interface of the app, the answer is that of
+ *   `is_instance_of_if_known`. On a newer device, an external class can gain a
+ *   direct supertype, but Redex assumes that it is never a class or interface
+ *   of the app: Android's boot class loader, which loads the framework, never
+ *   looks in the app's dex. An external class can still list a supertype that
+ *   both a jar and the app's dex define. If Redex accepts that duplicate name,
+ *   for example under `jar_loader.allowed_prefixes`, it keeps the app's
+ *   definition, and a search that reaches `base_type` through that listed
+ *   supertype answers true.
+ * - When `base_type` is a well-known type whose definition is a final class,
+ *   such as `String` or `Void`, the answer is also that of
+ *   `is_instance_of_if_known`: this query assumes that the class stays final,
+ *   and no class can extend a final class.
+ * - For any other non-array `base_type` that is not part of the app (an
+ *   external class, or one missing from the input), the search starts at
+ *   `type` itself. If it finds no match and any definition it visits fails
+ *   `has_stable_supertypes`, the answer is nullopt.
+ *
+ * Arrays follow the array rules of `is_instance_of_if_known`, with the
+ * on-device check when comparing reference element types. In every case, a
+ * search that finds no match and visits a type missing from the input still
+ * answers nullopt.
+ *
+ * If the search reaches `base_type` through listed supertypes, it answers true:
+ * an enum that implements `ExecutorService` is an `Executor`. When a match
+ * depends on a supertype that a jar's definition lists, a device older than
+ * the jar may lack that supertype.
+ */
+std::optional<bool> is_instance_on_device_if_known(const DexType* type,
+                                                   const DexType* base_type);
+
 /*
  * Whether replacing a value of array type `type` by one of a narrower or wider
  * type, as when removing, forwarding past or weakening a cast, can change what

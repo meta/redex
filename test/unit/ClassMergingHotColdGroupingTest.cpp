@@ -11,6 +11,7 @@
 #include "BaselineProfile.h"
 #include "ClassMerging.h"
 #include "ClassMergingPass.h"
+#include "ClassMergingTestFixture.h"
 #include "ConfigFiles.h"
 #include "DexStore.h"
 #include "HotColdGrouping.h"
@@ -21,85 +22,17 @@
 #include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
-#include "ScopeHelper.h"
 #include "TypeSystem.h"
 #include "TypeUtil.h"
 #include "VirtualScopes.h"
 
 using namespace class_merging;
+using namespace class_merging_test;
 
 namespace {
 
-constexpr std::string_view kCtor = R"(
-  (method (public constructor) "$CLS.<init>:()V"
-   (
-    (load-param-object v0)
-    (invoke-direct (v0) "$SUPER.<init>:()V")
-    (return-void)
-   )
-  )
-)";
-
-constexpr std::string_view kVirtual = R"(
-  (method (public) "$CLS.$NAME:()V"
-   (
-    (load-param-object v0)
-    (return-void)
-   )
-  )
-)";
-
-DexMethod* add_method(DexClass* cls, const std::string& code) {
-  auto* method = assembler::method_from_string(code);
-  method->get_code()->build_cfg();
-  cls->add_method(method);
-  return method;
-}
-
-DexMethod* add_ctor(DexClass* cls) {
-  const auto cls_name = cls->get_type()->str_copy();
-  const auto super_name = cls->get_super_class()->str_copy();
-  return add_method(cls,
-                    ir(kCtor, {{"$CLS", cls_name}, {"$SUPER", super_name}}));
-}
-
-DexMethod* add_virtual(DexClass* cls, const std::string& name) {
-  const auto cls_name = cls->get_type()->str_copy();
-  return add_method(cls, ir(kVirtual, {{"$CLS", cls_name}, {"$NAME", name}}));
-}
-
-class ClassMergingHotColdGroupingTest : public RedexTest {
+class ClassMergingHotColdGroupingTest : public ClassMergingTest {
  protected:
-  void SetUp() override {
-    m_scope = create_empty_scope();
-    m_base = make_class("LBase;", type::java_lang_Object());
-    add_ctor(m_base);
-    add_virtual(m_base, "run");
-  }
-
-  DexClass* make_class(const char* name, DexType* super) {
-    auto* cls = create_internal_class(DexType::make_type(name), super, {});
-    m_scope.push_back(cls);
-    return cls;
-  }
-
-  // A subclass of Base with a ctor and an override of Base.run(), either of
-  // which can be marked hot.
-  DexClass* make_mergeable(const std::string& name,
-                           bool hot_ctor = false,
-                           bool hot_run = false) {
-    auto* cls = make_class(name.c_str(), m_base->get_type());
-    auto* ctor = add_ctor(cls);
-    auto* run = add_virtual(cls, "run");
-    if (hot_ctor) {
-      m_hot_methods.push_back(ctor);
-    }
-    if (hot_run) {
-      m_hot_methods.push_back(run);
-    }
-    return cls;
-  }
-
   bool is_hot(const DexClass* cls) {
     virtual_scope::VirtualScopes vscopes(m_scope);
     UnorderedSet<const DexMethod*> hot_methods(m_hot_methods.begin(),
@@ -191,38 +124,6 @@ class ClassMergingHotColdGroupingTest : public RedexTest {
     return groups;
   }
 
-  Json::Value field_metrics_model(DexClass* root = nullptr) {
-    if (root == nullptr) {
-      root = m_base;
-    }
-    Json::Value model;
-    model["enabled"] = true;
-    model["name"] = root->get_type()->str_copy();
-    model["class_name_prefix"] = "FieldMetrics";
-    model["roots"].append(root->get_type()->str_copy());
-    model["interdex_grouping"] = "disabled";
-    model["include_primary_dex"] = true;
-    model["merge_types_with_static_fields"] = true;
-    return model;
-  }
-
-  void add_field(DexClass* cls,
-                 const char* name,
-                 DexType* field_type,
-                 DexAccessFlags access) {
-    cls->add_field(DexField::make_field(cls->get_type(),
-                                        DexString::make_string(name),
-                                        field_type)
-                       ->make_concrete(access));
-  }
-
-  void add_metric_fields(DexClass* cls, DexAccessFlags mixed_access) {
-    add_field(cls, "wide", type::_long(), ACC_PUBLIC | ACC_VOLATILE);
-    add_field(cls, "mixed", type::_double(), ACC_PUBLIC | mixed_access);
-    add_field(cls, "immutable", type::_float(), ACC_PUBLIC | ACC_FINAL);
-    add_field(cls, "mutable", type::_int(), ACC_PUBLIC);
-  }
-
   UnorderedMap<std::string, int64_t> run_merging(
       const std::vector<Json::Value>& models) {
     auto tmp_dir = redex::make_tmp_dir("field_metrics_test_%%%%%%%%");
@@ -263,30 +164,8 @@ class ClassMergingHotColdGroupingTest : public RedexTest {
     return mgr.get_pass_info().at(0).metrics;
   }
 
-  void expect_field_metrics(const UnorderedMap<std::string, int64_t>& metrics,
-                            int64_t volatile_fields,
-                            int64_t final_fields) {
-    ASSERT_EQ(metrics.count("num_merged_volatile_fields"), 1u);
-    ASSERT_EQ(metrics.count("num_merged_final_fields"), 1u);
-    EXPECT_EQ(metrics.at("num_merged_volatile_fields"), volatile_fields);
-    EXPECT_EQ(metrics.at("num_merged_final_fields"), final_fields);
-  }
-
-  Scope m_scope;
-  DexClass* m_base{nullptr};
-  std::vector<DexMethod*> m_hot_methods;
   // More ClassMergingPass options for `run_merging`.
   Json::Value m_pass_config{Json::objectValue};
-};
-
-class ClassMergingFieldMetricsTest : public ClassMergingHotColdGroupingTest {
- protected:
-  void SetUp() override {
-    m_scope = create_empty_scope();
-    m_base = make_class("Lcom/redex/test/Base;", type::java_lang_Object());
-    add_ctor(m_base);
-    add_virtual(m_base, "run");
-  }
 };
 
 } // namespace
@@ -447,78 +326,4 @@ TEST_F(ClassMergingHotColdGroupingTest, AllHotIsNotSplit) {
   EXPECT_EQ(merger_groups(true, &stats),
             (std::vector<std::vector<std::string>>{{"LA;", "LB;", "LC;"}}));
   EXPECT_EQ(stats.m_hot_cold_split_groups, 0u);
-}
-
-TEST_F(ClassMergingFieldMetricsTest, FieldMetricsCountSourcesNotSlots) {
-  add_metric_fields(make_mergeable("LA;"), ACC_VOLATILE);
-  add_metric_fields(make_mergeable("LB;"), ACC_FINAL);
-
-  auto metrics = run_merging({field_metrics_model()});
-  EXPECT_EQ(metrics.at(" total_class_merged"), 2);
-  expect_field_metrics(metrics, 3, 3);
-}
-
-TEST_F(ClassMergingFieldMetricsTest,
-       FieldMetricsIgnoreUnmergedAndStaticFields) {
-  auto* a = make_mergeable("LA;");
-  auto* b = make_mergeable("LB;");
-  add_metric_fields(a, ACC_VOLATILE);
-  add_metric_fields(b, ACC_FINAL);
-  add_field(a, "static_volatile", type::_long(),
-            ACC_PUBLIC | ACC_STATIC | ACC_VOLATILE);
-  add_field(b, "static_final", type::_long(),
-            ACC_PUBLIC | ACC_STATIC | ACC_FINAL);
-  add_metric_fields(make_mergeable("LC;", true), ACC_VOLATILE);
-  add_field(m_base, "inherited", type::_long(), ACC_PUBLIC | ACC_VOLATILE);
-  auto model = field_metrics_model();
-  model["hot_cold_grouping"] = true;
-
-  auto metrics = run_merging({model});
-  EXPECT_EQ(metrics.at(" total_class_merged"), 2);
-  expect_field_metrics(metrics, 3, 3);
-}
-
-TEST_F(ClassMergingFieldMetricsTest, FieldMetricsIgnoreRejectedMergers) {
-  add_metric_fields(make_mergeable("LA;"), ACC_VOLATILE);
-  add_metric_fields(make_mergeable("LB;"), ACC_FINAL);
-  auto model = field_metrics_model();
-  model["type_tag_config"] = "none";
-
-  auto metrics = run_merging({model});
-  EXPECT_EQ(metrics.at(" total_class_merged"), 0);
-  expect_field_metrics(metrics, 0, 0);
-}
-
-TEST_F(ClassMergingFieldMetricsTest, FieldMetricsIgnoreGeneratedTypeTags) {
-  make_mergeable("LA;");
-  make_mergeable("LB;");
-
-  auto metrics = run_merging({field_metrics_model()});
-  EXPECT_EQ(metrics.at(" total_class_merged"), 2);
-  expect_field_metrics(metrics, 0, 0);
-}
-
-TEST_F(ClassMergingFieldMetricsTest, FieldMetricsSumModelsOnce) {
-  add_metric_fields(make_mergeable("LA;"), ACC_VOLATILE);
-  add_metric_fields(make_mergeable("LB;"), ACC_FINAL);
-  auto* second_base =
-      make_class("Lcom/redex/test/SecondBase;", type::java_lang_Object());
-  add_ctor(second_base);
-  add_virtual(second_base, "run");
-  for (const auto* name : {"LSecondA;", "LSecondB;"}) {
-    auto* cls = make_class(name, second_base->get_type());
-    add_ctor(cls);
-    add_virtual(cls, "run");
-    add_metric_fields(cls, ACC_FINAL);
-  }
-
-  auto metrics =
-      run_merging({field_metrics_model(), field_metrics_model(second_base)});
-  EXPECT_EQ(metrics.at(" total_class_merged"), 4);
-  expect_field_metrics(metrics, 5, 7);
-}
-
-TEST_F(ClassMergingFieldMetricsTest, FieldMetricsEmitZeroWithoutModels) {
-  auto metrics = run_merging({});
-  expect_field_metrics(metrics, 0, 0);
 }

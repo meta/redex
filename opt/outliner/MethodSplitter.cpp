@@ -411,17 +411,15 @@ class SplitRun {
   AtomicMap<std::string, size_t> m_uniquifiers;
 };
 
-// Whether `b` may have run in interaction `i`: it has no SourceBlock, or one of
-// its SourceBlocks has a nonzero or unknown value there.
+// Whether `b` may have run in interaction `i`: one of its SourceBlocks has a
+// nonzero value there.
 bool may_have_run(const cfg::Block* b, size_t i) {
-  bool has_sb{false};
-  bool all_cold{true};
+  bool ran{false};
   source_blocks::foreach_source_block(b, [&](const auto* sb) {
-    has_sb = true;
     const auto val = i < sb->vals_size ? sb->get_val(i) : std::nullopt;
-    all_cold &= val && *val == 0.0f;
+    ran |= val && *val != 0.0f;
   });
-  return !has_sb || !all_cold;
+  return ran;
 }
 
 // The split's copy of a block that the host still runs starts with the host's

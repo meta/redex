@@ -1959,7 +1959,7 @@ TEST_F(ReduceSparseSwitchesTest, expand_sparse_hot_source_blocks) {
       (.src_block "LtestClass;.testMethod(:(I)V" 1 (1.0 1.0))
       (if-eqz v0 :L2)
       (.src_block "LtestClass;.testMethod(:(I)V" )"
-      << SourceBlock::kSyntheticId << R"( (2.0 1.0))
+      << SourceBlock::kSyntheticId << R"( (1.0 1.0))
       (const v1 11)
       (if-eq v0 v1 :L1)
       (.src_block "LtestClass;.testMethod(:(I)V" )"
@@ -2130,11 +2130,11 @@ TEST_F(ReduceSparseSwitchesTest,
       (.src_block "LtestClass;.testMethod(:(I)V" 1 (0.0 1.0))
       (if-eqz v0 :L2)
       (.src_block "LtestClass;.testMethod(:(I)V" )"
-      << SourceBlock::kSyntheticId << R"( (1.0 1.0))
+      << SourceBlock::kSyntheticId << R"( (0.0 1.0))
       (const v1 11)
       (if-eq v0 v1 :L1)
       (.src_block "LtestClass;.testMethod(:(I)V" )"
-      << SourceBlock::kSyntheticId << R"( (1.0 1.0))
+      << SourceBlock::kSyntheticId << R"( (0.0 1.0))
       (const v1 222)
       (if-eq v0 v1 :L0)
       (return-void)
@@ -2153,4 +2153,357 @@ TEST_F(ReduceSparseSwitchesTest,
 
   auto expected = assembler::ircode_from_string(expected_str);
   EXPECT_CODE_EQ(expected.get(), method->get_code());
+}
+
+namespace {
+
+// The source blocks this pass inserted (synthetic ids), in block order.
+std::vector<SourceBlock*> inserted_source_blocks(cfg::ControlFlowGraph& cfg) {
+  std::vector<SourceBlock*> res;
+  for (auto* b : cfg.blocks()) {
+    source_blocks::foreach_source_block(b, [&](auto* sb) {
+      if (sb->id == SourceBlock::kSyntheticId) {
+        res.push_back(sb);
+      }
+    });
+  }
+  return res;
+}
+
+size_t chain_and_dom(cfg::ControlFlowGraph& cfg) {
+  using V = source_blocks::ViolationsHelper::Violation;
+  return source_blocks::compute(V::kChainAndDom, cfg);
+}
+
+} // namespace
+
+// Each fall-through test of an expanded switch is entered only from the test
+// before it, the first one only from the switch block. Its value starts from
+// the later case targets and the default, which can read hotter than that
+// predecessor: here the targets run in interaction 0, where the switch block
+// did not (they are reached from elsewhere in the method the profile came
+// from), and in interaction 1 two covered targets add up to 2 under a switch
+// block covered once. Every fall-through test is bounded by its predecessor.
+TEST_F(ReduceSparseSwitchesTest, expand_bounds_fall_through_by_predecessor) {
+  auto* method = assembler::method_from_string(std::string("") + R"(
+    (method (public static) ")LtestClass;.testMethod(:(I)V"
+      (
+        (load-param v0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 0 (0.0 0.5) (1.0 1.0))
+        (switch v0 (:L0 :L1 :L2))
+        (.src_block "LtestClass;.testMethod(:(I)V" 1 (1.0 0.5) (1.0 1.0))
+        (return-void)
+
+        (:L0 0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 2 (1.0 0.5) (1.0 1.0))
+        (return-void)
+        (:L1 11)
+        (.src_block "LtestClass;.testMethod(:(I)V" 3 (1.0 0.5) (0.0 0.0))
+        (return-void)
+        (:L2 222)
+        (.src_block "LtestClass;.testMethod(:(I)V" 4 (1.0 0.5) (1.0 1.0))
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  const auto violations_before = chain_and_dom(cfg);
+
+  auto stats = ReduceSparseSwitchesPass::expand_transformation(cfg);
+  EXPECT_EQ(stats.expanded_transformations, 1);
+
+  auto inserted = inserted_source_blocks(cfg);
+  ASSERT_EQ(inserted.size(), 2);
+  for (auto* sb : inserted) {
+    EXPECT_EQ(sb->get_val(0), 0.0f);
+    EXPECT_EQ(sb->get_val(1), 1.0f);
+    EXPECT_EQ(sb->get_appear100(0), 0.5f);
+  }
+  EXPECT_EQ(chain_and_dom(cfg), violations_before);
+}
+
+// A switch block whose value is unknown in an interaction bounds nothing
+// there: the fall-through tests keep the value of their targets, and stay
+// bounded in the interaction where the switch block's value is known.
+TEST_F(ReduceSparseSwitchesTest, expand_no_bound_from_unknown_predecessor) {
+  auto* method = assembler::method_from_string(std::string("") + R"(
+    (method (public static) ")LtestClass;.testMethod(:(I)V"
+      (
+        (load-param v0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 0 (0.0 0.5) ())
+        (switch v0 (:L0 :L1 :L2))
+        (.src_block "LtestClass;.testMethod(:(I)V" 1 (1.0 0.5) (1.0 1.0))
+        (return-void)
+
+        (:L0 0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 2 (1.0 0.5) (1.0 1.0))
+        (return-void)
+        (:L1 11)
+        (.src_block "LtestClass;.testMethod(:(I)V" 3 (1.0 0.5) (1.0 1.0))
+        (return-void)
+        (:L2 222)
+        (.src_block "LtestClass;.testMethod(:(I)V" 4 (1.0 0.5) (1.0 1.0))
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  ReduceSparseSwitchesPass::expand_transformation(cfg);
+
+  auto inserted = inserted_source_blocks(cfg);
+  ASSERT_EQ(inserted.size(), 2);
+  for (auto* sb : inserted) {
+    EXPECT_EQ(sb->get_val(0), 0.0f);
+    ASSERT_TRUE(sb->get_val(1));
+    EXPECT_GE(*sb->get_val(1), 1.0f);
+  }
+}
+
+// The dispatch of a split switch's remaining cases is entered only from the
+// packed switch's default edge.
+TEST_F(ReduceSparseSwitchesTest, splitting_bounds_dispatch_by_predecessor) {
+  auto* method = assembler::method_from_string(std::string("") + R"(
+    (method (public static) ")LtestClass;.testMethod(:(I)V"
+      (
+        (load-param v0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 0 (0.0 0.5) (1.0 1.0))
+        (switch v0 (:L0 :L1 :L2 :L3))
+        (.src_block "LtestClass;.testMethod(:(I)V" 1 (1.0 0.5) (1.0 1.0))
+        (return-void)
+
+        (:L0 0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 2 (1.0 0.5) (1.0 1.0))
+        (return-void)
+        (:L1 50)
+        (.src_block "LtestClass;.testMethod(:(I)V" 3 (1.0 0.5) (1.0 1.0))
+        (return-void)
+
+        (:L2 100)
+        (.src_block "LtestClass;.testMethod(:(I)V" 4 (1.0 0.5) (1.0 1.0))
+        (return-void)
+        (:L3 101)
+        (.src_block "LtestClass;.testMethod(:(I)V" 5 (1.0 0.5) (1.0 1.0))
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  const auto violations_before = chain_and_dom(cfg);
+
+  auto stats = ReduceSparseSwitchesPass::splitting_transformation(4, 2, cfg);
+  EXPECT_EQ(stats.splitting_transformations, 1);
+
+  auto inserted = inserted_source_blocks(cfg);
+  ASSERT_EQ(inserted.size(), 1);
+  EXPECT_EQ(inserted[0]->get_val(0), 0.0f);
+  EXPECT_EQ(inserted[0]->get_val(1), 1.0f);
+  EXPECT_EQ(chain_and_dom(cfg), violations_before);
+}
+
+// Each multiplexing bucket is entered only from the multiplexing switch. In
+// interaction 0 the bucket counts add up to less than the switch block's
+// count and stay as they are; in interaction 1 the switch block never ran.
+TEST_F(ReduceSparseSwitchesTest, multiplexing_bounds_buckets_by_predecessor) {
+  auto* method = assembler::method_from_string(std::string("") + R"(
+    (method (public static) ")LtestClass;.testMethod(:(I)V"
+      (
+        (load-param v0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 1 (100.0 1.0) (0.0 0.0))
+        (switch v0 (:L0 :L1 :L2 :L3 :L4))
+        (.src_block "LtestClass;.testMethod(:(I)V" 2 (1.0 1.0) (1.0 1.0))
+        (return-void)
+
+        (:L0 0)
+        (.src_block "LtestClass;.testMethod(:(I)V" 3 (10.0 1.0) (1.0 1.0))
+        (return-void)
+        (:L1 3)
+        (.src_block "LtestClass;.testMethod(:(I)V" 4 (3.0 1.0) (1.0 1.0))
+        (return-void)
+        (:L2 6)
+        (.src_block "LtestClass;.testMethod(:(I)V" 5 (6.0 1.0) (1.0 1.0))
+        (return-void)
+        (:L3 9)
+        (.src_block "LtestClass;.testMethod(:(I)V" 6 (9.0 1.0) (1.0 1.0))
+        (return-void)
+        (:L4 12)
+        (.src_block "LtestClass;.testMethod(:(I)V" 7 (12.0 1.0) (1.0 1.0))
+        (return-void)
+      )
+    )
+  )");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+
+  auto stats = ReduceSparseSwitchesPass::multiplexing_transformation(5, cfg);
+  EXPECT_EQ(stats.multiplexing.size(), 1);
+
+  auto inserted = inserted_source_blocks(cfg);
+  ASSERT_EQ(inserted.size(), 4);
+  float sum0 = 0;
+  for (auto* sb : inserted) {
+    sum0 += sb->get_val(0).value_or(0.0f);
+    EXPECT_EQ(sb->get_val(1), 0.0f);
+    EXPECT_EQ(sb->get_appear100(1), 0.0f);
+  }
+  EXPECT_FLOAT_EQ(sum0, 44.0f);
+}
+
+namespace {
+
+// The source block of the only block that contains `op`.
+SourceBlock* source_block_of_block_with(cfg::ControlFlowGraph& cfg,
+                                        IROpcode op) {
+  SourceBlock* found = nullptr;
+  for (auto* block : cfg.blocks()) {
+    for (auto& mie : InstructionIterable(block)) {
+      if (mie.insn->opcode() == op) {
+        EXPECT_EQ(nullptr, found);
+        found = source_blocks::get_first_source_block(block);
+      }
+    }
+  }
+  return found;
+}
+
+} // namespace
+
+TEST_F(ReduceSparseSwitchesTest,
+       arithmetic_switch_upper_guard_takes_switch_count_where_cases_cover_it) {
+  // Interactions: coverage with two cases hit; the switch never ran; counts
+  // the cases do not cover; the switch's count unknown.
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LArithmetic;.upper:(I)I"
+     ((load-param v0)
+      (.src_block "LArithmetic;.upper:(I)I" 0 (1.0 1.0) (0.0 0.0) (10.0 1.0) ())
+      (switch v0 (:A :B :C :D))
+      (const v1 -1)(return v1)
+      (:A 1)(.src_block "LArithmetic;.upper:(I)I" 1 (1.0 0.6) (0.0 0.0) (1.0 0.1) (1.0 0.1))
+      (const v1 1)(return v1)
+      (:B 2)(.src_block "LArithmetic;.upper:(I)I" 2 (1.0 0.3) (0.0 0.0) (3.0 0.3) (3.0 0.3))
+      (const v1 2)(return v1)
+      (:C 3)(.src_block "LArithmetic;.upper:(I)I" 3 (0.0 0.0) (0.0 0.0) (0.0 0.0) (0.0 0.0))
+      (const v1 3)(return v1)
+      (:D 4)(.src_block "LArithmetic;.upper:(I)I" 4 (0.0 0.0) (0.0 0.0) (0.0 0.0) (0.0 0.0))
+      (const v1 4)(return v1))))");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  ASSERT_EQ(1,
+            ReduceSparseSwitchesPass::arithmetic_transformation(cfg, method)
+                .arithmetic_transformations);
+  auto* upper = source_block_of_block_with(cfg, OPCODE_IF_GT);
+  ASSERT_NE(nullptr, upper);
+  EXPECT_EQ(SourceBlock::kSyntheticId, upper->id);
+  ASSERT_TRUE(upper->get_at(0));
+  EXPECT_FLOAT_EQ(1.0, upper->get_at(0)->val);
+  EXPECT_FLOAT_EQ(0.6, upper->get_at(0)->appear100);
+  ASSERT_TRUE(upper->get_at(1));
+  EXPECT_FLOAT_EQ(0.0, upper->get_at(1)->val);
+  EXPECT_FLOAT_EQ(0.0, upper->get_at(1)->appear100);
+  EXPECT_FALSE(upper->get_at(2));
+  EXPECT_FALSE(upper->get_at(3));
+  auto* value = source_block_of_block_with(cfg, OPCODE_MOVE);
+  ASSERT_NE(nullptr, value);
+  ASSERT_TRUE(value->get_at(0));
+  EXPECT_FLOAT_EQ(1.0, value->get_at(0)->val);
+  EXPECT_FLOAT_EQ(0.6, value->get_at(0)->appear100);
+  ASSERT_TRUE(value->get_at(1));
+  EXPECT_FLOAT_EQ(0.0, value->get_at(1)->val);
+  ASSERT_TRUE(value->get_at(2));
+  EXPECT_FLOAT_EQ(4.0, value->get_at(2)->val);
+  ASSERT_TRUE(value->get_at(3));
+  EXPECT_FLOAT_EQ(4.0, value->get_at(3)->val);
+}
+
+TEST_F(ReduceSparseSwitchesTest,
+       arithmetic_switch_upper_guard_keeps_chain_and_dom_clean) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LArithmetic;.upperClean:(I)I"
+     ((load-param v0)
+      (.src_block "LArithmetic;.upperClean:(I)I" 0 (1.0 1.0) (0.0 0.0))
+      (switch v0 (:A :B :C :D))
+      (const v1 -1)(return v1)
+      (:A 1)(.src_block "LArithmetic;.upperClean:(I)I" 1 (1.0 1.0) (0.0 0.0))
+      (const v1 1)(return v1)
+      (:B 2)(.src_block "LArithmetic;.upperClean:(I)I" 2 (1.0 1.0) (0.0 0.0))
+      (const v1 2)(return v1)
+      (:C 3)(.src_block "LArithmetic;.upperClean:(I)I" 3 (0.0 0.0) (0.0 0.0))
+      (const v1 3)(return v1)
+      (:D 4)(.src_block "LArithmetic;.upperClean:(I)I" 4 (0.0 0.0) (0.0 0.0))
+      (const v1 4)(return v1))))");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  const auto before = chain_and_dom(cfg);
+  ASSERT_EQ(1,
+            ReduceSparseSwitchesPass::arithmetic_transformation(cfg, method)
+                .arithmetic_transformations);
+  EXPECT_EQ(before, chain_and_dom(cfg));
+}
+
+TEST_F(
+    ReduceSparseSwitchesTest,
+    arithmetic_switch_upper_guard_of_shared_targets_is_cold_only_with_switch) {
+  // The default target is also a case target, so the cases bound nothing.
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LArithmetic;.upperShared:(I)I"
+     ((load-param v0)
+      (.src_block "LArithmetic;.upperShared:(I)I" 4 (0.0 0.0) (5.0 1.0))
+      (switch v0 (:D :A :B :C))
+      (:D 0)(.src_block "LArithmetic;.upperShared:(I)I" 0 (0.0 0.0) (5.0 1.0))
+      (const v1 0)(return v1)
+      (:A 1)(.src_block "LArithmetic;.upperShared:(I)I" 1 (0.0 0.0) (1.0 1.0))
+      (const v1 1)(return v1)
+      (:B 2)(.src_block "LArithmetic;.upperShared:(I)I" 2 (0.0 0.0) (1.0 1.0))
+      (const v1 2)(return v1)
+      (:C 3)(.src_block "LArithmetic;.upperShared:(I)I" 3 (0.0 0.0) (1.0 1.0))
+      (const v1 3)(return v1))))");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  ASSERT_EQ(1,
+            ReduceSparseSwitchesPass::arithmetic_transformation(cfg, method)
+                .arithmetic_transformations);
+  auto* upper = source_block_of_block_with(cfg, OPCODE_IF_GT);
+  ASSERT_NE(nullptr, upper);
+  ASSERT_TRUE(upper->get_at(0));
+  EXPECT_FLOAT_EQ(0.0, upper->get_at(0)->val);
+  EXPECT_FLOAT_EQ(0.0, upper->get_at(0)->appear100);
+  EXPECT_FALSE(upper->get_at(1));
+}
+
+// With `disable_violation_fixes` set, the upper guard stays unknown and the
+// value block keeps the sum of the cases, as before.
+TEST_F(ReduceSparseSwitchesTest,
+       arithmetic_switch_upper_guard_unknown_with_fixes_disabled) {
+  g_redex->disable_violation_fixes = true;
+  ScopeGuard restore{[]() { g_redex->disable_violation_fixes = false; }};
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LArithmetic;.upperOff:(I)I"
+     ((load-param v0)
+      (.src_block "LArithmetic;.upperOff:(I)I" 0 (1.0 1.0) (0.0 0.0))
+      (switch v0 (:A :B :C :D))
+      (const v1 -1)(return v1)
+      (:A 1)(.src_block "LArithmetic;.upperOff:(I)I" 1 (1.0 1.0) (0.0 0.0))
+      (const v1 1)(return v1)
+      (:B 2)(.src_block "LArithmetic;.upperOff:(I)I" 2 (1.0 1.0) (0.0 0.0))
+      (const v1 2)(return v1)
+      (:C 3)(.src_block "LArithmetic;.upperOff:(I)I" 3 (0.0 0.0) (0.0 0.0))
+      (const v1 3)(return v1)
+      (:D 4)(.src_block "LArithmetic;.upperOff:(I)I" 4 (0.0 0.0) (0.0 0.0))
+      (const v1 4)(return v1))))");
+  method->get_code()->build_cfg();
+  auto& cfg = method->get_code()->cfg();
+  ASSERT_EQ(1,
+            ReduceSparseSwitchesPass::arithmetic_transformation(cfg, method)
+                .arithmetic_transformations);
+  auto* upper = source_block_of_block_with(cfg, OPCODE_IF_GT);
+  ASSERT_NE(nullptr, upper);
+  EXPECT_FALSE(upper->get_at(0));
+  EXPECT_FALSE(upper->get_at(1));
+  auto* value = source_block_of_block_with(cfg, OPCODE_MOVE);
+  ASSERT_NE(nullptr, value);
+  ASSERT_TRUE(value->get_at(0));
+  EXPECT_FLOAT_EQ(2.0, value->get_at(0)->val);
 }

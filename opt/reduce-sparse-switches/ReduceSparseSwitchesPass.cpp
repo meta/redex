@@ -69,6 +69,34 @@ bool is_sufficiently_sparse(cfg::Block* block) {
   return ckeb->sufficiently_sparse();
 }
 
+// A block this pass inserts on a switch path (a fall-through test of an
+// expanded switch, the dispatch of a split switch's remaining cases, a
+// multiplexing bucket, the value block of an arithmetic switch) is entered
+// from one predecessor only, so in no interaction does it run, or appear, more
+// than that predecessor. Its value starts from the case targets it leads to,
+// which a target that is also reached from elsewhere, or several targets added
+// up, can push above that. Per interaction, lowers a known value of `sb` to
+// `pred`'s known value, and leaves the value alone when either of them is
+// unknown. Does nothing with `disable_violation_fixes`.
+void bound_by_sole_predecessor(SourceBlock* sb, const SourceBlock* pred) {
+  if (pred == nullptr || g_redex->disable_violation_fixes) {
+    return;
+  }
+  const auto n = std::min(sb->vals_size, pred->vals_size);
+  for (size_t i = 0; i != n; ++i) {
+    const auto& bound = pred->get_at(i);
+    if (!bound) {
+      continue;
+    }
+    sb->apply_at(i, [&](auto& val) {
+      if (val) {
+        val->val = std::min(val->val, bound->val);
+        val->appear100 = std::min(val->appear100, bound->appear100);
+      }
+    });
+  }
+}
+
 struct Segment {
   int64_t first;
   int64_t last;
@@ -157,6 +185,7 @@ static void split_sparse_switch_into_packed_and_sparse(
       if (auto* d = source_blocks::get_first_source_block(goto_block)) {
         new_sb->add(*d);
       }
+      bound_by_sole_predecessor(new_sb.get(), template_sb);
       source_blocks::impl::BlockAccessor::push_source_block(
           secondary_switch_block, std::move(new_sb));
     }
@@ -240,6 +269,7 @@ static void multiplex_sparse_switch_into_packed_and_sparse(
       if (auto* d = source_blocks::get_first_source_block(goto_block)) {
         new_sb->add(*d);
       }
+      bound_by_sole_predecessor(new_sb.get(), template_sb);
       block->insert_before(block->end(), std::move(new_sb));
     }
     if (cases.size() == 1) {
@@ -309,6 +339,9 @@ static void expand_switch(
     }
   };
 
+  // The source block of the block that tests the current case, the only
+  // predecessor of the next fall-through block.
+  SourceBlock* pred_sb = switch_sb;
   std::optional<int32_t> prev_case_key;
   for (size_t i = 0; i < cases.size(); i++) {
     auto [case_key, target] = cases[i];
@@ -338,6 +371,8 @@ static void expand_switch(
         if (default_sb != nullptr) {
           combine(next_sb.get(), *default_sb);
         }
+        bound_by_sole_predecessor(next_sb.get(), pred_sb);
+        pred_sb = next_sb.get();
         source_blocks::impl::BlockAccessor::push_source_block(
             next_block, std::move(next_sb));
       }
@@ -901,6 +936,41 @@ bool can_use_integer_arithmetic(const ArithmeticSwitch& plan,
       });
 }
 
+// The upper guard of an arithmetic switch runs whenever the switch block's
+// lower guard falls through: at most as often as the switch block, and at
+// least as often as all cases together, because `find_arithmetic_switch`
+// admits only case targets entered from the switch block alone. `cases`, the
+// sum of the case targets' source blocks, is nullptr when a target also counts
+// other traffic. Per interaction, the guard gets the switch block's count
+// where those bounds meet, as they do when the switch block never ran, and the
+// cases' appear100 capped by the switch block's, the lower bound
+// `SourceBlock::add` keeps; otherwise its value stays unknown. With
+// `disable_violation_fixes`, it stays unknown in every interaction.
+std::unique_ptr<SourceBlock> make_upper_guard_source_block(
+    SourceBlock* template_sb,
+    const SourceBlock* switch_sb,
+    const SourceBlock* cases) {
+  auto upper_sb = source_blocks::clone_as_synthetic(template_sb, nullptr,
+                                                    SourceBlock::Val::none());
+  if (switch_sb == nullptr || g_redex->disable_violation_fixes) {
+    return upper_sb;
+  }
+  for (size_t i = 0; i != upper_sb->vals_size; ++i) {
+    const auto& most = switch_sb->get_at(i);
+    if (!most) {
+      continue;
+    }
+    const auto least =
+        cases != nullptr ? cases->get_at(i) : SourceBlock::Val::default_value();
+    if (least && least->val >= most->val) {
+      upper_sb->set_at(
+          i, SourceBlock::Val(most->val,
+                              std::min(least->appear100, most->appear100)));
+    }
+  }
+  return upper_sb;
+}
+
 } // namespace
 
 ReduceSparseSwitchesPass::Stats
@@ -915,8 +985,9 @@ ReduceSparseSwitchesPass::arithmetic_transformation(cfg::ControlFlowGraph& cfg,
       continue;
     }
     auto switch_it = block->get_last_insn();
-    auto* template_sb =
+    auto* const switch_sb =
         source_blocks::get_last_source_block_before(block, switch_it);
+    auto* template_sb = switch_sb;
     std::vector<SourceBlock*> source_blocks_to_sum;
     bool exclusive_case_counts = true;
     for (auto* target : plan->targets) {
@@ -950,18 +1021,23 @@ ReduceSparseSwitchesPass::arithmetic_transformation(cfg::ControlFlowGraph& cfg,
     auto* upper = check_lower && check_upper ? cfg.create_block() : nullptr;
     auto* value = cfg.create_block();
     if (template_sb != nullptr) {
-      if (upper != nullptr) {
-        // Default-edge counts do not distinguish lower and upper misses.
-        source_blocks::impl::BlockAccessor::push_source_block(
-            upper, source_blocks::clone_as_synthetic(template_sb, nullptr,
-                                                     SourceBlock::Val::none()));
-      }
       // Entry and default blocks can include traffic unrelated to case edges.
       auto value_sb = exclusive_case_counts
                           ? source_blocks::clone_as_synthetic_summing(
                                 template_sb, nullptr, source_blocks_to_sum)
                           : source_blocks::clone_as_synthetic(
                                 template_sb, nullptr, SourceBlock::Val::none());
+      const SourceBlock* value_pred_sb = switch_sb;
+      if (upper != nullptr) {
+        // Default-edge counts do not distinguish lower and upper misses.
+        auto upper_sb = make_upper_guard_source_block(
+            template_sb, switch_sb,
+            exclusive_case_counts ? value_sb.get() : nullptr);
+        value_pred_sb = upper_sb.get();
+        source_blocks::impl::BlockAccessor::push_source_block(
+            upper, std::move(upper_sb));
+      }
+      bound_by_sole_predecessor(value_sb.get(), value_pred_sb);
       source_blocks::impl::BlockAccessor::push_source_block(
           value, std::move(value_sb));
       // Removed case traffic cannot be separated from these retained counts.

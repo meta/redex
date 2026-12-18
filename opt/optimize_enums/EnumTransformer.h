@@ -24,7 +24,6 @@ struct Stats {
 
 Stats transform_enums(PassManager& mgr,
                       const Config& config,
-                      DexStoresVector* stores,
-                      bool disable_violation_fixes);
+                      DexStoresVector* stores);
 
 } // namespace optimize_enums

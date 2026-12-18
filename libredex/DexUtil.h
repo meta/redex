@@ -352,6 +352,10 @@ bool is_valid_identifier(std::string_view s);
 
 namespace java_names {
 
+// The Java name of the primitive type whose descriptor is `desc`, such as
+// "int" for 'I'. 'V' counts as primitive, as in `type::is_primitive`, and
+// gives "void". A character that is not a primitive type descriptor, such as
+// 'L' or '[', gives an empty optional.
 inline std::optional<std::string_view> primitive_desc_to_name(char desc) {
   switch (desc) {
   case 'B':
@@ -377,6 +381,10 @@ inline std::optional<std::string_view> primitive_desc_to_name(char desc) {
   }
 }
 
+// The descriptor of the primitive type whose Java name is `name`, such as
+// 'I' for "int". "void" counts as primitive and gives 'V'. A name that is
+// not a primitive type's Java name, such as "Integer", "java.lang.String" or
+// "I", gives an empty optional.
 inline std::optional<char> primitive_name_to_desc(std::string_view name) {
   if (name.empty()) {
     return std::nullopt;

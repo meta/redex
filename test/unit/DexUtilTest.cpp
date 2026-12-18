@@ -33,6 +33,24 @@ TEST_F(DexUtilTest, test_java_name_internal_to_external) {
   EXPECT_EQ("[[LMyClass;", internal_to_external("[[LMyClass;"));
 }
 
+TEST_F(DexUtilTest, test_java_name_primitive_desc_to_name) {
+  using namespace java_names;
+  EXPECT_EQ("int", primitive_desc_to_name('I'));
+  EXPECT_EQ("void", primitive_desc_to_name('V'));
+  EXPECT_EQ(std::nullopt, primitive_desc_to_name('L'));
+  EXPECT_EQ(std::nullopt, primitive_desc_to_name('['));
+}
+
+TEST_F(DexUtilTest, test_java_name_primitive_name_to_desc) {
+  using namespace java_names;
+  EXPECT_EQ('I', primitive_name_to_desc("int"));
+  EXPECT_EQ('Z', primitive_name_to_desc("boolean"));
+  EXPECT_EQ('V', primitive_name_to_desc("void"));
+  EXPECT_EQ(std::nullopt, primitive_name_to_desc("Integer"));
+  EXPECT_EQ(std::nullopt, primitive_name_to_desc("java.lang.String"));
+  EXPECT_EQ(std::nullopt, primitive_name_to_desc("I"));
+}
+
 TEST_F(DexUtilTest, test_java_name_external_to_internal) {
   using namespace java_names;
   EXPECT_EQ("Ljava/lang/String;", external_to_internal("java.lang.String"));

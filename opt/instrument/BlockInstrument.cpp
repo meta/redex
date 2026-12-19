@@ -1310,6 +1310,13 @@ MethodInfo instrument_basic_blocks(
   std::string before_cfg =
       traceEnabled(INSTRUMENT, 7) ? show(cfg) : std::string("");
 
+  // Step 3 below puts the prologue (the call counter and the clearing of the
+  // coverage bits) into the entry block, and it must run once per call, so
+  // the entry block must have no predecessors. This runs before the blocks to
+  // instrument are chosen, so that a block that stops being the entry block
+  // here is instrumented like any other block.
+  cfg.ensure_entry_block_without_preds();
+
   // Step 1: Get sorted basic blocks to instrument with their information.
   //
   // The blocks are sorted in RPO. We don't instrument entry blocks. If too many

@@ -648,6 +648,20 @@ public class InstrumentBasicBlockTarget {
     return sum;
   }
 
+  @DoNotStrip private static int sLoopAtEntryCount;
+
+  // Static, without parameters, and starting with a loop: its entry block is
+  // the loop header, which the loop's back edge jumps to.
+  @DoNotStrip
+  public static void testFunc23() {
+    do {
+      if (sLoopAtEntryCount == 0) {
+        System.out.println("First iteration");
+      }
+      sLoopAtEntryCount++;
+    } while (sLoopAtEntryCount < 3);
+  }
+
   @DoNotStrip
   // Index: 21
   // Offset: 77
@@ -1323,7 +1337,7 @@ public class InstrumentBasicBlockTarget {
     // Get Stats from Instrument Analysis
     short[] stats = InstrumentBasicBlockAnalysis.getStats();
 
-    assertThat(MetadataParser.getOffset("testFunc22")).isEqualTo(76);
+    assertThat(MetadataParser.getOffset("testFunc22")).isEqualTo(79);
     assertThat(MetadataParser.getBlockHits("testFunc22", stats)).isEqualTo("15[1:1,2:1,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,13:1,14:0,15:0,17:0]");
   }
 
@@ -1351,8 +1365,30 @@ public class InstrumentBasicBlockTarget {
     // Get Stats from Instrument Analysis
     short[] stats = InstrumentBasicBlockAnalysis.getStats();
 
-    assertThat(MetadataParser.getOffset("testFunc22")).isEqualTo(76);
+    assertThat(MetadataParser.getOffset("testFunc22")).isEqualTo(79);
     assertThat(MetadataParser.getBlockHits("testFunc22", stats)).isEqualTo("15[1:1,2:1,3:1,4:0,5:0,6:0,7:0,8:0,9:0,10:0,11:0,13:1,14:0,15:0,17:0]");
+  }
+
+  @Test
+  @DoNotStrip
+  public void test32() {
+    sLoopAtEntryCount = 0;
+
+    // Start Tracing Information and run Function before stopping
+    InstrumentBasicBlockAnalysis.startTracing();
+    testFunc23();
+    InstrumentBasicBlockAnalysis.stopTracing();
+
+    // Get Stats from Instrument Analysis
+    short[] stats = InstrumentBasicBlockAnalysis.getStats();
+
+    int offset = MetadataParser.getOffset("testFunc23");
+    assertThat(offset).isEqualTo(76);
+
+    // Expect one call although the loop ran three times, and expect the block
+    // that only the first iteration runs to be recorded as run.
+    assertThat(stats[offset]).isEqualTo((short) 1);
+    assertThat(MetadataParser.getBlockHits("testFunc23", stats)).isEqualTo("4[0:1,1:1,2:1,3:1]");
   }
 
   @Test

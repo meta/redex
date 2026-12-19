@@ -7,8 +7,10 @@
 
 #include <gtest/gtest.h>
 
+#include "ControlFlow.h"
 #include "DexClass.h"
 #include "IRCode.h"
+#include "IRInstruction.h"
 #include "MethodUtil.h"
 #include "Show.h"
 #include "VerifyUtil.h"
@@ -64,4 +66,51 @@ TEST_F(PostVerify, EnsureNewInstanceOrder) {
 
     last = mie.insn;
   }
+}
+
+namespace {
+constexpr const char* kLoopAtEntryName =
+    "Lcom/facebook/redextest/InstrumentBasicBlockTarget;.testFunc23:()V";
+
+// Returns the first block that calls onMethodBegin, or nullptr if none does.
+cfg::Block* find_on_method_begin_block(cfg::ControlFlowGraph& cfg) {
+  for (auto* b : cfg.blocks()) {
+    for (const auto& mie : InstructionIterable(b)) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+          mie.insn->get_method()->get_name()->str() == "onMethodBegin") {
+        return b;
+      }
+    }
+  }
+  return nullptr;
+}
+} // namespace
+
+// The input shape of the test below: the entry block is a loop header.
+TEST_F(PreVerify, LoopHeaderEntryBlock) {
+  auto* method = DexMethod::get_method(kLoopAtEntryName);
+  ASSERT_NE(method, nullptr);
+  ASSERT_TRUE(method->is_def());
+  method->as_def()->balloon();
+  auto* code = method->as_def()->get_code();
+  code->build_cfg();
+  EXPECT_FALSE(code->cfg().entry_block()->preds().empty()) << show(code->cfg());
+  code->clear_cfg();
+}
+
+// The method prologue, which calls onMethodBegin, must run once per call, so
+// it must be in a block without predecessors, not in the loop header.
+TEST_F(PostVerify, PrologueOutsideLoopHeaderEntryBlock) {
+  auto* method = DexMethod::get_method(kLoopAtEntryName);
+  ASSERT_NE(method, nullptr);
+  ASSERT_TRUE(method->is_def());
+  method->as_def()->balloon();
+  auto* code = method->as_def()->get_code();
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  auto* block = find_on_method_begin_block(cfg);
+  ASSERT_NE(block, nullptr) << show(cfg);
+  EXPECT_EQ(block, cfg.entry_block()) << show(cfg);
+  EXPECT_TRUE(block->preds().empty()) << show(cfg);
+  code->clear_cfg();
 }

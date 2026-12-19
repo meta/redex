@@ -319,6 +319,7 @@ check_PROGRAMS = \
     walkers_test \
     warning_test \
     work_queue_test \
+    wrapped_primitives_pass_test \
     xstorerefs_test \
     string_tree_test
 
@@ -1042,6 +1043,8 @@ walkers_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 warning_test_SOURCES = WarningTest.cpp
 
 work_queue_test_SOURCES = WorkQueueTest.cpp
+
+wrapped_primitives_pass_test_SOURCES = WrappedPrimitivesPassTest.cpp
 
 xstorerefs_test_SOURCES = XStoreRefsTest.cpp
 

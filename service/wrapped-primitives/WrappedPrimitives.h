@@ -130,9 +130,11 @@ class WrappedPrimitives {
   UnorderedSet<const DexMethodRef*> m_all_wrapped_apis;
   UnorderedMap<const DexMethodRef*, PrimitiveTwin> m_primitive_twins;
   // Config driven optimization will create inbound references to new methods.
-  // These methods need to not be deleted.
-  UnorderedSet<DexClass*> m_marked_root_classes;
-  UnorderedSet<DexMethod*> m_marked_root_methods;
+  // These methods need to not be deleted. Each map records the original keep
+  // state of the methods or classes that mark_roots() temporarily roots;
+  // unmark_roots() restores it.
+  UnorderedMap<DexClass*, ReferencedState::SavedKeep> m_marked_root_classes;
+  UnorderedMap<DexMethod*, ReferencedState::SavedKeep> m_marked_root_methods;
   // Concurrent stats
   std::atomic<size_t> m_consts_inserted{0};
   std::atomic<size_t> m_casts_inserted{0};

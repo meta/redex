@@ -42,13 +42,13 @@ void WrappedPrimitives::mark_roots() {
       auto* def = to->as_def();
       if (def != nullptr && def->rstate.can_delete()) {
         TRACE(WP, 2, "Setting %s as root", SHOW(def));
+        m_marked_root_methods.emplace(def, def->rstate.save_keep());
         def->rstate.set_root();
-        m_marked_root_methods.emplace(def);
         auto* cls = type_class(def->get_class());
         if (cls->rstate.can_delete()) {
           TRACE(WP, 2, "Setting %s as root", SHOW(cls));
+          m_marked_root_classes.emplace(cls, cls->rstate.save_keep());
           cls->rstate.set_root();
-          m_marked_root_classes.emplace(cls);
         }
       }
     }
@@ -62,13 +62,13 @@ void WrappedPrimitives::mark_roots() {
 }
 
 void WrappedPrimitives::unmark_roots() {
-  for (const auto& def : UnorderedIterable(m_marked_root_methods)) {
+  for (const auto& [def, saved] : UnorderedIterable(m_marked_root_methods)) {
     TRACE(WP, 2, "Unsetting %s as root", SHOW(def));
-    def->rstate.unset_root();
+    def->rstate.restore_keep(saved);
   }
-  for (const auto& cls : UnorderedIterable(m_marked_root_classes)) {
+  for (const auto& [cls, saved] : UnorderedIterable(m_marked_root_classes)) {
     TRACE(WP, 2, "Unsetting %s as root", SHOW(cls));
-    cls->rstate.unset_root();
+    cls->rstate.restore_keep(saved);
   }
 }
 

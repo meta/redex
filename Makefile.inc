@@ -114,6 +114,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/vertical_merging \
 	-I$(top_srcdir)/opt/virtual_merging \
 	-I$(top_srcdir)/opt/virtual_scope \
+	-I$(top_srcdir)/opt/wrapped-primitives \
 	-I$(top_srcdir)/service/api-levels \
 	-I$(top_srcdir)/service/atomic-field-updaters \
 	-I$(top_srcdir)/service/branch-prefix-hoisting \

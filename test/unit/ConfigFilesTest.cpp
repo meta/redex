@@ -1482,3 +1482,62 @@ TEST_F(ConfigFilesTest, comment_is_no_stable_name) {
   EXPECT_FALSE(conf.stable_names_computed());
   std::remove(path.c_str());
 }
+
+// A stable name in a list a pass reads from an annotation (a preload method's
+// literal list) is enough for names to be computed.
+TEST_F(ConfigFilesTest, annotation_stable_name_computes_names) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  // A method's annotation with an array of strings, the shape of an annotation
+  // that lists classes.
+  auto* preload = assembler::method_from_string(
+      R"((method (public static) "Lcom/x/Host;.preload:()V" ((return-void))))");
+  preload->set_access(preload->get_access() | ACC_SYNTHETIC);
+  auto values = std::make_unique<DexEncodedValueArray::Storage>();
+  values->push_back(std::make_unique<DexEncodedValueString>(
+      DexString::make_string("Lcom/x/Named;")));
+  values->push_back(
+      std::make_unique<DexEncodedValueString>(DexString::make_string(unique)));
+  auto anno = std::make_unique<DexAnnotation>(
+      DexType::make_type("Lcom/x/Preload;"), DAV_BUILD);
+  anno->add_element("value",
+                    std::make_unique<DexEncodedValueArray>(values.release()));
+  auto set = std::make_unique<DexAnnotationSet>();
+  set->add_annotation(std::move(anno));
+  ASSERT_TRUE(preload->attach_annotation_set(std::move(set)));
+  ClassCreator cc(DexType::make_type("Lcom/x/Host;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_method(preload);
+  p.scope.push_back(cc.create());
+  auto path = write_temp_dead_class_file("com/x/Outer$1.class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// Resolve both parts together, then return their expansions separately.
+// Both parts contain `Outer$1`: the first matches it by stable name and
+// the second lists it literally.
+TEST_F(ConfigFilesTest, list_in_parts_resolves_as_one_list) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file(bare(unique) + ".class\n");
+  auto conf = make_config("coldstart_classes", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  conf.take_unreported_stable_name_counts();
+  auto parts = conf.expand_stable_names_in_parts(
+      "parts", {{unique, "Lcom/x/Named;"}, {"Lcom/x/Outer$1;", twins}});
+  EXPECT_EQ(parts,
+            (std::vector<std::vector<std::string>>{
+                {"Lcom/x/Outer$1;", "Lcom/x/Named;"},
+                {"Lcom/x/Outer$1;", "Lcom/x/Outer$2;", "Lcom/x/Outer$3;"}}));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 2);
+  std::remove(path.c_str());
+}

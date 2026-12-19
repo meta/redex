@@ -18,6 +18,7 @@
 #include "BaselineProfileConfig.h"
 #include "ClassUtil.h"
 #include "Debug.h"
+#include "DexAnnotation.h"
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "FrameworkApi.h"
@@ -1275,6 +1276,34 @@ const std::vector<std::string>& ConfigFiles::current_names(
   return list.names;
 }
 
+std::vector<std::string> ConfigFiles::expand_stable_names(
+    const std::string& list, std::vector<std::string> entries) const {
+  auto resolved = resolve_list(list, std::move(entries));
+  return current_names(resolved);
+}
+
+std::vector<std::vector<std::string>> ConfigFiles::expand_stable_names_in_parts(
+    const std::string& list,
+    const std::vector<std::vector<std::string>>& parts) const {
+  std::vector<std::string> entries;
+  for (const auto& part : parts) {
+    entries.insert(entries.end(), part.begin(), part.end());
+  }
+  auto resolved = resolve_list(list, std::move(entries));
+  if (!resolved.has_stable) {
+    return parts;
+  }
+  std::vector<std::vector<std::string>> out;
+  out.reserve(parts.size());
+  std::span<const ListRow> rows(resolved.rows);
+  for (const auto& part : parts) {
+    out.emplace_back();
+    append_current_names(rows.first(part.size()), out.back());
+    rows = rows.subspan(part.size());
+  }
+  return out;
+}
+
 void ConfigFiles::ensure_class_lists_loaded() {
   if (!m_load_class_lists_attempted) {
     m_load_class_lists_attempted = true;
@@ -1319,7 +1348,7 @@ ConfigFiles::take_unreported_stable_name_counts() const {
   return out;
 }
 
-bool ConfigFiles::lists_contain_stable_names() {
+bool ConfigFiles::lists_contain_stable_names(const Scope& scope) {
   // Lists inline in the config.
   if (json_contains_stable_name(m_json.unwrap())) {
     return true;
@@ -1332,7 +1361,32 @@ bool ConfigFiles::lists_contain_stable_names() {
   // them: a `#` may be written `\u0023`.
   std::string class_lists;
   m_json.get("class_lists", "", class_lists);
-  return json_file_contains_stable_name(class_lists);
+  if (json_file_contains_stable_name(class_lists)) {
+    return true;
+  }
+  // Lists a pass reads from annotations: scan every string in a class's or
+  // method's annotations, whatever the annotation type.
+  std::vector<const DexString*> strings;
+  auto contains = [&strings](const DexAnnotationSet* annos) {
+    if (annos == nullptr) {
+      return false;
+    }
+    strings.clear();
+    annos->gather_strings(strings);
+    return std::any_of(strings.begin(), strings.end(), [](const auto* str) {
+      return stable_class_key::text_contains_stable_name(str->str());
+    });
+  };
+  auto method_contains = [&contains](const DexMethod* m) {
+    return contains(m->get_anno_set());
+  };
+  return std::any_of(scope.begin(), scope.end(), [&](const DexClass* cls) {
+    return contains(cls->get_anno_set()) ||
+           std::any_of(cls->get_dmethods().begin(), cls->get_dmethods().end(),
+                       method_contains) ||
+           std::any_of(cls->get_vmethods().begin(), cls->get_vmethods().end(),
+                       method_contains);
+  });
 }
 
 void ConfigFiles::load(const Scope& scope, Architecture architecture) {
@@ -1343,7 +1397,7 @@ void ConfigFiles::load(const Scope& scope, Architecture architecture) {
 }
 
 void ConfigFiles::compute_stable_names(const Scope& scope) {
-  if (emit_stable_class_keys() || lists_contain_stable_names()) {
+  if (emit_stable_class_keys() || lists_contain_stable_names(scope)) {
     Timer t("Computing stable names");
     UnorderedMap<const DexClass*, uint32_t> sketch_items;
     m_stable_names = stable_class_key::compute_all(scope, &sketch_items);

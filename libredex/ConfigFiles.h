@@ -394,6 +394,19 @@ struct ConfigFiles {
       const std::vector<std::string>& rows,
       stable_class_key::ResolveMode mode) const;
 
+  // Returns `entries` of the list `list` with each stable-name entry replaced
+  // in place by the current names of the classes it matches; one that matches
+  // nothing adds none.
+  std::vector<std::string> expand_stable_names(
+      const std::string& list, std::vector<std::string> entries) const;
+
+  // As `expand_stable_names` for one list split into `parts`: resolves all
+  // rows together as one list, then returns each part with every class its
+  // own rows name, including classes other parts also name.
+  std::vector<std::vector<std::string>> expand_stable_names_in_parts(
+      const std::string& list,
+      const std::vector<std::vector<std::string>>& parts) const;
+
   // The class `cls` became: its merger, if a pass merged it, else its own type
   // (`current_type`), and that type's internal name (`current_name`).
   static const DexType* current_type(const DexClass* cls);
@@ -479,7 +492,7 @@ struct ConfigFiles {
   void ensure_secondary_method_stats_loaded() const;
   void build_dead_class_list();
   void build_halfnosis_block_list();
-  bool lists_contain_stable_names();
+  bool lists_contain_stable_names(const Scope& scope);
 
   bool is_relocated_class(std::string_view name) const;
   void remove_relocated_part(std::string_view* name);

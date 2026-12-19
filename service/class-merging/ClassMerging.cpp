@@ -18,6 +18,7 @@
 #include "NormalizeConstructor.h"
 #include "PassManager.h"
 #include "RefChecker.h"
+#include "RelaxedInitForwarding.h"
 #include "Trace.h"
 
 using namespace class_merging;
@@ -58,22 +59,33 @@ std::unique_ptr<RefChecker> create_ref_checker(const bool per_dex_grouping,
   return std::make_unique<RefChecker>(xstores, store_id, min_sdk_api);
 }
 
-Model build_model(const TypeSystem& type_system,
-                  const virtual_scope::VirtualScopes& vscopes,
-                  const Scope& scope,
-                  ConfigFiles& conf,
-                  const PassManager& mgr,
-                  const DexStoresVector& stores,
-                  const ModelSpec& spec,
-                  const RefChecker& refchecker) {
+// A model, and the forwarding of the relaxed inits of its merging targets, for
+// the caller to keep for the types it merges or to revert.
+struct BuiltModel {
+  Model model;
+  RelaxedInitForwarding relaxed_init_forwarding;
+};
+
+BuiltModel build_model(const TypeSystem& type_system,
+                       const virtual_scope::VirtualScopes& vscopes,
+                       const Scope& scope,
+                       ConfigFiles& conf,
+                       const PassManager& mgr,
+                       const DexStoresVector& stores,
+                       const ModelSpec& spec,
+                       const RefChecker& refchecker) {
   auto mergeability = get_mergeability(scope, spec, type_system, refchecker);
   UnorderedSet<const DexMethod*> hot_methods;
   if (spec.hot_cold_grouping) {
     hot_methods = get_hot_methods(scope, conf);
   }
-  return Model::build_model(scope, stores, conf, spec, type_system, vscopes,
-                            std::move(mergeability), hot_methods,
-                            mgr.get_redex_options().input_dex_version);
+  RelaxedInitForwarding relaxed_init_forwarding(scope, mergeability,
+                                                &hot_methods);
+  auto model =
+      Model::build_model(scope, stores, conf, spec, type_system, vscopes,
+                         std::move(mergeability.non_mergeables), hot_methods,
+                         mgr.get_redex_options().input_dex_version);
+  return {std::move(model), std::move(relaxed_init_forwarding)};
 }
 
 } // namespace
@@ -156,8 +168,8 @@ ModelStats merge_model(const TypeSystem& type_system,
   XStoreRefs xstores(stores, conf.normal_primary_dex());
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
-  auto model = build_model(type_system, vscopes, scope, conf, mgr, stores, spec,
-                           *refchecker);
+  auto [model, relaxed_init_forwarding] = build_model(
+      type_system, vscopes, scope, conf, mgr, stores, spec, *refchecker);
   ModelStats stats = model.get_model_stats();
   bool update_method_profiles_stats;
   conf.get_json_config().get("update_method_profiles_stats", false,
@@ -165,6 +177,8 @@ ModelStats merge_model(const TypeSystem& type_system,
   if (!spec.update_method_profiles_stats) {
     update_method_profiles_stats = false;
   }
+  relaxed_init_forwarding.keep_merged(model, conf, update_method_profiles_stats,
+                                      &stats);
   ModelMerger mm(is_intra_dex);
   auto merger_classes =
       mm.merge_model(scope, stores, conf, model, type_system,
@@ -200,9 +214,10 @@ Model construct_model(const TypeSystem& type_system,
   XStoreRefs xstores(stores, conf.normal_primary_dex());
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
-  auto model = build_model(type_system, vscopes, scope, conf, mgr, stores, spec,
+  auto built = build_model(type_system, vscopes, scope, conf, mgr, stores, spec,
                            *refchecker);
-  return model;
+  built.relaxed_init_forwarding.revert_all(&built.model);
+  return std::move(built.model);
 }
 
 } // namespace class_merging

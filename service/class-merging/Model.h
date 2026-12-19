@@ -16,12 +16,10 @@
 #include "DexClass.h"
 #include "DexStore.h"
 #include "InterDexGrouping.h"
-#include "MergeabilityCheck.h"
 #include "MergerType.h"
 #include "MergingStrategies.h"
 #include "ModelSpec.h"
 #include "ModelStats.h"
-#include "RelaxedInits.h"
 #include "TypeSystem.h"
 #include "VirtualScopes.h"
 
@@ -42,13 +40,15 @@ class ModelBuilder;
  * to merge in order to define proper aggregation.
  * The Model retains the mergers to create, each with the information needed
  * to generate its class.
- * Model::build_model builds it, and it does not change afterwards.
+ * Model::build_model builds it; afterwards, only remove_dmethods changes it.
  */
 class Model {
  public:
   /**
-   * Build a Model given a scope and a specification. `mergeability` is the
-   * result of get_mergeability for `spec`. `hot_methods` are the methods that
+   * Build a Model given a scope and a specification. `non_mergeables` are the
+   * merging targets that get_mergeability finds non-mergeable for `spec`; the
+   * relaxed inits of the others are already forwarded (see
+   * RelaxedInitForwarding). `hot_methods` are the methods that
    * make a mergeable hot (see is_hot_mergeable); only hot/cold grouping reads
    * them. `input_dex_version` is the dex version of the input
    * (RedexOptions::input_dex_version), which the output keeps (see
@@ -62,7 +62,7 @@ class Model {
                            const ModelSpec& spec,
                            const TypeSystem& type_system,
                            const virtual_scope::VirtualScopes& vscopes,
-                           Mergeability mergeability,
+                           TypeSet non_mergeables,
                            const UnorderedSet<const DexMethod*>& hot_methods,
                            int32_t input_dex_version);
 
@@ -91,12 +91,10 @@ class Model {
   const ModelStats& get_model_stats() const { return m_stats; }
 
   /**
-   * How relaxed inits instantiate a mergeable type, if they do.
+   * Removes `methods` from the direct methods of the mergers, for a caller that
+   * deletes them after the build (see RelaxedInitForwarding::revert_all).
    */
-  const RelaxedInits* get_relaxed_inits(const DexType* mergeable) const {
-    auto it = m_relaxed_inits.find(mergeable);
-    return it == m_relaxed_inits.end() ? nullptr : &it->second;
-  }
+  void remove_dmethods(const UnorderedSet<const DexMethod*>& methods);
 
  private:
   friend class ModelBuilder;
@@ -109,7 +107,6 @@ class Model {
   ModelStats m_stats;
   // The mergers to create, in walk_hierarchy order.
   std::vector<MergerType> m_mergers;
-  RelaxedInitsByType m_relaxed_inits;
 };
 
 } // namespace class_merging

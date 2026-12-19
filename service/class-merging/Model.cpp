@@ -7,6 +7,7 @@
 
 #include "Model.h"
 
+#include <algorithm>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -18,7 +19,6 @@
 #include "Debug.h"
 #include "DexVersion.h"
 #include "HotColdGrouping.h"
-#include "MergeabilityCheck.h"
 #include "MergingStrategies.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
@@ -177,7 +177,7 @@ class ModelBuilder {
                ConfigFiles& conf,
                const TypeSystem& type_system,
                const virtual_scope::VirtualScopes& vscopes,
-               Mergeability mergeability,
+               TypeSet non_mergeables,
                const UnorderedSet<const DexMethod*>& hot_methods,
                int32_t input_dex_version);
   ModelBuilder(const ModelBuilder&) = delete;
@@ -190,7 +190,6 @@ class ModelBuilder {
   Model& m_model;
   const ModelSpec& m_spec;
   ModelStats& m_stats;
-  RelaxedInitsByType& m_relaxed_inits;
 
   // the roots (base types) for the model
   std::vector<MergerType*> m_roots;
@@ -218,8 +217,8 @@ class ModelBuilder {
   // Built once per pass and shared across all ModelSpecs (like m_type_system),
   // so every spec reads the same pre-merge scope.
   const virtual_scope::VirtualScopes& m_vscopes;
-  // Consumed by init().
-  Mergeability m_mergeability;
+  // Moved to m_non_mergeables by init().
+  TypeSet m_input_non_mergeables;
   const UnorderedSet<const DexMethod*>& m_hot_methods;
 
   // Number of merger type names built for each shape in this model.
@@ -323,10 +322,6 @@ class ModelBuilder {
   // their parent and interfaces.
   void move_mergers_to_model();
 
-  const RelaxedInits* get_relaxed_inits(const DexType* mergeable) const {
-    return m_model.get_relaxed_inits(mergeable);
-  }
-
   // Model internal type system helpers
   void set_parent_child(const DexType* parent, const DexType* child) {
     m_hierarchy[parent].insert(child);
@@ -417,16 +412,15 @@ ModelBuilder::ModelBuilder(Model& model,
                            ConfigFiles& conf,
                            const TypeSystem& type_system,
                            const virtual_scope::VirtualScopes& vscopes,
-                           Mergeability mergeability,
+                           TypeSet non_mergeables,
                            const UnorderedSet<const DexMethod*>& hot_methods,
                            int32_t input_dex_version)
     : m_model(model),
       m_spec(model.m_spec),
       m_stats(model.m_stats),
-      m_relaxed_inits(model.m_relaxed_inits),
       m_type_system(type_system),
       m_vscopes(vscopes),
-      m_mergeability(std::move(mergeability)),
+      m_input_non_mergeables(std::move(non_mergeables)),
       m_hot_methods(hot_methods),
       m_scope(scope),
       m_conf(conf),
@@ -478,9 +472,7 @@ void ModelBuilder::init() {
   }
 
   exclude_types(m_spec.exclude_types);
-  m_non_mergeables = std::move(m_mergeability.non_mergeables);
-  m_relaxed_inits = std::move(m_mergeability.relaxed_inits);
-  m_stats.m_relaxed_init_exclusions = m_mergeability.relaxed_init_exclusions;
+  m_non_mergeables = std::move(m_input_non_mergeables);
   TRACE(CLMG, 3, "Non mergeables %zu", m_non_mergeables.size());
   m_stats.m_non_mergeables = static_cast<uint32_t>(m_non_mergeables.size());
   m_stats.m_all_types = static_cast<uint32_t>(m_spec.merging_targets.size());
@@ -684,10 +676,7 @@ void ModelBuilder::create_hot_cold_mergers(
   for (const auto* type : group_values) {
     const auto* cls = type_class(type);
     always_assert(cls);
-    const auto* relaxed_inits = get_relaxed_inits(type);
-    if (is_hot_mergeable(cls, m_vscopes, m_hot_methods,
-                         relaxed_inits == nullptr ? nullptr
-                                                  : &relaxed_inits->callers)) {
+    if (is_hot_mergeable(cls, m_vscopes, m_hot_methods)) {
       hot.insert(type);
     } else {
       cold.insert(type);
@@ -1164,7 +1153,7 @@ void ModelBuilder::collect_methods() {
                           SHOW(method));
         merger.dmethods.emplace_back(method);
       }
-      always_assert_log(has_ctor || get_relaxed_inits(mergeable),
+      always_assert_log(has_ctor,
                         "[ClassMerging] No ctor found for mergeable %s",
                         SHOW(mergeable));
 
@@ -1703,7 +1692,7 @@ Model Model::build_model(const Scope& scope,
                          const ModelSpec& spec,
                          const TypeSystem& type_system,
                          const virtual_scope::VirtualScopes& vscopes,
-                         Mergeability mergeability,
+                         TypeSet non_mergeables,
                          const UnorderedSet<const DexMethod*>& hot_methods,
                          int32_t input_dex_version) {
   Timer t("build_model");
@@ -1711,9 +1700,17 @@ Model Model::build_model(const Scope& scope,
   TRACE(CLMG, 3, "Build Model for %s", to_string(spec).c_str());
   Model model(spec);
   ModelBuilder(model, scope, stores, conf, type_system, vscopes,
-               std::move(mergeability), hot_methods, input_dex_version)
+               std::move(non_mergeables), hot_methods, input_dex_version)
       .build();
   return model;
+}
+
+void Model::remove_dmethods(const UnorderedSet<const DexMethod*>& methods) {
+  for (auto& merger : m_mergers) {
+    std::erase_if(merger.dmethods, [&](const DexMethod* method) {
+      return methods.find(method) != methods.end();
+    });
+  }
 }
 
 } // namespace class_merging

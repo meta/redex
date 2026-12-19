@@ -279,6 +279,7 @@ libredex_la_SOURCES = \
 	service/class-merging/ModelMethodMerger.cpp \
 	service/class-merging/Model.cpp \
 	service/class-merging/ModelStats.cpp \
+	service/class-merging/RelaxedInitForwarding.cpp \
 	service/class-merging/TypeTagUtils.cpp \
 	service/cross-dex-ref-minimizer/CrossDexRefMinimizer.cpp \
 	service/constant-propagation/ClassInitStrategy.cpp \

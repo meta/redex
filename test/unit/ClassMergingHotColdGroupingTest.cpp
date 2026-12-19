@@ -14,6 +14,7 @@
 #include "ClassMergingPass.h"
 #include "ClassMergingTestFixture.h"
 #include "ConfigFiles.h"
+#include "ControlFlow.h"
 #include "CppUtil.h"
 #include "DexStore.h"
 #include "HotColdGrouping.h"
@@ -24,6 +25,7 @@
 #include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "Show.h"
 #include "TypeSystem.h"
 #include "TypeUtil.h"
 #include "VirtualScopes.h"
@@ -64,6 +66,7 @@ class ClassMergingHotColdGroupingTest : public ClassMergingTest {
 
   // Builds the model for all subclasses of Base, with `m_hot_methods` hot in
   // the method profiles, and returns the sorted mergeables of each merger.
+  // Checks that each merger lists only direct methods its mergeables have.
   std::vector<std::vector<std::string>> merger_groups(
       bool hot_cold_grouping, ModelStats* stats = nullptr) {
     DexStore store("classes");
@@ -112,6 +115,12 @@ class ClassMergingHotColdGroupingTest : public ClassMergingTest {
 
     std::vector<std::vector<std::string>> groups;
     model.walk_hierarchy([&](const MergerType& merger) {
+      for (const auto* method : merger.dmethods) {
+        const auto& dmethods = type_class(method->get_class())->get_dmethods();
+        EXPECT_NE(std::find(dmethods.begin(), dmethods.end(), method),
+                  dmethods.end())
+            << show(method);
+      }
       if (merger.mergeables.empty()) {
         return;
       }
@@ -242,11 +251,14 @@ TEST_F(ClassMergingHotColdGroupingTest, EnabledSplitsHotAndCold) {
 }
 
 // Relaxed init inlining moves a constructor's body into the methods that
-// instantiate the class; a hot such method makes the class hot.
+// instantiate the class; a hot such method makes the class hot. Building the
+// model alone leaves the relaxed inits as they were.
 TEST_F(ClassMergingHotColdGroupingTest, HotRelaxedInitIsHot) {
   auto* use = make_class("LUse;", type::java_lang_Object());
+  std::vector<DexClass*> relaxed;
   for (const char* name : {"LA;", "LB;"}) {
     auto* cls = make_class(name, m_base->get_type());
+    relaxed.push_back(cls);
     add_virtual(cls, "run");
     m_hot_methods.push_back(
         add_method(use, ir(R"(
@@ -264,6 +276,16 @@ TEST_F(ClassMergingHotColdGroupingTest, HotRelaxedInitIsHot) {
   EXPECT_EQ(
       merger_groups(true),
       (std::vector<std::vector<std::string>>{{"LA;", "LB;"}, {"LC;", "LD;"}}));
+  for (const auto* cls : relaxed) {
+    EXPECT_TRUE(cls->get_ctors().empty()) << show(cls);
+  }
+  for (auto* make : m_hot_methods) {
+    for (const auto& mie : cfg::InstructionIterable(make->get_code()->cfg())) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_DIRECT) {
+        EXPECT_EQ(show(mie.insn->get_method()), "LBase;.<init>:()V");
+      }
+    }
+  }
 }
 
 // ClassMergingPass's `hot_cold_grouping` is the default for models that do not

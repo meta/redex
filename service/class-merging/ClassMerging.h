@@ -23,6 +23,12 @@ ModelStats merge_model(const TypeSystem&,
                        ModelSpec& spec,
                        const bool is_intra_dex);
 
+/**
+ * Builds the model of `spec` without merging, and leaves `scope` as it was. A
+ * merging target whose constructors relaxed init inlining deleted has no
+ * constructor among the direct methods of its merger (see
+ * RelaxedInitForwarding).
+ */
 Model construct_model(const TypeSystem& type_system,
                       const virtual_scope::VirtualScopes& vscopes,
                       Scope& scope,

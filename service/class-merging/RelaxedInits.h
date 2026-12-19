@@ -16,8 +16,9 @@
 namespace class_merging {
 
 // A forwarding constructor `A.<init>(P) { super_ctor(this, P); }` that class
-// merging gives a merged type A, for the super-type constructor `super_ctor`
-// that relaxed inits of A invoke (see `constructor_analysis::RelaxedInit`).
+// merging gives a type A, for the super-type constructor `super_ctor` that
+// relaxed inits of A invoke (see `constructor_analysis::RelaxedInit` and
+// RelaxedInitForwarding).
 struct RelaxedInitForwarder {
   DexMethod* super_ctor;
   // A's constructor with proto P, which is already such a forwarder, if any.

@@ -147,11 +147,17 @@ class LoopInfo {
   using iterator = std::deque<Loop>::iterator;
   using reverse_iterator = std::deque<Loop>::reverse_iterator;
   explicit LoopInfo(const cfg::ControlFlowGraph& cfg);
-  // Analyzes loops AND mutates `cfg`: inserts a dedicated preheader block
-  // before the header of every reducible loop, redirecting external
-  // predecessor edges through it. A loop with more than one entry gets none,
-  // since no single block in front of it could dominate it. For analysis
-  // only, use the const-ref constructor above.
+  // Analyzes loops AND mutates `cfg`: gives each loop with a single entry (a
+  // reducible loop) a dedicated preheader block in front of its header, and
+  // redirects the header's predecessor edges from outside the loop through
+  // it. If the header is the entry block, the preheader becomes the new entry
+  // block. A loop with more than one entry gets none: a preheader before its
+  // header would miss paths through other entries. A loop also gets no
+  // preheader if a throw edge from outside the loop enters its header: the
+  // preheader would become the catch handler; a header that starts with
+  // move-exception would then be reached by falling through, which ART's
+  // verifier rejects, so such loops are skipped whether or not their header
+  // has one. For analysis only, use the const-ref constructor above.
   static LoopInfo make_with_preheaders(cfg::ControlFlowGraph& cfg);
   Loop* get_loop_for(cfg::Block* block);
   size_t num_loops();

@@ -22,9 +22,12 @@ using namespace loop_impl;
 cfg::Block* Loop::get_header() { return m_blocks.front(); }
 
 /**
- * The only predecessor of the header, which therefore dominates every block of
- * the loop. Only make_with_preheaders creates one, and only for a reducible
- * loop; otherwise nullptr.
+ * The block every path into the loop passes through right before the header,
+ * so it dominates every block of the loop. It is the header's only predecessor
+ * outside the loop. If the header was the method's entry block, the preheader
+ * becomes the new entry block. Only make_with_preheaders creates one, and only
+ * for a reducible loop that no throw edge enters from outside; otherwise
+ * nullptr.
  */
 cfg::Block* Loop::get_preheader() { return m_loop_preheader; }
 
@@ -109,6 +112,15 @@ LoopInfo::LoopInfo(cfg::ControlFlowGraph& cfg, PreheaderTag) {
            return nullptr;
          }
          auto loop_header_preds = loop_header->preds();
+         // No preheader when a throw edge enters from outside the loop; see
+         // make_with_preheaders in LoopInfo.h.
+         if (std::any_of(loop_header_preds.begin(), loop_header_preds.end(),
+                         [&](cfg::Edge* edge) {
+                           return edge->type() == cfg::EDGE_THROW &&
+                                  !block_set.count(edge->src());
+                         })) {
+           return nullptr;
+         }
          auto loop_preheader = cfg.create_block();
          for (auto edge : loop_header_preds) {
            if (!block_set.count(edge->src())) {
@@ -120,6 +132,17 @@ LoopInfo::LoopInfo(cfg::ControlFlowGraph& cfg, PreheaderTag) {
          auto* edge = new cfg::Edge(loop_preheader, loop_header,
                                     cfg::EdgeType::EDGE_GOTO);
          cfg.add_edge(edge);
+         // Entering the method is also a way into the loop from outside, so the
+         // preheader becomes the entry block. The loop's back edge jumps to the
+         // header, and no branch jumps to a load-param instruction, so the
+         // header holds none.
+         if (cfg.entry_block() == loop_header) {
+           always_assert_log(
+               loop_header->get_last_param_loading_insn() == loop_header->end(),
+               "loop header B%zu at the method entry loads parameters",
+               loop_header->id());
+           cfg.set_entry_block(loop_preheader);
+         }
          return loop_preheader;
        });
 }

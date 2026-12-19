@@ -14,6 +14,7 @@
 
 #include <sparta/WeakTopologicalOrdering.h>
 
+#include "Dominators.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "LoopInfo.h"
@@ -221,6 +222,133 @@ TEST_F(LoopInfoTest, withPreheadersHandlesNestedLoops) {
     EXPECT_NE(loop.get_preheader(), nullptr);
   }
   EXPECT_EQ(cfg.num_blocks(), blocks_before + 2);
+}
+
+namespace {
+// A loop whose header is the entry block: nothing comes before it.
+std::unique_ptr<IRCode> entry_loop_code() {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (:header)
+      (invoke-static () "LFoo;.bar:()I")
+      (move-result v0)
+      (if-nez v0 :header)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  return code;
+}
+} // namespace
+
+// When the loop header is the entry block, its preheader becomes the entry
+// block, since the method has no other code before the header.
+TEST_F(LoopInfoTest, withPreheadersPreheaderOfEntryLoopIsReached) {
+  auto code = entry_loop_code();
+  auto& cfg = code->cfg();
+
+  auto info = loop_impl::LoopInfo::make_with_preheaders(cfg);
+
+  ASSERT_EQ(info.num_loops(), 1);
+  auto* preheader = info.begin()->get_preheader();
+  ASSERT_NE(preheader, nullptr);
+  EXPECT_EQ(cfg.entry_block(), preheader);
+}
+
+// Whether the header has a predecessor outside the loop or is the entry block,
+// its preheader is its immediate dominator.
+TEST_F(LoopInfoTest, withPreheadersPreheaderDominatesHeader) {
+  for (auto make_code : {loop_code, entry_loop_code}) {
+    auto code = make_code();
+    auto& cfg = code->cfg();
+
+    auto info = loop_impl::LoopInfo::make_with_preheaders(cfg);
+
+    ASSERT_EQ(info.num_loops(), 1);
+    auto& loop = *info.begin();
+    ASSERT_NE(loop.get_preheader(), nullptr);
+    dominators::SimpleFastDominators<cfg::GraphInterface> doms(cfg);
+    EXPECT_EQ(doms.get_idom(loop.get_header()), loop.get_preheader());
+  }
+}
+
+// A loop headed by a catch handler: an exception in baz(), inside the handler,
+// jumps back to the handler, and a throw edge from bar() enters it from
+// outside. A preheader would fall through into the handler's move-exception,
+// so the loop gets none and the throw edge still enters the handler.
+TEST_F(LoopInfoTest, withPreheadersKeepsThrowEdgesIntoHandlerHeader) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (.try_start c0)
+      (invoke-static () "LFoo;.bar:()V")
+      (.try_end c0)
+      (return-void)
+      (.catch (c0))
+      (move-exception v0)
+      (.try_start c0)
+      (invoke-static () "LFoo;.baz:()V")
+      (.try_end c0)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  size_t blocks_before = cfg.num_blocks();
+
+  auto info = loop_impl::LoopInfo::make_with_preheaders(cfg);
+
+  ASSERT_EQ(info.num_loops(), 1);
+  auto& loop = *info.begin();
+  EXPECT_TRUE(loop.is_reducible());
+  EXPECT_EQ(loop.get_preheader(), nullptr);
+  EXPECT_EQ(cfg.num_blocks(), blocks_before);
+  auto* header = loop.get_header();
+  ASSERT_EQ(header->get_first_insn()->insn->opcode(), OPCODE_MOVE_EXCEPTION);
+  for (auto* e : header->preds()) {
+    if (!loop.contains(e->src())) {
+      EXPECT_EQ(e->type(), cfg::EDGE_THROW);
+    }
+  }
+}
+
+// A loop whose header is a catch handler without move-exception: the code
+// before the loop falls through into the header, and the only throw edge into
+// it comes from bar(), inside the loop. The loop gets a preheader, and the
+// throw edge still enters the header.
+TEST_F(LoopInfoTest, withPreheadersInsideThrowEdgeKeepsPreheader) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (const v0 0)
+      (:loop)
+      (.catch (c0))
+      (add-int/lit v0 v0 1)
+      (.try_start c0)
+      (invoke-static () "LFoo;.bar:()V")
+      (.try_end c0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+
+  auto info = loop_impl::LoopInfo::make_with_preheaders(cfg);
+
+  ASSERT_EQ(info.num_loops(), 1);
+  auto& loop = *info.begin();
+  auto* preheader = loop.get_preheader();
+  ASSERT_NE(preheader, nullptr);
+  auto* header = loop.get_header();
+  size_t throw_preds = 0;
+  for (auto* e : header->preds()) {
+    if (e->type() == cfg::EDGE_THROW) {
+      EXPECT_TRUE(loop.contains(e->src()));
+      ++throw_preds;
+    } else if (!loop.contains(e->src())) {
+      EXPECT_EQ(e->src(), preheader);
+    }
+  }
+  EXPECT_EQ(throw_preds, 1);
 }
 
 class SimpleGraph final {

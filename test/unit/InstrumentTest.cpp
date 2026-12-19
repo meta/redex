@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ConfigFiles.h"
+#include "ControlFlow.h"
 #include "Creators.h"
 #include "DexClass.h"
 #include "DexStore.h"
@@ -23,7 +24,9 @@
 #include "RedexException.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
+#include "ScopedCFG.h"
 #include "Show.h"
+#include "SourceBlocks.h"
 
 namespace {
 
@@ -177,9 +180,14 @@ std::vector<AnalysisMember> analysis_members() {
        ""},
       {"sIsEnabled", "(field (private static) \"LAnalysis;.sIsEnabled:Z\")",
        ""},
+      // Simple method tracing makes numbered copies of this callback and
+      // points each copy's read of sMethodStats at its own array.
       {"onMethodBegin",
        "(method (public static) \"LAnalysis;.onMethodBegin:(I)V\" "
-       "((load-param v0) (return-void)))",
+       "((load-param v0) (sget-object \"LAnalysis;.sMethodStats:[S\") "
+       "(move-result-pseudo-object v1) (aget-short v1 v0) "
+       "(move-result-pseudo v2) (add-int/lit v2 v2 1) (int-to-short v2 v2) "
+       "(aput-short v2 v1 v0) (return-void)))",
        ""},
       {"onMethodExit",
        "(method (public static) \"LAnalysis;.onMethodExit:(IS)Z\" "
@@ -283,12 +291,13 @@ DexClass* with_deobfuscated_names(DexClass* cls) {
 class InstrumentPassTest : public RedexTest {
  public:
   // Runs InstrumentPass through a real PassManager on the analysis class
-  // (without `missing`) and a class to instrument.
+  // (without `missing`) and `target`, the class to instrument.
   void run_instrument_pass(const Json::Value& config,
-                           const std::string& missing) {
+                           const std::string& missing,
+                           DexClass* target = make_target_class()) {
     DexStore store("classes");
     store.add_classes({with_deobfuscated_names(make_analysis_class(missing)),
-                       with_deobfuscated_names(make_target_class())});
+                       with_deobfuscated_names(target)});
     DexStoresVector stores;
     stores.emplace_back(std::move(store));
     auto tmp = redex::make_tmp_dir("instrument_pass_test%%%%%%%%");
@@ -373,5 +382,51 @@ INSTANTIATE_TEST_SUITE_P(Fields,
                                            "sIsEnabled",
                                            "sNumStaticallyHitsInstrumented",
                                            "sNumStaticallyInstrumented"));
+
+// The code d8 emits for `static void run() { do { work(); } while (cond()); }`,
+// with a source block added: the method loads no parameters and starts with
+// the loop, so its entry block is the loop header. The entry callback must run
+// once per call, not per iteration, and its new entry block must keep a source
+// block. This is a unit test because the PostVerify step of simple method
+// tracing's end-to-end test, test/instr's method_tracing, is disabled.
+TEST_F(InstrumentPassTest, entryLoopHeaderCountsEachCallOnce) {
+  auto config = instrument_config("simple_method_tracing", {});
+  config["InstrumentPass"]["analysis_method_name"] = "onMethodBegin";
+  config["InstrumentPass"]["num_stats_per_method"] = 1;
+  config["InstrumentPass"]["allowlist"].append("LUser;");
+  run_instrument_pass(config, /* missing */ "", assembler::class_from_string(R"(
+    (class (public) "LUser;"
+      (method (public static) "LUser;.run:()V"
+        (
+          (:loop)
+          (.src_block "LUser;.run:()V" 0 (1.0 1.0))
+          (invoke-static () "LUser;.work:()V")
+          (invoke-static () "LUser;.cond:()Z")
+          (move-result v0)
+          (if-nez v0 :loop)
+          (return-void)
+        )
+      )
+    )
+  )"));
+
+  auto* run = DexMethod::get_method("LUser;.run:()V")->as_def();
+  cfg::ScopedCFG cfg(run->get_code());
+  std::vector<cfg::Block*> begin_blocks;
+  for (auto* block : cfg->blocks()) {
+    for (auto& mie : InstructionIterable(block)) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+          mie.insn->get_method()->get_class()->str() == "LAnalysis;") {
+        begin_blocks.push_back(block);
+      }
+    }
+  }
+  ASSERT_EQ(begin_blocks.size(), 1) << show(*cfg);
+  EXPECT_EQ(begin_blocks.front(), cfg->entry_block()) << show(*cfg);
+  EXPECT_TRUE(begin_blocks.front()->preds().empty()) << show(*cfg);
+  EXPECT_NE(source_blocks::get_first_source_block(begin_blocks.front()),
+            nullptr)
+      << show(*cfg);
+}
 
 } // namespace

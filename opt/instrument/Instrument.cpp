@@ -97,7 +97,7 @@ void instrument_onMethodBegin(DexMethod* method,
 
   // Try to find a right insertion point: the entry point of the method.
   // We skip any fall throughs and IOPCODE_LOAD_PARAM*.
-  auto* entry_block = cfg.entry_block();
+  auto* entry_block = cfg.ensure_entry_block_without_preds();
   auto insert_point = entry_block->get_first_non_param_loading_insn();
   auto cfg_insert_point =
       entry_block->to_cfg_instruction_iterator(insert_point);

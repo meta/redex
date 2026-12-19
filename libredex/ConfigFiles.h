@@ -234,15 +234,26 @@ struct ConfigFiles {
 
   // The dead-class list, keyed by each class's internal name when the list is
   // read, also for a row that gives an earlier name. Rows of one class form one
-  // entry that keeps the stronger protection (`more_alive`). Percentage-based
-  // selection can change for other classes too: combining records can change a
-  // class's rank, the number of positive entries, or both.
+  // entry that keeps the stronger protection (`more_alive`). A row whose class
+  // field is a whole stable name (`is_stable_name_row`) names classes by stable
+  // name instead (exact step only; StableClassKey.h). Its counts strengthen the
+  // existing entries of the classes it names and of their mergers. It creates
+  // an entry only for a single class that no merge involved. When the list has
+  // stable-name rows, the entries are rebuilt under the classes' current names
+  // after every rename or merge. Percentage-based selection can change for
+  // other classes too: combining records or adding entries can change a class's
+  // rank, the number of positive entries, or both.
+  // It breaks ties by name, so a row that raises twins to the same counts can
+  // leave unprotected the twin it protected before.
   const UnorderedMap<std::string, DeadClassLoadCounts>& get_dead_class_list();
   const HalfnosisBlockList& get_halfnosis_block_list();
 
   void clear_dead_class_list() {
     m_dead_class_list_attempted = false;
     m_dead_classes.clear();
+    m_dead_class_name_rows.clear();
+    m_dead_class_stable_rows.clear();
+    m_dead_classes_materialized = false;
   }
 
   method_profiles::MethodProfiles& get_method_profiles() {
@@ -382,9 +393,9 @@ struct ConfigFiles {
   bool emit_outgoing_hashes() const;
 
   /*
-   * Stable-name rows. Some lists this class reads (the betamap, class lists and
-   * class frequencies) and the preprocessed baseline profiles may name
-   * compiler-numbered classes by stable name
+   * Stable-name rows. Some lists this class reads (the betamap, class lists,
+   * class frequencies and the dead-class list) and the preprocessed baseline
+   * profiles may name compiler-numbered classes by stable name
    * (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
    * list's stable-name rows are resolved on its first read, by
    * `stable_class_key::resolve` against the names `compute_stable_names`
@@ -392,9 +403,10 @@ struct ConfigFiles {
    * A resolved row stands for its matched classes (all exact twins, in name
    * order; each merged class through its merger) at the row's position, as if
    * the list named them there; an unresolved row is dropped and counted. Row
-   * recognition depends on the reader. In the betamap, the frequency file and
-   * a named class list, a row is a stable-name row exactly when the whole row
-   * (in the frequency file, its class field) parses as a stable name
+   * recognition depends on the reader. In the betamap, the frequency file, a
+   * named class list and the dead-class list, a row is a stable-name row
+   * exactly when the whole row (in the frequency file and the dead-class list,
+   * its class field) parses as a stable name
    * (`is_stable_name_row`); any other row, including one that merely contains
    * the suffix pattern, keeps its meaning. In a preprocessed baseline profile,
    * only a complete stable-name descriptor goes to the resolver; a
@@ -540,6 +552,15 @@ struct ConfigFiles {
   std::string m_printseeds; // Filename to dump computed seeds.
   mutable std::unique_ptr<method_profiles::MethodProfiles> m_method_profiles;
   UnorderedMap<std::string, DeadClassLoadCounts> m_dead_classes;
+  // The dead-class list's rows as read: name rows keyed by name, stable-name
+  // rows with the input classes they resolved to. `m_dead_classes` is built
+  // from them, and built again after a rename or merge when there are
+  // stable-name rows.
+  UnorderedMap<std::string, DeadClassLoadCounts> m_dead_class_name_rows;
+  std::vector<std::pair<std::vector<const DexClass*>, DeadClassLoadCounts>>
+      m_dead_class_stable_rows;
+  bool m_dead_classes_materialized{false};
+  uint64_t m_dead_classes_naming_epoch{0};
   UnorderedMap<const DexClass*, stable_class_key::StableName> m_stable_names;
   UnorderedSet<const DexClass*> m_stable_name_input_classes;
   bool m_stable_names_computed{false};

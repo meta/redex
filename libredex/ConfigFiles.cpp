@@ -7,6 +7,7 @@
 
 #include "ConfigFiles.h"
 
+#include <array>
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
 #include <fstream>
@@ -783,6 +784,7 @@ void ConfigFiles::build_dead_class_list() {
     std::string dead_class_list_filename;
     this->m_json.get("dead_class_list", "", dead_class_list_filename);
     if (!dead_class_list_filename.empty()) {
+      std::vector<std::pair<std::string, DeadClassLoadCounts>> stable_rows;
       std::ifstream input(dead_class_list_filename);
       if (!input) {
         fprintf(stderr,
@@ -809,6 +811,11 @@ void ConfigFiles::build_dead_class_list() {
           from_chars(splitter.get(), columns[i]);
         }
 
+        // Skip a row whose class field ends in `$relocated`, the suffix class
+        // splitting gives the classes it creates; a stable name with that
+        // suffix appended is skipped too. A stable name itself ends in its 86
+        // characters, so the stable-name row of an input class such as
+        // `Outer$1$relocated` is still used.
         if (is_relocated_class(classname)) {
           continue;
         }
@@ -818,19 +825,84 @@ void ConfigFiles::build_dead_class_list() {
         converted.append(classname);
         converted.append(1, ';');
         std::replace(converted.begin(), converted.end(), '.', '/');
+        // A row is a stable-name row exactly when `is_stable_name_row` accepts
+        // its whole class field in this form; any other row, including one
+        // that merely looks like a stable name, names a class.
+        if (is_stable_name_row(converted)) {
+          stable_rows.emplace_back(std::move(converted), load_counts);
+          continue;
+        }
         // Key by the class's current name, which an earlier name of a renamed
         // class also finds (`named_class`).
         auto translated = m_proguard_map->translate_class(converted);
-        auto [entry, inserted] =
-            m_dead_classes.emplace(named_class(translated), load_counts);
+        auto [entry, inserted] = m_dead_class_name_rows.emplace(
+            named_class(translated), load_counts);
         // Two rows of one class, by the same name or by an earlier and the
         // current name: combine them field by field (`more_alive`).
         if (!inserted) {
           entry->second = more_alive(entry->second, load_counts);
         }
       }
+      if (!stable_rows.empty()) {
+        std::vector<std::string> rows;
+        rows.reserve(stable_rows.size());
+        for (const auto& [row, _] : stable_rows) {
+          rows.push_back(row);
+        }
+        auto resolutions = resolve_stable_names(
+            "dead_class_list", rows, stable_class_key::ResolveMode::EXACT_ONLY);
+        for (auto& [row, load_counts] : stable_rows) {
+          m_dead_class_stable_rows.emplace_back(resolutions.at(row).classes,
+                                                load_counts);
+        }
+      }
     }
   }
+  // Build entries from the saved rows under current names. If the file has
+  // stable-name rows, refresh on the next lookup after a rename or recorded
+  // merge; do not reread the file or resolve its stable names again.
+  auto epoch = stable_class_key::naming_epoch();
+  if (m_dead_classes_materialized && (m_dead_class_stable_rows.empty() ||
+                                      m_dead_classes_naming_epoch == epoch)) {
+    return;
+  }
+  // Key each name row by its class's current name (`named_class`), so that a
+  // class renamed since the read keeps one entry.
+  m_dead_classes.clear();
+  for (const auto& [name, counts] : UnorderedIterable(m_dead_class_name_rows)) {
+    auto [entry, inserted] = m_dead_classes.emplace(named_class(name), counts);
+    if (!inserted) {
+      entry->second = more_alive(entry->second, counts);
+    }
+  }
+  // A low count for the wrong class could move frequently used code out of
+  // the startup dexes. Update existing entries for exact matches and their
+  // recorded survivors with `more_alive`. Create a new entry only for one
+  // exact match with no recorded merge in either direction. Per-entry load
+  // counts cannot fall, but percentage rankings can still change.
+  for (const auto& [classes, load_counts] : m_dead_class_stable_rows) {
+    bool has_entry = false;
+    for (const auto* cls : classes) {
+      const std::array<const DexType*, 2> types{
+          cls->get_type(), stable_class_key::merger_of(cls)};
+      for (const auto* type : types) {
+        auto entry = type == nullptr ? m_dead_classes.end()
+                                     : m_dead_classes.find(type->str_copy());
+        if (entry != m_dead_classes.end()) {
+          entry->second = more_alive(entry->second, load_counts);
+          has_entry = true;
+        }
+      }
+    }
+    if (has_entry || classes.size() != 1 ||
+        stable_class_key::merger_of(classes[0]) != nullptr ||
+        !stable_class_key::merged_members(classes[0]->get_type()).empty()) {
+      continue;
+    }
+    m_dead_classes.emplace(classes[0]->get_name()->str_copy(), load_counts);
+  }
+  m_dead_classes_materialized = true;
+  m_dead_classes_naming_epoch = epoch;
 }
 
 void ConfigFiles::build_halfnosis_block_list() {
@@ -1390,8 +1462,11 @@ bool ConfigFiles::lists_contain_stable_names(const Scope& scope) {
   if (json_contains_stable_name(m_json.unwrap())) {
     return true;
   }
+  std::string dead_class_list;
+  m_json.get("dead_class_list", "", dead_class_list);
   if (file_contains_stable_name(m_coldstart_class_filename) ||
-      file_contains_stable_name(m_class_frequency_filename)) {
+      file_contains_stable_name(m_class_frequency_filename) ||
+      file_contains_stable_name(dead_class_list)) {
     return true;
   }
   // Scan the class lists' strings as JSON decodes them, as their reader sees

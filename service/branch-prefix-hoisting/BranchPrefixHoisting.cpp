@@ -711,6 +711,12 @@ size_t process_hoisting_for_block(
         // edge
         return std::nullopt;
       }
+      // Calling the method also enters the entry block, and no CFG edge
+      // records that, so the branch is never the entry block's only way in,
+      // and nothing may be hoisted out of the entry block.
+      if (succ_block == cfg.entry_block()) {
+        return std::nullopt;
+      }
 
       if (cfg.get_succ_edge_of_type(succ_block, cfg::EDGE_THROW) != nullptr) {
         return std::nullopt;

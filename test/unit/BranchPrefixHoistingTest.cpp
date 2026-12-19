@@ -31,11 +31,12 @@ void test(const std::string& code_str,
           const std::string& expected_str,
           size_t expected_instructions_hoisted,
           bool full_validation = false,
-          bool can_allocate_regs = true) {
+          bool can_allocate_regs = true,
+          DexTypeList::ContainerType arg_types = {type::_int()}) {
 
   DexType* type = DexType::make_type("testClass");
   auto* cls = create_class(type, type::java_lang_Object(), {}, ACC_PUBLIC);
-  auto* args = DexTypeList::make_type_list({type::_int()});
+  auto* args = DexTypeList::make_type_list(std::move(arg_types));
   auto* proto = DexProto::make_proto(type::_void(), args);
   DexMethod* method =
       DexMethod::make_method(type, DexString::make_string("test"), proto)
@@ -1906,4 +1907,49 @@ TEST_F(BranchPrefixHoistingTest,
   EXPECT_EQ(hoist_and_read_entry_source_blocks("LHoistLegacySB;", "(1.0 90.0)",
                                                kHotArm, kColdArm),
             (std::vector<std::string>{"1:90|", "1:90|", "0:0|"}));
+}
+
+// The entry block is also reached by the method's invocation, which no CFG
+// edge records. Hoisting these calls would copy v0 to a new register before
+// the first call to cond() writes v0. The branch would then test a copy of
+// that uninitialized value.
+TEST_F(BranchPrefixHoistingTest, entry_block_successor_is_not_hoisted_from) {
+  const auto& code_str = R"(
+    (
+      (:loop)
+      (invoke-static () "LFoo;.tick:()V")
+      (invoke-static () "LFoo;.cond:()I")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (invoke-static () "LFoo;.tick:()V")
+      (invoke-static () "LFoo;.cond:()I")
+      (move-result v0)
+      (return-void)
+    )
+  )";
+  test(code_str, code_str, 0, /* full_validation */ true,
+       /* can_allocate_regs */ true, /* arg_types */ {});
+}
+
+// When the pass may not take new registers, as after register allocation, it
+// would hoist the constant and the store, which leave v0 alone, to just before
+// the branch. The code after the loop would lose them, so each invocation
+// that leaves the loop would run the store one time fewer.
+TEST_F(BranchPrefixHoistingTest,
+       entry_block_successor_is_not_hoisted_from_without_regs) {
+  const auto& code_str = R"(
+    (
+      (:loop)
+      (const v1 7)
+      (sput v1 "LFoo;.x:I")
+      (sget "LFoo;.f:I")
+      (move-result-pseudo v0)
+      (if-nez v0 :loop)
+      (const v1 7)
+      (sput v1 "LFoo;.x:I")
+      (return-void)
+    )
+  )";
+  test(code_str, code_str, 0, /* full_validation */ true,
+       /* can_allocate_regs */ false, /* arg_types */ {});
 }

@@ -163,12 +163,9 @@ struct ConfigFiles {
     return m_extra_baseline_profile_classes;
   }
 
-  void ensure_class_lists_loaded() {
-    if (!m_load_class_lists_attempted) {
-      m_load_class_lists_attempted = true;
-      m_class_lists = load_class_lists();
-    }
-  }
+  // Loads the class lists and refreshes the names their stable-name rows give
+  // after a merge or a rename (as for the betamap).
+  void ensure_class_lists_loaded();
 
   const UnorderedMap<std::string, std::vector<std::string>>&
   get_all_class_lists() {
@@ -185,6 +182,27 @@ struct ConfigFiles {
     ensure_class_lists_loaded();
     return m_class_lists.at(name);
   }
+
+  // The number of source rows of the loaded class list `name`, resolved or
+  // not: its rows in the class-lists file, and for `secondary_dex_head.list`
+  // the betamap's rows when the lists were loaded.
+  size_t get_class_list_row_count(const std::string& name) {
+    ensure_class_lists_loaded();
+    return m_class_list_rows.at(name).rows.size();
+  }
+
+  // Like `find_coldstart_marker`: the marker's position in
+  // `get_class_list(name)`.
+  std::optional<size_t> find_class_list_marker(const std::string& name,
+                                               const std::string& marker) {
+    ensure_class_lists_loaded();
+    return find_marker(m_class_list_rows.at(name).rows, marker);
+  }
+
+  // The rows of the class list `name` that are not stable-name rows, as the
+  // file has them. Use it for a list of patterns, where `get_class_list` would
+  // replace each stable-name row with class names.
+  std::vector<std::string> get_class_list_patterns(const std::string& name);
 
   // Whether a list row is a stable-name row: `StableName::parse_descriptor`
   // accepts the whole row, in any reader's form (`Lcom/x/Feed#...;`,
@@ -354,8 +372,8 @@ struct ConfigFiles {
   bool emit_outgoing_hashes() const;
 
   /*
-   * Stable-name rows. Some lists this class reads (the betamap, the class
-   * frequencies) may name compiler-numbered classes by stable name
+   * Stable-name rows. Some lists this class reads (the betamap, class lists and
+   * class frequencies) may name compiler-numbered classes by stable name
    * (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
    * list's stable-name rows are resolved on its first read, by
    * `stable_class_key::resolve` against the names `compute_stable_names`
@@ -363,13 +381,13 @@ struct ConfigFiles {
    * A resolved row stands for its matched classes (all exact twins, in name
    * order; each merged class through its merger) at the row's position, as if
    * the list named them there; an unresolved row is dropped and counted. In
-   * the betamap and the frequency file, a row is a stable-name row exactly
-   * when the whole row (in the frequency file, its class field) parses as a
-   * stable name (`is_stable_name_row`); any other row, including one that
-   * merely contains the suffix pattern, is a class name.
-   * `compute_stable_names` builds the input index under the conditions
-   * documented on that function. The preliminary suffix scan requests
-   * computation; it does not validate a row.
+   * the betamap, the frequency file and a named class list, a row is a
+   * stable-name row exactly when the whole row (in the frequency file, its
+   * class field) parses as a stable name (`is_stable_name_row`); any other
+   * row, including one that merely contains the suffix pattern, keeps its
+   * meaning. `compute_stable_names` builds the input index under the
+   * conditions documented on that function. The preliminary suffix scan
+   * requests computation; it does not validate a row.
    */
   std::map<std::string, stable_class_key::Resolution> resolve_stable_names(
       const std::string& list,
@@ -438,6 +456,8 @@ struct ConfigFiles {
   // `current_names` gives for them.
   static std::optional<size_t> find_marker(std::span<const ListRow> rows,
                                            const std::string& marker);
+  ResolvedList resolve_list(const std::string& list,
+                            std::vector<std::string> entries) const;
   struct ResolvedFrequencies {
     UnorderedMap<const DexString*, std::vector<uint8_t>> named;
     std::vector<std::pair<std::vector<const DexClass*>, std::vector<uint8_t>>>
@@ -454,7 +474,7 @@ struct ConfigFiles {
   std::vector<std::string> load_coldstart_methods();
   ResolvedList load_coldstart_classes();
   ResolvedFrequencies load_class_frequencies();
-  UnorderedMap<std::string, std::vector<std::string>> load_class_lists();
+  UnorderedMap<std::string, ResolvedList> load_class_lists();
   void ensure_agg_method_stats_loaded();
   void ensure_secondary_method_stats_loaded() const;
   void build_dead_class_list();
@@ -487,6 +507,7 @@ struct ConfigFiles {
   bool m_coldstart_methods_loaded{false};
   std::vector<std::string> m_extra_baseline_profile_classes;
   HalfnosisBlockList m_halfnosis_block_list;
+  UnorderedMap<std::string, ResolvedList> m_class_list_rows;
   UnorderedMap<std::string, std::vector<std::string>> m_class_lists;
   bool m_dead_class_list_attempted{false};
   bool m_halfnosis_block_list_attempted{false};

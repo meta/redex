@@ -1013,6 +1013,63 @@ TEST_F(ConfigFilesTest, resolve_no_stable_name_rows) {
   EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
 }
 
+// A resolved row adds its classes at its position, as if the list named them
+// there; `Outer$3` appears twice because a name row and the stable-name row
+// both name it.
+TEST_F(ConfigFilesTest, class_lists_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/Outer$3;\", \"" +
+                                         twins + "\", \"Lcom/x/Named;\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            (std::vector<std::string>{"Lcom/x/Outer$3;", "Lcom/x/Outer$2;",
+                                      "Lcom/x/Outer$3;", "Lcom/x/Named;"}));
+  std::remove(path.c_str());
+}
+
+// Class lists resolve apart. List `a` has the exact stable name of `Site$1`;
+// list `b` has an edited one whose only candidate is `Site$1`. Both find
+// `Site$1`; resolved together, `a`'s exact match would claim it.
+TEST_F(ConfigFilesTest, class_lists_resolve_apart) {
+  auto* site = make_numbered("Lcom/s/Site$1;", 5);
+  Scope scope{site};
+  auto exact = stable_name_of(scope, site);
+  auto edited = exact;
+  auto body = edited.find('#') + 2;
+  edited[body] = edited[body] == 'b' ? 'c' : 'b';
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + exact +
+                                         "\"], \"b\": [\"" + edited + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  conf.load(scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/s/Site$1;"});
+  EXPECT_EQ(conf.get_class_list("b"),
+            std::vector<std::string>{"Lcom/s/Site$1;"});
+  std::remove(path.c_str());
+}
+
+// The class list `secondary_dex_head.list` is the betamap: a list of that
+// name in the file is not read, so its rows are neither resolved nor counted.
+TEST_F(ConfigFilesTest, class_lists_betamap_name_is_not_read) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("{\"secondary_dex_head.list\": [\"" +
+                                         unique + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_TRUE(conf.get_class_list("secondary_dex_head.list").empty());
+  EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
+  std::remove(path.c_str());
+}
+
 // After a merge is recorded, a stable-name row of a betamap read before it
 // gives the class it was merged into; a name row keeps its text.
 TEST_F(ConfigFilesTest, betamap_stable_name_rows_after_a_merge) {
@@ -1307,6 +1364,97 @@ TEST_F(ConfigFilesTest, class_frequencies_without_computed_names) {
   auto counts = conf.take_unreported_stable_name_counts();
   ASSERT_EQ(counts.size(), 1);
   EXPECT_EQ(counts[0].second.unmatched, 1);
+  std::remove(path.c_str());
+}
+
+// A class-lists file is read as JSON, so a stable name whose `#` is written
+// `\u0023` counts, and makes Redex compute stable names even when it is the
+// file's only one.
+TEST_F(ConfigFilesTest, class_lists_escaped_stable_name_row) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto escaped = unique;
+  escaped.replace(escaped.find('#'), 1, "\\u0023");
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + escaped + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_TRUE(conf.stable_names_computed());
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/Outer$1;"});
+  std::remove(path.c_str());
+}
+
+// The scan for stable names ignores a class-lists file that is missing or
+// not valid JSON; only a pass that reads the lists reports it.
+TEST_F(ConfigFilesTest, class_lists_unreadable_when_looking_for_stable_names) {
+  Program p;
+  auto conf = make_config("class_lists", "/nonexistent/class_lists.json");
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  EXPECT_FALSE(conf.stable_names_computed());
+  auto path = write_temp_dead_class_file("{\"a\": [");
+  auto malformed = make_config("class_lists", path);
+  malformed.parse_global_config();
+  malformed.compute_stable_names(p.scope);
+  EXPECT_FALSE(malformed.stable_names_computed());
+  std::remove(path.c_str());
+}
+
+// A list of patterns leaves out its stable-name rows and returns every other
+// row as the file has it.
+TEST_F(ConfigFilesTest, class_list_patterns_leave_out_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/[^#]+;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list_patterns("a"),
+            std::vector<std::string>{"Lcom/x/[^#]+;"});
+  std::remove(path.c_str());
+}
+
+// An empty class list counts as absent; a list whose stable-name rows all match
+// nothing is present and empty.
+TEST_F(ConfigFilesTest, empty_class_list_is_no_list) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto missing = "Lcom/y/Other" + twins.substr(twins.find('#'));
+  auto path = write_temp_dead_class_file("{\"empty\": [], \"missing\": [\"" +
+                                         missing + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_FALSE(conf.has_class_list("empty"));
+  EXPECT_TRUE(conf.has_class_list("missing"));
+  EXPECT_TRUE(conf.get_class_list("missing").empty());
+  EXPECT_EQ(conf.get_class_list_row_count("missing"), 1u);
+  std::remove(path.c_str());
+}
+
+// A class list's stable-name row follows its class into a merge and through
+// a rename after the lists were first read.
+TEST_F(ConfigFilesTest, class_list_follows_merges_and_renames) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto path = write_temp_dead_class_file("{\"a\": [\"" + unique + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/Outer$1;"});
+  g_redex->set_type_name(p.unique->get_type(), DexString::make_string("LX/7;"));
+  EXPECT_EQ(conf.get_class_list("a"), std::vector<std::string>{"LX/7;"});
+  auto* merger = make_named("Lcom/x/ListMerger;");
+  stable_class_key::record_merge(merger->get_type(), p.unique);
+  EXPECT_EQ(conf.get_class_list("a"),
+            std::vector<std::string>{"Lcom/x/ListMerger;"});
   std::remove(path.c_str());
 }
 

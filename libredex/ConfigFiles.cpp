@@ -66,6 +66,30 @@ bool json_contains_stable_name(const Json::Value& value) {
   return false;
 }
 
+Json::Value read_class_lists_json(const std::string& path) {
+  std::ifstream input(path);
+  Json::Reader reader;
+  Json::Value root;
+  bool parsing_succeeded = reader.parse(input, root);
+  always_assert_log(parsing_succeeded,
+                    "Failed to parse class list json from file: %s\n%s",
+                    path.c_str(), reader.getFormattedErrorMessages().c_str());
+  return root;
+}
+
+// Look for a stable-name suffix pattern in decoded JSON string values. Return
+// false if the file cannot be read or parsed; the class-list reader reports
+// that error if a pass actually requests the lists.
+bool json_file_contains_stable_name(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+  std::ifstream input(path);
+  Json::Reader reader;
+  Json::Value root;
+  return reader.parse(input, root) && json_contains_stable_name(root);
+}
+
 bool file_contains_stable_name(const std::string& path) {
   if (path.empty()) {
     return false;
@@ -665,9 +689,9 @@ std::string ConfigFiles::get_preprocessed_baseline_profile_file(
 /**
  * Read a map of {list_name : class_list} from json
  */
-UnorderedMap<std::string, std::vector<std::string>>
+UnorderedMap<std::string, ConfigFiles::ResolvedList>
 ConfigFiles::load_class_lists() {
-  UnorderedMap<std::string, std::vector<std::string>> lists;
+  UnorderedMap<std::string, ResolvedList> lists;
   std::string class_lists_filename;
   this->m_json.get("class_lists", "", class_lists_filename);
 
@@ -675,25 +699,36 @@ ConfigFiles::load_class_lists() {
     return lists;
   }
 
-  std::ifstream input(class_lists_filename);
-  Json::Reader reader;
-  Json::Value root;
-  bool parsing_succeeded = reader.parse(input, root);
-  always_assert_log(
-      parsing_succeeded, "Failed to parse class list json from file: %s\n%s",
-      class_lists_filename.c_str(), reader.getFormattedErrorMessages().c_str());
-
+  // `secondary_dex_head.list` is the betamap's rows as they are when the lists
+  // are loaded; a list of that name in the file is ignored. Its stable-name
+  // rows follow later merges and renames, but a later
+  // `update_coldstart_classes` does not replace it. Without a class-lists file
+  // there is no such list.
+  static constexpr const char* BETAMAP_LIST = "secondary_dex_head.list";
+  auto root = read_class_lists_json(class_lists_filename);
   for (Json::ValueIterator it = root.begin(); it != root.end(); ++it) {
-    std::vector<std::string> class_list;
+    auto list_name = it.key().asString();
+    if (list_name == BETAMAP_LIST) {
+      continue;
+    }
+    std::vector<std::string> entries;
     Json::Value current_list = *it;
     for (Json::ValueIterator list_it = current_list.begin();
          list_it != current_list.end();
          ++list_it) {
-      lists[it.key().asString()].push_back((*list_it).asString());
+      entries.push_back((*list_it).asString());
     }
+    // Treat an empty list in the file as absent, like a list the file does not
+    // name.
+    if (entries.empty()) {
+      continue;
+    }
+    lists[list_name] =
+        resolve_list("class_lists." + list_name, std::move(entries));
   }
 
-  lists["secondary_dex_head.list"] = get_coldstart_classes();
+  get_coldstart_classes();
+  lists[BETAMAP_LIST] = *m_coldstart;
 
   return lists;
 }
@@ -1125,6 +1160,33 @@ ConfigFiles::ResolvedList ConfigFiles::ResolvedList::of_names(
   return list;
 }
 
+ConfigFiles::ResolvedList ConfigFiles::resolve_list(
+    const std::string& list, std::vector<std::string> entries) const {
+  std::vector<std::string> stable_rows;
+  for (const auto& entry : entries) {
+    if (is_stable_name_row(entry)) {
+      stable_rows.push_back(stable_name_descriptor(entry));
+    }
+  }
+  if (stable_rows.empty()) {
+    return ResolvedList::of_names(std::move(entries));
+  }
+  auto resolutions = resolve_stable_names(
+      list, stable_rows, stable_class_key::ResolveMode::ALL_STEPS);
+  ResolvedList out;
+  out.has_stable = true;
+  out.rows.reserve(entries.size());
+  for (auto& entry : entries) {
+    if (!is_stable_name_row(entry)) {
+      out.rows.push_back({std::move(entry), {}, false});
+      continue;
+    }
+    const auto& classes = resolutions.at(stable_name_descriptor(entry)).classes;
+    out.rows.push_back({std::move(entry), classes, true});
+  }
+  return out;
+}
+
 void ConfigFiles::append_current_names(std::span<const ListRow> rows,
                                        std::vector<std::string>& out) {
   for (const auto& row : rows) {
@@ -1213,6 +1275,33 @@ const std::vector<std::string>& ConfigFiles::current_names(
   return list.names;
 }
 
+void ConfigFiles::ensure_class_lists_loaded() {
+  if (!m_load_class_lists_attempted) {
+    m_load_class_lists_attempted = true;
+    m_class_list_rows = load_class_lists();
+  }
+  for (auto& [name, list] : UnorderedIterable(m_class_list_rows)) {
+    bool current = list.materialized &&
+                   (!list.has_stable ||
+                    list.naming_epoch == stable_class_key::naming_epoch());
+    if (!current || m_class_lists.count(name) == 0) {
+      m_class_lists[name] = current_names(list);
+    }
+  }
+}
+
+std::vector<std::string> ConfigFiles::get_class_list_patterns(
+    const std::string& name) {
+  ensure_class_lists_loaded();
+  std::vector<std::string> patterns;
+  for (const auto& row : m_class_list_rows.at(name).rows) {
+    if (!row.stable) {
+      patterns.push_back(row.name);
+    }
+  }
+  return patterns;
+}
+
 bool ConfigFiles::is_stable_name_row(std::string_view row) {
   return stable_class_key::StableName::parse_descriptor(
              stable_name_descriptor(row))
@@ -1239,7 +1328,11 @@ bool ConfigFiles::lists_contain_stable_names() {
       file_contains_stable_name(m_class_frequency_filename)) {
     return true;
   }
-  return false;
+  // Scan the class lists' strings as JSON decodes them, as their reader sees
+  // them: a `#` may be written `\u0023`.
+  std::string class_lists;
+  m_json.get("class_lists", "", class_lists);
+  return json_file_contains_stable_name(class_lists);
 }
 
 void ConfigFiles::load(const Scope& scope, Architecture architecture) {
@@ -1352,6 +1445,10 @@ void ConfigFiles::set_outdir(const std::string& new_outdir) {
 
 void ConfigFiles::set_class_lists(
     UnorderedMap<std::string, std::vector<std::string>> l) {
+  m_class_list_rows.clear();
+  for (const auto& [name, list] : UnorderedIterable(l)) {
+    m_class_list_rows.emplace(name, ResolvedList::of_names(list));
+  }
   m_class_lists = std::move(l);
   m_load_class_lists_attempted = true;
 }

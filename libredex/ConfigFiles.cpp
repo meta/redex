@@ -1337,6 +1337,18 @@ bool ConfigFiles::is_stable_name_row(std::string_view row) {
       .has_value();
 }
 
+UnorderedSet<const DexType*> ConfigFiles::get_class_list_stable_row_types(
+    const std::string& name) {
+  ensure_class_lists_loaded();
+  UnorderedSet<const DexType*> types;
+  for (const auto& row : m_class_list_rows.at(name).rows) {
+    for (const auto* cls : row.classes) {
+      types.insert(current_type(cls));
+    }
+  }
+  return types;
+}
+
 std::vector<std::pair<std::string, stable_class_key::ResolutionCounts>>
 ConfigFiles::take_unreported_stable_name_counts() const {
   std::lock_guard<std::mutex> lock(m_stable_name_mutex);

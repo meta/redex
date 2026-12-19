@@ -1125,6 +1125,56 @@ TEST_F(ConfigFilesTest, betamap_update_keeps_stable_name_rows) {
   std::remove(path.c_str());
 }
 
+// A stable-name row is a whole stable name, in any of the three forms; a
+// pattern that merely contains `#` or a stable name is not one.
+TEST_F(ConfigFilesTest, class_list_stable_name_rows_are_whole_names) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto dotted = bare(twins);
+  std::replace(dotted.begin(), dotted.end(), '/', '.');
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(twins));
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(bare(twins)));
+  EXPECT_TRUE(ConfigFiles::is_stable_name_row(dotted));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/[^#]+;"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/(Named|" +
+                                               bare(twins).substr(6) + ");"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/Named;|Lcom/x/" +
+                                               bare(twins).substr(6) + ";"));
+  EXPECT_FALSE(ConfigFiles::is_stable_name_row("Lcom/x/Named;"));
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/[^#]+;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a").size(), 2);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 1);
+  std::remove(path.c_str());
+}
+
+// The stable-name rows of a pattern list give their classes' types at the time
+// of the call: after the first twin merges into `Shape`, `Shape` and the second
+// twin.
+TEST_F(ConfigFilesTest, class_list_stable_row_types_after_a_merge) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto path = write_temp_dead_class_file("{\"a\": [\"Lcom/x/Named;\", \"" +
+                                         twins + "\"]}");
+  auto conf = make_config("class_lists", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  UnorderedSet<const DexType*> before{p.twin1->get_type(), p.twin2->get_type()};
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a"), before);
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.twin1);
+  UnorderedSet<const DexType*> after{shape->get_type(), p.twin2->get_type()};
+  EXPECT_EQ(conf.get_class_list_stable_row_types("a"), after);
+  std::remove(path.c_str());
+}
+
 // After a matched class is merged, the next read gives its frequencies to the
 // merger.
 TEST_F(ConfigFilesTest, class_frequencies_after_a_merge) {

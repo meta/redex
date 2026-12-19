@@ -204,6 +204,12 @@ struct ConfigFiles {
   // replace each stable-name row with class names.
   std::vector<std::string> get_class_list_patterns(const std::string& name);
 
+  // Return the types matched by this list's stable-name rows, using recorded
+  // merge survivors as of this call. Use `get_class_list_patterns` for the
+  // list's other rows.
+  UnorderedSet<const DexType*> get_class_list_stable_row_types(
+      const std::string& name);
+
   // Whether a list row is a stable-name row: `StableName::parse_descriptor`
   // accepts the whole row, in any reader's form (`Lcom/x/Feed#...;`,
   // `com/x/Feed#...`, `com.x.Feed#...`). Any other row, including one that

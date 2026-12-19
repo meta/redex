@@ -148,6 +148,15 @@ enhanced_dex_stats_t write_classes_to_dex(
     const std::vector<SortMode>& code_sort_mode = {SortMode::CLASS_ORDER},
     SortMode string_sort_mode = SortMode::DEFAULT);
 
+// The class rename map, `redex-class-rename-map.txt` among the metafiles, has a
+// `<original name> -> <name in the output>:` line for each class of the dexes
+// Redex writes, followed by lines for its members. Every `redex-all` run that
+// optimizes an app writes it: writing the dexes appends their classes to it,
+// and a run that writes no dexes (`preserve_input_dexes`) calls this, so that
+// the map exists with no class in it. Build tools read the map from the output
+// directory; a missing map fails them.
+void write_empty_class_rename_map(const ConfigFiles& config_files);
+
 using cmp_dstring = bool (*)(const DexString*, const DexString*);
 using cmp_dtype = bool (*)(const DexType*, const DexType*);
 using cmp_dproto = bool (*)(const DexProto*, const DexProto*);

@@ -13,6 +13,7 @@
 #include <json/value.h>
 #include <optional>
 #include <sstream>
+#include <tuple>
 
 #if __has_include(<unistd.h>)
 #include <unistd.h>
@@ -31,6 +32,7 @@
 #include "ProguardMap.h"
 #include "ProguardMatcher.h"
 #include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexContext.h"
 #ifndef IS_REDEX_TEST_LIBRARY
 #include "SanitizersConfig.h"
@@ -148,6 +150,16 @@ struct RedexTest : public testing::Test {
     process_proguard_rules(pg_map, scope, /* external_classes */ {}, *pg_config,
                            /* keep_all_annotation_classes */ true);
     return pg_config;
+  }
+
+  // Passes ask two questions about the keep state of a class, field or
+  // method: may Redex delete it (can_delete(); root() is its negation),
+  // and may Redex rename it (can_rename()). Returning the results of
+  // these three functions as one tuple lets a test check them in one
+  // comparison.
+  template <class DexMember>
+  static std::tuple<bool, bool, bool> keep_facts(DexMember* member) {
+    return {can_delete(member), can_rename(member), root(member)};
   }
 
   static std::unique_ptr<keep_rules::ProguardConfiguration>

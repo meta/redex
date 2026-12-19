@@ -238,6 +238,7 @@ check_PROGRAMS = \
     reduce_gotos_test \
     reduce_sparse_switches_test \
     ref_checker_test \
+    referenced_state_test \
     reflection_analysis_test \
     reg_alloc_test \
     region_growth_test \
@@ -865,6 +866,8 @@ reduce_sparse_switches_test_SOURCES = ReduceSparseSwitchesTest.cpp
 
 ref_checker_test_SOURCES = RefCheckerTest.cpp ScopeHelper.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 ref_checker_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+referenced_state_test_SOURCES = ReferencedStateTest.cpp
 
 reflection_analysis_test_SOURCES = ReflectionAnalysisTest.cpp
 reflection_analysis_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

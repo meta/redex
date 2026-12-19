@@ -434,6 +434,8 @@ class ReferencedState {
    * information of the keep reasons, so it seems worthwhile to forward these
    * arguments to avoid the construction of unused Reason objects when
    * record_keep_reasons() is false.
+   *
+   * save_keep() saves everything this changes but the keep reasons.
    */
   template <class... Args>
   void set_root(Args&&... args) {
@@ -446,10 +448,52 @@ class ReferencedState {
     }
   }
 
+  // Clears the flags that set_root() sets, so the member reads as if no keep
+  // rule matched it. To lift a temporary root, use restore_keep() instead.
   void unset_root() {
     inner_struct.m_keep = false;
     inner_struct.m_unset_allowshrinking = false;
     inner_struct.m_unset_allowobfuscation = false;
+  }
+
+  /*
+   * A pass that roots a member only while it needs it must leave the member's
+   * keep state, which decides whether Redex may delete or rename it, exactly
+   * as it was before the temporary root. unset_root() does not: it leaves the
+   * member as if no keep rule matched it, so a member that `-keepnames`
+   * matched becomes renamable. Instead, save the state with save_keep() before
+   * set_root(), and hand it to restore_keep() when done.
+   *
+   * SavedKeep holds the keep state that set_root() overwrites: whether a keep
+   * rule matched the member, and whether a matching rule disallowed shrinking
+   * or obfuscation.
+   */
+  class SavedKeep {
+   private:
+    friend class ReferencedState;
+    SavedKeep() = default;
+    bool m_keep{false};
+    bool m_unset_allowshrinking{false};
+    bool m_unset_allowobfuscation{false};
+  };
+
+  [[nodiscard]] SavedKeep save_keep() const {
+    SavedKeep saved;
+    saved.m_keep = inner_struct.m_keep;
+    saved.m_unset_allowshrinking = inner_struct.m_unset_allowshrinking;
+    saved.m_unset_allowobfuscation = inner_struct.m_unset_allowobfuscation;
+    return saved;
+  }
+
+  // Puts back the flags that set_root() overwrites, as save_keep() saved them.
+  // If nothing else changed the member's keep state meanwhile, can_delete(),
+  // can_rename() and root() then answer as they did before set_root(). A
+  // change to these flags since save_keep(), such as a set_root() by another
+  // pass, is lost. Recorded keep reasons stay as they are.
+  void restore_keep(const SavedKeep& saved) {
+    inner_struct.m_keep = saved.m_keep;
+    inner_struct.m_unset_allowshrinking = saved.m_unset_allowshrinking;
+    inner_struct.m_unset_allowobfuscation = saved.m_unset_allowobfuscation;
   }
 
   [[nodiscard]] const keep_reason::ReasonPtrSet& keep_reasons() const {

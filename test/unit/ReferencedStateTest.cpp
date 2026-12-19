@@ -23,9 +23,11 @@ class ReferencedStateTest : public RedexTest {};
 
 } // namespace
 
-// Whatever keep rule matched a member, or none, rooting it with set_root() and
-// then handing restore_keep() what save_keep() returned leaves its keep state
-// exactly as it was.
+// Whatever keep rule matched a member, or none, rooting it with set_root() or
+// set_root_preserving_renamability() and then handing restore_keep() what
+// save_keep() returned leaves its keep state exactly as it was. While rooted
+// by set_root_preserving_renamability(), the member may be renamed exactly
+// when it could be before.
 TEST_F(ReferencedStateTest, restore_keep_undoes_set_root) {
   const std::vector<std::string> modifiers = {
       "", ",allowshrinking", ",allowobfuscation",
@@ -65,8 +67,24 @@ TEST_F(ReferencedStateTest, restore_keep_undoes_set_root) {
     member->rstate.restore_keep(saved);
     EXPECT_EQ(keep_facts(member), before);
   };
+  auto check_preserving_renamability =
+      [](auto* member, const std::tuple<bool, bool, bool>& before) {
+        SCOPED_TRACE(show(member));
+        ASSERT_EQ(keep_facts(member), before);
+        const bool renamable_with_xml = can_rename_if_also_renaming_xml(member);
+        const auto saved = member->rstate.save_keep();
+        member->rstate.set_root_preserving_renamability();
+        ASSERT_TRUE(root(member));
+        ASSERT_EQ(can_rename(member), std::get<1>(before));
+        ASSERT_EQ(can_rename_if_also_renaming_xml(member), renamable_with_xml);
+        member->rstate.restore_keep(saved);
+        EXPECT_EQ(keep_facts(member), before);
+        EXPECT_EQ(can_rename_if_also_renaming_xml(member), renamable_with_xml);
+      };
   for (size_t i = 0; i < scope.size(); ++i) {
     check(scope[i], expected[i]);
     check(scope[i]->get_ifields().front(), expected[i]);
+    check_preserving_renamability(scope[i], expected[i]);
+    check_preserving_renamability(scope[i]->get_ifields().front(), expected[i]);
   }
 }

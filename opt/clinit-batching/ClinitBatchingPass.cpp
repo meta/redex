@@ -26,6 +26,7 @@
 #include "MethodProfiles.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "ReachableClasses.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "StaticFieldDependencyGraph.h"
@@ -445,6 +446,31 @@ BatchingRejection check_batching_safety(
       .rejection;
 }
 
+// The final static fields of `clinit`'s class that `clinit` stores. Only the
+// class's own initializer may store them, so batching, which moves these
+// stores into another method, removes `final` from each of them.
+UnorderedSet<DexField*> get_written_final_static_fields(
+    const DexMethod* clinit) {
+  UnorderedSet<DexField*> fields;
+  const auto* code = clinit->get_code();
+  if (code == nullptr) {
+    return fields;
+  }
+  for (const auto& mie : InstructionIterable(code->cfg())) {
+    auto* insn = mie.insn;
+    if (!opcode::is_an_sput(insn->opcode())) {
+      continue;
+    }
+    auto* field = resolve_field(insn->get_field(), FieldSearch::Static);
+    // A clinit could theoretically write to a parent class's field.
+    if (field != nullptr && is_final(field) &&
+        field->get_class() == clinit->get_class()) {
+      fields.insert(field);
+    }
+  }
+  return fields;
+}
+
 } // namespace
 
 constexpr std::string_view kDefaultOrchestratorAnnotation =
@@ -562,6 +588,9 @@ ClinitBatchingPass::identify_candidate_clinits(const Scope& scope,
   std::atomic<size_t> excluded_is_root{0};
   std::atomic<size_t> excluded_cannot_rename{0};
   std::atomic<size_t> excluded_is_enum{0};
+  // Hot clinits left out because they store a final static field whose keep
+  // rules forbid changing it (`keep_allows_changes`).
+  std::atomic<size_t> excluded_writes_final_kept_field{0};
 
   InsertOnlyConcurrentMap<DexMethod*, DexClass*> candidate_clinits;
 
@@ -632,6 +661,24 @@ ClinitBatchingPass::identify_candidate_clinits(const Scope& scope,
       return;
     }
 
+    // Batching removes `final` from the final static fields of this class
+    // that the clinit stores. Keeps L16: a field whose keep rules do not
+    // allow changing it, for example one that a keep rule without
+    // `allowshrinking` keeps, may have uses other than direct references, such
+    // as reflection that reads its modifiers. So the pass does not batch a
+    // class whose clinit stores such a field.
+    if (unordered_any_of(
+            get_written_final_static_fields(method),
+            [](DexField* field) { return !keep_allows_changes(field); })) {
+      excluded_writes_final_kept_field.fetch_add(1);
+      TRACE(CLINIT_BATCHING,
+            4,
+            "ClinitBatchingPass: excluding %s - clinit writes a final kept "
+            "field",
+            SHOW(cls));
+      return;
+    }
+
     candidate_clinits.emplace(method, cls);
     auto* code = method->get_code();
     TRACE(CLINIT_BATCHING,
@@ -648,6 +695,8 @@ ClinitBatchingPass::identify_candidate_clinits(const Scope& scope,
   mgr.set_metric("excluded_is_root", excluded_is_root.load());
   mgr.set_metric("excluded_cannot_rename", excluded_cannot_rename.load());
   mgr.set_metric("excluded_is_enum", excluded_is_enum.load());
+  mgr.set_metric("excluded_writes_final_kept_field",
+                 excluded_writes_final_kept_field.load());
 
   TRACE(CLINIT_BATCHING,
         1,
@@ -711,24 +760,9 @@ UnorderedMap<DexClass*, DexMethod*> ClinitBatchingPass::transform_clinits(
     always_assert(code->cfg_built());
 
     // Step 1: Remove ACC_FINAL from static fields being written
-    UnorderedSet<DexField*> final_fields;
-    for (auto& mie : InstructionIterable(code->cfg())) {
-      auto* insn = mie.insn;
-      if (opcode::is_an_sput(insn->opcode())) {
-        auto* field = insn->get_field();
-        auto* resolved_field = resolve_field(field, FieldSearch::Static);
-        if (resolved_field == nullptr || !is_final(resolved_field)) {
-          continue;
-        }
-        // Only remove ACC_FINAL from fields belonging to this class.
-        // A clinit could theoretically write to a parent class's field.
-        if (resolved_field->get_class() != clinit->get_class()) {
-          continue;
-        }
-        if (final_fields.insert(resolved_field).second) {
-          resolved_field->set_access(resolved_field->get_access() & ~ACC_FINAL);
-        }
-      }
+    auto final_fields = get_written_final_static_fields(clinit);
+    for (auto* field : UnorderedIterable(final_fields)) {
+      field->set_access(field->get_access() & ~ACC_FINAL);
     }
     affected_final_fields += final_fields.size();
 

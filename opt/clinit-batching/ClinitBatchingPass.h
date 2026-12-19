@@ -26,6 +26,11 @@
  * Relies on L02: the initializer bodies run together in the startup batch
  * instead of at the first use of each class.
  *
+ * Batching removes final from the final static fields an initializer stores,
+ * so the pass leaves a class unbatched when its initializer stores a final
+ * static field for which `keep_allows_changes` is false (candidate condition 6
+ * on `identify_candidate_clinits`).
+ *
  * Configuration:
  * - interaction_pattern: Regex to filter baseline profile interactions
  */
@@ -67,6 +72,10 @@ class ClinitBatchingPass : public Pass {
    * 4. Its class can be renamed (not referenced externally via JNI/reflection)
    * 5. Its class is not an enum (TODO: verify whether enums actually need
    *    special treatment — see comment in implementation)
+   * 6. It stores no final static field of its class whose keep rules do not
+   *    allow changing it (`keep_allows_changes`; for example, one that a keep
+   *    rule without allowshrinking keeps), since batching removes final from
+   *    the final static fields it stores
    *
    * @param scope The class scope to analyze
    * @param conf Configuration files containing baseline profile info

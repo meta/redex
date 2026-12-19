@@ -6,6 +6,7 @@
  */
 
 #include <fstream>
+#include <sstream>
 
 #include <gtest/gtest.h>
 
@@ -18,6 +19,11 @@
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 
@@ -164,6 +170,22 @@ class ClinitBatchingPassTest : public RedexTest {
     cfg["ClinitBatchingPass"]["interaction_pattern"] = "ColdStart";
     stores[0].add_classes(classes);
     return run_pass(cfg);
+  }
+
+  // Applies the ProGuard `rules` to `classes`, as Redex does when it loads
+  // its input.
+  static void apply_keep_rules(const std::vector<DexClass*>& classes,
+                               const std::string& rules) {
+    Scope scope(classes.begin(), classes.end());
+    const ProguardMap pg_map;
+    apply_deobfuscated_names({scope}, pg_map);
+    keep_rules::ProguardConfiguration pg_config;
+    std::istringstream input(rules);
+    keep_rules::proguard_parser::parse(input, &pg_config);
+    always_assert(pg_config.ok);
+    keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                       pg_config,
+                                       /* keep_all_annotation_classes */ false);
   }
 
   // Runs the early class loads analysis with `attach_code` as the body of
@@ -392,4 +414,101 @@ TEST_F(ClinitBatchingPassTest, ClinitReachingMethodHandleCallIsNotBatched) {
   EXPECT_EQ(metric("candidate_clinits_count"), 1);
   EXPECT_EQ(metric("analysis_candidates"), 0);
   EXPECT_EQ(metric("rejected_unknown_target_call"), 1);
+}
+
+// A field that a keep rule without `allowshrinking` keeps may have uses other
+// than direct references, such as reflection that reads its modifiers.
+// Batching would have to drop `final` from it, so its class is not batched.
+TEST_F(ClinitBatchingPassTest, ClinitWritingFinalRootFieldIsNotBatched) {
+  auto* kept = assembler::class_from_string(R"(
+    (class (public) "LKept;"
+      (field (public static final) "LKept;.CACHE:Ljava/lang/Object;")
+      (method (public static constructor) "LKept;.<clinit>:()V"
+        ((const-string "cache")
+         (move-result-pseudo-object v0)
+         (sput-object v0 "LKept;.CACHE:Ljava/lang/Object;")
+         (return-void)))
+    )
+  )");
+  apply_keep_rules({kept}, R"(
+    -keepclassmembers class Kept { static java.lang.Object CACHE; }
+  )");
+  auto* field = kept->get_sfields().front();
+  ASSERT_TRUE(root(field));
+  ASSERT_TRUE(kept->rstate.can_delete());
+  ASSERT_TRUE(kept->rstate.can_rename());
+
+  auto metrics = run_pass_with_hot_methods({kept}, {"LKept;.<clinit>:()V"});
+
+  auto metric = [&](const char* key) {
+    auto it = metrics.find(key);
+    return it == metrics.end() ? -1 : it->second;
+  };
+  EXPECT_EQ(metric("candidate_clinits_count"), 0);
+  EXPECT_EQ(metric("excluded_writes_final_kept_field"), 1);
+  EXPECT_TRUE(is_final(field));
+  EXPECT_NE(kept->get_clinit(), nullptr);
+}
+
+// `-keepclassmembernames` lets Redex delete `CACHE` but not rename it, and
+// `keep_allows_changes` is false for such a field, so the class is not
+// batched either.
+TEST_F(ClinitBatchingPassTest, ClinitWritingFinalKeepnamesFieldIsNotBatched) {
+  auto* kept = assembler::class_from_string(R"(
+    (class (public) "LKept;"
+      (field (public static final) "LKept;.CACHE:Ljava/lang/Object;")
+      (method (public static constructor) "LKept;.<clinit>:()V"
+        ((const-string "cache")
+         (move-result-pseudo-object v0)
+         (sput-object v0 "LKept;.CACHE:Ljava/lang/Object;")
+         (return-void)))
+    )
+  )");
+  apply_keep_rules({kept}, R"(
+    -keepclassmembernames class Kept { static java.lang.Object CACHE; }
+  )");
+  auto* field = kept->get_sfields().front();
+  ASSERT_TRUE(can_delete(field));
+  ASSERT_FALSE(can_rename(field));
+
+  auto metrics = run_pass_with_hot_methods({kept}, {"LKept;.<clinit>:()V"});
+
+  auto metric = [&](const char* key) {
+    auto it = metrics.find(key);
+    return it == metrics.end() ? -1 : it->second;
+  };
+  EXPECT_EQ(metric("candidate_clinits_count"), 0);
+  EXPECT_EQ(metric("excluded_writes_final_kept_field"), 1);
+  EXPECT_TRUE(is_final(field));
+}
+
+// A rule with both `allowshrinking` and `allowobfuscation` protects `CACHE` no
+// more than no rule does, so the class stays a candidate.
+TEST_F(ClinitBatchingPassTest, ClinitWritingFinalShrinkableFieldIsCandidate) {
+  auto* kept = assembler::class_from_string(R"(
+    (class (public) "LKept;"
+      (field (public static final) "LKept;.CACHE:Ljava/lang/Object;")
+      (method (public static constructor) "LKept;.<clinit>:()V"
+        ((const-string "cache")
+         (move-result-pseudo-object v0)
+         (sput-object v0 "LKept;.CACHE:Ljava/lang/Object;")
+         (return-void)))
+    )
+  )");
+  apply_keep_rules({kept}, R"(
+    -keepclassmembers,allowshrinking,allowobfuscation class Kept {
+      static java.lang.Object CACHE;
+    }
+  )");
+  auto* field = kept->get_sfields().front();
+  ASSERT_TRUE(keep_allows_changes(field));
+
+  auto metrics = run_pass_with_hot_methods({kept}, {"LKept;.<clinit>:()V"});
+
+  auto metric = [&](const char* key) {
+    auto it = metrics.find(key);
+    return it == metrics.end() ? -1 : it->second;
+  };
+  EXPECT_EQ(metric("candidate_clinits_count"), 1);
+  EXPECT_EQ(metric("excluded_writes_final_kept_field"), 0);
 }

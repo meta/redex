@@ -4434,6 +4434,88 @@ B9 -> B10 [label="gh"];
 )DOT");
 }
 
+TEST_F(ControlFlowTest, ensure_entry_block_without_preds) {
+  auto straight = assembler::ircode_from_string(R"(
+    (
+      (const v0 1)
+      (return v0)
+    )
+  )");
+  straight->build_cfg();
+  auto& straight_cfg = straight->cfg();
+  auto* straight_entry = straight_cfg.entry_block();
+  EXPECT_EQ(straight_cfg.ensure_entry_block_without_preds(), straight_entry);
+  EXPECT_EQ(straight_cfg.num_blocks(), 1);
+  straight->clear_cfg();
+
+  // d8 compiles `static void f() { do { use(); } while (cond()); }` to code
+  // whose first instruction is the loop header.
+  auto loop = assembler::ircode_from_string(R"(
+    (
+      (:loop)
+      (invoke-static () "LFoo;.use:()V")
+      (invoke-static () "LFoo;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  loop->build_cfg();
+  auto& loop_cfg = loop->cfg();
+  auto* loop_header = loop_cfg.entry_block();
+  ASSERT_FALSE(loop_header->preds().empty());
+  auto* loop_entry = loop_cfg.ensure_entry_block_without_preds();
+  EXPECT_EQ(loop_entry, loop_cfg.entry_block());
+  EXPECT_NE(loop_entry, loop_header);
+  EXPECT_TRUE(loop_entry->preds().empty());
+  EXPECT_EQ(loop_entry->goes_to(), loop_header);
+  loop_cfg.push_front(loop_entry,
+                      (new IRInstruction(OPCODE_CONST))
+                          ->set_dest(loop_cfg.allocate_temp())
+                          ->set_literal(7));
+  loop->clear_cfg();
+  auto expected_loop = assembler::ircode_from_string(R"(
+    (
+      (const v1 7)
+      (:loop)
+      (invoke-static () "LFoo;.use:()V")
+      (invoke-static () "LFoo;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(loop.get(), expected_loop.get());
+
+  // The new entry block carries a synthetic copy of the loop header's first
+  // source block, so that the method's entry still tells how hot it is.
+  auto profiled_loop = assembler::ircode_from_string(R"(
+    (
+      (:loop)
+      (.src_block "LFoo;.f:()V" 0 (0.5 1.0))
+      (invoke-static () "LFoo;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  profiled_loop->build_cfg();
+  auto& profiled_cfg = profiled_loop->cfg();
+  auto* profiled_header = profiled_cfg.entry_block();
+  auto* profiled_entry = profiled_cfg.ensure_entry_block_without_preds();
+  ASSERT_NE(profiled_entry, profiled_header);
+  auto* header_sb = source_blocks::get_first_source_block(profiled_header);
+  auto* entry_sb = source_blocks::get_first_source_block(profiled_entry);
+  ASSERT_NE(header_sb, nullptr);
+  ASSERT_NE(entry_sb, nullptr);
+  EXPECT_EQ(entry_sb->id, SourceBlock::kSyntheticId);
+  EXPECT_EQ(entry_sb->src, header_sb->src);
+  EXPECT_EQ(entry_sb->get_val(0), header_sb->get_val(0));
+  EXPECT_EQ(header_sb->id, 0);
+  EXPECT_EQ(profiled_entry->get_first_insn(), profiled_entry->end());
+  profiled_loop->clear_cfg();
+}
+
 TEST_F(ControlFlowTest, insert_after_param_loads) {
   auto with_params = assembler::ircode_from_string(R"(
     (
@@ -4674,6 +4756,41 @@ TEST_F(ControlFlowTest, insert_after_param_loads_without_fixes) {
     )
   )");
   EXPECT_CODE_EQ(no_params.get(), expected_no_params.get());
+}
+
+// d8 compiles `static void f() { do { use(); } while (cond()); }` to code whose
+// first instruction is the loop header, so the entry block has a back edge.
+// Code inserted at method entry must still run once per call.
+TEST_F(ControlFlowTest, insert_after_param_loads_entry_is_loop_header) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (:loop)
+      (invoke-static () "LFoo;.use:()V")
+      (invoke-static () "LFoo;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  ASSERT_FALSE(cfg.entry_block()->preds().empty());
+  cfg.insert_after_param_loads({(new IRInstruction(IOPCODE_INIT_CLASS))
+                                    ->set_type(DexType::make_type("LFoo;"))});
+  EXPECT_TRUE(cfg.entry_block()->preds().empty()) << show(cfg);
+  code->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (init-class "LFoo;")
+      (:loop)
+      (invoke-static () "LFoo;.use:()V")
+      (invoke-static () "LFoo;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(code.get(), expected.get());
 }
 
 namespace {

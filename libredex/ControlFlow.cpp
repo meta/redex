@@ -2980,6 +2980,33 @@ void ControlFlowGraph::insert_block(Block* pred,
   add_edge(inserted_block, succ, EDGE_GOTO);
 }
 
+Block* ControlFlowGraph::ensure_entry_block_without_preds() {
+  auto* block = entry_block();
+  if (block->preds().empty()) {
+    return block;
+  }
+  // Load-param instructions come first in the method, and a branch target
+  // always starts a new block, so a block that a branch jumps to holds none.
+  always_assert_log(block->get_last_param_loading_insn() == block->end(),
+                    "entry block B%zu with predecessors loads parameters:\n%s",
+                    block->id(), SHOW(*this));
+  auto* new_entry = create_block();
+  // Code that asks how hot a method is reads the first source block of its
+  // entry block. So the new entry block gets a copy of the old entry block's
+  // first source block, with the same counts, marked synthetic as one that
+  // Redex made rather than one from the profile; the original stays with the
+  // old entry block's code. The copy leaves the method's entry count unchanged
+  // and repairs no inconsistent counts, so it is made even when
+  // `disable_violation_fixes` is set.
+  if (auto* sb = source_blocks::get_first_source_block(block)) {
+    new_entry->m_entries.insert_before(new_entry->m_entries.end(),
+                                       source_blocks::clone_as_synthetic(sb));
+  }
+  add_edge(new_entry, block, EDGE_GOTO);
+  set_entry_block(new_entry);
+  return new_entry;
+}
+
 void ControlFlowGraph::set_edge_target(Edge* edge, Block* new_target) {
   move_edge(edge, nullptr, new_target);
 }
@@ -3430,7 +3457,7 @@ void ControlFlowGraph::insert_after_param_loads(
   if (insns.empty()) {
     return;
   }
-  auto* block = entry_block();
+  auto* block = ensure_entry_block_without_preds();
   auto last_param_loading_it = block->get_last_param_loading_insn();
   if (g_redex->disable_violation_fixes) {
     // As before: no copy of the entry source block, and without parameters,

@@ -1564,3 +1564,44 @@ TEST_F(CFGInlinerTest, receiver_cast_covered_by_entry_source_block_in_try) {
                                /* needs_init_class */ nullptr,
                                OPCODE_CHECK_CAST);
 }
+
+// d8 compiles `static void foo() { do { work(); } while (cond()); }` to code
+// whose first instruction is the loop header, so the callee's entry block has
+// a back edge. The class initialization check belongs before the loop; inside
+// the loop, the check would run on every iteration.
+TEST_F(CFGInlinerTest, needs_init_class_callee_starts_with_loop) {
+  const auto* const caller_str = R"(
+    (
+      (invoke-static () "LCls;.foo:()V")
+      (return-void)
+    )
+  )";
+  const auto* const callee_str = R"(
+    (
+      (:loop)
+      (invoke-static () "LCls;.work:()V")
+      (invoke-static () "LCls;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )";
+  const auto* const expected_str = R"(
+    (
+      (init-class "LCls;")
+      (:loop)
+      (invoke-static () "LCls;.work:()V")
+      (invoke-static () "LCls;.cond:()Z")
+      (move-result v0)
+      (if-nez v0 :loop)
+      (return-void)
+    )
+  )";
+  DexType* needs_receiver_cast = nullptr;
+  DexType* needs_init_class = DexType::make_type("LCls;");
+  test_inliner(caller_str,
+               callee_str,
+               expected_str,
+               needs_receiver_cast,
+               needs_init_class);
+}

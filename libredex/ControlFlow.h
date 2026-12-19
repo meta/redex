@@ -572,10 +572,20 @@ class ControlFlowGraph {
   // The entry block can have predecessors: when a static method without
   // parameters starts with a loop header (`for (;;)`, or `do { ... }
   // while (c);` with nothing before it), the header is the entry block.
-  // Code inserted there then runs once per iteration, not once per call.
+  // Code inserted there then runs once per iteration, not once per call;
+  // code that must run once per call goes into the block that
+  // `ensure_entry_block_without_preds()` returns.
   // The CFG builder never puts load-param instructions in such a block: they
   // come first, and it ends a block before any branch target.
   Block* entry_block() const { return m_entry_block; }
+  // Returns the entry block after making sure that it has no predecessors, so
+  // that code at its start runs once per call. Only a static method without
+  // parameters can have an entry block with predecessors (an instance method
+  // loads `this`), since no branch jumps to load-param instructions: when its
+  // code starts with a loop, the entry block is the loop header. Then a new
+  // block in front of it becomes the entry block; it holds only a synthetic
+  // copy of the old entry block's first source block, if any.
+  Block* ensure_entry_block_without_preds();
   // The exit block is NOT computed upon CFG creation; this returns
   // nullptr until `calculate_exit_block()` (below) has been called.
   // Many post-dominator-consuming analyses require it; if you forget
@@ -945,17 +955,26 @@ class ControlFlowGraph {
     return insert(position, begin, end, /* before */ false);
   }
 
-  // Insert insns at the start of the method: into the entry block, right after
-  // its load-param instructions, ahead of the debug position of its first
-  // statement. insns run as often as the method's first instruction, so a
-  // synthetic copy of the entry block's source block that covers that
-  // instruction, if the entry block has one, goes ahead of them, unless a
-  // source block ahead of the load-param instructions already covers them. They
-  // keep a source block when a later split after one of them that can throw
-  // separates them from the rest of the method, and the original stays with the
-  // code it describes. With `disable_violation_fixes`, insns go right after the
-  // load-param instructions, or, without any, before the block's first
-  // instruction, with no copy of the source block, as before.
+  // Insert insns at the start of the method so that they run once per call.
+  // If insns is empty, nothing changes. Otherwise they go into the block that
+  // `ensure_entry_block_without_preds()` returns (`entry_block()` returns it
+  // afterwards), right after its load-param instructions and ahead of the
+  // debug position (source line) of its first statement.
+  //
+  // A source block counts the runs of the code after it, up to the next
+  // source block. If a source block already sits before the insertion point,
+  // it covers insns, and no copy goes ahead of them. If not, but source
+  // blocks sit between the insertion point and the block's first
+  // non-load-param instruction (or the block's end), a synthetic copy of the
+  // last of them goes ahead of insns. That way insns keep a source block of
+  // their own if a later pass splits the block after one of them that can
+  // throw.
+  //
+  // With the `disable_violation_fixes` option, which turns off such
+  // source-block fixes, insns go right after the load-param instructions, or,
+  // without any, before the block's first instruction, and no additional
+  // source-block copy is made for them. The entry block is still made free of
+  // predecessors.
   void insert_after_param_loads(const std::vector<IRInstruction*>& insns);
 
   // insert insns before the first instruction of block b, so after any

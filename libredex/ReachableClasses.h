@@ -64,6 +64,36 @@ inline bool can_rename(DexMember* member) {
   return !member->is_external() && member->rstate.can_rename();
 }
 
+/**
+ * Whether keep rules let an optimization change `member` in any way beyond
+ * deleting or renaming it: change a field's type or a method's signature,
+ * move it to another class, or change its modifiers (such as making it
+ * `final` or `private`). They do when they let Redex both delete and rename
+ * it. A pass that only deletes a member asks `can_delete`; one that only
+ * renames it asks `can_rename`. Making a member public needs no check: L13
+ * allows it. Whether the member's references allow the change is up to the
+ * caller.
+ *
+ * L08 and L16 say what keep rules protect: except as L06 allows, a member
+ * kept without `allowshrinking`, even one kept with `allowobfuscation`, keeps
+ * its type (for a method, its parameter and return types) and, for a field,
+ * `final`, for as long as it exists, so no pass may replace or merge away a
+ * class named in that type in a way that changes it. Reflection may find such
+ * a member without its name, for example among `getDeclaredFields()`, and
+ * depend on its type or modifiers. A rule without `allowshrinking` that keeps
+ * only members protects them while their class exists; it does not keep the
+ * class itself from removal, and L06 says when merging may merge such a
+ * class.
+ *
+ * This is false for a member kept only by `-keepnames`, which L08 and L16
+ * would let Redex change, since it allows shrinking: Redex is stricter there
+ * than those liberties, as `method::can_change_signature` already is.
+ */
+template <class DexMember>
+inline bool keep_allows_changes(const DexMember* member) {
+  return can_delete(member) && can_rename(member);
+}
+
 template <class DexMember>
 inline bool can_rename_if_also_renaming_xml(DexMember* member) {
   return member->rstate.can_rename_if_also_renaming_xml();

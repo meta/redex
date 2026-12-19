@@ -580,7 +580,7 @@ bool may_be_invoke_target(const DexMethod* method) {
 }
 
 bool can_change_signature(const DexMethod* method) {
-  return can_delete(method) && can_rename(method) && !is_native(method) &&
+  return keep_allows_changes(method) && !is_native(method) &&
          !method->rstate.no_optimizations() &&
          !may_have_runtime_implementations(method);
 }

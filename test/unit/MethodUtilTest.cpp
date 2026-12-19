@@ -122,6 +122,48 @@ TEST_F(MethodUtilTest, can_change_signature) {
   EXPECT_FALSE(method::can_change_signature(value));
 }
 
+TEST_F(MethodUtilTest, keep_allows_changes) {
+  auto make = [](const char* signature) {
+    return DexField::make_field(signature)->make_concrete(ACC_PUBLIC);
+  };
+  auto* plain = make("LA;.plain:I");
+  EXPECT_TRUE(keep_allows_changes(plain));
+
+  // `-keep`: neither deleting nor renaming.
+  auto* kept = make("LA;.kept:I");
+  kept->rstate.set_root();
+  EXPECT_FALSE(keep_allows_changes(kept));
+
+  // `-keep,allowobfuscation`: renaming, but no deleting.
+  auto* obfuscatable = make("LA;.obfuscatable:I");
+  keep_rules::impl::KeepState::set_has_keep(obfuscatable, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(obfuscatable);
+  ASSERT_TRUE(can_rename(obfuscatable));
+  ASSERT_FALSE(can_delete(obfuscatable));
+  EXPECT_FALSE(keep_allows_changes(obfuscatable));
+
+  // `-keepnames`: deleting, but no renaming.
+  auto* keepnames = make("LA;.keepnames:I");
+  keepnames->rstate.set_keepnames();
+  ASSERT_TRUE(can_delete(keepnames));
+  ASSERT_FALSE(can_rename(keepnames));
+  EXPECT_FALSE(keep_allows_changes(keepnames));
+
+  // `-keep,allowshrinking,allowobfuscation`: deleting and renaming.
+  auto* shrinkable = make("LA;.shrinkable:I");
+  keep_rules::impl::KeepState::set_has_keep(shrinkable, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowshrinking(shrinkable);
+  keep_rules::impl::KeepState::set_allowobfuscation(shrinkable);
+  EXPECT_TRUE(keep_allows_changes(shrinkable));
+
+  // `can_change_signature` builds on it.
+  auto* keepnames_method = DexMethod::make_method("LA;.keepnames:()V")
+                               ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  keepnames_method->rstate.set_keepnames();
+  EXPECT_FALSE(keep_allows_changes(keepnames_method));
+  EXPECT_FALSE(method::can_change_signature(keepnames_method));
+}
+
 // A static initializer that makes a method handle call or a call through a call
 // site may run any code, so it may have side effects.
 TEST_F(MethodUtilTest, clinitWithDynamicInvokeMayHaveSideEffects) {

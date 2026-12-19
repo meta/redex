@@ -54,21 +54,27 @@ class MethodProfiles;
 } // namespace method_profiles
 
 /*
- * Dotted source-name prefixes that prevent selection and relocation based on
- * load counts. `com.x.Feed` matches `com.x.Feed`, `com.x.Feed$1` and
- * `com.x.Feedback`.
+ * Prevent selected classes from being relocated on the basis of load counts.
+ * A dotted prefix such as `com.x.Feed$1` also matches `com.x.Feed$10`.
+ * A stable-name entry instead blocks every exact input match, including
+ * twins. A recorded merge survivor inherits protection from either kind.
  */
 struct HalfnosisBlockList {
   std::vector<std::string> prefixes;
+  // The input classes stable-name entries resolved to.
+  UnorderedSet<const DexClass*> classes;
 
-  // Whether `cls` is blocked: its deobfuscated name (else its current name)
-  // starts with an entry, or it absorbed such a class, including merges made
-  // after the list was read.
+  // Whether `cls` is blocked: a stable-name entry resolved to it, its
+  // deobfuscated name (else its current name) starts with a name entry, or it
+  // absorbed a class blocked either way, including merges made after the list
+  // was read.
   bool is_blocked(const DexClass* cls) const;
   // Overload for an internal descriptor, such as a dead-class list key. If it
   // resolves to a class of the build (Redex keeps old names of renamed types),
-  // checks that class and its merges. Otherwise matches the descriptor's
-  // dotted spelling only.
+  // checks that class and its merges. Otherwise it checks whether
+  // `internal_name` equals `show_deobfuscated` of any class a stable-name entry
+  // resolved to or of its merger, and matches the descriptor's dotted spelling
+  // against the name entries.
   bool is_blocked(const std::string& internal_name) const;
 
  private:
@@ -394,9 +400,9 @@ struct ConfigFiles {
 
   /*
    * Stable-name rows. Some lists this class reads (the betamap, class lists,
-   * class frequencies and the dead-class list) and the preprocessed baseline
-   * profiles may name compiler-numbered classes by stable name
-   * (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
+   * class frequencies, the dead-class list and the Halfnosis blocklist) and the
+   * preprocessed baseline profiles may name compiler-numbered classes by stable
+   * name (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
    * list's stable-name rows are resolved on its first read, by
    * `stable_class_key::resolve` against the names `compute_stable_names`
    * computed on the input, before any ProGuard translation of the list's rows.
@@ -410,7 +416,10 @@ struct ConfigFiles {
    * (`is_stable_name_row`); any other row, including one that merely contains
    * the suffix pattern, keeps its meaning. In a preprocessed baseline profile,
    * only a complete stable-name descriptor goes to the resolver; a
-   * suffix-pattern hit alone can trigger name computation.
+   * suffix-pattern hit alone can trigger name computation. For the Halfnosis
+   * blocklist, only a whole stable name uses exact lookup. A line that merely
+   * contains the suffix pattern remains a literal prefix; the preliminary file
+   * scan can still request name computation.
    * `compute_stable_names` builds the input index under the conditions
    * documented on that function. The preliminary suffix scan requests
    * computation; it does not validate a row.

@@ -1041,6 +1041,62 @@ TEST_F(ConfigFilesTest, dead_class_list_stable_name_rows) {
   std::remove(path.c_str());
 }
 
+// A stable-name entry blocks exactly the classes of its exact match, twins
+// included; a name entry keeps blocking by prefix.
+TEST_F(ConfigFilesTest, halfnosis_block_list_stable_name_entries) {
+  Program p;
+  auto* ten = make_numbered("Lcom/x/Outer$10;", 10);
+  auto* twenty = make_numbered("Lcom/x/Outer$20;", 20);
+  p.scope.push_back(ten);
+  p.scope.push_back(twenty);
+  auto twins = stable_name_of(p.scope, p.twin1);
+  std::replace(twins.begin(), twins.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(twins) + "\ncom.x.Named\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Outer$2;"));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Outer$3;"));
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Outer$1;"));
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Outer$10;"));
+  // `com.x.Outer$2` as a prefix would block it.
+  EXPECT_FALSE(blocklist.is_blocked(twenty));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Named;"));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Named$1;"));
+  // A blocked class without a deobfuscated name has its own name as its
+  // source name, never "".
+  p.twin1->set_deobfuscated_name("");
+  ASSERT_TRUE(p.twin1->get_deobfuscated_name_or_empty().empty());
+  EXPECT_FALSE(blocklist.is_blocked(""));
+  std::remove(path.c_str());
+}
+
+// An entry with a `#` that is not a whole stable name, such as a comment, stays
+// a prefix, which blocks no class here; it is not counted as a stable-name
+// entry.
+TEST_F(ConfigFilesTest, halfnosis_block_list_comment_is_a_prefix) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  std::replace(twins.begin(), twins.end(), '/', '.');
+  auto path =
+      write_temp_dead_class_file("# keep in place\n" + bare(twins) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  EXPECT_EQ(blocklist.prefixes, std::vector<std::string>{"# keep in place"});
+  EXPECT_TRUE(blocklist.is_blocked(p.twin1));
+  EXPECT_FALSE(blocklist.is_blocked(p.named));
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].second.rows, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 0);
+  std::remove(path.c_str());
+}
+
 // A resolved row adds its classes at its position, as if the list named them
 // there; `Outer$3` appears twice because a name row and the stable-name row
 // both name it.
@@ -1784,6 +1840,26 @@ TEST_F(ConfigFilesTest, class_list_follows_merges_and_renames) {
   std::remove(path.c_str());
 }
 
+// A blocklist read before a merge blocks the merger of a blocked class.
+TEST_F(ConfigFilesTest, halfnosis_block_list_after_a_merge) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(unique) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  auto* shape = make_named("Lcom/x/Shape;");
+  EXPECT_FALSE(blocklist.is_blocked(shape));
+  stable_class_key::record_merge(shape->get_type(), p.unique);
+  EXPECT_TRUE(blocklist.is_blocked(shape));
+  EXPECT_TRUE(blocklist.is_blocked(p.unique));
+  EXPECT_FALSE(blocklist.is_blocked(p.twin1));
+  std::remove(path.c_str());
+}
+
 // The scan finds no stable name in `# generated`, so no names are computed.
 TEST_F(ConfigFilesTest, comment_is_no_stable_name) {
   Program p;
@@ -1974,5 +2050,47 @@ TEST_F(ConfigFilesTest, dead_class_list_edited_row_takes_no_candidate) {
   conf.compute_stable_names(scope);
   conf.load(scope);
   EXPECT_TRUE(conf.get_dead_class_list().empty());
+  std::remove(path.c_str());
+}
+
+// A blocked class merged into a class Redex knows by an obfuscated name
+// (`LA0;`): looking the merger up by its source name finds it blocked, although
+// no type has that name.
+TEST_F(ConfigFilesTest, halfnosis_block_list_obfuscated_merger) {
+  Program p;
+  auto unique = stable_name_of(p.scope, p.unique);
+  std::replace(unique.begin(), unique.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(unique) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+  const auto& blocklist = conf.get_halfnosis_block_list();
+  auto* survivor = make_named("LA0;");
+  survivor->set_deobfuscated_name("Lcom/x/Survivor;");
+  ASSERT_EQ(DexType::get_type("Lcom/x/Survivor;"), nullptr);
+  EXPECT_FALSE(blocklist.is_blocked("Lcom/x/Survivor;"));
+  stable_class_key::record_merge(survivor->get_type(), p.unique);
+  EXPECT_TRUE(blocklist.is_blocked(survivor));
+  EXPECT_TRUE(blocklist.is_blocked("Lcom/x/Survivor;"));
+  std::remove(path.c_str());
+}
+
+// An edited class's entry, with one class at its site: the blocklist matches
+// only by the exact step, so the entry blocks nothing, though the other
+// resolver steps would match that class.
+TEST_F(ConfigFilesTest, halfnosis_block_list_edited_entry_blocks_nothing) {
+  Program p;
+  Scope scope{p.unique, p.named};
+  auto* edited = make_numbered("Lcom/x/Outer$9;", 9);
+  Scope other{edited};
+  auto edited_name = stable_name_of(other, edited);
+  std::replace(edited_name.begin(), edited_name.end(), '/', '.');
+  auto path = write_temp_dead_class_file(bare(edited_name) + "\n");
+  auto conf = make_config("halfnosis_block_list", path);
+  conf.parse_global_config();
+  conf.compute_stable_names(scope);
+  conf.load(scope);
+  EXPECT_FALSE(conf.get_halfnosis_block_list().is_blocked(p.unique));
   std::remove(path.c_str());
 }

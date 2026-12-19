@@ -16,6 +16,7 @@
 #include "DeterministicContainers.h"
 #include "IRCode.h"
 #include "PassManager.h"
+#include "ReachableClasses.h"
 #include "Show.h"
 #include "SourceBlocks.h"
 #include "Trace.h"
@@ -75,6 +76,9 @@ void ClinitOutlinePass::run_pass(DexStoresVector& stores,
       baseline_profiles::get_huge_method_max(conf));
 
   std::atomic<size_t> affected_final_fields{0};
+  // Hot <clinit>s left in place because they store a final static field
+  // whose keep rules forbid changing it (`keep_allows_changes`).
+  std::atomic<size_t> clinits_with_kept_final_fields{0};
   InsertOnlyConcurrentMap<DexMethod*, DexMethod*> outlined_clinits;
 
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
@@ -106,10 +110,17 @@ void ClinitOutlinePass::run_pass(DexStoresVector& stores,
           continue;
         }
         always_assert(field->get_class() == method->get_class());
-        if (final_fields.insert(resolved_field).second) {
-          resolved_field->set_access(resolved_field->get_access() & ~ACC_FINAL);
-        }
+        final_fields.insert(resolved_field);
       }
+    }
+    if (unordered_any_of(final_fields, [](DexField* field) {
+          return !keep_allows_changes(field);
+        })) {
+      clinits_with_kept_final_fields.fetch_add(1);
+      return;
+    }
+    for (auto* field : UnorderedIterable(final_fields)) {
+      field->set_access(field->get_access() & ~ACC_FINAL);
     }
     affected_final_fields.fetch_add(final_fields.size());
     auto* outlined_clinit =
@@ -163,6 +174,8 @@ void ClinitOutlinePass::run_pass(DexStoresVector& stores,
 
   mgr.set_metric("affected_clinits", outlined_clinits.size());
   mgr.set_metric("affected_final_fields", affected_final_fields.load());
+  mgr.set_metric("clinits_with_kept_final_fields",
+                 clinits_with_kept_final_fields.load());
   TRACE(CLINIT_OUTLINE, 1, "affected clinits: %zu, affected fields: %zu",
         outlined_clinits.size(), affected_final_fields.load());
 }

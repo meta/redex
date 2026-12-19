@@ -29,7 +29,11 @@
  * outlined body stores, and asserts that each such store's field ref names
  * the `<clinit>`'s class. Redex assumes its input keeps that rule, and the
  * pass assumes ResolveRefsPass ran earlier and bound field refs to their
- * definitions.
+ * definitions. Keeps L16: a `<clinit>` stays in place when it stores a final
+ * static field whose keep rules do not allow changing it (see
+ * `keep_allows_changes`), such as one that a keep rule without allowshrinking
+ * matches, or one that a reflection call Redex sees names: reflection may
+ * read that field's modifiers, so its ACC_FINAL must stay.
  *
  * Relies on L14: the initializer body runs one frame deeper.
  */

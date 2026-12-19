@@ -70,6 +70,7 @@ check_PROGRAMS = \
     check_recursion_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
+    clinit_outline_pass_test \
     concurrent_containers_test \
     concurrent_hashtable_test \
     configurable_test \
@@ -410,6 +411,8 @@ class_util_test_SOURCES = ClassUtilTest.cpp
 clinit_batching_pass_test_SOURCES = ClinitBatchingPassTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 EXTRA_clinit_batching_pass_test_DEPENDENCIES = clinit_batching_pass_test.env
 $(eval $(call make_env,clinit_batching_pass_test,manifest=$(srcdir)/../integ/ClinitBatchingTestManifest.xml))
+
+clinit_outline_pass_test_SOURCES = ClinitOutlinePassTest.cpp
 
 class_checker_test_SOURCES = ClassCheckerTest.cpp ScopeHelper.cpp
 

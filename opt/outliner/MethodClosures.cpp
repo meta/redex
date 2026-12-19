@@ -27,6 +27,7 @@
 #include "MethodSplittingStats.h"
 #include "MethodUtil.h"
 #include "MonitorCount.h"
+#include "RedexContext.h"
 #include "RegionGrowth.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -269,6 +270,12 @@ void normalize_cfg_for_splitting(DexMethod* method,
       }
       if (opcode::is_a_return(first_insn_it->insn->opcode())) {
         auto* last_existing_sb = source_blocks::get_last_source_block(block);
+        if (last_existing_sb != nullptr && !g_redex->disable_violation_fixes) {
+          // The copy goes right after the last source blocks of `block`, so it
+          // takes the value of the last of them, which joins them into one
+          // chain when nothing separates them
+          last_existing_sb = last_existing_sb->get_last_in_chain();
+        }
         auto it = goes_to_block->begin();
         while (true) {
           switch (it->type) {
@@ -278,8 +285,18 @@ void normalize_cfg_for_splitting(DexMethod* method,
           case MFLOW_SOURCE_BLOCK: {
             auto sb_copy = std::make_unique<SourceBlock>(*it->src_block);
             if (last_existing_sb != nullptr) {
-              source_blocks::normalize::normalize(
-                  last_existing_sb, sb_copy.get(), sb_copy->vals_size);
+              // The source blocks chained behind the first describe the same
+              // point, so each takes that value too (with
+              // `disable_violation_fixes`, only the first takes the value of
+              // the first of the last source blocks of `block`)
+              for (auto* sb = sb_copy.get(); sb != nullptr;
+                   sb = sb->next.get()) {
+                source_blocks::normalize::normalize(last_existing_sb, sb,
+                                                    sb->vals_size);
+                if (g_redex->disable_violation_fixes) {
+                  break;
+                }
+              }
             }
             block->insert_before(block->end(), std::move(sb_copy));
             break;

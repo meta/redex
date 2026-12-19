@@ -14,6 +14,7 @@
 #include <sstream>
 #include <unistd.h>
 
+#include "BaselineProfile.h"
 #include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexOutput.h"
@@ -1068,6 +1069,63 @@ TEST_F(ConfigFilesTest, class_lists_betamap_name_is_not_read) {
   EXPECT_TRUE(conf.get_class_list("secondary_dex_head.list").empty());
   EXPECT_TRUE(conf.take_unreported_stable_name_counts().empty());
   std::remove(path.c_str());
+}
+
+// A preprocessed baseline profile's class lines may name a class by its stable
+// name: the profile gets every class still in scope that the line matches, and
+// a stable-name line that matches nothing adds no class and is counted.
+TEST_F(ConfigFilesTest, baseline_profile_stable_name_rows) {
+  Program p;
+  auto twins = stable_name_of(p.scope, p.twin1);
+  auto unique = stable_name_of(p.scope, p.unique);
+  auto unmatched =
+      "Lcom/y/Other#" + bare(unique).substr(bare(unique).find('#') + 1) + ";";
+  auto tmp_dir = redex::make_tmp_dir("baseline_profile_test_%%%%%%%%");
+  std::string dir = tmp_dir.path;
+  std::string path = dir + "/default-baseline-profile.txt";
+  {
+    std::ofstream out(path);
+    out << "Lcom/x/Named;\n"
+        << twins << "\n"
+        << unmatched << "\nLcom/x/Gone; # note\n"
+        << unique.substr(0, unique.size() - 1) << "\n";
+  }
+  Json::Value json_cfg;
+  std::istringstream temp_json("{\"redex\":{\"passes\":[]}}");
+  temp_json >> json_cfg;
+  json_cfg["preprocessed_baseline_profile_directory"] = dir;
+  json_cfg["baseline_profile"]["default"] = Json::objectValue;
+  ConfigFiles conf(json_cfg);
+  conf.parse_global_config();
+  conf.compute_stable_names(p.scope);
+  conf.load(p.scope);
+
+  baseline_profiles::BaselineProfile profile;
+  profile.load_classes(p.scope, conf, "default");
+  UnorderedSet<const DexClass*> expected{p.named, p.twin1, p.twin2};
+  EXPECT_EQ(profile.classes, expected);
+  // An unresolved stable-name line is dropped; any other line starting with `L`
+  // that names no class, such as a name followed by a comment or a stable name
+  // without its `;`, stays unmatched text.
+  UnorderedSet<std::string> unmatched_lines{
+      "Lcom/x/Gone; # note", unique.substr(0, unique.size() - 1)};
+  EXPECT_EQ(profile.unmatched_classes, unmatched_lines);
+  auto counts = conf.take_unreported_stable_name_counts();
+  ASSERT_EQ(counts.size(), 1);
+  EXPECT_EQ(counts[0].first, "baseline_profile.default");
+  EXPECT_EQ(counts[0].second.rows, 2);
+  EXPECT_EQ(counts[0].second.exact, 1);
+  EXPECT_EQ(counts[0].second.unmatched, 1);
+
+  // The first twin, merged into `Shape`, gives `Shape`; the second, removed
+  // from the scope, gives nothing.
+  auto* shape = make_named("Lcom/x/Shape;");
+  stable_class_key::record_merge(shape->get_type(), p.twin1);
+  Scope after{p.unique, p.named, shape};
+  baseline_profiles::BaselineProfile later;
+  later.load_classes(after, conf, "default");
+  UnorderedSet<const DexClass*> expected_later{p.named, shape};
+  EXPECT_EQ(later.classes, expected_later);
 }
 
 // After a merge is recorded, a stable-name row of a betamap read before it

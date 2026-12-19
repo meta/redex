@@ -23,6 +23,7 @@
 #include "IRInstruction.h"
 #include "MethodUtil.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "TypeUtil.h"
 #include "Walkers.h"
 #include "WorkQueue.h"
@@ -572,8 +573,16 @@ void BaselineProfile::load_classes(const Scope& scope,
 
   std::ifstream preprocessed_profile{preprocessed_profile_name};
   std::string current_line;
+  std::vector<std::string> stable_rows;
   while (std::getline(preprocessed_profile, current_line)) {
     if (current_line.empty() || current_line[0] != 'L') {
+      continue;
+    }
+    // Resolve only a line that is exactly a stable name in descriptor form. Any
+    // other line, such as a name with a trailing comment, is looked up by name.
+    if (stable_class_key::StableName::parse_descriptor(current_line)
+            .has_value()) {
+      stable_rows.push_back(std::move(current_line));
       continue;
     }
 
@@ -582,6 +591,27 @@ void BaselineProfile::load_classes(const Scope& scope,
       unmatched_classes.emplace(std::move(current_line));
     } else {
       classes.emplace(it->second);
+    }
+  }
+  if (stable_rows.empty()) {
+    return;
+  }
+  // Unresolved stable-name lines are dropped and counted, never written to
+  // the profile.
+  auto resolutions =
+      config.resolve_stable_names("baseline_profile." + bp_name, stable_rows,
+                                  stable_class_key::ResolveMode::ALL_STEPS);
+  // A stable-name match refers to an input class. Add its surviving class if it
+  // is still in scope. Unlike an unmatched literal line, a removed match does
+  // not contribute text to the output profile.
+  UnorderedSet<const DexClass*> in_scope(scope.begin(), scope.end());
+  for (const auto& [_, res] : resolutions) {
+    for (const auto* cls : res.classes) {
+      auto* current = type_class(ConfigFiles::current_type(cls));
+      if (current != nullptr && in_scope.contains(current) &&
+          !current->is_external()) {
+        classes.emplace(current);
+      }
     }
   }
 }

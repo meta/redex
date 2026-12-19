@@ -379,21 +379,25 @@ struct ConfigFiles {
 
   /*
    * Stable-name rows. Some lists this class reads (the betamap, class lists and
-   * class frequencies) may name compiler-numbered classes by stable name
+   * class frequencies) and the preprocessed baseline profiles may name
+   * compiler-numbered classes by stable name
    * (`Lcom/x/Feed#...;`, in each list's own form) as well as by name. Each
    * list's stable-name rows are resolved on its first read, by
    * `stable_class_key::resolve` against the names `compute_stable_names`
    * computed on the input, before any ProGuard translation of the list's rows.
    * A resolved row stands for its matched classes (all exact twins, in name
    * order; each merged class through its merger) at the row's position, as if
-   * the list named them there; an unresolved row is dropped and counted. In
-   * the betamap, the frequency file and a named class list, a row is a
-   * stable-name row exactly when the whole row (in the frequency file, its
-   * class field) parses as a stable name (`is_stable_name_row`); any other
-   * row, including one that merely contains the suffix pattern, keeps its
-   * meaning. `compute_stable_names` builds the input index under the
-   * conditions documented on that function. The preliminary suffix scan
-   * requests computation; it does not validate a row.
+   * the list named them there; an unresolved row is dropped and counted. Row
+   * recognition depends on the reader. In the betamap, the frequency file and
+   * a named class list, a row is a stable-name row exactly when the whole row
+   * (in the frequency file, its class field) parses as a stable name
+   * (`is_stable_name_row`); any other row, including one that merely contains
+   * the suffix pattern, keeps its meaning. In a preprocessed baseline profile,
+   * only a complete stable-name descriptor goes to the resolver; a
+   * suffix-pattern hit alone can trigger name computation.
+   * `compute_stable_names` builds the input index under the conditions
+   * documented on that function. The preliminary suffix scan requests
+   * computation; it does not validate a row.
    */
   std::map<std::string, stable_class_key::Resolution> resolve_stable_names(
       const std::string& list,

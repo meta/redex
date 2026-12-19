@@ -39,6 +39,10 @@ struct BaselineProfile {
   UnorderedSet<const DexClass*> startup_classes;
   size_t startup_class_methods{0};
 
+  // Read class lines from the preprocessed profile. Keep unmatched literal
+  // lines for output, but count and drop unresolved stable names. Add a
+  // resolved class or its recorded merge survivor only if it is still in scope
+  // and is not external.
   void load_classes(const Scope& scope,
                     const ConfigFiles& config,
                     const std::string& bp_name);

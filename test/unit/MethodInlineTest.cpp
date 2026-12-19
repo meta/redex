@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 #include <optional>
+#include <sstream>
 
 #include "ApiLevelChecker.h"
 #include "ClassUtil.h"
@@ -26,6 +27,11 @@
 #include "MethodOverrideGraph.h"
 #include "PartialInliner.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Resolver.h"
@@ -5545,6 +5551,44 @@ TEST_F(MethodInlineTest, private_method_without_handles_is_made_static) {
   auto* helper = DexMethod::get_method("LFoo;.helper:(LFoo;)V");
   ASSERT_NE(helper, nullptr);
   EXPECT_TRUE(is_static(helper->as_def()));
+}
+
+// `-keep,allowobfuscation` lets `helper` be renamed but keeps it, so
+// reflection may still find it by its parameter types and call it on an
+// instance of `LFoo;`. Making it static would add the receiver to its
+// parameters, so the callee, which calls it, stays in its class.
+TEST_F(MethodInlineTest, kept_obfuscatable_private_method_is_not_made_static) {
+  EXPECT_FALSE(inlines_into_other_class(
+      conf,
+      R"((
+    (sget-object "LFoo;.INSTANCE:LFoo;")
+    (move-result-pseudo-object v0)
+    (invoke-direct (v0) "LFoo;.helper:()V")
+    (return-void)
+  ))",
+      [](DexMethod* callee) {
+        auto* foo_cls = type_class(callee->get_class());
+        foo_cls->add_field(DexField::make_field("LFoo;.INSTANCE:LFoo;")
+                               ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+        Scope scope{foo_cls};
+        const ProguardMap pg_map;
+        apply_deobfuscated_names({scope}, pg_map);
+        keep_rules::ProguardConfiguration pg_config;
+        std::istringstream rules(
+            "-keep,allowobfuscation class Foo { private void helper(); }");
+        keep_rules::proguard_parser::parse(rules, &pg_config);
+        ASSERT_TRUE(pg_config.ok);
+        keep_rules::process_proguard_rules(
+            pg_map, scope, /* external */ {}, pg_config,
+            /* keep_all_annotation_classes */ false);
+        auto* helper = DexMethod::get_method("LFoo;.helper:()V")->as_def();
+        ASSERT_TRUE(root(helper));
+        ASSERT_TRUE(can_rename(helper));
+      }));
+  auto* helper = DexMethod::get_method("LFoo;.helper:()V");
+  ASSERT_NE(helper, nullptr);
+  EXPECT_TRUE(is_private(helper->as_def()));
+  EXPECT_FALSE(is_static(helper->as_def()));
 }
 
 TEST_F(MethodInlineTest,

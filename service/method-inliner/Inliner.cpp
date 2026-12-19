@@ -2453,11 +2453,12 @@ bool MultiMethodInliner::create_vmethod(IRInstruction* insn,
       // concrete ctors we can handle because they stay invoke_direct
       return;
     }
-    // Making the method static would change what kind of method a method
-    // handle of it must be, so code that calls a private method that a method
-    // handle names stays in its class.
-    if (m_method_handle_pins.contains(method) || !can_rename(method) ||
-        method->rstate.no_optimizations()) {
+    // Making the method static adds the receiver to its parameters, which
+    // `method::can_change_signature` must allow. It would also change what
+    // kind of method a method handle of it must be, so code that calls a
+    // private method that a method handle names stays in its class.
+    if (m_method_handle_pins.contains(method) ||
+        !method::can_change_signature(method)) {
       info.need_vmethod++;
       needs_vmethod = true;
     }
@@ -2821,7 +2822,7 @@ void MultiMethodInliner::visibility_changes_apply_and_record_make_static(
     always_assert(is_public(method));
     if (!method->is_virtual() && !method::is_init(method) &&
         !is_static(method)) {
-      always_assert(can_rename(method));
+      always_assert(method::can_change_signature(method));
       always_assert(method->is_concrete());
       m_delayed_make_static.insert(method);
     }

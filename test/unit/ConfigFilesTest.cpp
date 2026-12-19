@@ -1649,3 +1649,42 @@ TEST_F(ConfigFilesTest, list_in_parts_resolves_as_one_list) {
   EXPECT_EQ(counts[0].second.rows, 2);
   std::remove(path.c_str());
 }
+
+// Two dead-class rows of one class, by the same name or by an earlier and the
+// current name, combine into one entry that keeps the stronger protection
+// (`more_alive`). A row with an unknown change time and a last-modified count
+// of 0 protects the class, and the combined entry keeps that protection. A
+// relocated class's row is not used.
+TEST_F(ConfigFilesTest, dead_class_list_rows_of_one_class_combine) {
+  Program p;
+  auto path = write_temp_dead_class_file(
+      "com.x.Named\t5\t0\t0\t2\t100\ncom.x.Named\t3\t9\t0\t0\t0\n"
+      "com.x.Outer$1\t0\t0\t0\t1\t99999999\nX.1\t40\n"
+      "com.x.Outer$2$relocated\t0\n"
+      "com.x.Outer$3\t1\t2\t7\t1\t200\ncom.x.Outer$3\t1\t2\t3\t2\t100\n");
+  auto conf = make_config("dead_class_list", path);
+  conf.parse_global_config();
+  const auto* renamed = DexString::make_string("LX/1;");
+  g_redex->set_type_name(p.unique->get_type(), renamed);
+  conf.load(p.scope);
+  const auto& dead = conf.get_dead_class_list();
+  EXPECT_EQ(dead.size(), 3);
+  const auto& named = dead.at("Lcom/x/Named;");
+  EXPECT_EQ(named.sampled, 5);
+  EXPECT_EQ(named.unsampled, 9);
+  EXPECT_EQ(named.last_modified_count, 0);
+  EXPECT_EQ(named.seconds_since_last_modified, 0);
+  // `LX/1;` is `Outer$1` renamed: its entry combines the rows for `Outer$1` and
+  // `X.1`.
+  const auto& outer = dead.at("LX/1;");
+  EXPECT_EQ(outer.sampled, 40);
+  EXPECT_EQ(outer.last_modified_count, 1);
+  EXPECT_EQ(outer.seconds_since_last_modified, 99999999);
+  // Two known change times: the more recent one, 100 seconds ago rather than
+  // 200.
+  const auto& twin = dead.at("Lcom/x/Outer$3;");
+  EXPECT_EQ(twin.beta_unsampled, 7);
+  EXPECT_EQ(twin.last_modified_count, 1);
+  EXPECT_EQ(twin.seconds_since_last_modified, 100);
+  std::remove(path.c_str());
+}

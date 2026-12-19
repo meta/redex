@@ -30,7 +30,6 @@ struct ProguardMap;
 using Scope = std::vector<DexClass*>;
 
 constexpr const char* CLASS_SPLITTING_RELOCATED_SUFFIX = "$relocated";
-constexpr const size_t CLASS_SPLITTING_RELOCATED_SUFFIX_LEN = 10;
 
 namespace Json {
 class Value;
@@ -233,6 +232,11 @@ struct ConfigFiles {
     int64_t seconds_since_last_modified{0};
   };
 
+  // The dead-class list, keyed by each class's internal name when the list is
+  // read, also for a row that gives an earlier name. Rows of one class form one
+  // entry that keeps the stronger protection (`more_alive`). Percentage-based
+  // selection can change for other classes too: combining records can change a
+  // class's rank, the number of positive entries, or both.
   const UnorderedMap<std::string, DeadClassLoadCounts>& get_dead_class_list();
   const HalfnosisBlockList& get_halfnosis_block_list();
 
@@ -505,7 +509,6 @@ struct ConfigFiles {
   bool lists_contain_stable_names(const Scope& scope);
 
   bool is_relocated_class(std::string_view name) const;
-  void remove_relocated_part(std::string_view* name);
   // Builds `m_cls_to_interdex_group` unless it is current.
   void build_cls_interdex_groups();
 

@@ -6,10 +6,19 @@
  */
 
 #include "DexOutput.h"
+#include "Creators.h"
 #include "IODIPlan.h"
+#include "IRAssembler.h"
+#include "ProguardMap.h"
+#include "RedexTest.h"
+#include "RedexTestUtils.h"
+#include "TypeUtil.h"
+#include <fstream>
 #include <gtest/gtest.h>
 #include <json/reader.h>
 #include <json/value.h>
+#include <optional>
+#include <sstream>
 
 TEST(DexOutput, checkMethodInstructionSizeLimit) {
 
@@ -312,4 +321,84 @@ TEST(IODIPlan, ExhaustedCandidatesFallBackToNormalDebugInfo) {
   EXPECT_TRUE(plan.programs.empty());
   EXPECT_EQ(plan.total_debug_size, 7);
   verify_plan(plan, method_sizes);
+}
+
+class ClassRenameMapTest : public RedexTest {
+ protected:
+  // Applies the names from the optional input map `map_text`, as
+  // `redex-all` does, then returns the class rename map of `classes`. A
+  // stale entry is on disk beforehand, so the comparison catches a writer
+  // that appends instead of replacing.
+  static std::string write_map(const Scope& classes,
+                               const std::optional<std::string>& map_text,
+                               bool use_new_rename_map = false) {
+    auto temp = redex::make_tmp_dir("class-rename-map-%%%%-%%%%");
+    redex::create_directories(temp.path + "/meta");
+    Json::Value json(Json::objectValue);
+    if (map_text) {
+      const auto map_path = temp.path + "/mapping.txt";
+      std::ofstream(map_path) << *map_text;
+      json["proguard_map"] = map_path;
+      json["use_new_rename_map"] = use_new_rename_map;
+    }
+    ConfigFiles config(json, temp.path);
+    const auto filename = config.metafile("redex-class-rename-map.txt");
+    std::ofstream(filename) << "com.foo.Stale -> com.foo.Stale:\n";
+    apply_deobfuscated_names({classes}, config.get_proguard_map());
+    write_class_rename_map(config, classes);
+    std::ifstream input(filename, std::ios::binary);
+    std::ostringstream bytes;
+    bytes << input.rdbuf();
+    return bytes.str();
+  }
+
+  // A class with an `int x` field and a `void run()` method.
+  static DexClass* make_class(const std::string& name) {
+    ClassCreator creator(DexType::make_type(name));
+    creator.set_super(type::java_lang_Object());
+    creator.add_field(
+        DexField::make_field(name + ".x:I")->make_concrete(ACC_PUBLIC));
+    auto* method = DexMethod::make_method(name + ".run:()V")
+                       ->make_concrete(ACC_PUBLIC, true);
+    method->set_code(assembler::ircode_from_string(
+        "((load-param-object v0) (return-void))"));
+    creator.add_method(method);
+    return creator.create();
+  }
+};
+
+// The stale map is gone, and the classes appear in the given order. The class
+// that the ProGuard map names (`p.a`) gets that map's entry, with its `14:14`
+// line range. The other class keeps its dex name on both sides, and its
+// generated `run()` line has no range.
+TEST_F(ClassRenameMapTest, CopiesProguardEntriesAndWritesTheOthers) {
+  auto* unmapped = make_class("Lcom/foo/Synthetic;");
+  auto* mapped = make_class("Lp/a;");
+  const std::string entry =
+      "com.foo.Greeter -> p.a:\n"
+      "    int count -> x\n"
+      "    14:14:void run() -> run\n";
+
+  EXPECT_EQ(write_map({unmapped, mapped}, "# compiler: R8\n" + entry),
+            "com.foo.Synthetic -> com.foo.Synthetic:\n"
+            "    int x -> x\n"
+            "    void run() -> run\n" +
+                entry);
+}
+
+// Without a ProGuard map file there is no entry to copy. A map in Redex's own
+// format still gives `com.foo.Orig -> p.b:`; with no input map, the entry is
+// `p.b -> p.b:`.
+TEST_F(ClassRenameMapTest, WritesEveryClassWithoutAProguardMapFile) {
+  auto* cls = make_class("Lp/b;");
+
+  EXPECT_EQ(write_map({cls}, std::nullopt),
+            "p.b -> p.b:\n"
+            "    int x -> x\n"
+            "    void run() -> run\n");
+  EXPECT_EQ(write_map({cls}, "type Lcom/foo/Orig; -> Lp/b;\n",
+                      /* use_new_rename_map */ true),
+            "com.foo.Orig -> p.b:\n"
+            "    int x -> x\n"
+            "    void run() -> run\n");
 }

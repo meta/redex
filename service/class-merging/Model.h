@@ -16,6 +16,7 @@
 #include "DexClass.h"
 #include "DexStore.h"
 #include "InterDexGrouping.h"
+#include "MergeabilityCheck.h"
 #include "MergerType.h"
 #include "MergingStrategies.h"
 #include "ModelSpec.h"
@@ -25,7 +26,6 @@
 #include "VirtualScopes.h"
 
 struct ConfigFiles;
-class RefChecker;
 
 namespace class_merging {
 
@@ -47,10 +47,13 @@ class ModelBuilder;
 class Model {
  public:
   /**
-   * Build a Model given a scope and a specification. `input_dex_version` is
-   * the dex version of the input (RedexOptions::input_dex_version), which the
-   * output keeps (see DexVersion.h). Before dex 037, the model keeps mergeables
-   * that override different interface default methods apart
+   * Build a Model given a scope and a specification. `mergeability` is the
+   * result of get_mergeability for `spec`. `hot_methods` are the methods that
+   * make a mergeable hot (see is_hot_mergeable); only hot/cold grouping reads
+   * them. `input_dex_version` is the dex version of the input
+   * (RedexOptions::input_dex_version), which the output keeps (see
+   * DexVersion.h). Before dex 037, the model keeps mergeables that override
+   * different interface default methods apart
    * (split_by_overridden_default_methods).
    */
   static Model build_model(const Scope& scope,
@@ -59,7 +62,8 @@ class Model {
                            const ModelSpec& spec,
                            const TypeSystem& type_system,
                            const virtual_scope::VirtualScopes& vscopes,
-                           const RefChecker& refchecker,
+                           Mergeability mergeability,
+                           const UnorderedSet<const DexMethod*>& hot_methods,
                            int32_t input_dex_version);
 
   Model(Model&&) = default;

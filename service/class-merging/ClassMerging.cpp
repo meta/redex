@@ -12,6 +12,8 @@
 #include "AnnoUtils.h"
 #include "ConfigFiles.h"
 #include "Debug.h"
+#include "HotColdGrouping.h"
+#include "MergeabilityCheck.h"
 #include "ModelMerger.h"
 #include "NormalizeConstructor.h"
 #include "PassManager.h"
@@ -54,6 +56,24 @@ std::unique_ptr<RefChecker> create_ref_checker(const bool per_dex_grouping,
     store_id = xstores->largest_root_store_id();
   }
   return std::make_unique<RefChecker>(xstores, store_id, min_sdk_api);
+}
+
+Model build_model(const TypeSystem& type_system,
+                  const virtual_scope::VirtualScopes& vscopes,
+                  const Scope& scope,
+                  ConfigFiles& conf,
+                  const PassManager& mgr,
+                  const DexStoresVector& stores,
+                  const ModelSpec& spec,
+                  const RefChecker& refchecker) {
+  auto mergeability = get_mergeability(scope, spec, type_system, refchecker);
+  UnorderedSet<const DexMethod*> hot_methods;
+  if (spec.hot_cold_grouping) {
+    hot_methods = get_hot_methods(scope, conf);
+  }
+  return Model::build_model(scope, stores, conf, spec, type_system, vscopes,
+                            std::move(mergeability), hot_methods,
+                            mgr.get_redex_options().input_dex_version);
 }
 
 } // namespace
@@ -136,9 +156,8 @@ ModelStats merge_model(const TypeSystem& type_system,
   XStoreRefs xstores(stores, conf.normal_primary_dex());
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
-  auto model = Model::build_model(scope, stores, conf, spec, type_system,
-                                  vscopes, *refchecker,
-                                  mgr.get_redex_options().input_dex_version);
+  auto model = build_model(type_system, vscopes, scope, conf, mgr, stores, spec,
+                           *refchecker);
   ModelStats stats = model.get_model_stats();
   bool update_method_profiles_stats;
   conf.get_json_config().get("update_method_profiles_stats", false,
@@ -181,9 +200,8 @@ Model construct_model(const TypeSystem& type_system,
   XStoreRefs xstores(stores, conf.normal_primary_dex());
   auto refchecker =
       create_ref_checker(spec.per_dex_grouping, &xstores, conf, min_sdk);
-  auto model = Model::build_model(scope, stores, conf, spec, type_system,
-                                  vscopes, *refchecker,
-                                  mgr.get_redex_options().input_dex_version);
+  auto model = build_model(type_system, vscopes, scope, conf, mgr, stores, spec,
+                           *refchecker);
   return model;
 }
 

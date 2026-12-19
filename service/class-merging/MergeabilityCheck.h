@@ -17,6 +17,7 @@
 
 class DexMethodHandle;
 class RefChecker;
+class TypeSystem;
 
 namespace class_merging {
 
@@ -93,5 +94,16 @@ class MergeabilityChecker {
       const DexMethod* holder,
       TypeSet& non_mergeables);
 };
+
+/**
+ * Runs a MergeabilityChecker on `spec`'s merging targets. The code it treats
+ * as generated is that of the merging targets if `spec.is_generated_code`, of
+ * `spec.gen_types` with their subclasses or implementors, and of the classes
+ * annotated with one of `spec.gen_annos`.
+ */
+Mergeability get_mergeability(const Scope& scope,
+                              const ModelSpec& spec,
+                              const TypeSystem& type_system,
+                              const RefChecker& ref_checker);
 
 } // namespace class_merging

@@ -11,7 +11,6 @@
 #include <sstream>
 #include <string>
 
-#include "AnnoUtils.h"
 #include "ApproximateShapeMerging.h"
 #include "ClassHierarchy.h"
 #include "ConfigFiles.h"
@@ -23,7 +22,6 @@
 #include "MergingStrategies.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
-#include "RefChecker.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "Trace.h"
@@ -50,34 +48,6 @@ std::string to_string(const ModelSpec& spec) {
      << ", prefix: " << spec.class_name_prefix
      << ", gen roots: " << spec.gen_types.size() << ")";
   return ss.str();
-}
-
-void load_generated_types(const ModelSpec& spec,
-                          const Scope& scope,
-                          const TypeSystem& type_system,
-                          const ConstTypeHashSet& models,
-                          TypeSet& generated) {
-  if (spec.is_generated_code) {
-    insert_unordered_iterable(generated, models);
-  }
-  for (const auto& type : UnorderedIterable(spec.gen_types)) {
-    const auto& cls = type_class(type);
-    redex_assert(cls != nullptr);
-    generated.insert(type);
-    if (is_interface(cls)) {
-      const auto& impls = type_system.get_implementors(type);
-      generated.insert(impls.begin(), impls.end());
-    } else {
-      type_system.get_all_children(type, generated);
-    }
-  }
-  if (!spec.gen_annos.empty()) {
-    for (auto* const type : scope) {
-      if (has_any_annotation(type, spec.gen_annos)) {
-        generated.insert(type->get_type());
-      }
-    }
-  }
 }
 
 /**
@@ -207,7 +177,8 @@ class ModelBuilder {
                ConfigFiles& conf,
                const TypeSystem& type_system,
                const virtual_scope::VirtualScopes& vscopes,
-               const RefChecker& refchecker,
+               Mergeability mergeability,
+               const UnorderedSet<const DexMethod*>& hot_methods,
                int32_t input_dex_version);
   ModelBuilder(const ModelBuilder&) = delete;
   ModelBuilder& operator=(const ModelBuilder&) = delete;
@@ -247,9 +218,9 @@ class ModelBuilder {
   // Built once per pass and shared across all ModelSpecs (like m_type_system),
   // so every spec reads the same pre-merge scope.
   const virtual_scope::VirtualScopes& m_vscopes;
-  const RefChecker& m_ref_checker;
-  // Methods the baseline profile marks hot; only built for hot/cold grouping.
-  UnorderedSet<const DexMethod*> m_hot_methods;
+  // Consumed by init().
+  Mergeability m_mergeability;
+  const UnorderedSet<const DexMethod*>& m_hot_methods;
 
   // Number of merger type names built for each shape in this model.
   std::map<MergerType::Shape, size_t> m_shape_to_count;
@@ -446,7 +417,8 @@ ModelBuilder::ModelBuilder(Model& model,
                            ConfigFiles& conf,
                            const TypeSystem& type_system,
                            const virtual_scope::VirtualScopes& vscopes,
-                           const RefChecker& refchecker,
+                           Mergeability mergeability,
+                           const UnorderedSet<const DexMethod*>& hot_methods,
                            int32_t input_dex_version)
     : m_model(model),
       m_spec(model.m_spec),
@@ -454,7 +426,8 @@ ModelBuilder::ModelBuilder(Model& model,
       m_relaxed_inits(model.m_relaxed_inits),
       m_type_system(type_system),
       m_vscopes(vscopes),
-      m_ref_checker(refchecker),
+      m_mergeability(std::move(mergeability)),
+      m_hot_methods(hot_methods),
       m_scope(scope),
       m_conf(conf),
       m_x_dex(XDexRefs(stores)),
@@ -504,23 +477,13 @@ void ModelBuilder::init() {
     m_roots.push_back(root_merger);
   }
 
-  // load all generated types and find non mergeables
-  TypeSet generated;
-  load_generated_types(m_spec, m_scope, m_type_system, m_spec.merging_targets,
-                       generated);
-  TRACE(CLMG, 4, "Generated types %zu", generated.size());
   exclude_types(m_spec.exclude_types);
-  MergeabilityChecker checker(m_scope, m_spec, m_ref_checker, generated);
-  auto mergeability = checker.get_mergeability();
-  m_non_mergeables = std::move(mergeability.non_mergeables);
-  m_relaxed_inits = std::move(mergeability.relaxed_inits);
-  m_stats.m_relaxed_init_exclusions = mergeability.relaxed_init_exclusions;
+  m_non_mergeables = std::move(m_mergeability.non_mergeables);
+  m_relaxed_inits = std::move(m_mergeability.relaxed_inits);
+  m_stats.m_relaxed_init_exclusions = m_mergeability.relaxed_init_exclusions;
   TRACE(CLMG, 3, "Non mergeables %zu", m_non_mergeables.size());
   m_stats.m_non_mergeables = static_cast<uint32_t>(m_non_mergeables.size());
   m_stats.m_all_types = static_cast<uint32_t>(m_spec.merging_targets.size());
-  if (m_spec.hot_cold_grouping) {
-    m_hot_methods = get_hot_methods(m_scope, m_conf);
-  }
 }
 
 void ModelBuilder::build_hierarchy(const TypeSet& roots) {
@@ -1740,14 +1703,15 @@ Model Model::build_model(const Scope& scope,
                          const ModelSpec& spec,
                          const TypeSystem& type_system,
                          const virtual_scope::VirtualScopes& vscopes,
-                         const RefChecker& refchecker,
+                         Mergeability mergeability,
+                         const UnorderedSet<const DexMethod*>& hot_methods,
                          int32_t input_dex_version) {
   Timer t("build_model");
 
   TRACE(CLMG, 3, "Build Model for %s", to_string(spec).c_str());
   Model model(spec);
-  ModelBuilder(model, scope, stores, conf, type_system, vscopes, refchecker,
-               input_dex_version)
+  ModelBuilder(model, scope, stores, conf, type_system, vscopes,
+               std::move(mergeability), hot_methods, input_dex_version)
       .build();
   return model;
 }

@@ -7,6 +7,7 @@
 
 #include "MergeabilityCheck.h"
 
+#include "AnnoUtils.h"
 #include "ClassAssemblingUtils.h"
 #include "ClassUtil.h"
 #include "ConstructorAnalysis.h"
@@ -24,9 +25,42 @@
 #include "Show.h"
 #include "Trace.h"
 #include "TypeReference.h"
+#include "TypeSystem.h"
 #include "Walkers.h"
 
 using namespace class_merging;
+
+namespace {
+
+void load_generated_types(const ModelSpec& spec,
+                          const Scope& scope,
+                          const TypeSystem& type_system,
+                          const ConstTypeHashSet& models,
+                          TypeSet& generated) {
+  if (spec.is_generated_code) {
+    insert_unordered_iterable(generated, models);
+  }
+  for (const auto& type : UnorderedIterable(spec.gen_types)) {
+    const auto& cls = type_class(type);
+    redex_assert(cls != nullptr);
+    generated.insert(type);
+    if (is_interface(cls)) {
+      const auto& impls = type_system.get_implementors(type);
+      generated.insert(impls.begin(), impls.end());
+    } else {
+      type_system.get_all_children(type, generated);
+    }
+  }
+  if (!spec.gen_annos.empty()) {
+    for (auto* const type : scope) {
+      if (has_any_annotation(type, spec.gen_annos)) {
+        generated.insert(type->get_type());
+      }
+    }
+  }
+}
+
+} // namespace
 
 MergeabilityChecker::MergeabilityChecker(const Scope& scope,
                                          const ModelSpec& spec,
@@ -759,3 +793,19 @@ Mergeability MergeabilityChecker::get_mergeability() {
 
   return mergeability;
 }
+
+namespace class_merging {
+
+Mergeability get_mergeability(const Scope& scope,
+                              const ModelSpec& spec,
+                              const TypeSystem& type_system,
+                              const RefChecker& ref_checker) {
+  TypeSet generated;
+  load_generated_types(spec, scope, type_system, spec.merging_targets,
+                       generated);
+  TRACE(CLMG, 4, "Generated types %zu", generated.size());
+  return MergeabilityChecker(scope, spec, ref_checker, generated)
+      .get_mergeability();
+}
+
+} // namespace class_merging

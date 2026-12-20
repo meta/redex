@@ -16,6 +16,7 @@
  * limit we hit when emitting a dex file, we can reduce the number of unique
  * method references by playing with how we bind method reference at virtual
  * call sites. This is what RebindRefsPass does.
+ * The pass does not rewrite calls inside methods marked `no_optimizations`.
  *
  * We want to reduce the number of unique method reference
  * we emit in the final dex code, but at the same time we shouldn't slowdown

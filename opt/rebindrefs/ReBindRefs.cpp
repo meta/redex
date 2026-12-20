@@ -18,6 +18,7 @@
 #include "DexClass.h"
 #include "DexUtil.h"
 #include "IRInstruction.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -96,7 +97,7 @@ struct Rebinder {
   RebinderRefs rewrite_refs() {
     return walk::parallel::methods<RebinderRefs>(
         m_scope, [&](DexMethod* method) {
-          if ((method == nullptr) || (method->get_code() == nullptr)) {
+          if (!method::is_optimizable(method)) {
             return RebinderRefs();
           }
           bool is_support_lib = api::is_support_lib_type(method->get_class());

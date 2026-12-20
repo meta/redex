@@ -49,6 +49,7 @@ check_PROGRAMS = \
     pure_method_test \
     r_class_test \
     reachability_test \
+    rebind_refs_test \
     reflection_analysis_test \
     resolve_refs_test \
     remove_unreachable_test \
@@ -103,6 +104,7 @@ TESTS = \
     pure_method_test \
     r_class_test \
     reachability_test \
+    rebind_refs_test \
     reflection_analysis_test \
     remove_unreachable_test \
     rename_classes_v2_test \
@@ -199,6 +201,9 @@ EXTRA_pure_method_test_DEPENDENCIES = pure_method_test-class.dex
 
 reachability_test_SOURCES = ReachabilityTest.cpp
 EXTRA_reachability_test_DEPENDENCIES = reachability_test-class.dex
+
+rebind_refs_test_SOURCES = ReBindRefsTest.cpp
+EXTRA_rebind_refs_test_DEPENDENCIES = rebind_refs_test-class.dex
 
 reflection_analysis_test_SOURCES = ReflectionAnalysisTest.cpp
 EXTRA_reflection_analysis_test_DEPENDENCIES = reflection_analysis_test-class.dex
@@ -339,6 +344,9 @@ pure_method_test-class.jar: PureFunctionTest.java
 	$(create_jar)
 
 reachability_test-class.jar: RemoveUnreachableTest.java
+	$(create_jar)
+
+rebind_refs_test-class.jar: ReBindRefsTest.java
 	$(create_jar)
 
 reflection_analysis_test-class.jar: ReflectionAnalysis.java

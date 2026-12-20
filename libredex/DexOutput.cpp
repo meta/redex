@@ -1960,7 +1960,8 @@ uint64_t emit_instruction_offset_debug_info_helper(
     // 2.1) We determine the methods to use IODI with a single plan, which
     // has to satisfy two constraints:
     //   2.1.1) Do not cause an OOM in dexlayout on Android 8+
-    //   2.1.2) Do not increase uncompressed APK size
+    //   2.1.2) Minimize the debug info's configured cost (encoded bytes at
+    //          the default iodi_program_byte_weight)
 
     // 2.1.1) Android 8+ dexlayout inflates each shared debug program once per
     // referencing method. Bound both each program and the total footprint so
@@ -1968,9 +1969,9 @@ uint64_t emit_instruction_offset_debug_info_helper(
     // those limits and splits one arity across several programs when needed.
     using Iter = DebugMethodMap::const_iterator;
 
-    // Returns the plan's byte cost; unless this is a dry run, also emits the
-    // programs and records each method's assignment.
-    auto compute = [&](const auto& sizes, bool dry_run) -> uint64_t {
+    // Returns the plan's cost (iodi::Plan::cost); unless this is a dry run,
+    // also emits the programs and records each method's assignment.
+    auto compute = [&](const auto& sizes, bool dry_run) -> double {
       std::vector<uint32_t> method_sizes;
       std::vector<uint64_t> normal_debug_sizes;
       method_sizes.reserve(sizes.size());
@@ -1984,13 +1985,15 @@ uint64_t emit_instruction_offset_debug_info_helper(
       // that are actually emitted: a method using IODI costs nothing beyond
       // the program it shares, while excluding it costs its normal debug
       // program but can shorten, merge or remove a program. The plan weighs
-      // those alternatives in encoded bytes, and so also opts out of IODI for
-      // the whole arity when normal debug info is no larger.
-      const auto plan = iodi::plan_programs(method_sizes, normal_debug_sizes,
-                                            static_cast<uint32_t>(param_size),
-                                            line_addin, requires_iodi_programs);
+      // those alternatives in encoded bytes, with program bytes scaled by
+      // `program_byte_weight`, and so also opts out of IODI for the whole
+      // arity when normal debug info costs no more.
+      const auto plan = iodi::plan_programs(
+          method_sizes, normal_debug_sizes, static_cast<uint32_t>(param_size),
+          line_addin, requires_iodi_programs, iodi::kMaxInflatedSize,
+          iodi_metadata.program_byte_weight);
       if (dry_run) {
-        return plan.total_debug_size;
+        return plan.cost;
       }
 
       const Iter end = sizes.end();
@@ -2096,7 +2099,7 @@ uint64_t emit_instruction_offset_debug_info_helper(
         }
       }
 
-      return plan.total_debug_size;
+      return plan.cost;
     };
     auto mark_clusters_as_skip = [&](const auto& sizes) {
       // Mark methods in clusters as skip and remove them from param_to_sizes.
@@ -2146,7 +2149,7 @@ uint64_t emit_instruction_offset_debug_info_helper(
       // Very simple heuristic, "walk" in lock-step, do not try all combinations
       // (too expensive).
       size_t best_iter{0};
-      uint64_t best_size{0};
+      double best_cost{0};
 
       auto add_iteration = [&dbg_sizes, &clusters_in_sizes,
                             max_cluster_len](auto& cur_sizes, size_t iter) {
@@ -2166,21 +2169,25 @@ uint64_t emit_instruction_offset_debug_info_helper(
         auto cur_sizes = sizes_wo_clusters;
         auto added_sizes = add_iteration(cur_sizes, iter);
 
-        auto out_size = compute(cur_sizes, /*dry_run=*/true) +
-                        (sum_cluster_sizes - added_sizes);
+        // Price the cluster members deferred to later layers at their normal
+        // debug size; their eventual IODI plans are not known yet.
+        const double out_cost =
+            compute(cur_sizes, /*dry_run=*/true) +
+            static_cast<double>(sum_cluster_sizes - added_sizes);
         TRACE(IODI, 3,
-              "Iteration %zu: added_sizes=%" PRIu64 " out_size=%" PRIu64
+              "Iteration %zu: added_sizes=%" PRIu64
+              " out_cost=%f"
               " extra_size=%" PRIu64,
-              iter, added_sizes, out_size, sum_cluster_sizes - added_sizes);
+              iter, added_sizes, out_cost, sum_cluster_sizes - added_sizes);
         if (iter == 0) {
-          best_size = out_size;
-        } else if (out_size < best_size) {
-          best_size = out_size;
+          best_cost = out_cost;
+        } else if (out_cost < best_cost) {
+          best_cost = out_cost;
           best_iter = iter;
         }
       }
 
-      TRACE(IODI, 3, "Best iteration %zu (%" PRIu64 ")", best_iter, best_size);
+      TRACE(IODI, 3, "Best iteration %zu (%f)", best_iter, best_cost);
       auto cur_sizes = sizes_wo_clusters;
       add_iteration(cur_sizes, best_iter);
       compute(cur_sizes, /*dry_run=*/false);

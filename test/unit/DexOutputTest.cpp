@@ -34,6 +34,7 @@
 #include <iterator>
 #include <json/reader.h>
 #include <json/value.h>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -643,14 +644,16 @@ namespace {
 // header bytes, one byte per line entry, and DBG_END_SEQUENCE.
 constexpr size_t kProgramOverhead = 3;
 
-iodi::Plan plan_for(const std::vector<uint32_t>& method_sizes,
-                    const std::vector<uint64_t>& normal_debug_sizes,
-                    size_t max_inflated_size = iodi::kMaxInflatedSize) {
+iodi::Plan plan_for(
+    const std::vector<uint32_t>& method_sizes,
+    const std::vector<uint64_t>& normal_debug_sizes,
+    size_t max_inflated_size = iodi::kMaxInflatedSize,
+    double program_byte_weight = iodi::kDefaultProgramByteWeight) {
   return iodi::plan_programs(method_sizes, normal_debug_sizes,
                              /*param_size=*/0,
                              /*line_start=*/0,
-                             /*requires_iodi_programs=*/true,
-                             max_inflated_size);
+                             /*requires_iodi_programs=*/true, max_inflated_size,
+                             program_byte_weight);
 }
 
 // Checks invariants required by the emitter.
@@ -831,7 +834,111 @@ TEST(IODIPlan, ExcludesMethodsThatCostMoreThanTheirDebugInfo) {
   EXPECT_EQ(plan.programs[0].user_count, 3);
   EXPECT_EQ(plan.total_inflated_footprint, 300);
   EXPECT_EQ(plan.total_debug_size, 5 + 100 + kProgramOverhead);
+  // At the default weight the planner's cost is the bytes it writes.
+  EXPECT_DOUBLE_EQ(plan.cost, plan.total_debug_size);
   verify_plan(plan, method_sizes);
+}
+
+TEST(IODIPlan, KeepsALargeMethodOnIODIWhenProgramBytesWeighLess) {
+  // The 8000-unit method needs a program of its own: 8003 bytes against 5
+  // bytes of normal debug info. Weighed at 0.0005, those 8003 bytes cost
+  // about 4, less than the 5 they replace, so the method stays on IODI.
+  const std::vector<uint32_t> method_sizes{8000, 100, 100, 100};
+  const std::vector<uint64_t> normal_debug_sizes{5, 5000, 5000, 5000};
+  constexpr double kWeight = 0.0005;
+
+  auto plan = plan_for(method_sizes, normal_debug_sizes, iodi::kMaxInflatedSize,
+                       kWeight);
+
+  EXPECT_EQ(plan.first_iodi_index, 0);
+  ASSERT_EQ(plan.programs.size(), 2);
+  EXPECT_EQ(plan.programs[0].size, 8000);
+  EXPECT_EQ(plan.programs[0].user_count, 1);
+  EXPECT_EQ(plan.programs[1].size, 100);
+  EXPECT_EQ(plan.programs[1].user_count, 3);
+  EXPECT_EQ(plan.total_debug_size,
+            8000 + kProgramOverhead + 100 + kProgramOverhead);
+  EXPECT_DOUBLE_EQ(plan.cost, kWeight * plan.total_debug_size);
+  verify_plan(plan, method_sizes);
+}
+
+TEST(IODIPlan, StillExcludesAMethodWhoseWeighedProgramCostsMore) {
+  // At 0.001 the same program costs about 8, more than the 5 bytes of normal
+  // debug info, so the method keeps its normal debug info.
+  const std::vector<uint32_t> method_sizes{8000, 100, 100, 100};
+  const std::vector<uint64_t> normal_debug_sizes{5, 5000, 5000, 5000};
+  constexpr double kWeight = 0.001;
+
+  auto plan = plan_for(method_sizes, normal_debug_sizes, iodi::kMaxInflatedSize,
+                       kWeight);
+
+  EXPECT_EQ(plan.first_iodi_index, 1);
+  EXPECT_EQ(plan.total_debug_size, 5 + 100 + kProgramOverhead);
+  EXPECT_DOUBLE_EQ(plan.cost, 5 + kWeight * (100 + kProgramOverhead));
+  verify_plan(plan, method_sizes);
+}
+
+TEST(IODIPlan, LowerWeightsMoveMoreLargeMethodsOntoIODI) {
+  // Mid-sized methods whose programs serve few users, as in apps whose large
+  // methods cannot share. Plans that keep the first k methods on normal debug
+  // info cost, for weight w:
+  //   k = 2: 300 + 400 + 203 w    k = 1: 300 + 1503 w    k = 0: 3206 w
+  // (the 3000-unit program also serves the 1500-unit method at k = 0).
+  const std::vector<uint32_t> method_sizes{3000, 1500, 200, 200};
+  const std::vector<uint64_t> normal_debug_sizes{300, 400, 500, 500};
+
+  auto as_written = plan_for(method_sizes, normal_debug_sizes);
+  EXPECT_EQ(as_written.first_iodi_index, 2);
+  EXPECT_EQ(as_written.total_debug_size, 300 + 400 + 200 + kProgramOverhead);
+  EXPECT_DOUBLE_EQ(as_written.cost, as_written.total_debug_size);
+  verify_plan(as_written, method_sizes);
+
+  auto quarter =
+      plan_for(method_sizes, normal_debug_sizes, iodi::kMaxInflatedSize, 0.25);
+  EXPECT_EQ(quarter.first_iodi_index, 1);
+  ASSERT_EQ(quarter.programs.size(), 1);
+  EXPECT_EQ(quarter.programs[0].size, 1500);
+  EXPECT_EQ(quarter.programs[0].user_count, 3);
+  EXPECT_DOUBLE_EQ(quarter.cost, 300 + 0.25 * (1500 + kProgramOverhead));
+  verify_plan(quarter, method_sizes);
+
+  auto tenth =
+      plan_for(method_sizes, normal_debug_sizes, iodi::kMaxInflatedSize, 0.1);
+  EXPECT_EQ(tenth.first_iodi_index, 0);
+  EXPECT_EQ(tenth.total_debug_size,
+            3000 + kProgramOverhead + 200 + kProgramOverhead);
+  verify_plan(tenth, method_sizes);
+}
+
+TEST(IODIPlan, KeepsTheAggregateLimitWhenProgramsAreFree) {
+  // Programs cost nothing at weight 0, yet the full range inflates past the
+  // limit, so the largest method still falls back to normal debug info.
+  const std::vector<uint32_t> method_sizes{6000, 2000, 2000};
+  const std::vector<uint64_t> normal_debug_sizes{9000, 9000, 9000};
+  constexpr size_t kMaxInflatedSize = 7000;
+
+  auto plan = plan_for(method_sizes, normal_debug_sizes, kMaxInflatedSize,
+                       /*program_byte_weight=*/0);
+
+  EXPECT_EQ(plan.first_iodi_index, 1);
+  ASSERT_EQ(plan.programs.size(), 1);
+  EXPECT_EQ(plan.programs[0].user_count, 2);
+  EXPECT_EQ(plan.total_inflated_footprint, 4000);
+  EXPECT_DOUBLE_EQ(plan.cost, 9000);
+  verify_plan(plan, method_sizes, kMaxInflatedSize);
+}
+
+TEST(IODIPlan, RejectsNegativeOrNonFiniteWeights) {
+  const std::vector<uint32_t> method_sizes{100};
+  const std::vector<uint64_t> normal_debug_sizes{50};
+
+  for (double weight : {-0.5, std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_THROW(plan_for(method_sizes, normal_debug_sizes,
+                          iodi::kMaxInflatedSize, weight),
+                 RedexException)
+        << weight;
+  }
 }
 
 TEST(IODIPlan, OptsOutWhenProgramsCostMoreThanNormalDebugInfo) {

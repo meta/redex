@@ -377,6 +377,13 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope) {
   Timer t("specialize_rtype");
   const auto& override_graph = method_override_graph::build_graph(scope);
   InsertOnlyConcurrentMap<DexMethod*, const DexType*> virtual_roots;
+  // A call in no_optimizations code names a method by a reference that
+  // specialization must not rewrite, so the methods such calls pin keep their
+  // return type.
+  const auto signature_pins = method::gather_signature_pins(scope);
+  auto has_fixed_proto = [&](const DexMethod* meth) {
+    return signature_pins.contains(meth);
+  };
 
   // Preprocess the candidates to cut down the size of candidates.
   // The main logic is filtering out complex virtual scopes that we choose not
@@ -407,7 +414,7 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope) {
   // Update direct targets.
   for (const auto& pair : m_candidates) {
     auto* meth = pair.first;
-    if (meth->is_virtual()) {
+    if (meth->is_virtual() || has_fixed_proto(meth)) {
       continue;
     }
     const auto* better_rtype = pair.second;
@@ -430,6 +437,9 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope) {
     const auto* better_rtype = virtual_roots.at(root);
     const auto& overrides = method_override_graph::get_overriding_methods(
         *override_graph, root, true);
+    if (has_fixed_proto(root) || unordered_any_of(overrides, has_fixed_proto)) {
+      continue;
+    }
     auto* new_proto =
         DexProto::make_proto(better_rtype, root->get_proto()->get_args());
     auto* cls = type_class(root->get_class());

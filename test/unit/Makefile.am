@@ -56,6 +56,7 @@ check_PROGRAMS = \
     class_merging_instance_of_test \
     class_order_sample_test \
     check_breadcrumbs_test \
+    check_recursion_test \
     check_cast_analysis_test \
     clinit_batching_pass_test \
     concurrent_containers_test \
@@ -320,6 +321,8 @@ cfg_mutation_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 cfg_positions_test_SOURCES = CFGPositionsTest.cpp
 cfg_positions_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+check_recursion_test_SOURCES = CheckRecursionTest.cpp
 
 chrome_trace_writer_test_SOURCES = ChromeTraceWriterTest.cpp
 

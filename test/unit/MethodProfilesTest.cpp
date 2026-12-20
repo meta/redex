@@ -126,7 +126,7 @@ class MethodProfilesTest : public RedexTest {
       }
       auto profile = baseline_profiles::get_default_baseline_profile(
           scope, configs, profiles, /* coldstart_classes */ {},
-          baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+          baseline_profiles::Dex2oatModel{});
       auto it = profile.methods.find(target);
       ASSERT_NE(it, profile.methods.end());
       EXPECT_TRUE(it->second.hot);

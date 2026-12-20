@@ -158,11 +158,13 @@ void UnreachableLoweringPass::run_pass(DexStoresVector& stores,
   // Like other code-shape optimizations, not under instrumentation.
   if (m_typed_nonreturning_methods &&
       !mgr.get_redex_options().instrument_pass_enabled) {
+    const auto dex2oat =
+        baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
     report(typed_nonreturning_methods::type_nonreturning_methods(
                stores, scope, m_create_and_throw_method->get_class(),
-               baseline_profiles::get_default_baseline_profile(scope, conf),
-               baseline_profiles::get_huge_method_max(conf),
-               interdex::get_interdex_reserved_refs(mgr).mrefs,
+               baseline_profiles::get_default_baseline_profile(scope, conf,
+                                                               dex2oat),
+               dex2oat, interdex::get_interdex_reserved_refs(mgr).mrefs,
                conf.get_method_profiles()),
            mgr);
   }

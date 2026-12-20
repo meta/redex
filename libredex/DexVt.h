@@ -31,6 +31,10 @@ class DexString;
 class DexType;
 struct enhanced_dex_stats_t;
 
+namespace baseline_profiles {
+struct Dex2oatModel;
+} // namespace baseline_profiles
+
 namespace dexvt {
 
 /*
@@ -248,7 +252,11 @@ struct ClassRecord {
  */
 class Exporter {
  public:
-  void capture_pre_lowering(DexStoresVector& stores, ConfigFiles& conf);
+  // `dex2oat` decides which methods of startup classes the recorded baseline
+  // profile adds when its config includes all startup classes.
+  void capture_pre_lowering(DexStoresVector& stores,
+                            ConfigFiles& conf,
+                            const baseline_profiles::Dex2oatModel& dex2oat);
   void emit(ConfigFiles& conf,
             const enhanced_dex_stats_t& output_totals,
             const UnorderedMap<DexMethod*, uint64_t>* method_to_id = nullptr);

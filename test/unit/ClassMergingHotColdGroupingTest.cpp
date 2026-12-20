@@ -193,9 +193,13 @@ TEST_F(ClassMergingHotColdGroupingTest, DedupTransfersProfilesToSurvivor) {
   EXPECT_EQ(*profile, hot_stats);
   auto baseline = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), {{"default", {}}}, conf.get_method_profiles(),
-      /* coldstart_classes */ {}, baseline_profiles::get_huge_method_max(conf));
+      /* coldstart_classes */ {},
+      baseline_profiles::get_dex2oat_model(conf,
+                                           /* registers_allocated */ false));
   EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      baseline, a_value, baseline_profiles::get_huge_method_max(conf)));
+      baseline, a_value,
+      baseline_profiles::get_dex2oat_model(conf,
+                                           /* registers_allocated */ false)));
 }
 
 TEST_F(ClassMergingHotColdGroupingTest, NoHotMethodIsCold) {

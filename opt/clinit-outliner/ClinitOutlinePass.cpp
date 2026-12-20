@@ -73,7 +73,7 @@ void ClinitOutlinePass::run_pass(DexStoresVector& stores,
   auto baseline_profile = baseline_profiles::get_default_baseline_profile(
       scope, bp_conf_map, conf.get_method_profiles(),
       conf.get_coldstart_classes(),
-      baseline_profiles::get_huge_method_max(conf));
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run()));
 
   std::atomic<size_t> affected_final_fields{0};
   // Hot <clinit>s left in place because they store a final static field

@@ -238,7 +238,7 @@ class TypedNonReturningMethodsTest : public RedexTest {
     return typed_nonreturning_methods::type_nonreturning_methods(
         stores, build_class_scope(stores),
         DexType::make_type(UNREACHABLE_EXCEPTION), profile,
-        baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX, reserved_mrefs,
+        baseline_profiles::Dex2oatModel{}, reserved_mrefs,
         profiles == nullptr ? no_profiles : *profiles);
   }
 

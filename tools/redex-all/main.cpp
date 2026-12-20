@@ -41,6 +41,7 @@
 #include <boost/program_options/variables_map.hpp>
 
 #include "AggregateException.h"
+#include "BaselineProfile.h"
 #include "ChromeTraceWriter.h"
 #include "ClassChecker.h"
 #include "ClassOrderSample.h"
@@ -1719,7 +1720,9 @@ void redex_backend(ConfigFiles& conf,
   dexvt::Exporter dexvt_exporter;
   if (emit_dexvt) {
     Timer t("dexvt pre-lowering capture");
-    dexvt_exporter.capture_pre_lowering(stores, conf);
+    dexvt_exporter.capture_pre_lowering(
+        stores, conf,
+        baseline_profiles::get_dex2oat_model(conf, manager.regalloc_has_run()));
   }
 
   instruction_lowering::Stats instruction_lowering_stats;

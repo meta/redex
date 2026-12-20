@@ -15,8 +15,11 @@ namespace class_merging {
 
 UnorderedSet<const DexMethod*> get_hot_methods(const Scope& scope,
                                                ConfigFiles& conf) {
-  auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, conf);
+  // Class merging creates code, so it runs before register allocation.
+  auto baseline_profile = baseline_profiles::get_default_baseline_profile(
+      scope, conf,
+      baseline_profiles::get_dex2oat_model(conf,
+                                           /* registers_allocated */ false));
   UnorderedSet<const DexMethod*> hot_methods;
   for (auto&& [method, flags] : UnorderedIterable(baseline_profile.methods)) {
     if (flags.hot) {

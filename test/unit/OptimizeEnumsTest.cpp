@@ -961,8 +961,7 @@ TEST_F(OptimizeEnumsTest, helpersInheritCallersProfile) {
   auto baseline = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), {{"default", profile_config}},
       conf.get_method_profiles(),
-      /* coldstart_classes */ {},
-      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+      /* coldstart_classes */ {}, baseline_profiles::Dex2oatModel{});
   for (auto* helper : {name, get_x}) {
     auto it = baseline.methods.find(helper);
     ASSERT_NE(it, baseline.methods.end()) << show(helper);
@@ -1024,8 +1023,7 @@ TEST_F(OptimizeEnumsTest, helpersInheritFromCallersUnderRewrittenSignatures) {
   ASSERT_NE(name, nullptr);
   auto baseline = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), {{"default", {}}}, conf.get_method_profiles(),
-      /* coldstart_classes */ {},
-      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+      /* coldstart_classes */ {}, baseline_profiles::Dex2oatModel{});
   auto it = baseline.methods.find(name);
   ASSERT_NE(it, baseline.methods.end());
   EXPECT_TRUE(it->second.hot);
@@ -1068,8 +1066,7 @@ TEST_F(OptimizeEnumsTest, helpersInheritThroughOtherHelpers) {
   ASSERT_NE(name, nullptr);
   auto baseline = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), {{"default", {}}}, conf.get_method_profiles(),
-      /* coldstart_classes */ {},
-      baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX);
+      /* coldstart_classes */ {}, baseline_profiles::Dex2oatModel{});
   for (const auto* helper : {string_valueof, name}) {
     auto it = baseline.methods.find(helper);
     ASSERT_NE(it, baseline.methods.end()) << show(helper);

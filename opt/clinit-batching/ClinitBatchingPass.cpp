@@ -580,7 +580,7 @@ ClinitBatchingPass::identify_candidate_clinits(const Scope& scope,
   auto baseline_profile = baseline_profiles::get_default_baseline_profile(
       scope, bp_conf_map, conf.get_method_profiles(),
       conf.get_coldstart_classes(),
-      baseline_profiles::get_huge_method_max(conf));
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run()));
 
   // Track statistics
   std::atomic<size_t> excluded_not_hot{0};

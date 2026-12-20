@@ -150,10 +150,11 @@ struct CalleeContext {
 // built: `PassManager` establishes that invariant for every real pass run,
 // and `clone_mixed_hotness_callees`'s own doc comment states the same
 // requirement for direct (e.g. test) callers.
-CalleeContext collect_callee_facts(const Scope& scope,
-                                   const Config& config,
-                                   const BaselineProfile& baseline_profile,
-                                   uint32_t huge_method_max) {
+CalleeContext collect_callee_facts(
+    const Scope& scope,
+    const Config& config,
+    const BaselineProfile& baseline_profile,
+    const baseline_profiles::Dex2oatModel& dex2oat) {
   CalleeContext ctx;
 
   auto mog = method_override_graph::build_graph(scope);
@@ -162,7 +163,7 @@ CalleeContext collect_callee_facts(const Scope& scope,
 
   walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
     redex_assert(code.cfg_built());
-    bool compiled = dex2oat_compiles(baseline_profile, method, huge_method_max);
+    bool compiled = dex2oat_compiles(baseline_profile, method, dex2oat);
     bool has_catch = false;
     for (auto* block : code.cfg().blocks()) {
       if (block->is_catch()) {
@@ -691,10 +692,10 @@ CallsiteNeverInlineCloningPass::clone_mixed_hotness_callees(
     const Config& config,
     size_t iteration,
     const BaselineProfile& baseline_profile,
-    uint32_t huge_method_max,
+    const baseline_profiles::Dex2oatModel& dex2oat,
     const method_profiles::MethodProfiles& method_profiles) {
   auto callee_context =
-      collect_callee_facts(scope, config, baseline_profile, huge_method_max);
+      collect_callee_facts(scope, config, baseline_profile, dex2oat);
   auto callsite_profile =
       collect_callsite_profiles(scope, config, method_profiles, callee_context);
   auto ranked_candidates = rank_and_cap_candidates(
@@ -723,11 +724,13 @@ void CallsiteNeverInlineCloningPass::run_pass(DexStoresVector& stores,
   }
 
   auto scope = build_class_scope(stores);
+  const auto dex2oat =
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
   auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, conf);
-  auto stats = clone_mixed_hotness_callees(
-      scope, m_config, m_iteration, baseline_profile,
-      baseline_profiles::get_huge_method_max(conf), conf.get_method_profiles());
+      baseline_profiles::get_default_baseline_profile(scope, conf, dex2oat);
+  auto stats = clone_mixed_hotness_callees(scope, m_config, m_iteration,
+                                           baseline_profile, dex2oat,
+                                           conf.get_method_profiles());
   m_iteration++;
 
   TRACE(CNIC, 1, "Population (mixed-hotness, shape-eligible): %zu",

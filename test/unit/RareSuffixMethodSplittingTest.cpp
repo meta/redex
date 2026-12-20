@@ -785,11 +785,12 @@ TEST_F(RareSuffixMethodSplittingTest, compilesTheSplitOfAHotTail) {
   }
   ASSERT_NE(split, nullptr);
   Scope scope{type_class(m->get_class())};
+  const auto dex2oat = baseline_profiles::get_dex2oat_model(
+      *m_conf, /* registers_allocated */ false);
   auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, *m_conf);
-  EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      baseline_profile, split,
-      baseline_profiles::get_huge_method_max(*m_conf)));
+      baseline_profiles::get_default_baseline_profile(scope, *m_conf, dex2oat);
+  EXPECT_TRUE(
+      baseline_profiles::dex2oat_compiles(baseline_profile, split, dex2oat));
   auto* code = m->get_code();
   if (code->cfg_built()) {
     code->clear_cfg();

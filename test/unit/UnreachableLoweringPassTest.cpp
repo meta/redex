@@ -147,5 +147,7 @@ TEST_F(UnreachableLoweringPassTest, size_before_lowering_is_the_lowered_size) {
   auto predicted =
       baseline_profiles::dex2oat_code_units_before_unreachable_lowering(method);
   lower(method);
-  EXPECT_EQ(baseline_profiles::dex2oat_code_units(method), predicted);
+  EXPECT_EQ(baseline_profiles::dex2oat_code_units(
+                method, baseline_profiles::Dex2oatModel{}),
+            predicted);
 }

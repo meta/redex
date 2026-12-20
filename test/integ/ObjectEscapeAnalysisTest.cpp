@@ -837,7 +837,7 @@ TEST_F(ObjectEscapeAnalysisTest, expandedMethodKeepsForcedCompilation) {
   baseline_profiles::apply_forced_method_flags(
       {type_class(source->get_class())}, &before);
   ASSERT_TRUE(baseline_profiles::dex2oat_compiles(
-      before, source, baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX));
+      before, source, baseline_profiles::Dex2oatModel{}));
 
   run();
 
@@ -863,7 +863,7 @@ TEST_F(ObjectEscapeAnalysisTest, expandedMethodKeepsForcedCompilation) {
   baseline_profiles::apply_forced_method_flags(
       {type_class(expanded->get_class())}, &after);
   EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      after, expanded, baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX));
+      after, expanded, baseline_profiles::Dex2oatModel{}));
   EXPECT_FALSE(expanded->rstate.force_startup_in_baseline_profile());
 }
 
@@ -889,7 +889,7 @@ TEST_F(ObjectEscapeAnalysisTest, expandedCtorKeepsForcedHotAndStartup) {
   baseline_profiles::apply_forced_method_flags(
       {type_class(expanded->get_class())}, &profile);
   EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      profile, expanded, baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX));
+      profile, expanded, baseline_profiles::Dex2oatModel{}));
   EXPECT_TRUE(expanded->rstate.force_startup_in_baseline_profile());
 }
 

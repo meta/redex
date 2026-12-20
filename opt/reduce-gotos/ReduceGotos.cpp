@@ -647,12 +647,14 @@ void ReduceGotosPass::run_pass(DexStoresVector& stores,
                                PassManager& mgr) {
   auto scope = build_class_scope(stores);
 
+  const auto dex2oat =
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
   auto baseline_profile =
       m_for_performance
           ? std::make_optional<baseline_profiles::BaselineProfile>(
-                baseline_profiles::get_default_baseline_profile(scope, conf))
+                baseline_profiles::get_default_baseline_profile(scope, conf,
+                                                                dex2oat))
           : std::nullopt;
-  const auto huge_method_max = baseline_profiles::get_huge_method_max(conf);
 
   // Sourced from the global rather than a pass option: the same apportionment
   // is needed in shared services with several owners (const-prop's Transform
@@ -665,7 +667,7 @@ void ReduceGotosPass::run_pass(DexStoresVector& stores,
 
   Stats stats = walk::parallel::methods<Stats>(
       scope,
-      [&baseline_profile, huge_method_max,
+      [&baseline_profile, dex2oat,
        split_source_block_counts](DexMethod* method) {
         auto* const code = method->get_code();
         if (!method::is_optimizable(method)) {
@@ -674,7 +676,7 @@ void ReduceGotosPass::run_pass(DexStoresVector& stores,
 
         auto for_performance =
             baseline_profile &&
-            dex2oat_compiles(*baseline_profile, method, huge_method_max);
+            dex2oat_compiles(*baseline_profile, method, dex2oat);
 
         Stats local_stats = ReduceGotosPass::process_code(
             code, for_performance, split_source_block_counts);

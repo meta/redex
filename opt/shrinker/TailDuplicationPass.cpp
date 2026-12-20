@@ -240,9 +240,10 @@ void TailDuplicationPass::run_pass(DexStoresVector& stores,
   init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
       scope, conf.create_init_class_insns());
 
+  const auto dex2oat =
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
   auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, conf);
-  const auto huge_method_max = baseline_profiles::get_huge_method_max(conf);
+      baseline_profiles::get_default_baseline_profile(scope, conf, dex2oat);
 
   int min_sdk = mgr.get_redex_options().min_sdk;
   shrinker::Shrinker shrinker(stores, scope, init_classes_with_side_effects,
@@ -265,7 +266,7 @@ void TailDuplicationPass::run_pass(DexStoresVector& stores,
         !flags_request_compilation(it->second)) {
       return;
     }
-    auto facts = compute_dex2oat_facts(method, huge_method_max);
+    auto facts = compute_dex2oat_facts(method, dex2oat);
     if (!dex2oat_compiles(it->second, facts)) {
       return;
     }

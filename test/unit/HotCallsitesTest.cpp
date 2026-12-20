@@ -97,10 +97,9 @@ TEST_F(HotCallsitesTest, ClassifiesCompiledCallersSites) {
   InsertOnlyConcurrentMap<DexMethod*, baseline_profiles::Dex2oatFacts>
       dex2oat_facts;
   for (auto* m : {hot_caller, cold_caller, callee}) {
-    dex2oat_facts.emplace(
-        m,
-        baseline_profiles::compute_dex2oat_facts(
-            m, baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX));
+    dex2oat_facts.emplace(m,
+                          baseline_profiles::compute_dex2oat_facts(
+                              m, baseline_profiles::Dex2oatModel{}));
   }
   method_profiles::MethodProfiles method_profiles;
   nia::HotCallsites callsites(scope, profile, dex2oat_facts, method_profiles,

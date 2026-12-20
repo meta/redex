@@ -361,9 +361,13 @@ TEST_F(VirtualMergingTest, DedupPreservesOverrideProfile) {
       {{"default", {}}},
       config.get_method_profiles(),
       /* coldstart_classes */ {},
-      baseline_profiles::get_huge_method_max(config));
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false));
   EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      baseline, ancestor, baseline_profiles::get_huge_method_max(config)));
+      baseline,
+      ancestor,
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false)));
 }
 
 // `LA1;.foo` and `LA11;.foo` have the same code, which calls `LA1;.bar`

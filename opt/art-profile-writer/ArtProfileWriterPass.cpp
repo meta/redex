@@ -26,7 +26,6 @@
 #include "DexAssessments.h"
 #include "DexStore.h"
 #include "DexStructure.h"
-#include "GlobalConfig.h"
 #include "HotCallsites.h"
 #include "IRCode.h"
 #include "MethodProfiles.h"
@@ -395,7 +394,7 @@ struct MethodWriteStats {
 
 // What write_methods() takes from the pass beyond the profile itself.
 struct WriteMethodsConfig {
-  uint32_t huge_method_max{baseline_profiles::DEFAULT_ART_HUGE_METHOD_MAX};
+  baseline_profiles::Dex2oatModel dex2oat;
   // 0 disables top-off.
   size_t topoff_target_entries{0};
   // Every type in the root store. Required: used to report what the profile
@@ -733,7 +732,7 @@ MethodWriteStats write_methods(
   if (config.topoff_target_entries > union_size) {
     auto selection = baseline_profiles::select_smallest_topoff_methods(
         root_scope, baseline_profile, config.topoff_target_entries - union_size,
-        config.huge_method_max, config.never_compiled);
+        config.dex2oat, config.never_compiled);
     stats.topoff_candidates = selection.candidates;
     stats.topoff_candidates_return_void = selection.candidates_returning_void;
     stats.topoff_excluded_never_compile = selection.excluded_candidates;
@@ -744,7 +743,7 @@ MethodWriteStats write_methods(
     for (auto* method : selection.methods) {
       classes_with_written_method.insert(method->get_class());
       methods[hot_only].emplace_back(hrf_descriptor(method));
-      auto code_units = dex2oat_code_units(method);
+      auto code_units = dex2oat_code_units(method, config.dex2oat);
       stats.topoff_added_code_units += code_units;
       ++stats.dex2oat_compilable;
       stats.dex2oat_compilable_code_units += code_units;
@@ -788,7 +787,8 @@ void ArtProfileWriterPass::run_pass(DexStoresVector& stores,
 
   UnorderedSet<const DexMethodRef*> method_refs_without_def;
   const auto& method_profiles = conf.get_method_profiles();
-  const auto huge_method_max = baseline_profiles::get_huge_method_max(conf);
+  const auto dex2oat =
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
 
   auto scope = build_class_scope(stores);
   // Only the root store ships alongside the profile, so it bounds everything
@@ -802,7 +802,8 @@ void ArtProfileWriterPass::run_pass(DexStoresVector& stores,
   auto root_types = get_root_store_types(stores);
 
   auto baseline_profiles_tuple = baseline_profiles::get_baseline_profiles(
-      scope, conf, &method_refs_without_def, false /* apply_forced_flags */);
+      scope, conf, dex2oat, &method_refs_without_def,
+      false /* apply_forced_flags */);
   auto& baseline_profiles = std::get<1>(baseline_profiles_tuple);
   auto& manual_profile = std::get<0>(baseline_profiles_tuple);
 
@@ -946,15 +947,15 @@ void ArtProfileWriterPass::run_pass(DexStoresVector& stores,
     if (!in_some_profile(method)) {
       return;
     }
-    dex2oat_facts.emplace(method, baseline_profiles::compute_dex2oat_facts(
-                                      method, huge_method_max));
+    dex2oat_facts.emplace(
+        method, baseline_profiles::compute_dex2oat_facts(method, dex2oat));
   });
 
   // Reported per profile below, in gather_metrics.
   UnorderedMap<std::string, MethodWriteStats> method_write_stats;
   UnorderedMap<std::string, ClassWriteStats> class_write_stats;
 
-  WriteMethodsConfig write_config{.huge_method_max = huge_method_max,
+  WriteMethodsConfig write_config{.dex2oat = dex2oat,
                                   .root_types = &root_types,
                                   .never_compiled = &never_compiled,
                                   .dex2oat_facts = &dex2oat_facts};

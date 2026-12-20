@@ -209,9 +209,11 @@ void RareSuffixMethodSplittingPass::run_pass(DexStoresVector& stores,
   }
   auto scope = build_class_scope(stores);
   const auto& method_profiles = conf.get_method_profiles();
+  const auto dex2oat =
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run());
   // The profile that compiles the method itself.
   auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, conf);
+      baseline_profiles::get_default_baseline_profile(scope, conf, dex2oat);
 
   // ART inlines a method at each call site in a compiled caller within its
   // budgets, unless ArtProfileWriterPass, which runs later, annotates the
@@ -222,13 +224,12 @@ void RareSuffixMethodSplittingPass::run_pass(DexStoresVector& stores,
   const auto writer = read_writer_config(conf);
   auto [writer_profile, final_profiles] =
       baseline_profiles::get_baseline_profiles(
-          scope, conf, /* method_refs_without_def */ nullptr,
+          scope, conf, dex2oat, /* method_refs_without_def */ nullptr,
           /* apply_forced_flags */ false);
   // What dex2oat's gates say about every method of either profile, computed
   // once per method, in one parallel walk, because computing the size can
   // simplify the method's CFG, which must not happen while the call-site walks
   // below read that CFG from another thread.
-  const auto huge_method_max = baseline_profiles::get_huge_method_max(conf);
   InsertOnlyConcurrentMap<DexMethod*, baseline_profiles::Dex2oatFacts>
       dex2oat_facts;
   walk::parallel::methods(scope, [&](DexMethod* method) {
@@ -236,8 +237,8 @@ void RareSuffixMethodSplittingPass::run_pass(DexStoresVector& stores,
         writer_profile.methods.count(method) == 0) {
       return;
     }
-    dex2oat_facts.emplace(method, baseline_profiles::compute_dex2oat_facts(
-                                      method, huge_method_max));
+    dex2oat_facts.emplace(
+        method, baseline_profiles::compute_dex2oat_facts(method, dex2oat));
   });
   const auto compiled = [&](const baseline_profiles::BaselineProfile& profile,
                             DexMethod* method) {

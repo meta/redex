@@ -274,8 +274,9 @@ void MethodSplittingPass::run_pass(DexStoresVector& stores,
                                    ConfigFiles& conf,
                                    PassManager& mgr) {
   auto scope = build_class_scope(stores);
-  auto baseline_profile =
-      baseline_profiles::get_default_baseline_profile(scope, conf);
+  auto baseline_profile = baseline_profiles::get_default_baseline_profile(
+      scope, conf,
+      baseline_profiles::get_dex2oat_model(conf, mgr.regalloc_has_run()));
   InsertOnlyConcurrentSet<const DexMethod*> concurrent_hot_methods;
   for (auto&& [method, flags] : UnorderedIterable(baseline_profile.methods)) {
     if (flags.hot) {

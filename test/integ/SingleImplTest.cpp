@@ -134,9 +134,12 @@ TEST_F(SingleImplTest, MovedDefaultMethodKeepsProfile) {
   auto before = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), profile_configs, config.get_method_profiles(),
       /* coldstart_classes */ {},
-      baseline_profiles::get_huge_method_max(config));
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false));
   ASSERT_TRUE(baseline_profiles::dex2oat_compiles(
-      before, source, baseline_profiles::get_huge_method_max(config)));
+      before, source,
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false)));
   SingleImplPass pass;
   PassManager manager({&pass}, config);
   manager.run_passes(stores, config);
@@ -150,9 +153,12 @@ TEST_F(SingleImplTest, MovedDefaultMethodKeepsProfile) {
   auto after = baseline_profiles::get_default_baseline_profile(
       build_class_scope(stores), profile_configs, config.get_method_profiles(),
       /* coldstart_classes */ {},
-      baseline_profiles::get_huge_method_max(config));
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false));
   EXPECT_TRUE(baseline_profiles::dex2oat_compiles(
-      after, target, baseline_profiles::get_huge_method_max(config)));
+      after, target,
+      baseline_profiles::get_dex2oat_model(config,
+                                           /* registers_allocated */ false)));
 }
 
 TEST_F(SingleImplTest, KeepsOverloadsOfDefaultMethods) {

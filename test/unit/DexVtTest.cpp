@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "BaselineProfile.h"
 #include "BlockOffsetSink.h"
 #include "ConfigFiles.h"
 #include "Creators.h"
@@ -304,7 +305,8 @@ TEST_F(DexVtTest, capturesRecordsWithDisasm) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   EXPECT_EQ(exporter.num_captured(), 2u);
 
@@ -343,7 +345,8 @@ TEST_F(DexVtTest, capturesForcedBaselineHot) {
   method->rstate.set_force_startup_in_baseline_profile();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec = exporter.get_record(method);
   ASSERT_NE(rec, nullptr);
@@ -362,11 +365,11 @@ TEST_F(DexVtTest, disasmIsDeterministicAndPointerFree) {
 
   auto conf1 = make_config();
   dexvt::Exporter e1;
-  e1.capture_pre_lowering(stores, conf1);
+  e1.capture_pre_lowering(stores, conf1, baseline_profiles::Dex2oatModel{});
 
   auto conf2 = make_config();
   dexvt::Exporter e2;
-  e2.capture_pre_lowering(stores, conf2);
+  e2.capture_pre_lowering(stores, conf2, baseline_profiles::Dex2oatModel{});
 
   for (auto* m : cls->get_vmethods()) {
     const auto* r1 = e1.get_record(m);
@@ -387,7 +390,8 @@ TEST_F(DexVtTest, capturesFields) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   EXPECT_EQ(exporter.num_captured(), 2u); // methods unaffected by the field
   EXPECT_EQ(exporter.num_fields(), 1u);
@@ -429,7 +433,8 @@ TEST_F(DexVtTest, capturesCallGraphCallers) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const DexMethod* callee = find_method(cls, "callee");
   const DexMethod* caller = find_method(cls, "caller");
@@ -474,7 +479,8 @@ TEST_F(DexVtTest, capturesSharedCallerListsOnce) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* first = exporter.get_record(find_method(cls, "first"));
   const auto* second = exporter.get_record(find_method(cls, "second"));
@@ -497,7 +503,8 @@ TEST_F(DexVtTest, emitInternsCallerSets) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
 
@@ -582,7 +589,8 @@ TEST_F(DexVtTest, emitsLineMapKeyHalves) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   auto* callee = const_cast<DexMethod*>(find_method(cls, "LCallers;.callee"));
   ASSERT_NE(callee, nullptr);
   UnorderedMap<DexMethod*, uint64_t> method_to_id;
@@ -611,7 +619,8 @@ TEST_F(DexVtTest, emitsInstructionCountBesideCodeItemSize) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   const auto* callee = find_method(cls, "LCallers;.callee");
   const auto* caller = find_method(cls, "LCallers;.caller");
   ASSERT_NE(callee, nullptr);
@@ -640,7 +649,8 @@ TEST_F(DexVtTest, dropsSignatureOfDexWithConflictingKeys) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   auto* callee = const_cast<DexMethod*>(find_method(cls, "LCallers;.callee"));
   auto* caller = const_cast<DexMethod*>(find_method(cls, "LCallers;.caller"));
   ASSERT_NE(callee, nullptr);
@@ -679,7 +689,8 @@ TEST_F(DexVtTest, disasmDecodesMutf8Strings) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const DexMethod* m = find_method(cls, "LEmoji;.s");
   ASSERT_NE(m, nullptr);
@@ -709,8 +720,9 @@ TEST_F(DexVtTest, emitsBlockOffsets) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores,
-                                conf); // records anchors, enables the sink
+  // Records anchors and enables the sink.
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   instruction_lowering::run(stores); // IR -> dex opcodes (SourceBlocks survive)
   // Drive sync so the sink records each SourceBlock's final code-unit offset
   // (the real backend does this inside DexOutput::generate_code_items).
@@ -813,7 +825,8 @@ std::vector<EmittedInsn> export_and_check_branch_targets(
     instruction_lowering::normalize_cfg(stores);
   }
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   instruction_lowering::run(stores);
   std::unique_ptr<DexCode> dex;
   for (auto* m : cls->get_all_methods()) {
@@ -980,7 +993,8 @@ TEST_F(DexVtTest, captureLeavesCodeUntouched) {
   auto stores = make_stores(cls);
   auto conf = make_config();
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   EXPECT_EQ(assembler::to_string(code), before);
   EXPECT_FALSE(code->cfg_built());
@@ -997,7 +1011,8 @@ TEST_F(DexVtTest, capturesNestedLoops) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec = exporter.get_record(find_method(cls, "LLoops;.nested"));
   ASSERT_NE(rec, nullptr);
@@ -1028,7 +1043,8 @@ TEST_F(DexVtTest, capturesLoopThroughThrowEdge) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec = exporter.get_record(find_method(cls, "LLoops;.retry"));
   ASSERT_NE(rec, nullptr);
@@ -1045,7 +1061,8 @@ TEST_F(DexVtTest, capturesIrreducibleCycleAsOneLoop) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec =
       exporter.get_record(find_method(cls, "LLoops;.irreducible"));
@@ -1060,7 +1077,8 @@ TEST_F(DexVtTest, straightLineMethodHasNoLoops) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec = exporter.get_record(find_method(cls, "LLoops;.straight"));
   ASSERT_NE(rec, nullptr);
@@ -1077,10 +1095,10 @@ TEST_F(DexVtTest, emitsLoopsDeterministically) {
 
   auto conf1 = make_config();
   dexvt::Exporter e1;
-  e1.capture_pre_lowering(stores, conf1);
+  e1.capture_pre_lowering(stores, conf1, baseline_profiles::Dex2oatModel{});
   auto conf2 = make_config();
   dexvt::Exporter e2;
-  e2.capture_pre_lowering(stores, conf2);
+  e2.capture_pre_lowering(stores, conf2, baseline_profiles::Dex2oatModel{});
   for (auto* m : cls->get_all_methods()) {
     const auto* r1 = e1.get_record(m);
     const auto* r2 = e2.get_record(m);
@@ -1169,7 +1187,8 @@ TEST_F(DexVtTest, nestsSiblingLoopsUnderTheirOwnParent) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   for (auto* m : cls->get_all_methods()) {
     const auto* rec = exporter.get_record(m);
@@ -1231,7 +1250,8 @@ TEST_F(DexVtTest, ordersLoopsByDepthNotHeaderId) {
   auto conf = make_config();
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
 
   const auto* rec = exporter.get_record(find_method(cls, "LBackwards;.m"));
   ASSERT_NE(rec, nullptr);
@@ -1278,7 +1298,8 @@ std::vector<Json::Value> emit_unicode_methods(bool facts) {
   auto tmp = redex::make_tmp_dir("dexvt_unicode%%%%%%%%");
   conf.set_outdir(tmp.path);
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t sizes;
   exporter.emit(conf, sizes);
   std::ifstream input(conf.metafile("redex-dexvt.ndjson"));
@@ -1409,7 +1430,8 @@ TEST_F(DexVtTest, emitsXrefs) {
   conf.set_outdir(tmp.path);
 
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
   auto [manifest, methods] = read_emitted(tmp.path);
@@ -1481,7 +1503,8 @@ std::map<std::string, std::vector<std::string>> emitted_xrefs(
   auto tmp = redex::make_tmp_dir("dexvt_xrefs%%%%%%%%");
   conf.set_outdir(tmp.path);
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
   auto [manifest, methods] = read_emitted(tmp.path);
@@ -1692,7 +1715,8 @@ TEST_F(DexVtTest, writesEachXrefNameOnce) {
   auto tmp = redex::make_tmp_dir("dexvt_xrefs%%%%%%%%");
   conf.set_outdir(tmp.path);
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
   auto [manifest, methods] = read_emitted(tmp.path);
@@ -1738,7 +1762,8 @@ TEST_F(DexVtTest, writesMethodRecordsInIdOrderAtTheirSidecarOffsets) {
   auto tmp = redex::make_tmp_dir("dexvt_order%%%%%%%%");
   conf.set_outdir(tmp.path);
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
   std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));
@@ -1786,7 +1811,8 @@ std::pair<Json::Value, std::map<std::string, Json::Value>> emit_class_records(
   auto tmp = redex::make_tmp_dir("dexvt_class_records%%%%%%%%");
   conf.set_outdir(tmp.path);
   dexvt::Exporter exporter;
-  exporter.capture_pre_lowering(stores, conf);
+  exporter.capture_pre_lowering(stores, conf,
+                                baseline_profiles::Dex2oatModel{});
   enhanced_dex_stats_t totals;
   exporter.emit(conf, totals);
   std::ifstream nd(conf.metafile("redex-dexvt.ndjson"));

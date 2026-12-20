@@ -101,7 +101,7 @@ struct Stats {
 
 // Types the qualifying methods referenced from `stores`, whose classes are
 // `scope`, with `result_type` as their return type and rewrites their
-// convertible call sites, where `baseline_profile` and `huge_method_max` tell
+// convertible call sites, where `baseline_profile` and `dex2oat` tell
 // which callers dex2oat compiles. `result_type` must be a throwable class.
 // `reserved_mrefs` method references stay free in every dex, and a typed
 // method split off a stub gets the stub's `method_profiles` stats. Must run
@@ -114,7 +114,7 @@ Stats type_nonreturning_methods(
     const Scope& scope,
     DexType* result_type,
     const baseline_profiles::BaselineProfile& baseline_profile,
-    uint32_t huge_method_max,
+    const baseline_profiles::Dex2oatModel& dex2oat,
     size_t reserved_mrefs,
     method_profiles::MethodProfiles& method_profiles);
 

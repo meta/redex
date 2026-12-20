@@ -185,11 +185,11 @@ class Analysis {
            const Scope& scope,
            DexType* result_type,
            const baseline_profiles::BaselineProfile& baseline_profile,
-           uint32_t huge_method_max,
+           const baseline_profiles::Dex2oatModel& dex2oat,
            size_t reserved_mrefs)
       : m_result_type(result_type),
         m_baseline_profile(baseline_profile),
-        m_huge_method_max(huge_method_max),
+        m_dex2oat(dex2oat),
         m_reserved_mrefs(reserved_mrefs),
         m_scope(scope),
         m_xdexes(stores) {
@@ -267,8 +267,8 @@ class Analysis {
         return;
       }
       auto ii = cfg::InstructionIterable(cfg);
-      bool compiled = baseline_profiles::dex2oat_compiles(
-          m_baseline_profile, caller, m_huge_method_max);
+      bool compiled = baseline_profiles::dex2oat_compiles(m_baseline_profile,
+                                                          caller, m_dex2oat);
       Lazy<live_range::DefUseChains> du_chains(
           [&cfg]() { return unreachable::get_def_use_chains(cfg); });
       for (auto it = ii.begin(); it != ii.end(); ++it) {
@@ -423,7 +423,7 @@ class Analysis {
 
   DexType* m_result_type;
   const baseline_profiles::BaselineProfile& m_baseline_profile;
-  uint32_t m_huge_method_max;
+  baseline_profiles::Dex2oatModel m_dex2oat;
   size_t m_reserved_mrefs;
   const Scope& m_scope;
   XDexRefs m_xdexes;
@@ -483,12 +483,12 @@ Stats type_nonreturning_methods(
     const Scope& scope,
     DexType* result_type,
     const baseline_profiles::BaselineProfile& baseline_profile,
-    uint32_t huge_method_max,
+    const baseline_profiles::Dex2oatModel& dex2oat,
     size_t reserved_mrefs,
     method_profiles::MethodProfiles& method_profiles) {
   Stats stats;
-  Analysis analysis(stores, scope, result_type, baseline_profile,
-                    huge_method_max, reserved_mrefs);
+  Analysis analysis(stores, scope, result_type, baseline_profile, dex2oat,
+                    reserved_mrefs);
   auto selected = analysis.run(&stats);
 
   // Nothing above changed the program; from here on, only the selected

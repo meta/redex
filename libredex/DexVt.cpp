@@ -682,8 +682,10 @@ CapturedXrefs capture_xrefs(
 
 } // namespace
 
-void Exporter::capture_pre_lowering(DexStoresVector& stores,
-                                    ConfigFiles& conf) {
+void Exporter::capture_pre_lowering(
+    DexStoresVector& stores,
+    ConfigFiles& conf,
+    const baseline_profiles::Dex2oatModel& dex2oat) {
   auto scope = build_class_scope(stores);
 
   // 1) The class -> "<store>/<dex_index>" map from the finalized InterDex split
@@ -805,7 +807,8 @@ void Exporter::capture_pre_lowering(DexStoresVector& stores,
   m_baseline_available = !conf.get_baseline_profile_configs().empty();
   baseline_profiles::BaselineProfile baseline;
   if (m_baseline_available) {
-    baseline = baseline_profiles::get_default_baseline_profile(scope, conf);
+    baseline =
+        baseline_profiles::get_default_baseline_profile(scope, conf, dex2oat);
   }
 
   // Method -> callers xref. complete_call_graph folds MethodOverrideGraph

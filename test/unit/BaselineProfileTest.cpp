@@ -131,25 +131,25 @@ class BaselineProfileTest : public RedexTest {
 
 TEST_F(BaselineProfileTest, plain_method_is_compilable) {
   auto* m = create_method("plain", ACC_PUBLIC, /* code_units */ 4);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNone);
 }
 
 TEST_F(BaselineProfileTest, abstract_method_has_no_code) {
   auto* m = create_method("abs", ACC_PUBLIC | ACC_ABSTRACT, /* none */ 0);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNoCode);
 }
 
 TEST_F(BaselineProfileTest, native_method_has_no_code) {
   auto* m = create_method("nat", ACC_PUBLIC | ACC_NATIVE, /* none */ 0);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNoCode);
 }
 
 TEST_F(BaselineProfileTest, static_constructor_is_clinit) {
   auto* m = create_method("<clinit>", ACC_STATIC | ACC_CONSTRUCTOR, 4);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kClinit);
 }
 
@@ -159,13 +159,13 @@ TEST_F(BaselineProfileTest, static_constructor_is_clinit) {
 // ACC_CONSTRUCTOR would silently throw them away.
 TEST_F(BaselineProfileTest, instance_constructor_is_compilable) {
   auto* m = create_method("<init>", ACC_PUBLIC | ACC_CONSTRUCTOR, 4);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNone);
 }
 
 TEST_F(BaselineProfileTest, never_compile_annotation_is_honored) {
   auto* m = create_method("nc", ACC_PUBLIC, 4, /* never_compile */ true);
-  EXPECT_EQ(bp::uncompilable_reason(m, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNeverCompile);
 }
 
@@ -175,22 +175,27 @@ TEST_F(BaselineProfileTest, huge_method_gate_is_strictly_greater_than) {
   auto* at_limit = create_method("at_limit", ACC_PUBLIC, 10);
   auto* over_limit = create_method("over_limit", ACC_PUBLIC, 11);
 
-  EXPECT_EQ(bp::uncompilable_reason(at_limit, /* huge_method_max */ 10),
+  EXPECT_EQ(bp::uncompilable_reason(at_limit,
+                                    bp::Dex2oatModel{.huge_method_max = 10}),
             bp::UncompilableReason::kNone);
-  EXPECT_EQ(bp::uncompilable_reason(over_limit, /* huge_method_max */ 10),
+  EXPECT_EQ(bp::uncompilable_reason(over_limit,
+                                    bp::Dex2oatModel{.huge_method_max = 10}),
             bp::UncompilableReason::kHugeMethod);
   // The same method passes once the gate is raised above it.
-  EXPECT_EQ(bp::uncompilable_reason(over_limit, /* huge_method_max */ 11),
+  EXPECT_EQ(bp::uncompilable_reason(over_limit,
+                                    bp::Dex2oatModel{.huge_method_max = 11}),
             bp::UncompilableReason::kNone);
   // `compute_dex2oat_facts` gives the same answers, with the size it compared.
-  auto at_limit_facts =
-      bp::compute_dex2oat_facts(at_limit, /* huge_method_max */ 10);
+  auto at_limit_facts = bp::compute_dex2oat_facts(
+      at_limit, bp::Dex2oatModel{.huge_method_max = 10});
   EXPECT_EQ(at_limit_facts.reason, bp::UncompilableReason::kNone);
-  EXPECT_EQ(at_limit_facts.code_units, bp::dex2oat_code_units(at_limit));
-  auto over_limit_facts =
-      bp::compute_dex2oat_facts(over_limit, /* huge_method_max */ 10);
+  EXPECT_EQ(at_limit_facts.code_units,
+            bp::dex2oat_code_units(at_limit, bp::Dex2oatModel{}));
+  auto over_limit_facts = bp::compute_dex2oat_facts(
+      over_limit, bp::Dex2oatModel{.huge_method_max = 10});
   EXPECT_EQ(over_limit_facts.reason, bp::UncompilableReason::kHugeMethod);
-  EXPECT_EQ(over_limit_facts.code_units, bp::dex2oat_code_units(over_limit));
+  EXPECT_EQ(over_limit_facts.code_units,
+            bp::dex2oat_code_units(over_limit, bp::Dex2oatModel{}));
 }
 
 // Pins the constant the gate defaults to. ART's kDefaultHugeMethodThreshold is
@@ -211,14 +216,29 @@ TEST_F(BaselineProfileTest, global_huge_method_max) {
   EXPECT_EQ(bp::get_huge_method_max(overridden), 123);
 }
 
+TEST_F(BaselineProfileTest, dex2oat_model_from_config) {
+  Json::Value json;
+  json["dex2oat"]["huge_method_max"] = 123;
+  ConfigFiles conf(json);
+  conf.parse_global_config();
+
+  auto before_regalloc = bp::get_dex2oat_model(conf, false);
+  EXPECT_EQ(before_regalloc.huge_method_max, 123u);
+  EXPECT_FALSE(before_regalloc.registers_allocated);
+
+  auto after_regalloc = bp::get_dex2oat_model(conf, true);
+  EXPECT_EQ(after_regalloc.huge_method_max, 123u);
+  EXPECT_TRUE(after_regalloc.registers_allocated);
+}
+
 TEST_F(BaselineProfileTest, default_huge_method_max_matches_art) {
   EXPECT_EQ(bp::DEFAULT_ART_HUGE_METHOD_MAX, 10000u);
 
   auto* under = create_method("under", ACC_PUBLIC, 10000);
   auto* over = create_method("over", ACC_PUBLIC, 10001);
-  EXPECT_EQ(bp::uncompilable_reason(under, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(under, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNone);
-  EXPECT_EQ(bp::uncompilable_reason(over, bp::DEFAULT_ART_HUGE_METHOD_MAX),
+  EXPECT_EQ(bp::uncompilable_reason(over, bp::Dex2oatModel{}),
             bp::UncompilableReason::kHugeMethod);
 }
 
@@ -268,7 +288,7 @@ TEST_F(BaselineProfileTest, topoff_picks_the_smallest_methods) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 2, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 2, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 4u);
   EXPECT_EQ(names_of(selection.methods),
@@ -286,7 +306,7 @@ TEST_F(BaselineProfileTest, topoff_skips_methods_already_in_the_profile) {
   profile.methods.emplace(tiny, hot);
 
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 2, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 2, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 2u);
   EXPECT_EQ(names_of(selection.methods), names_of({small, medium}));
@@ -302,9 +322,9 @@ TEST_F(BaselineProfileTest, topoff_only_draws_from_the_candidate_scope) {
 
   Scope candidate_scope{type_class(in_scope->get_class())};
   bp::BaselineProfile profile;
-  auto selection = bp::select_smallest_topoff_methods(
-      candidate_scope, profile,
-      /* count */ 10, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+  auto selection =
+      bp::select_smallest_topoff_methods(candidate_scope, profile,
+                                         /* count */ 10, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 1u);
   EXPECT_EQ(names_of(selection.methods), names_of({in_scope}));
@@ -323,7 +343,8 @@ TEST_F(BaselineProfileTest, topoff_skips_uncompilable_candidates) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 100, /* huge_method_max */ 10);
+      scope(), profile, /* count */ 100,
+      bp::Dex2oatModel{.huge_method_max = 10});
 
   EXPECT_EQ(selection.candidates, 1u);
   EXPECT_EQ(names_of(selection.methods), names_of({ok}));
@@ -335,7 +356,7 @@ TEST_F(BaselineProfileTest, topoff_stops_at_the_pool_size) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 50, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 50, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 2u);
   EXPECT_EQ(names_of(selection.methods), names_of({a, b}));
@@ -346,7 +367,7 @@ TEST_F(BaselineProfileTest, topoff_of_zero_selects_nothing) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 0, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 0, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 0u);
   EXPECT_TRUE(selection.methods.empty());
@@ -363,7 +384,7 @@ TEST_F(BaselineProfileTest, topoff_breaks_size_ties_by_deobfuscated_name) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 2, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 2, bp::Dex2oatModel{});
 
   ASSERT_EQ(selection.methods.size(), 2u);
   EXPECT_EQ(names_of(selection.methods),
@@ -381,7 +402,7 @@ TEST_F(BaselineProfileTest, topoff_prefers_void_returns_over_value_returns) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 1, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 1, bp::Dex2oatModel{});
 
   EXPECT_EQ(selection.candidates, 2u);
   EXPECT_EQ(selection.candidates_returning_void, 1u);
@@ -400,7 +421,7 @@ TEST_F(BaselineProfileTest, topoff_prefers_the_narrower_frame) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 1, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      scope(), profile, /* count */ 1, bp::Dex2oatModel{});
 
   EXPECT_EQ(names_of(selection.methods), names_of({narrow}));
 }
@@ -418,8 +439,7 @@ TEST_F(BaselineProfileTest, topoff_honors_the_exclusion_set) {
 
   bp::BaselineProfile profile;
   auto selection = bp::select_smallest_topoff_methods(
-      scope(), profile, /* count */ 10, bp::DEFAULT_ART_HUGE_METHOD_MAX,
-      &excluded);
+      scope(), profile, /* count */ 10, bp::Dex2oatModel{}, &excluded);
 
   EXPECT_EQ(selection.candidates, 1u);
   EXPECT_EQ(selection.excluded_candidates, 1u);
@@ -441,16 +461,15 @@ TEST_F(BaselineProfileTest, topoff_selection_is_stable_across_runs) {
   create_methods_in_one_class(names, sizes);
 
   bp::BaselineProfile profile;
-  auto first =
-      names_of(bp::select_smallest_topoff_methods(
-                   scope(), profile, 5, bp::DEFAULT_ART_HUGE_METHOD_MAX)
-                   .methods);
+  auto first = names_of(bp::select_smallest_topoff_methods(scope(), profile, 5,
+                                                           bp::Dex2oatModel{})
+                            .methods);
   ASSERT_EQ(first.size(), 5u);
   EXPECT_NE(std::find(first.begin(), first.end(), "LMulti;.zz_smallest:()V"),
             first.end());
   for (int i = 0; i < 5; ++i) {
-    EXPECT_EQ(names_of(bp::select_smallest_topoff_methods(
-                           scope(), profile, 5, bp::DEFAULT_ART_HUGE_METHOD_MAX)
+    EXPECT_EQ(names_of(bp::select_smallest_topoff_methods(scope(), profile, 5,
+                                                          bp::Dex2oatModel{})
                            .methods),
               first);
   }
@@ -479,11 +498,11 @@ TEST_F(BaselineProfileTest,
   creator.create();
 
   EXPECT_EQ(bp::dex2oat_code_units_before_unreachable_lowering(method),
-            bp::dex2oat_code_units(method) +
+            bp::dex2oat_code_units(method, bp::Dex2oatModel{}) +
                 2 * bp::lowered_unreachable_extra_code_units());
   method->get_code()->build_cfg();
   EXPECT_EQ(bp::dex2oat_code_units_before_unreachable_lowering(method),
-            bp::dex2oat_code_units(method) +
+            bp::dex2oat_code_units(method, bp::Dex2oatModel{}) +
                 2 * bp::lowered_unreachable_extra_code_units());
 }
 
@@ -513,7 +532,7 @@ get_profiles_with_startup_classes(
     const std::string& config_name,
     bool use_final_redex_generated_profile,
     const std::vector<std::string>& coldstart_classes,
-    uint32_t huge_method_max = bp::DEFAULT_ART_HUGE_METHOD_MAX,
+    const bp::Dex2oatModel& dex2oat = bp::Dex2oatModel{},
     const method_profiles::MethodProfiles& method_profiles = {}) {
   bp::BaselineProfileConfig config{};
   config.options.include_all_startup_classes = true;
@@ -521,7 +540,7 @@ get_profiles_with_startup_classes(
       use_final_redex_generated_profile;
   bp::BaselineProfileConfigMap configs{{config_name, config}};
   return bp::get_baseline_profiles(scope, configs, method_profiles,
-                                   coldstart_classes, huge_method_max);
+                                   coldstart_classes, dex2oat);
 }
 
 } // namespace
@@ -570,10 +589,11 @@ TEST_F(BaselineProfileTest, default_accessor_matches_plural_with_many_configs) {
         }
         // One config with its own threshold, to tell the profiles apart.
         configs.at("other1").interaction_configs["ColdStart"].threshold = 60;
+        const bp::Dex2oatModel dex2oat{.huge_method_max = 10};
         auto [expected, final_profiles] = bp::get_baseline_profiles(
-            scope(), configs, profiles, coldstart_classes, 10);
+            scope(), configs, profiles, coldstart_classes, dex2oat);
         auto actual = bp::get_default_baseline_profile(
-            scope(), configs, profiles, coldstart_classes, 10);
+            scope(), configs, profiles, coldstart_classes, dex2oat);
         expect_same_profile(actual, expected);
         EXPECT_EQ(final_profiles.size(), use_final ? 23 : 22);
         if (use_final) {
@@ -613,10 +633,11 @@ TEST_F(BaselineProfileTest,
   config.options.include_all_startup_classes = true;
   bp::BaselineProfileConfigMap configs{{"other", config}};
   method_profiles::MethodProfiles profiles;
+  const bp::Dex2oatModel dex2oat{.huge_method_max = 10};
   auto [expected, final_profiles] = bp::get_baseline_profiles(
-      scope(), configs, profiles, {show(method->get_class())}, 10);
+      scope(), configs, profiles, {show(method->get_class())}, dex2oat);
   auto actual = bp::get_default_baseline_profile(
-      scope(), configs, profiles, {show(method->get_class())}, 10);
+      scope(), configs, profiles, {show(method->get_class())}, dex2oat);
   expect_same_profile(actual, expected);
   EXPECT_EQ(final_profiles.size(), 1);
   EXPECT_EQ(actual.methods.size(), 1);
@@ -654,7 +675,7 @@ TEST_F(BaselineProfileTest, startup_classes_skip_uncompilable_methods) {
       scope(), "betamap", /* use_final_redex_generated_profile */ true,
       {show(clinit->get_class()), show(never->get_class()),
        show(huge->get_class()), show(fits->get_class())},
-      /* huge_method_max */ 10);
+      bp::Dex2oatModel{.huge_method_max = 10});
   const auto& profile = profiles.at("betamap");
   EXPECT_EQ(profile.startup_class_methods, 1);
   EXPECT_EQ(profile.methods.count(fits), 1);
@@ -668,8 +689,7 @@ TEST_F(BaselineProfileTest, startup_classes_keep_existing_flags) {
       "manual_startup", {{method, method_profiles::Stats{}}});
   auto [_, profiles] = get_profiles_with_startup_classes(
       scope(), "betamap", /* use_final_redex_generated_profile */ true,
-      {show(method->get_class())}, bp::DEFAULT_ART_HUGE_METHOD_MAX,
-      method_profiles);
+      {show(method->get_class())}, bp::Dex2oatModel{}, method_profiles);
   const auto& profile = profiles.at("betamap");
   EXPECT_EQ(profile.startup_class_methods, 0);
   EXPECT_FALSE(profile.methods.at(method).hot);
@@ -695,7 +715,7 @@ TEST_F(BaselineProfileTest, startup_classes_only_in_profiles_redex_writes) {
       {bp::DEFAULT_BASELINE_PROFILE_CONFIG_NAME, config}};
   auto profile = bp::get_default_baseline_profile(
       scope(), configs, method_profiles::MethodProfiles{},
-      {show(method->get_class())}, bp::DEFAULT_ART_HUGE_METHOD_MAX);
+      {show(method->get_class())}, bp::Dex2oatModel{});
   EXPECT_EQ(profile.methods.count(method), 0);
 }
 
@@ -712,18 +732,29 @@ TEST_F(BaselineProfileTest, dex2oat_compiles_requested_compilable_methods) {
   profile.methods[post_startup].post_startup = true;
   profile.methods[clinit].hot = true;
   profile.methods[huge].hot = true;
-  EXPECT_TRUE(bp::dex2oat_compiles(profile, hot, 10));
-  EXPECT_TRUE(bp::dex2oat_compiles(profile, startup, 10));
-  EXPECT_FALSE(bp::dex2oat_compiles(profile, post_startup, 10));
-  EXPECT_FALSE(bp::dex2oat_compiles(profile, clinit, 10));
-  EXPECT_FALSE(bp::dex2oat_compiles(profile, huge, 10));
-  EXPECT_FALSE(bp::dex2oat_compiles(profile, absent, 10));
+  EXPECT_TRUE(bp::dex2oat_compiles(profile, hot,
+                                   bp::Dex2oatModel{.huge_method_max = 10}));
+  EXPECT_TRUE(bp::dex2oat_compiles(profile, startup,
+                                   bp::Dex2oatModel{.huge_method_max = 10}));
+  EXPECT_FALSE(bp::dex2oat_compiles(profile, post_startup,
+                                    bp::Dex2oatModel{.huge_method_max = 10}));
+  EXPECT_FALSE(bp::dex2oat_compiles(profile, clinit,
+                                    bp::Dex2oatModel{.huge_method_max = 10}));
+  EXPECT_FALSE(bp::dex2oat_compiles(profile, huge,
+                                    bp::Dex2oatModel{.huge_method_max = 10}));
+  EXPECT_FALSE(bp::dex2oat_compiles(profile, absent,
+                                    bp::Dex2oatModel{.huge_method_max = 10}));
   // The same from flags and already computed facts.
-  EXPECT_TRUE(bp::dex2oat_compiles(profile.methods.at(startup),
-                                   bp::compute_dex2oat_facts(startup, 10)));
+  EXPECT_TRUE(bp::dex2oat_compiles(
+      profile.methods.at(startup),
+      bp::compute_dex2oat_facts(startup,
+                                bp::Dex2oatModel{.huge_method_max = 10})));
+  EXPECT_FALSE(bp::dex2oat_compiles(
+      profile.methods.at(post_startup),
+      bp::compute_dex2oat_facts(post_startup,
+                                bp::Dex2oatModel{.huge_method_max = 10})));
   EXPECT_FALSE(
-      bp::dex2oat_compiles(profile.methods.at(post_startup),
-                           bp::compute_dex2oat_facts(post_startup, 10)));
-  EXPECT_FALSE(bp::dex2oat_compiles(profile.methods.at(huge),
-                                    bp::compute_dex2oat_facts(huge, 10)));
+      bp::dex2oat_compiles(profile.methods.at(huge),
+                           bp::compute_dex2oat_facts(
+                               huge, bp::Dex2oatModel{.huge_method_max = 10})));
 }

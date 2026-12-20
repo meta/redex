@@ -41,7 +41,13 @@ uint32_t get_huge_method_max(const ConfigFiles& conf) {
       ->huge_method_max;
 }
 
-uint32_t dex2oat_code_units(DexMethod* method) {
+Dex2oatModel get_dex2oat_model(const ConfigFiles& conf,
+                               bool registers_allocated) {
+  return Dex2oatModel{.huge_method_max = get_huge_method_max(conf),
+                      .registers_allocated = registers_allocated};
+}
+
+uint32_t dex2oat_code_units(DexMethod* method, const Dex2oatModel&) {
   auto* code = method->get_code();
   if (code == nullptr) {
     return 0;
@@ -74,7 +80,7 @@ uint32_t dex2oat_code_units_before_unreachable_lowering(DexMethod* method) {
       code->cfg_built()
           ? method::count_opcode_of_types(code->cfg(), unreachable)
           : method::count_opcode_of_types(*code, unreachable);
-  return dex2oat_code_units(method) +
+  return dex2oat_code_units(method, Dex2oatModel{}) +
          lowered_unreachable_extra_code_units() * unreachables;
 }
 
@@ -102,21 +108,21 @@ UncompilableReason size_independent_uncompilable_reason(DexMethod* method) {
 } // namespace
 
 UncompilableReason uncompilable_reason(DexMethod* method,
-                                       uint32_t huge_method_max) {
+                                       const Dex2oatModel& dex2oat) {
   auto reason = size_independent_uncompilable_reason(method);
   if (reason == UncompilableReason::kNone &&
-      dex2oat_code_units(method) > huge_method_max) {
+      dex2oat_code_units(method, dex2oat) > dex2oat.huge_method_max) {
     return UncompilableReason::kHugeMethod;
   }
   return reason;
 }
 
 Dex2oatFacts compute_dex2oat_facts(DexMethod* method,
-                                   uint32_t huge_method_max) {
-  Dex2oatFacts facts{dex2oat_code_units(method),
+                                   const Dex2oatModel& dex2oat) {
+  Dex2oatFacts facts{dex2oat_code_units(method, dex2oat),
                      size_independent_uncompilable_reason(method)};
   if (facts.reason == UncompilableReason::kNone &&
-      facts.code_units > huge_method_max) {
+      facts.code_units > dex2oat.huge_method_max) {
     facts.reason = UncompilableReason::kHugeMethod;
   }
   return facts;
@@ -161,8 +167,8 @@ uint32_t registers_of(const DexMethod* method) {
                            : code->get_registers_size();
 }
 
-TopOffRank topoff_rank(DexMethod* method) {
-  return TopOffRank{dex2oat_code_units(method),
+TopOffRank topoff_rank(DexMethod* method, const Dex2oatModel& dex2oat) {
+  return TopOffRank{dex2oat_code_units(method, dex2oat),
                     static_cast<uint8_t>(returns_void(method) ? 0 : 1),
                     registers_of(method)};
 }
@@ -173,7 +179,7 @@ TopOffSelection select_smallest_topoff_methods(
     const Scope& candidate_scope,
     const BaselineProfile& baseline_profile,
     size_t count,
-    uint32_t huge_method_max,
+    const Dex2oatModel& dex2oat,
     const UnorderedSet<const DexMethod*>* excluded) {
   TopOffSelection selection;
   if (count == 0) {
@@ -187,15 +193,14 @@ TopOffSelection select_smallest_topoff_methods(
       if (baseline_profile.methods.count(method) != 0) {
         continue;
       }
-      if (uncompilable_reason(method, huge_method_max) !=
-          UncompilableReason::kNone) {
+      if (uncompilable_reason(method, dex2oat) != UncompilableReason::kNone) {
         continue;
       }
       if (excluded != nullptr && excluded->count(method) != 0) {
         excluded_candidates.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
-      eligible.emplace(method, topoff_rank(method));
+      eligible.emplace(method, topoff_rank(method, dex2oat));
     }
   });
   selection.candidates = eligible.size();
@@ -261,14 +266,13 @@ TopOffSelection select_smallest_topoff_methods(
 
 bool dex2oat_compiles(const BaselineProfile& baseline_profile,
                       DexMethod* method,
-                      uint32_t huge_method_max) {
+                      const Dex2oatModel& dex2oat) {
   auto it = baseline_profile.methods.find(method);
   // Testing the flags first skips the size gate for entries that do not ask
   // for compilation.
   return it != baseline_profile.methods.end() &&
          flags_request_compilation(it->second) &&
-         uncompilable_reason(method, huge_method_max) ==
-             UncompilableReason::kNone;
+         uncompilable_reason(method, dex2oat) == UncompilableReason::kNone;
 }
 
 bool dex2oat_compiles(const MethodFlags& flags, const Dex2oatFacts& facts) {
@@ -303,7 +307,7 @@ size_t apply_forced_method_flags(const Scope& scope, BaselineProfile* profile) {
 namespace {
 
 void add_startup_class_methods(const std::vector<std::string>& interdexorder,
-                               uint32_t huge_method_max,
+                               const Dex2oatModel& dex2oat,
                                BaselineProfile* baseline_profile) {
   std::vector<DexClass*> coldstart_classes;
   for (const auto& entry : interdexorder) {
@@ -334,10 +338,8 @@ void add_startup_class_methods(const std::vector<std::string>& interdexorder,
   // full predicate is applied rather than just a code check.
   InsertOnlyConcurrentSet<const DexMethod*> compilable;
   walk::parallel::code(
-      coldstart_classes,
-      [&compilable, huge_method_max](DexMethod* method, IRCode&) {
-        if (uncompilable_reason(method, huge_method_max) ==
-            UncompilableReason::kNone) {
+      coldstart_classes, [&compilable, &dex2oat](DexMethod* method, IRCode&) {
+        if (uncompilable_reason(method, dex2oat) == UncompilableReason::kNone) {
           compilable.insert(method);
         }
       });
@@ -448,35 +450,36 @@ BaselineProfile get_default_baseline_profile(
     const UnorderedMap<std::string, BaselineProfileConfig>& configs,
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
-    uint32_t huge_method_max) {
+    const Dex2oatModel& dex2oat) {
   BaselineProfileConfigMap default_configs;
   auto it = configs.find(DEFAULT_BASELINE_PROFILE_CONFIG_NAME);
   if (it != configs.end()) {
     default_configs.emplace(it->first, it->second);
   }
-  auto [baseline_profile, _] =
-      get_baseline_profiles(scope, default_configs, method_profiles,
-                            coldstart_classes, huge_method_max);
+  auto [baseline_profile, _] = get_baseline_profiles(
+      scope, default_configs, method_profiles, coldstart_classes, dex2oat);
   return baseline_profile;
 }
 
 BaselineProfile get_default_baseline_profile(const Scope& scope,
-                                             ConfigFiles& conf) {
+                                             ConfigFiles& conf,
+                                             const Dex2oatModel& dex2oat) {
   return get_default_baseline_profile(
       scope, conf.get_baseline_profile_configs(), conf.get_method_profiles(),
-      conf.get_coldstart_classes(), get_huge_method_max(conf));
+      conf.get_coldstart_classes(), dex2oat);
 }
 
 std::tuple<BaselineProfile, UnorderedMap<std::string, BaselineProfile>>
 get_baseline_profiles(
     const Scope& scope,
     ConfigFiles& conf,
+    const Dex2oatModel& dex2oat,
     UnorderedSet<const DexMethodRef*>* method_refs_without_def,
     bool apply_forced_flags) {
-  return get_baseline_profiles(
-      scope, conf.get_baseline_profile_configs(), conf.get_method_profiles(),
-      conf.get_coldstart_classes(), get_huge_method_max(conf),
-      method_refs_without_def, apply_forced_flags);
+  return get_baseline_profiles(scope, conf.get_baseline_profile_configs(),
+                               conf.get_method_profiles(),
+                               conf.get_coldstart_classes(), dex2oat,
+                               method_refs_without_def, apply_forced_flags);
 }
 
 std::tuple<BaselineProfile, UnorderedMap<std::string, BaselineProfile>>
@@ -485,7 +488,7 @@ get_baseline_profiles(
     const UnorderedMap<std::string, BaselineProfileConfig>& configs,
     const method_profiles::MethodProfiles& method_profiles,
     const std::vector<std::string>& coldstart_classes,
-    uint32_t huge_method_max,
+    const Dex2oatModel& dex2oat,
     // Every method candidate is a method of a class in scope, so it is a
     // definition: no profiled method ref without one is selected, and this
     // set receives nothing.
@@ -528,7 +531,7 @@ get_baseline_profiles(
     const bool is_default = config_name == DEFAULT_BASELINE_PROFILE_CONFIG_NAME;
     if (!is_default || config.options.use_final_redex_generated_profile) {
       if (config.options.include_all_startup_classes) {
-        add_startup_class_methods(coldstart_classes, huge_method_max, &res);
+        add_startup_class_methods(coldstart_classes, dex2oat, &res);
       }
       if (is_default) {
         baseline_profiles[config_name] = res;

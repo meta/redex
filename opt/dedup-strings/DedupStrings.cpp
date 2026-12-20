@@ -850,10 +850,12 @@ void DedupStringsPass::run_pass(DexStoresVector& stores,
 
   auto scope = build_class_scope(stores);
   const auto& method_profiles = conf.get_method_profiles();
-  auto baseline_profile =
-      m_use_baseline_profile
-          ? baseline_profiles::get_default_baseline_profile(scope, conf)
-          : baseline_profiles::BaselineProfile();
+  auto baseline_profile = m_use_baseline_profile
+                              ? baseline_profiles::get_default_baseline_profile(
+                                    scope, conf,
+                                    baseline_profiles::get_dex2oat_model(
+                                        conf, mgr.regalloc_has_run()))
+                              : baseline_profiles::BaselineProfile();
 
   DedupStrings ds(m_max_factory_methods,
                   m_method_profiles_appear_percent_threshold, m_perf_mode,

@@ -900,8 +900,10 @@ void run_inliner(
 
   auto baseline_profile =
       baseline_profile_guided
-          ? std::make_optional(
-                baseline_profiles::get_default_baseline_profile(scope, conf))
+          ? std::make_optional(baseline_profiles::get_default_baseline_profile(
+                scope, conf,
+                baseline_profiles::get_dex2oat_model(conf,
+                                                     mgr.regalloc_has_run())))
           : std::nullopt;
 
   ConcurrentMethodResolver concurrent_method_resolver;

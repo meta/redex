@@ -12,6 +12,7 @@
 #include "InitClassesWithSideEffects.h"
 #include "LocalDce.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "Pass.h"
 
 namespace remove_unused_args {
@@ -46,6 +47,7 @@ class RemoveArgs {
              const UnorderedSet<DexMethodRef*>& pure_methods,
              size_t iteration = 0)
       : m_scope(scope),
+        m_signature_pins(method::gather_signature_pins(scope)),
         m_init_classes_with_side_effects(init_classes_with_side_effects),
         m_blocklist(blocklist),
         m_iteration(iteration),
@@ -54,6 +56,7 @@ class RemoveArgs {
 
  private:
   const Scope& m_scope;
+  const method::SignaturePins m_signature_pins;
   InsertOnlyConcurrentMap<const DexMethod*, const DexMethod*>
       m_method_representative_map;
   InsertOnlyConcurrentMap<const DexMethod*, UnorderedSet<const DexMethod*>>

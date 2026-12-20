@@ -15,6 +15,7 @@
 #include "RedexContext.h"
 #include "Resolver.h"
 #include "TypeUtil.h"
+#include "Walkers.h"
 
 namespace {
 
@@ -537,6 +538,28 @@ bool may_be_invoke_target(const DexMethod* method) {
 bool can_change_signature(const DexMethod* method) {
   return can_rename(method) && !is_native(method) &&
          !method->rstate.no_optimizations();
+}
+
+SignaturePins gather_signature_pins(const Scope& scope) {
+  InsertOnlyConcurrentSet<const DexMethod*> methods;
+  auto insert_method = [&methods](const DexMethod* method) {
+    if (!method->is_external()) {
+      methods.insert(method);
+    }
+  };
+  walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
+    if (!caller->rstate.no_optimizations() ||
+        !opcode::is_an_invoke(insn->opcode())) {
+      return;
+    }
+    if (auto* named = insn->get_method()->as_def()) {
+      insert_method(named);
+    }
+    if (auto* resolved = resolve_invoke_method(insn, caller)) {
+      insert_method(resolved);
+    }
+  });
+  return SignaturePins(std::move(methods));
 }
 
 #define DEFINE_CACHED_METHOD(func_name, _)                 \

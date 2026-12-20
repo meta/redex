@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "ConcurrentContainers.h"
 #include "ControlFlow.h"
@@ -63,6 +64,54 @@ bool may_be_invoke_target(const DexMethod* method);
  * signatures allow the change is up to the caller.
  */
 bool can_change_signature(const DexMethod* method);
+
+/**
+ * The methods of a scope whose signature (name, prototype or whether it is
+ * static) no pass may change, because code that the pass must not rewrite
+ * would still call the old signature: `gather_signature_pins` gathers it. A
+ * method of the app is pinned when an invoke in `no_optimizations` code names
+ * it or resolves to it: a pass must not rewrite that invoke to use a new
+ * signature, so the invoke would still call the old one.
+ * `can_change_signature` also refuses a method that
+ * `method::can_change_signature` refuses (keep rules, native,
+ * `no_optimizations`).
+ * Calling a pinned virtual method can also run its overrides. A pass that
+ * changes a virtual method must change all the methods that a call of it may
+ * run, its overrides and the methods it overrides, together or not at all, as
+ * it must for every invoke it rewrites; so it refuses the whole group when
+ * one of them is pinned, and this does not list the overrides.
+ *
+ * Whether a method may take a particular new signature, without colliding
+ * with another method or a reflective lookup, is a separate question for the
+ * caller.
+ *
+ * The value is an immutable snapshot of the scope that it was gathered from:
+ * gather it from the whole program where a decision needs it, keep it no
+ * longer than that operation, and gather it again after a change to code, to
+ * the identity or access of members or to the class hierarchy that can change
+ * what a call resolves to. Queries are const reads, safe from parallel walks.
+ */
+class SignaturePins {
+ public:
+  // Whether a pass may change the signature of `method`, given that it
+  // rewrites every invoke whose reference names `method`.
+  bool can_change_signature(const DexMethod* method) const {
+    return method::can_change_signature(method) && m_methods.count(method) == 0;
+  }
+
+ private:
+  explicit SignaturePins(InsertOnlyConcurrentSet<const DexMethod*> methods)
+      : m_methods(std::move(methods)) {}
+  friend SignaturePins gather_signature_pins(const Scope& scope);
+
+  // The methods that calls pin.
+  InsertOnlyConcurrentSet<const DexMethod*> m_methods;
+};
+
+/**
+ * What the code in `scope` pins (see `SignaturePins`).
+ */
+[[nodiscard]] SignaturePins gather_signature_pins(const Scope& scope);
 
 using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
 

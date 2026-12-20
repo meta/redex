@@ -8,10 +8,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "ConfigFiles.h"
 #include "ControlFlow.h"
+#include "Creators.h"
+#include "DexStore.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
 #include "InitClassesWithSideEffects.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "RemoveUnusedArgs.h"
 #include "ScopeHelper.h"
@@ -263,4 +267,135 @@ TEST_F(RemoveUnusedArgsTest, multipleBlocksMixedArgs) {
   auto dead_args = vector_from_map(
       remove_unused_args::compute_dead_insns(method, *(method->get_code())));
   EXPECT_THAT(dead_args, ::testing::ElementsAre());
+}
+
+namespace {
+
+DexClass* make_class(const char* name,
+                     DexType* super,
+                     const std::vector<const char*>& methods) {
+  ClassCreator creator(DexType::make_type(name));
+  creator.set_super(super);
+  for (const auto* method : methods) {
+    creator.add_method(assembler::method_from_string(method));
+  }
+  return creator.create();
+}
+
+void run_remove_unused_args(const std::vector<DexClass*>& classes) {
+  remove_unused_args::RemoveUnusedArgsPass pass;
+  PassManager manager({&pass});
+  ConfigFiles config(Json::nullValue);
+  config.parse_global_config();
+  DexStore store("classes");
+  store.add_classes(classes);
+  std::vector<DexStore> stores;
+  stores.emplace_back(std::move(store));
+  manager.run_passes(stores, config);
+}
+
+// The only invoke in the code of `method`, which `run_passes` left linear.
+IRInstruction* only_invoke(const DexMethod* method) {
+  IRInstruction* invoke = nullptr;
+  for (const auto& mie : InstructionIterable(*method->get_code())) {
+    if (opcode::is_an_invoke(mie.insn->opcode())) {
+      EXPECT_EQ(invoke, nullptr);
+      invoke = mie.insn;
+    }
+  }
+  return invoke;
+}
+
+} // namespace
+
+// class B { static int f(int code, String unused) { return code; } }
+// class Caller { static int use() { return B.f(1, "x"); } }
+// `Caller.use` is no_optimizations, so its code stays as it is, and the
+// `Caller` that runs may not be the one in the input (the no_optimizations
+// blocklist covers it): it still calls `B.f(int, String)`.
+TEST_F(RemoveUnusedArgsTest, calleeOfNoOptimizationsCodeKeepsPrototype) {
+  auto* b = make_class("LB;", type::java_lang_Object(), {R"(
+    (method (public static) "LB;.f:(ILjava/lang/String;)I"
+     (
+      (load-param v0)
+      (load-param-object v1)
+      (return v0)
+     )
+    )
+  )"});
+  auto* caller = make_class("LCaller;", type::java_lang_Object(), {R"(
+    (method (public static) "LCaller;.use:()I"
+     (
+      (const v0 1)
+      (const-string "x")
+      (move-result-pseudo-object v1)
+      (invoke-static (v0 v1) "LB;.f:(ILjava/lang/String;)I")
+      (move-result v0)
+      (return v0)
+     )
+    )
+  )"});
+  auto* use = DexMethod::get_method("LCaller;.use:()I")->as_def();
+  use->rstate.set_no_optimizations();
+
+  run_remove_unused_args({caller, b});
+
+  auto* f = DexMethod::get_method("LB;.f:(ILjava/lang/String;)I");
+  ASSERT_NE(f, nullptr);
+  EXPECT_NE(f->as_def(), nullptr);
+  auto* invoke = only_invoke(use);
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->get_method(), f);
+  EXPECT_EQ(invoke->srcs_size(), 2);
+}
+
+// class Base { void run(int unused) {} }
+// class Sub extends Base { @Override void run(int unused) {} }
+// class User { static void use(Sub s) { s.run(0); } }
+// `User.use` is no_optimizations and calls `Sub.run(int)`, which overrides
+// `Base.run(int)`, so both keep their prototype.
+TEST_F(RemoveUnusedArgsTest,
+       overriddenCalleeOfNoOptimizationsCodeKeepsPrototype) {
+  auto* base = make_class("LBase;", type::java_lang_Object(), {R"(
+    (method (public) "LBase;.run:(I)V"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (return-void)
+     )
+    )
+  )"});
+  auto* sub = make_class("LSub;", base->get_type(), {R"(
+    (method (public) "LSub;.run:(I)V"
+     (
+      (load-param-object v0)
+      (load-param v1)
+      (return-void)
+     )
+    )
+  )"});
+  auto* user = make_class("LUser;", type::java_lang_Object(), {R"(
+    (method (public static) "LUser;.use:(LSub;)V"
+     (
+      (load-param-object v0)
+      (const v1 0)
+      (invoke-virtual (v0 v1) "LSub;.run:(I)V")
+      (return-void)
+     )
+    )
+  )"});
+  auto* use = DexMethod::get_method("LUser;.use:(LSub;)V")->as_def();
+  use->rstate.set_no_optimizations();
+
+  run_remove_unused_args({base, sub, user});
+
+  for (const auto* name : {"LBase;.run:(I)V", "LSub;.run:(I)V"}) {
+    auto* run = DexMethod::get_method(name);
+    ASSERT_NE(run, nullptr) << name;
+    EXPECT_NE(run->as_def(), nullptr) << name;
+  }
+  auto* invoke = only_invoke(use);
+  ASSERT_NE(invoke, nullptr);
+  EXPECT_EQ(invoke->get_method(), DexMethod::get_method("LSub;.run:(I)V"));
+  EXPECT_EQ(invoke->srcs_size(), 2);
 }

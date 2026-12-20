@@ -7,9 +7,12 @@
 
 #include <gtest/gtest.h>
 
+#include "ConfigFiles.h"
+#include "Creators.h"
 #include "DexAnnotation.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "ResolveProguardAssumeValues.h"
 #include "ScopeHelper.h"
@@ -318,4 +321,76 @@ TEST_F(ResolveProguardAssumeValuesTest, field_null) {
     )
   )";
   test(code_str, expected_str);
+}
+
+namespace {
+
+// Runs the pass over `LCaller;.check:()Z`, which returns the result of
+// `LCls;.isDebug:()Z`, under a `-assumevalues` rule that `isDebug()` returns
+// false. Returns `check()`.
+DexMethod* run_pass_on_caller(bool no_optimizations) {
+  ClassCreator callee_creator(DexType::make_type("LCls;"));
+  callee_creator.set_super(type::java_lang_Object());
+  auto* is_debug = DexMethod::make_method("LCls;.isDebug:()Z")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                       assembler::ircode_from_string(R"((
+                                         (const v0 1)
+                                         (return v0)
+                                       ))"),
+                                       /* is_virtual */ false);
+  callee_creator.add_method(is_debug);
+  keep_rules::AssumeReturnValue val;
+  val.value_type = keep_rules::AssumeReturnValue::ValueType::ValueBool;
+  val.value.v = 0;
+  g_redex->set_return_value(is_debug, val);
+
+  ClassCreator caller_creator(DexType::make_type("LCaller;"));
+  caller_creator.set_super(type::java_lang_Object());
+  auto* check = DexMethod::make_method("LCaller;.check:()Z")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                    assembler::ircode_from_string(R"((
+                                      (invoke-static () "LCls;.isDebug:()Z")
+                                      (move-result v0)
+                                      (return v0)
+                                    ))"),
+                                    /* is_virtual */ false);
+  if (no_optimizations) {
+    check->rstate.set_no_optimizations();
+  }
+  caller_creator.add_method(check);
+
+  ResolveProguardAssumeValuesPass pass;
+  PassManager manager({&pass});
+  ConfigFiles config(Json::nullValue);
+  config.parse_global_config();
+  DexStore store("classes");
+  store.add_classes({callee_creator.create(), caller_creator.create()});
+  std::vector<DexStore> stores;
+  stores.emplace_back(std::move(store));
+  manager.run_passes(stores, config);
+  return check;
+}
+
+} // namespace
+
+TEST_F(ResolveProguardAssumeValuesTest, pass_replaces_result) {
+  auto* check = run_pass_on_caller(/* no_optimizations */ false);
+  auto expected = assembler::ircode_from_string(R"((
+    (invoke-static () "LCls;.isDebug:()Z")
+    (const v0 0)
+    (return v0)
+  ))");
+  EXPECT_EQ(assembler::to_string(check->get_code()),
+            assembler::to_string(expected.get()));
+}
+
+TEST_F(ResolveProguardAssumeValuesTest, pass_keeps_no_optimizations_method) {
+  auto* check = run_pass_on_caller(/* no_optimizations */ true);
+  auto expected = assembler::ircode_from_string(R"((
+    (invoke-static () "LCls;.isDebug:()Z")
+    (move-result v0)
+    (return v0)
+  ))");
+  EXPECT_EQ(assembler::to_string(check->get_code()),
+            assembler::to_string(expected.get()));
 }

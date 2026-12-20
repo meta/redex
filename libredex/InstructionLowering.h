@@ -16,6 +16,7 @@
 struct ConfigFiles;
 class DexMethod;
 class DexStore;
+class IRCode;
 class IRInstruction;
 struct MethodItemEntry;
 
@@ -75,6 +76,18 @@ struct Stats {
  *     number of move instructions inserted because of check-casts.
  */
 Stats lower(DexMethod*, ConfigFiles* conf = nullptr);
+
+// The code units that lowering and `IRCode::sync` emit for `method`'s code as
+// it is now, gotos, payloads and alignment `nop`s included. A built CFG is laid
+// out as `PassManager` lays it out after the last pass; linear code counts in
+// the order it has. Computed on a copy, so the method's code is unchanged. The
+// registers must be allocated, and internal instructions that lowering
+// rejects, such as `IOPCODE_R_CONST`, must already be lowered.
+//
+// Every `const-string` counts in its 2-unit form. When the string's index does
+// not fit 16 bits, which only the dex writer decides, the dex holds a 3-unit
+// `const-string/jumbo` instead, and that can also change the layout.
+size_t emitted_code_units(DexMethod* method);
 
 Stats run(DexStoresVector&, ConfigFiles* conf = nullptr);
 

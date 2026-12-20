@@ -14,6 +14,7 @@
 #include "DexOpcodeDefs.h"
 #include "DexStore.h"
 #include "DexUtil.h"
+#include "IRCode.h"
 #include "IRInstruction.h"
 #include "MethodProfiles.h"
 #include "Show.h"
@@ -228,8 +229,7 @@ namespace {
 /*
  * Checks that the load-param opcodes are consistent with the method prototype.
  */
-void check_load_params(DexMethod* method) {
-  auto* code = method->get_code();
+void check_load_params(DexMethod* method, IRCode* code) {
   auto params = code->get_param_instructions();
   auto param_ops = InstructionIterable(params);
   if (param_ops.empty()) {
@@ -450,13 +450,14 @@ void lower_simple_instruction(DexMethod*, IRCode*, IRList::iterator* it_) {
 
 } // namespace
 
-Stats lower(DexMethod* method, ConfigFiles* conf) {
+namespace {
+
+Stats lower(DexMethod* method, IRCode* code, ConfigFiles* conf) {
   Stats stats;
-  auto* code = method->get_code();
   always_assert(code != nullptr);
 
   // Check the load-param opcodes make sense before removing them
-  check_load_params(method);
+  check_load_params(method, code);
 
   UnorderedMap<MethodItemEntry*, std::vector<int32_t>> case_keys;
   for (const MethodItemEntry& it : *code) {
@@ -534,6 +535,26 @@ Stats lower(DexMethod* method, ConfigFiles* conf) {
     stats.to_2addr += static_cast<unsigned long>(try_2addr_conversion(&*it));
   }
   return stats;
+}
+
+} // namespace
+
+Stats lower(DexMethod* method, ConfigFiles* conf) {
+  return lower(method, method->get_code(), conf);
+}
+
+size_t emitted_code_units(DexMethod* method) {
+  IRCode code(*method->get_code());
+  // A built CFG is linearized the way `PassManager` does after the last pass.
+  // The backend's further round trip through a CFG (`lower_with_cfg`,
+  // `normalize_cfg`) is skipped: a CFG-linearized layout is its own fixed
+  // point.
+  if (code.cfg_built()) {
+    code.clear_cfg();
+  }
+  // Lowering reads `conf` only for statistics about sparse switches.
+  lower(method, &code, /* conf */ nullptr);
+  return code.sync_code_units(method);
 }
 
 Stats run(DexStoresVector& stores, ConfigFiles* conf) {

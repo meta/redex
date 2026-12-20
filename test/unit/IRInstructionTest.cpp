@@ -9,6 +9,7 @@
 
 #include <set>
 
+#include "ControlFlow.h"
 #include "DexAnnotation.h"
 #include "DexAsm.h"
 #include "DexCallSite.h"
@@ -842,4 +843,133 @@ TEST_F(IRInstructionTest, DynamicInvokesHaveMoveResult) {
     EXPECT_TRUE(opcode::writes_result_register(op)) << show(op);
     EXPECT_TRUE(IRInstruction(op).has_move_result()) << show(op);
   }
+}
+
+namespace {
+
+// What the backend emits for `method`'s code, in code units: `PassManager`
+// linearizes the CFG, `lower_with_cfg` takes it through a CFG once more, then
+// lowering and `IRCode::sync`. Consumes the code.
+size_t backend_code_units(DexMethod* method) {
+  auto* code = method->get_code();
+  if (code->cfg_built()) {
+    code->clear_cfg();
+  }
+  code->build_cfg();
+  code->clear_cfg();
+  instruction_lowering::lower(method);
+  auto dex_code = code->sync(method);
+  size_t code_units = 0;
+  for (const auto* insn : dex_code->get_instructions()) {
+    code_units += insn->size();
+  }
+  return code_units;
+}
+
+struct EmittedCodeUnitsCase {
+  std::string proto;
+  std::string body;
+  bool cfg_built;
+};
+
+} // namespace
+
+// `emitted_code_units` counts what the backend emits, gotos, payloads and
+// alignment included, without the backend's extra trip through a CFG, and
+// computing it leaves the code as it was.
+TEST_F(IRInstructionTest, EmittedCodeUnitsMatchBackend) {
+  const std::string fill_array_body =
+      "((load-param-object v0) (fill-array-data v0 #4 (0 1 2 3 4 5 6)) "
+      "(const v0 0) (return-void))";
+  std::string backedge_body = "((load-param v0) (:top) (if-eqz v0 :out)";
+  for (int i = 0; i < 200; ++i) {
+    backedge_body += "(nop)";
+  }
+  backedge_body += "(goto :top) (:out) (return-void))";
+  const std::vector<EmittedCodeUnitsCase> cases = {
+      // The fill-array-data payload follows 5 code units, so a `nop` aligns
+      // it.
+      {"([I)V", fill_array_body, true},
+      // The same method without a CFG, already in the order a CFG lays it
+      // out, as between the last pass and lowering.
+      {"([I)V", fill_array_body, false},
+      // The backward goto is over 200 code units away, so it needs
+      // `goto/16`.
+      {"(I)V", backedge_body, true},
+      // The switch payload follows 7 code units, so a `nop` aligns it.
+      {"(I)V",
+       "((load-param v0) (nop) (switch v0 (:a :b)) (return-void) (:a 0) "
+       "(return-void) (:b 1) (return-void))",
+       true},
+      // A try region and positions, which the dex keeps outside the
+      // instructions.
+      {"(I)V",
+       R"((
+         (load-param v1)
+         (.pos "LFoo;.m:(I)V" "Foo.java" 1)
+         (invoke-static (v1) "LFoo;.f0:(I)V")
+         (.try_start c0)
+         (.pos "LFoo;.m:(I)V" "Foo.java" 2)
+         (invoke-static (v1) "LFoo;.f1:(I)V")
+         (add-int/lit v1 v1 5)
+         (return-void)
+         (.try_end c0)
+         (.catch (c0))
+         (move-exception v0)
+         (throw v0)
+       ))",
+       true},
+  };
+  int i = 0;
+  for (const auto& c : cases) {
+    auto* method = dynamic_cast<DexMethod*>(DexMethod::make_method(
+        "Lfoo;.emitted" + std::to_string(i++) + ":" + c.proto));
+    method->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+    method->set_code(assembler::ircode_from_string(c.body));
+    if (c.cfg_built) {
+      method->get_code()->build_cfg();
+    }
+    auto* code = method->get_code();
+    auto before = c.cfg_built ? show(code->cfg()) : show(code);
+    auto emitted = instruction_lowering::emitted_code_units(method);
+    EXPECT_EQ(c.cfg_built ? show(code->cfg()) : show(code), before);
+    EXPECT_EQ(emitted, backend_code_units(method)) << c.body;
+  }
+}
+
+// The fill-array-data case above by hand: `fill-array-data` (3 code units),
+// `const/4` (1) and `return-void` (1), an alignment `nop` (1), and the payload
+// of seven 4-byte elements (4 + 14).
+TEST_F(IRInstructionTest, EmittedCodeUnitsCountPayloadAndAlignment) {
+  auto* method = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Lfoo;.emitted_by_hand:([I)V"));
+  method->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  method->set_code(assembler::ircode_from_string(
+      "((load-param-object v0) (fill-array-data v0 #4 (0 1 2 3 4 5 6)) "
+      "(const v0 0) (return-void))"));
+  method->get_code()->build_cfg();
+  EXPECT_EQ(instruction_lowering::emitted_code_units(method), 24u);
+}
+
+// Linear code counts in the order it has. Here `:b` follows a `goto`, which a
+// CFG would drop by laying `:b` out right after the `if-eqz`: 7 code units as
+// written, 6 once a CFG has laid the method out.
+TEST_F(IRInstructionTest, EmittedCodeUnitsCountLinearCodeInItsOrder) {
+  auto* method = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("Lfoo;.emitted_in_order:(I)I"));
+  method->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  method->set_code(assembler::ircode_from_string(R"((
+    (load-param v0)
+    (if-eqz v0 :a)
+    (goto :b)
+    (:a)
+    (const v0 1)
+    (return v0)
+    (:b)
+    (const v0 2)
+    (return v0)
+  ))"));
+  EXPECT_EQ(instruction_lowering::emitted_code_units(method), 7u);
+  method->get_code()->build_cfg();
+  EXPECT_EQ(instruction_lowering::emitted_code_units(method), 6u);
 }

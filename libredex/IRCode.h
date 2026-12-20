@@ -30,6 +30,14 @@ class IRCode {
                 UnorderedMap<const MethodItemEntry*, uint32_t>*
                     entry_addresses = nullptr);
 
+  // Runs `try_sync` until it succeeds. `dex_code` then owns the dex
+  // instructions. When syncing fails and the cleanup completes, the list gives
+  // up only the instructions `dex_code` already holds.
+  void sync_into(
+      const DexMethod* method,
+      DexCode* dex_code,
+      UnorderedMap<const MethodItemEntry*, uint32_t>* entry_addresses);
+
   void split_and_insert_try_regions(
       uint32_t start,
       uint32_t end,
@@ -179,6 +187,12 @@ class IRCode {
 
   /* Generate DexCode from IRCode */
   std::unique_ptr<DexCode> sync(const DexMethod*);
+
+  // The code units `sync` would emit for this lowered code, payloads and
+  // alignment `nop`s included. Consumes the code, like `sync`. Unlike `sync`,
+  // it builds no debug item and reports no instruction addresses to dexvt,
+  // which records only the code the dex writer emits.
+  size_t sync_code_units(const DexMethod*);
 
   /* DEPRECATED! Use the version below that passes in the iterator instead,
    * which is O(1) instead of O(n). */

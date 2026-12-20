@@ -932,31 +932,59 @@ std::unique_ptr<DexCode> IRCode::sync(const DexMethod* method) {
   // load per method, no map allocated, no per-instruction work.
   const bool capture = block_offset_sink::enabled();
   UnorderedMap<const MethodItemEntry*, uint32_t> entry_addresses;
+  calculate_ins_size(method, &*dex_code);
+  dex_code->set_registers_size(m_registers_size);
+  dex_code->set_outs_size(calc_outs_size(this));
+  dex_code->set_debug_item(std::move(m_dbg));
+  sync_into(method, dex_code.get(), capture ? &entry_addresses : nullptr);
+
+  if (capture) {
+    block_offset_sink::resolve(method, entry_addresses);
+  }
+  return dex_code;
+}
+
+size_t IRCode::sync_code_units(const DexMethod* method) {
+  DexCode dex_code;
+  sync_into(method, &dex_code, /* entry_addresses */ nullptr);
+  // Not `DexCode::size`: it leaves out payloads, which dex2oat counts.
+  size_t code_units = 0;
+  for (const auto* insn : dex_code.get_instructions()) {
+    code_units += insn->size();
+  }
+  return code_units;
+}
+
+void IRCode::sync_into(
+    const DexMethod* method,
+    DexCode* dex_code,
+    UnorderedMap<const MethodItemEntry*, uint32_t>* entry_addresses) {
+  // Makes the list stop owning each dex instruction that `is_held` accepts.
+  const auto disown_dex_instructions = [this](const auto& is_held) {
+    for (auto& mie : *m_ir_list) {
+      if (mie.type == MFLOW_DEX_OPCODE && is_held(mie.dex_insn)) {
+        mie.dex_insn = nullptr;
+      }
+    }
+  };
   try {
-    calculate_ins_size(method, &*dex_code);
-    dex_code->set_registers_size(m_registers_size);
-    dex_code->set_outs_size(calc_outs_size(this));
-    dex_code->set_debug_item(std::move(m_dbg));
-    while (!try_sync(dex_code.get(), capture ? &entry_addresses : nullptr)) {
+    while (!try_sync(dex_code, entry_addresses)) {
       ;
     }
   } catch (const std::exception& e) {
     std::cerr << "Failed to sync " << SHOW(method) << '\n'
               << SHOW(this) << '\n';
     print_stack_trace(std::cerr, e);
+    // `try_sync` can fail before it has handed every instruction over.
+    UnorderedSet<const DexInstruction*> held;
+    for (const auto* insn : dex_code->get_instructions()) {
+      held.insert(insn);
+    }
+    disown_dex_instructions(
+        [&held](const DexInstruction* insn) { return held.contains(insn); });
     throw;
   }
-  // The IRList no longer owns the dex instructions.
-  for (auto& mie : *m_ir_list) {
-    if (mie.type == MFLOW_DEX_OPCODE) {
-      mie.dex_insn = nullptr;
-    }
-  }
-
-  if (capture) {
-    block_offset_sink::resolve(method, entry_addresses);
-  }
-  return dex_code;
+  disown_dex_instructions([](const DexInstruction*) { return true; });
 }
 
 bool IRCode::try_sync(

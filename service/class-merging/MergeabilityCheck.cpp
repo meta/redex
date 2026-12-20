@@ -16,6 +16,7 @@
 #include "DexMethodHandle.h"
 #include "DexUtil.h"
 #include "IRCode.h"
+#include "InitClassesWithSideEffects.h"
 #include "LiveRange.h"
 #include "MethodUtil.h"
 #include "ModelSpec.h"
@@ -518,6 +519,21 @@ void MergeabilityChecker::exclude_unsupported_static_value_method_handles(
                         non_mergeables_static_value.end());
 }
 
+void MergeabilityChecker::exclude_static_initializers_with_side_effects(
+    TypeSet& non_mergeables) {
+  const init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      m_scope, /* create_init_class_insns */ false);
+  for (const auto* type : UnorderedIterable(m_spec.merging_targets)) {
+    if (non_mergeables.count(type) == 0u &&
+        init_classes_with_side_effects.refine(type) == type) {
+      non_mergeables.insert(type);
+      TRACE(CLMG, 5,
+            "[non mergeable] %s has a static initializer with side effects",
+            SHOW(type));
+    }
+  }
+}
+
 void MergeabilityChecker::exclude_static_fields(TypeSet& non_mergeables) {
   static const DexType* string_type = type::java_lang_String();
 
@@ -754,6 +770,13 @@ Mergeability MergeabilityChecker::get_mergeability() {
   TRACE(CLMG,
         4,
         "Non mergeables (method handles) %zu",
+        non_mergeables.size() - prev_size);
+  prev_size = non_mergeables.size();
+
+  exclude_static_initializers_with_side_effects(non_mergeables);
+  TRACE(CLMG,
+        4,
+        "Non mergeables (static initializers) %zu",
         non_mergeables.size() - prev_size);
   prev_size = non_mergeables.size();
 

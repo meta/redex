@@ -78,6 +78,14 @@ class MergeabilityChecker {
   void exclude_unsupported_bytecode(TypeSet& non_mergeables);
   void exclude_method_handle_refs(TypeSet& non_mergeables);
   void exclude_unsupported_static_value_method_handles(TypeSet& non_mergeables);
+  // Merging makes the code that creates an instance of a merging target or
+  // calls its static methods use the class that the target merges into, so
+  // this code no longer initializes the target. A target whose static
+  // initializer may have an effect outside its class, a side effect as
+  // InitClassesWithSideEffects decides it, is therefore not merged. Relies on
+  // L02 for the others: a static initializer with no effect outside its class
+  // may run later or never.
+  void exclude_static_initializers_with_side_effects(TypeSet& non_mergeables);
   void exclude_static_fields(TypeSet& non_mergeables);
   void exclude_unsafe_sdk_and_store_refs(TypeSet& non_mergeables);
   void exclude_unhandled_anno_refs(TypeSet& non_mergeables);

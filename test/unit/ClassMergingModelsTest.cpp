@@ -219,6 +219,126 @@ TEST_F(ClassMergingModelsTest, DisjointModelsMerge) {
   EXPECT_EQ(metrics.at(" total_class_merged"), 4);
 }
 
+namespace {
+
+// In package clinit: a class Base with subclasses A, B and C, which a model
+// merges; a class Log with a static field `count`; and Maker.make(), which
+// returns `new A()`.
+class ClassMergingClinitEffectTest : public ClassMergingModelsTest {
+ protected:
+  void SetUp() override {
+    ClassMergingModelsTest::SetUp();
+    auto* log = make_class("Lclinit/Log;", type::java_lang_Object());
+    log->add_field(DexField::make_field("Lclinit/Log;.count:I")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+    m_root = make_hierarchy("Lclinit/Base;", type::java_lang_Object(),
+                            {"Lclinit/A;", "Lclinit/B;", "Lclinit/C;"});
+    m_a = type_class(DexType::get_type("Lclinit/A;"));
+    m_make =
+        add_method(make_class("Lclinit/Maker;", type::java_lang_Object()), R"(
+      (method (public static) "Lclinit/Maker;.make:()Ljava/lang/Object;"
+       (
+        (new-instance "Lclinit/A;")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) "Lclinit/A;.<init>:()V")
+        (return-object v0)
+       )
+      )
+    )");
+  }
+
+  int64_t run() {
+    return run_merging({model(m_root, "Clinit")}).at(" total_class_merged");
+  }
+
+  // The type that the new-instance in Maker.make() creates.
+  const DexType* made_type() const {
+    for (const auto& mie : InstructionIterable(m_make->get_code())) {
+      if (mie.insn->opcode() == OPCODE_NEW_INSTANCE) {
+        return mie.insn->get_type();
+      }
+    }
+    return nullptr;
+  }
+
+  DexClass* m_root{nullptr};
+  DexClass* m_a{nullptr};
+  DexMethod* m_make{nullptr};
+};
+
+} // namespace
+
+// class A extends Base { static { Log.count = 1; } }
+//
+// After Maker.make(), Log.count is always 1: `new A()` initializes A. If A
+// were merged, make() would create an instance of the class A merges into
+// instead, and nothing would run the static initializer of A any more. So A
+// must not merge.
+TEST_F(ClassMergingClinitEffectTest, InitializerWithOutsideEffectStays) {
+  add_method(m_a, R"(
+    (method (static constructor) "Lclinit/A;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "Lclinit/Log;.count:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 2);
+  EXPECT_TRUE(contains_class(m_a));
+  EXPECT_EQ(m_a->get_super_class(), m_root->get_type());
+  EXPECT_EQ(made_type(), m_a->get_type());
+}
+
+// class A extends Base {
+//   static int seen;
+//   static { seen = Log.count; }
+// }
+//
+// A's static initializer has no effect outside its class: Log has no static
+// initializer, so reading Log.count runs no other code. Exercises L02: the
+// static initializer of A need not run once A is merged, so A merges.
+TEST_F(ClassMergingClinitEffectTest, InitializerWithoutOutsideEffectMerges) {
+  m_a->add_field(DexField::make_field("Lclinit/A;.seen:I")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  add_method(m_a, R"(
+    (method (static constructor) "Lclinit/A;.<clinit>:()V"
+     (
+      (sget "Lclinit/Log;.count:I")
+      (move-result-pseudo v0)
+      (sput v0 "Lclinit/A;.seen:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 3);
+  EXPECT_NE(made_type(), m_a->get_type());
+}
+
+// class Base { static { Log.count = 1; } }
+// class A extends Base {}
+//
+// The static initializer with an effect outside its class is Base's, not A's.
+// The class that A, B and C merge into extends Base, so creating it still
+// initializes Base, and A merges.
+TEST_F(ClassMergingClinitEffectTest,
+       SuperclassInitializerWithOutsideEffectMerges) {
+  add_method(m_root, R"(
+    (method (static constructor) "Lclinit/Base;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "Lclinit/Log;.count:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 3);
+  EXPECT_NE(made_type(), m_a->get_type());
+}
+
 TEST_F(ClassMergingModelsTest,
        AnnotationSelectorMergesOnlyMarkedDirectChildren) {
   define_marker();

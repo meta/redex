@@ -321,30 +321,30 @@ class ReferencedState {
     }
   }
 
-  std::string str() const;
+  [[nodiscard]] std::string str() const;
 
   // ProGuard keep options
 
   // -keep
-  bool can_delete() const {
+  [[nodiscard]] bool can_delete() const {
     return (!inner_struct.m_keep || allowshrinking()) &&
            !inner_struct.m_by_resources;
   }
 
   // -keepnames
-  bool can_rename() const {
+  [[nodiscard]] bool can_rename() const {
     return can_rename_if_also_renaming_xml() && !inner_struct.m_by_resources &&
            !inner_struct.m_name_used;
   }
 
   // \returns true if the current class' renamable status has been set.
-  bool is_renamable_initialized() const {
+  [[nodiscard]] bool is_renamable_initialized() const {
     return inner_struct.m_renamable_initialized;
   }
 
   // \returns true if the current class will be renamed in RenameClassesPassV2.
   // Otherwise, returns false.
-  bool is_renamable_initialized_and_renamable() const {
+  [[nodiscard]] bool is_renamable_initialized_and_renamable() const {
     return inner_struct.m_renamable_initialized && inner_struct.m_force_rename;
   }
 
@@ -353,17 +353,17 @@ class ReferencedState {
    * resources are also updated accordingly. The optimizing pass in question
    * will be responsible for updating the XML resources.
    */
-  bool can_rename_if_also_renaming_xml() const {
+  [[nodiscard]] bool can_rename_if_also_renaming_xml() const {
     return (!inner_struct.m_name_used && !inner_struct.m_keep) ||
            allowobfuscation();
   }
 
-  bool assumenosideeffects() const {
+  [[nodiscard]] bool assumenosideeffects() const {
     always_assert(this->inner_struct.is_method());
     return inner_struct.m_assumenosideeffects;
   }
 
-  bool report_whyareyoukeeping() const {
+  [[nodiscard]] bool report_whyareyoukeeping() const {
     return inner_struct.m_whyareyoukeeping;
   }
 
@@ -374,7 +374,7 @@ class ReferencedState {
     inner_struct.m_by_string = true;
   }
 
-  bool is_referenced_by_string() const {
+  [[nodiscard]] bool is_referenced_by_string() const {
     always_assert(this->inner_struct.is_class());
     return inner_struct.m_by_string;
   }
@@ -398,7 +398,7 @@ class ReferencedState {
     // TODO: Remove the XML-related keep reasons
   }
 
-  bool is_referenced_by_resource_xml() const {
+  [[nodiscard]] bool is_referenced_by_resource_xml() const {
     return inner_struct.m_by_resources;
   }
 
@@ -407,7 +407,7 @@ class ReferencedState {
     inner_struct.m_is_serde = true;
   }
 
-  bool is_serde() const {
+  [[nodiscard]] bool is_serde() const {
     always_assert(this->inner_struct.is_class());
     return inner_struct.m_is_serde;
   }
@@ -441,7 +441,7 @@ class ReferencedState {
     inner_struct.m_unset_allowobfuscation = false;
   }
 
-  const keep_reason::ReasonPtrSet& keep_reasons() const {
+  [[nodiscard]] const keep_reason::ReasonPtrSet& keep_reasons() const {
     if (!keep_reason::Reason::record_keep_reasons()) {
       // We really should not allow this.
       static keep_reason::ReasonPtrSet SINGLETON;
@@ -481,22 +481,24 @@ class ReferencedState {
       const std::optional<InterdexSubgroupIdx>& interdex_subgroup) {
     m_interdex_subgroup = interdex_subgroup ? *interdex_subgroup : kNoSubgroup;
   }
-  InterdexSubgroupIdx get_interdex_subgroup() const {
+  [[nodiscard]] InterdexSubgroupIdx get_interdex_subgroup() const {
     return m_interdex_subgroup;
   }
-  bool has_interdex_subgroup() const {
+  [[nodiscard]] bool has_interdex_subgroup() const {
     return m_interdex_subgroup != kNoSubgroup;
   }
 
   // -1 means unknown, e.g. for a method created by Redex
-  int8_t get_api_level() const { return inner_struct.m_api_level; }
+  [[nodiscard]] int8_t get_api_level() const {
+    return inner_struct.m_api_level;
+  }
   void set_api_level(int32_t api_level) {
     always_assert_log(api_level <= std::numeric_limits<int8_t>::max(),
                       "api level too big");
     inner_struct.m_api_level = static_cast<int8_t>(api_level);
   }
 
-  bool no_optimizations() const {
+  [[nodiscard]] bool no_optimizations() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_no_optimizations;
   }
@@ -511,10 +513,10 @@ class ReferencedState {
 
   // Methods and classes marked as "generated" tend to not have stable names,
   // and don't properly participate in coldstart tracking.
-  bool is_generated() const { return inner_struct.m_generated; }
+  [[nodiscard]] bool is_generated() const { return inner_struct.m_generated; }
   void set_generated() { inner_struct.m_generated = true; }
 
-  bool force_inline() const {
+  [[nodiscard]] bool force_inline() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_force_inline;
   }
@@ -522,7 +524,7 @@ class ReferencedState {
     always_assert(inner_struct.is_method());
     inner_struct.m_force_inline = true;
   }
-  bool dont_inline() const {
+  [[nodiscard]] bool dont_inline() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_dont_inline;
   }
@@ -531,7 +533,7 @@ class ReferencedState {
     inner_struct.m_dont_inline = true;
   }
 
-  bool force_hot_in_baseline_profile() const {
+  [[nodiscard]] bool force_hot_in_baseline_profile() const {
     always_assert(!inner_struct.is_field());
     return inner_struct.m_force_hot_in_baseline_profile;
   }
@@ -543,7 +545,7 @@ class ReferencedState {
     always_assert(!inner_struct.is_field());
     inner_struct.m_force_hot_in_baseline_profile = false;
   }
-  bool force_startup_in_baseline_profile() const {
+  [[nodiscard]] bool force_startup_in_baseline_profile() const {
     always_assert(!inner_struct.is_field());
     return inner_struct.m_force_startup_in_baseline_profile;
   }
@@ -556,7 +558,7 @@ class ReferencedState {
     inner_struct.m_force_startup_in_baseline_profile = false;
   }
 
-  bool immutable_getter() const {
+  [[nodiscard]] bool immutable_getter() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_immutable_getter;
   }
@@ -565,7 +567,7 @@ class ReferencedState {
     inner_struct.m_immutable_getter = true;
   }
 
-  bool pure_method() const {
+  [[nodiscard]] bool pure_method() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_pure_method;
   }
@@ -578,10 +580,10 @@ class ReferencedState {
     inner_struct.m_pure_method = false;
   }
 
-  bool outlined() const { return inner_struct.m_outlined; }
+  [[nodiscard]] bool outlined() const { return inner_struct.m_outlined; }
   void set_outlined() { inner_struct.m_outlined = true; }
   void reset_outlined() { inner_struct.m_outlined = false; }
-  bool is_cls_kotlin() const {
+  [[nodiscard]] bool is_cls_kotlin() const {
     always_assert(inner_struct.is_class());
     return inner_struct.m_is_kotlin;
   }
@@ -590,9 +592,9 @@ class ReferencedState {
     inner_struct.m_is_kotlin = true;
   }
   void set_name_used() { inner_struct.m_name_used = true; }
-  bool name_used() { return inner_struct.m_name_used; }
+  [[nodiscard]] bool name_used() { return inner_struct.m_name_used; }
 
-  bool init_class() const {
+  [[nodiscard]] bool init_class() const {
     always_assert(inner_struct.is_field());
     return inner_struct.m_init_class;
   }
@@ -604,17 +606,17 @@ class ReferencedState {
     always_assert(inner_struct.is_class());
     inner_struct.m_clinit_has_no_side_effects = true;
   }
-  bool clinit_has_no_side_effects() const {
+  [[nodiscard]] bool clinit_has_no_side_effects() const {
     always_assert(inner_struct.is_class());
     return inner_struct.m_clinit_has_no_side_effects;
   }
 
-  bool is_force_rename() {
+  [[nodiscard]] bool is_force_rename() {
     always_assert(inner_struct.is_class());
     return inner_struct.m_force_rename;
   }
 
-  bool is_dont_rename() {
+  [[nodiscard]] bool is_dont_rename() {
     always_assert(inner_struct.is_class());
     return inner_struct.m_dont_rename;
   }
@@ -639,7 +641,7 @@ class ReferencedState {
     always_assert(inner_struct.is_method());
     inner_struct.m_too_large_for_inlining_into = false;
   }
-  bool too_large_for_inlining_into() const {
+  [[nodiscard]] bool too_large_for_inlining_into() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_too_large_for_inlining_into;
   }
@@ -652,14 +654,14 @@ class ReferencedState {
     always_assert(inner_struct.is_method());
     inner_struct.m_dont_outline = false;
   }
-  bool should_not_outline() const {
+  [[nodiscard]] bool should_not_outline() const {
     always_assert(inner_struct.is_method());
     return inner_struct.m_dont_outline;
   }
 
  private:
   // Does any keep rule (whether -keep or -keepnames) match this DexMember?
-  bool has_keep() const { return inner_struct.m_keep; }
+  [[nodiscard]] bool has_keep() const { return inner_struct.m_keep; }
 
   /*
    * This should only be called from ProguardMatcher, and is used whenever we
@@ -675,7 +677,7 @@ class ReferencedState {
   }
 
   // There's generally no need to call this; use can_delete() instead.
-  bool allowshrinking() const {
+  [[nodiscard]] bool allowshrinking() const {
     return !inner_struct.m_unset_allowshrinking &&
            inner_struct.m_set_allowshrinking;
   }
@@ -685,7 +687,7 @@ class ReferencedState {
   void unset_allowshrinking() { inner_struct.m_unset_allowshrinking = true; }
 
   // There's generally no need to call this; use can_rename() instead.
-  bool allowobfuscation() const {
+  [[nodiscard]] bool allowobfuscation() const {
     return !inner_struct.m_unset_allowobfuscation &&
            inner_struct.m_set_allowobfuscation;
   }
@@ -696,7 +698,7 @@ class ReferencedState {
     inner_struct.m_unset_allowobfuscation = true;
   }
 
-  bool includedescriptorclasses() const {
+  [[nodiscard]] bool includedescriptorclasses() const {
     return inner_struct.m_includedescriptorclasses;
   }
 

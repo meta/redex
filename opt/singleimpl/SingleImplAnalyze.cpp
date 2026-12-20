@@ -51,6 +51,7 @@ struct AnalysisImpl : SingleImplAnalysis {
   void check_impl_hierarchy();
   void escape_with_clinit();
   void escape_with_sfields();
+  void escape_with_no_optimizations();
   void filter_single_impl(const SingleImplConfig& config);
   void filter_proguard_special_interface();
   void filter_do_not_strip();
@@ -108,6 +109,7 @@ void AnalysisImpl::create_single_impl(const TypeMap& single_impl,
   check_impl_hierarchy();
   escape_with_clinit();
   escape_with_sfields();
+  escape_with_no_optimizations();
   filter_single_impl(config);
   filter_do_not_strip();
 }
@@ -290,6 +292,27 @@ void AnalysisImpl::escape_with_sfields() {
       }
     }
   }
+}
+
+/**
+ * Escape the interfaces that a method marked `no_optimizations` names in its
+ * signature, code or annotations. Removing such an interface would retype or
+ * rewrite that method, which must stay as it is, or leave it naming a deleted
+ * interface.
+ */
+void AnalysisImpl::escape_with_no_optimizations() {
+  // `escape_interface` is safe to call in parallel: it only looks up
+  // `single_impls` and records escape reasons under each interface's lock.
+  walk::parallel::methods(scope, [&](DexMethod* method) {
+    if (!method->rstate.no_optimizations()) {
+      return;
+    }
+    std::vector<const DexType*> types;
+    method->gather_types(types);
+    for (const auto* type : types) {
+      escape_interface(type::get_element_type_if_array(type), NO_OPTIMIZATIONS);
+    }
+  });
 }
 
 /**

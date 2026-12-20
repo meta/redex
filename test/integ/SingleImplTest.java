@@ -28,3 +28,48 @@ class Helper {
 //     return createIntf();
 //   }
 }
+
+// `Runner` stands for a class on the no_optimizations blocklist. `TaskImpl`,
+// `JobImpl` and `ShapeImpl` are the only implementations of `Task`, `Job` and
+// `Shape`.
+interface Task {
+  void run();
+}
+
+class TaskImpl implements Task {
+  public void run() {}
+}
+
+interface Job {
+  void run();
+}
+
+class JobImpl implements Job {
+  public void run() {}
+}
+
+interface Shape {
+  void run();
+}
+
+class ShapeImpl implements Shape {
+  public void run() {}
+}
+
+@interface Uses {
+  Class<?> value();
+}
+
+class Runner {
+  static void runTask(Task task) {
+    task.run();
+  }
+
+  static void runJob() {
+    Job job = new JobImpl();
+    job.run();
+  }
+
+  @Uses(Shape.class)
+  static void usesShape() {}
+}

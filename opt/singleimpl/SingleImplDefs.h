@@ -76,6 +76,9 @@ enum EscapeReason : uint32_t {
   DO_NOT_STRIP = 0X400,
   // create a reference across stores that is illegal
   CROSS_STORES = 0x800,
+  // interface is named by a method marked `no_optimizations`, which the
+  // optimization would retype or rewrite, or leave naming a deleted interface
+  NO_OPTIMIZATIONS = 0x4000,
   // optimization escape reason
   // interface substitution causes a collision with an existing method
   SIG_COLLISION = 0x10000,

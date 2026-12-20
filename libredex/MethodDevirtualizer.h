@@ -9,6 +9,7 @@
 
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "MethodUtil.h"
 #include "Pass.h"
 
 struct DevirtualizerConfigs {
@@ -82,6 +83,7 @@ class MethodDevirtualizer {
       const UnorderedSet<DexMethod*>& methods);
 
   void verify_and_split(const std::vector<DexMethod*>& candidates,
+                        const method::SignaturePins& signature_pins,
                         UnorderedSet<DexMethod*>& using_this,
                         UnorderedSet<DexMethod*>& not_using_this);
 };

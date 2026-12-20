@@ -130,6 +130,7 @@ check_PROGRAMS = \
     match_flow_test \
     match_test \
     materialize_null_checks_test \
+    method_devirtualizer_no_optimizations_test \
     method_inline_test \
     method_profiles_test \
     method_splitting_test \
@@ -514,6 +515,8 @@ match_flow_test_SOURCES = MatchFlowTest.cpp
 match_flow_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 materialize_null_checks_test_SOURCES = MaterializeNullChecksTest.cpp
+
+method_devirtualizer_no_optimizations_test_SOURCES = MethodDevirtualizerNoOptimizationsTest.cpp
 
 method_inline_test_SOURCES = MethodInlineTest.cpp
 

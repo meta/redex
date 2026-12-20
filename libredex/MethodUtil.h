@@ -99,6 +99,14 @@ class SignaturePins {
     return method::can_change_signature(method) && m_methods.count(method) == 0;
   }
 
+  // Whether `method` is pinned, whatever its keep state: unlike
+  // `can_change_signature`, this does not ask `method::can_change_signature`.
+  // A consumer whose keep handling differs from that of `can_change_signature`,
+  // or that asks `method::can_change_signature` itself, asks this.
+  bool contains(const DexMethod* method) const {
+    return m_methods.count(method) != 0;
+  }
+
  private:
   explicit SignaturePins(InsertOnlyConcurrentSet<const DexMethod*> methods)
       : m_methods(std::move(methods)) {}

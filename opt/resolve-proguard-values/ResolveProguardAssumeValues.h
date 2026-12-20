@@ -30,9 +30,9 @@ class ResolveProguardAssumeValuesPass : public Pass {
  public:
   // This pass replaces the values that Proguard `-assumenosideeffects` and
   // `-assumevalues` rules assume with constants. Only boolean values and
-  // `return null` are supported (`apply_assume_field_return_value` and
-  // `apply_assume_method_return_value` record no other kind, and record null
-  // only on members of a reference type):
+  // `return null` are supported (`keep_rules::detail::resolve_field_matches`
+  // and `keep_rules::detail::resolve_method_matches` record no other kind, and
+  // record null only on members of a reference type):
   // - an `invoke-static` of a method definition that is not external has its
   //   `move-result`, if any, replaced by a const of the method's assumed
   //   value (0 for null);

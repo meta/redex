@@ -25,3 +25,20 @@ class TestClass {
     not_finalizable = 42;
   }
 }
+
+class NoOptimizationsCaller {
+  public void callee() {}
+
+  // The test marks this method no_optimizations, as an app's config does.
+  public void marked() {
+    callee();
+  }
+}
+
+class OptimizableCaller {
+  public void callee() {}
+
+  public void caller() {
+    callee();
+  }
+}

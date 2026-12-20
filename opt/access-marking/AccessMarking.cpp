@@ -14,6 +14,7 @@
 #include "FieldOpTracker.h"
 #include "IRCode.h"
 #include "MethodOverrideGraph.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "ReachableClasses.h"
 #include "Resolver.h"
@@ -136,7 +137,17 @@ ConcurrentSet<DexMethod*> find_private_methods(
         }
         auto* callee = resolve_method_deprecated(
             inst->get_method(), opcode_to_search(inst), caller);
-        if (callee == nullptr || callee->get_class() == caller->get_class()) {
+        if (callee == nullptr) {
+          return;
+        }
+        // Do not make a method private if a call in `no_optimizations` code
+        // resolves to it, even in the method's own class. A virtual or
+        // interface call to a private method does not link, and the mark
+        // forbids `fix_call_sites_private` from turning such a call into an
+        // `invoke-direct`. The check also covers static and direct calls in
+        // marked code, which would need no such change.
+        if (callee->get_class() == caller->get_class() &&
+            method::is_optimizable(caller)) {
           return;
         }
         candidates.erase(callee);
@@ -147,6 +158,8 @@ ConcurrentSet<DexMethod*> find_private_methods(
 
 void fix_call_sites_private(const std::vector<DexClass*>& scope,
                             const ConcurrentSet<DexMethod*>& privates) {
+  // `find_private_methods` leaves every method that code marked
+  // `no_optimizations` calls out of `privates`, so such code stays unchanged.
   walk::parallel::code(scope, [&](DexMethod* caller, IRCode& code) {
     always_assert(code.cfg_built());
     auto& cfg = code.cfg();

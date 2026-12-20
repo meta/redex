@@ -220,6 +220,7 @@ check_PROGRAMS = \
     compact_pointer_vector_test \
     source_blocks_test \
     source_debug_extension_test \
+    specialize_rtype_no_optimizations_test \
     split_net_saving_test \
     synthetic_block_counts_test \
     split_huge_switch_test \
@@ -804,6 +805,8 @@ timer_test_SOURCES = TimerTest.cpp
 
 trace_multithreading_test_SOURCES = TraceMultithreadingTest.cpp
 trace_multithreading_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+specialize_rtype_no_optimizations_test_SOURCES = SpecializeRtypeNoOptimizationsTest.cpp
 
 true_virtuals_test_SOURCES = TrueVirtualsTest.cpp ScopeHelper.cpp
 true_virtuals_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

@@ -116,13 +116,25 @@ enum class UncompilableReason {
 };
 
 // Code units in the sense of ART's `InsnsSizeInCodeUnits()`, i.e. what the
-// size gates compare against. With the CFG built, it adds one unit per goto
-// the block order needs (`cfg.get_size_adjustment()`), so a caller outside a
-// pass that has not built it gets the unadjusted estimate.
+// size gates compare against.
 //
-// Not a pure query: that block ordering first simplifies the CFG (removes
-// unreachable and empty blocks, may shrink the register count). So never
-// call it for a method another thread is reading.
+// Once `dex2oat.registers_allocated`, it is what the backend emits for the
+// method's code as it is when asked
+// (`instruction_lowering::emitted_code_units`), and it leaves the code
+// unchanged. A later pass can still change the code. Every `const-string`
+// counts in its 2-unit form: whether a string's index fits 16 bits is decided
+// only when the dex is written, and a `const-string/jumbo` takes one unit more
+// and can change the layout. So a method near the limit can pass the gates and
+// still be too large in the dex, but the gates never drop a method for this.
+//
+// Before register allocation, it is an estimate: every instruction in the form
+// `IRInstruction::size` assumes, plus, with the CFG built, one code unit per
+// goto the CFG's layout needs (`cfg.get_size_adjustment()`); without a CFG, it
+// adds no layout adjustment to the instructions in the list. With the CFG
+// built, this estimate is not a pure query: the block ordering first simplifies
+// the CFG (removes unreachable and empty blocks, may shrink the register
+// count). So never call it before register allocation for a method another
+// thread is reading.
 uint32_t dex2oat_code_units(DexMethod* method, const Dex2oatModel& dex2oat);
 
 // The code units UnreachableLoweringPass adds per `unreachable` instruction,
@@ -218,7 +230,7 @@ TopOffSelection select_smallest_topoff_methods(
 // baseline profile driver as a manual input. The second is a mapping of config
 // name to final baseline profile for every baseline profile that redex is
 // generating. A generated profile whose config sets include_all_startup_classes
-// also holds the classes named in `coldstart_classes` up to the
+// also holds the classes of `scope` named in `coldstart_classes` up to the
 // "ColdStart20PctEnd" marker, and their methods that dex2oat can compile (as
 // `dex2oat` models it) as hot. Forced method flags are applied unless
 // explicitly deferred.

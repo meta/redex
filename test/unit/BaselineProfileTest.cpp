@@ -80,6 +80,24 @@ class BaselineProfileTest : public RedexTest {
     return method;
   }
 
+  // A static method with body `code` and prototype `proto`, in its own class.
+  DexMethod* create_method_with_body(const std::string& name,
+                                     const std::string& code,
+                                     const std::string& proto = "()V") {
+    auto type_name = "LC" + std::to_string(m_classes.size()) + ";";
+    ClassCreator creator(DexType::make_type(type_name));
+    creator.set_super(type::java_lang_Object());
+    auto* method = DexMethod::make_method(type_name + "." + name + ":" + proto)
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                       /* is_virtual */ false);
+    method->set_code(assembler::ircode_from_string(code));
+    method->get_code()->build_cfg();
+    method->set_deobfuscated_name(show(method));
+    creator.add_method(method);
+    m_classes.push_back(creator.create());
+    return method;
+  }
+
   // A one-code-unit method that hands back a reference instead of returning
   // void, which is the shape the return-kind ranking key has to separate.
   DexMethod* create_object_returning_method(const std::string& name) {
@@ -167,6 +185,98 @@ TEST_F(BaselineProfileTest, never_compile_annotation_is_honored) {
   auto* m = create_method("nc", ACC_PUBLIC, 4, /* never_compile */ true);
   EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
             bp::UncompilableReason::kNeverCompile);
+}
+
+namespace {
+
+// `first`, then `count` copies of `insns`, then `return-void`.
+std::string repeated_body(const std::string& insns,
+                          int count,
+                          const std::string& first = "") {
+  std::string body = "(" + first;
+  for (int i = 0; i < count; ++i) {
+    body += insns;
+  }
+  return body + "(return-void))";
+}
+
+} // namespace
+
+// After register allocation, the gate sizes code as the backend emits it. A
+// `move-object` into v20 is a 2-unit `move-object/from16`, so a `const/4` (1
+// unit), 5,001 such moves and a `return-void` are 10,004 code units, over the
+// limit, although `IRInstruction::size` counts each `move-object` as one unit.
+// Before register allocation, when the registers are not final, the gate
+// keeps that estimate.
+TEST_F(BaselineProfileTest, huge_method_gate_sizes_allocated_registers) {
+  auto* m = create_method_with_body(
+      "wide_moves",
+      repeated_body("(move-object v20 v3)", 5001, /* first */ "(const v3 0)"));
+  const bp::Dex2oatModel allocated{.registers_allocated = true};
+
+  EXPECT_EQ(bp::dex2oat_code_units(m, allocated), 10004u);
+  EXPECT_EQ(bp::uncompilable_reason(m, allocated),
+            bp::UncompilableReason::kHugeMethod);
+  EXPECT_EQ(bp::dex2oat_code_units(m, bp::Dex2oatModel{}), 5005u);
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
+            bp::UncompilableReason::kNone);
+}
+
+// The other direction: `IRInstruction::size` counts each `const` as the 3-unit
+// `const`, but a small value into a low register is a 1-unit `const/4`. So
+// 3,334 of them and a `return-void` are 3,335 code units, which pass the
+// huge-method gate, while the estimate of 10,003 is over the limit.
+TEST_F(BaselineProfileTest, huge_method_gate_admits_small_constants) {
+  auto* m = create_method_with_body("small_constants",
+                                    repeated_body("(const v0 0)", 3334));
+  const bp::Dex2oatModel allocated{.registers_allocated = true};
+
+  EXPECT_EQ(bp::dex2oat_code_units(m, allocated), 3335u);
+  EXPECT_EQ(bp::uncompilable_reason(m, allocated),
+            bp::UncompilableReason::kNone);
+  EXPECT_EQ(bp::dex2oat_code_units(m, bp::Dex2oatModel{}), 10003u);
+  EXPECT_EQ(bp::uncompilable_reason(m, bp::Dex2oatModel{}),
+            bp::UncompilableReason::kHugeMethod);
+}
+
+// After register allocation the gate also counts what laying out the dex adds.
+// The fill-array-data payload of this method follows 5 code units of
+// instructions, so a `nop` aligns it: 24 code units, over a limit of 23. The
+// estimate, 23, has every instruction right but leaves out the alignment.
+TEST_F(BaselineProfileTest, huge_method_gate_counts_payload_alignment) {
+  auto* m = create_method_with_body(
+      "aligned_payload",
+      "((load-param-object v0) (nop) "
+      "(fill-array-data v0 #4 (0 1 2 3 4 5 6)) (return-void))",
+      "([I)V");
+  const bp::Dex2oatModel allocated{.huge_method_max = 23,
+                                   .registers_allocated = true};
+
+  EXPECT_EQ(bp::dex2oat_code_units(m, allocated), 24u);
+  EXPECT_EQ(bp::uncompilable_reason(m, allocated),
+            bp::UncompilableReason::kHugeMethod);
+  const bp::Dex2oatModel estimated{.huge_method_max = 23};
+  EXPECT_EQ(bp::dex2oat_code_units(m, estimated), 23u);
+  EXPECT_EQ(bp::uncompilable_reason(m, estimated),
+            bp::UncompilableReason::kNone);
+}
+
+// A `const-string` counts as the 2-unit `const-string` lowering emits. The dex
+// holds the 3-unit `const-string/jumbo` only for a string whose index there
+// does not fit 16 bits, which is decided when the dex is written, so the gate
+// admits such a method rather than drop one dex2oat compiles: 3,334 loads of
+// one string and a `return-void` are 6,669 code units, while as
+// `const-string/jumbo` they would be 10,003, over the default limit.
+TEST_F(BaselineProfileTest, huge_method_gate_counts_const_string_as_emitted) {
+  auto* m = create_method_with_body(
+      "many_strings",
+      repeated_body("(const-string \"s\") (move-result-pseudo-object v0)",
+                    3334));
+  const bp::Dex2oatModel allocated{.registers_allocated = true};
+
+  EXPECT_EQ(bp::dex2oat_code_units(m, allocated), 6669u);
+  EXPECT_EQ(bp::uncompilable_reason(m, allocated),
+            bp::UncompilableReason::kNone);
 }
 
 // ART's IsHugeMethod is a strict `>`, so a method sitting exactly on the
@@ -293,6 +403,28 @@ TEST_F(BaselineProfileTest, topoff_picks_the_smallest_methods) {
   EXPECT_EQ(selection.candidates, 4u);
   EXPECT_EQ(names_of(selection.methods),
             (std::vector<std::string>{"LMulti;.y:()V", "LMulti;.z:()V"}));
+}
+
+// After register allocation, top-off ranks methods by the size the backend
+// emits. `consts` is 7 code units by `IRInstruction::size` and 3 in the dex
+// (two `const/4` and a `return-void`); `wide_move` is 5 and 4 (`const/4`,
+// `move-object/from16` and `return-void`). So the smaller method in the dex
+// wins only once registers are allocated.
+TEST_F(BaselineProfileTest, topoff_ranks_by_emitted_size) {
+  auto* consts = create_method_with_body(
+      "consts", "((const v0 0) (const v1 0) (return-void))");
+  auto* wide_move = create_method_with_body(
+      "wide_move", "((const v3 0) (move-object v20 v3) (return-void))");
+
+  bp::BaselineProfile profile;
+  const bp::Dex2oatModel allocated{.registers_allocated = true};
+  auto selection = bp::select_smallest_topoff_methods(scope(), profile,
+                                                      /* count */ 1, allocated);
+  EXPECT_EQ(names_of(selection.methods), names_of({consts}));
+
+  auto estimated = bp::select_smallest_topoff_methods(
+      scope(), profile, /* count */ 1, bp::Dex2oatModel{});
+  EXPECT_EQ(names_of(estimated.methods), names_of({wide_move}));
 }
 
 TEST_F(BaselineProfileTest, topoff_skips_methods_already_in_the_profile) {
@@ -663,6 +795,24 @@ TEST_F(BaselineProfileTest, startup_classes_up_to_the_marker) {
   EXPECT_EQ(profile.classes.count(type_class(first->get_class())), 1);
   EXPECT_EQ(profile.classes.count(type_class(after->get_class())), 0);
   EXPECT_EQ(profile.startup_classes.size(), 2);
+}
+
+// A startup class outside the scope, such as one a pass merged into its
+// subclass, still has a definition but is not in the app: neither it nor its
+// methods enter the profile.
+TEST_F(BaselineProfileTest, startup_classes_only_from_the_scope) {
+  auto* in_scope = create_method("in_scope", ACC_PUBLIC | ACC_STATIC, 3);
+  auto* removed = create_method("removed", ACC_PUBLIC | ACC_STATIC, 3);
+  Scope scope{type_class(in_scope->get_class())};
+  auto [_, profiles] = get_profiles_with_startup_classes(
+      scope, "betamap", /* use_final_redex_generated_profile */ true,
+      {show(in_scope->get_class()), show(removed->get_class())},
+      bp::Dex2oatModel{.registers_allocated = true});
+  const auto& profile = profiles.at("betamap");
+  EXPECT_EQ(profile.methods.count(in_scope), 1);
+  EXPECT_EQ(profile.methods.count(removed), 0);
+  EXPECT_EQ(profile.classes.count(type_class(removed->get_class())), 0);
+  EXPECT_EQ(profile.startup_class_methods, 1);
 }
 
 TEST_F(BaselineProfileTest, startup_classes_skip_uncompilable_methods) {

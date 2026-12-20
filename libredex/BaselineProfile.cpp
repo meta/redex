@@ -21,6 +21,7 @@
 #include "GlobalConfig.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
+#include "InstructionLowering.h"
 #include "MethodUtil.h"
 #include "Show.h"
 #include "StableClassKey.h"
@@ -47,11 +48,18 @@ Dex2oatModel get_dex2oat_model(const ConfigFiles& conf,
                       .registers_allocated = registers_allocated};
 }
 
-uint32_t dex2oat_code_units(DexMethod* method, const Dex2oatModel&) {
+uint32_t dex2oat_code_units(DexMethod* method, const Dex2oatModel& dex2oat) {
   auto* code = method->get_code();
   if (code == nullptr) {
     return 0;
   }
+  if (dex2oat.registers_allocated) {
+    return static_cast<uint32_t>(
+        instruction_lowering::emitted_code_units(method));
+  }
+  // Before register allocation, an estimate: every instruction in the form
+  // `IRInstruction::size` assumes, and one code unit per goto the CFG's layout
+  // needs.
   auto code_units = code->estimate_code_units();
   if (code->cfg_built()) {
     code_units += code->cfg().get_size_adjustment();
@@ -80,6 +88,7 @@ uint32_t dex2oat_code_units_before_unreachable_lowering(DexMethod* method) {
       code->cfg_built()
           ? method::count_opcode_of_types(code->cfg(), unreachable)
           : method::count_opcode_of_types(*code, unreachable);
+  // UnreachableLoweringPass runs before register allocation.
   return dex2oat_code_units(method, Dex2oatModel{}) +
          lowered_unreachable_extra_code_units() * unreachables;
 }
@@ -167,8 +176,8 @@ uint32_t registers_of(const DexMethod* method) {
                            : code->get_registers_size();
 }
 
-TopOffRank topoff_rank(DexMethod* method, const Dex2oatModel& dex2oat) {
-  return TopOffRank{dex2oat_code_units(method, dex2oat),
+TopOffRank topoff_rank(DexMethod* method, uint32_t code_units) {
+  return TopOffRank{code_units,
                     static_cast<uint8_t>(returns_void(method) ? 0 : 1),
                     registers_of(method)};
 }
@@ -193,14 +202,15 @@ TopOffSelection select_smallest_topoff_methods(
       if (baseline_profile.methods.count(method) != 0) {
         continue;
       }
-      if (uncompilable_reason(method, dex2oat) != UncompilableReason::kNone) {
+      auto facts = compute_dex2oat_facts(method, dex2oat);
+      if (facts.reason != UncompilableReason::kNone) {
         continue;
       }
       if (excluded != nullptr && excluded->count(method) != 0) {
         excluded_candidates.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
-      eligible.emplace(method, topoff_rank(method, dex2oat));
+      eligible.emplace(method, topoff_rank(method, facts.code_units));
     }
   });
   selection.candidates = eligible.size();
@@ -307,6 +317,7 @@ size_t apply_forced_method_flags(const Scope& scope, BaselineProfile* profile) {
 namespace {
 
 void add_startup_class_methods(const std::vector<std::string>& interdexorder,
+                               const UnorderedSet<DexClass*>& classes_in_scope,
                                const Dex2oatModel& dex2oat,
                                BaselineProfile* baseline_profile) {
   std::vector<DexClass*> coldstart_classes;
@@ -319,7 +330,11 @@ void add_startup_class_methods(const std::vector<std::string>& interdexorder,
     DexType* type = DexType::get_type(entry);
     if (type != nullptr) {
       auto* coldstart_class = type_class(type);
-      if (coldstart_class != nullptr) {
+      // A class a pass removed, such as one merged into its subclass, still
+      // has a definition but is not in the app. Register allocation may have
+      // skipped its methods, so their size after it is unknown.
+      if (coldstart_class != nullptr &&
+          classes_in_scope.contains(coldstart_class)) {
         coldstart_classes.push_back(coldstart_class);
         if (baseline_profile->classes.insert(coldstart_class).second) {
           baseline_profile->startup_classes.insert(coldstart_class);
@@ -531,7 +546,8 @@ get_baseline_profiles(
     const bool is_default = config_name == DEFAULT_BASELINE_PROFILE_CONFIG_NAME;
     if (!is_default || config.options.use_final_redex_generated_profile) {
       if (config.options.include_all_startup_classes) {
-        add_startup_class_methods(coldstart_classes, dex2oat, &res);
+        add_startup_class_methods(coldstart_classes, class_candidates, dex2oat,
+                                  &res);
       }
       if (is_default) {
         baseline_profiles[config_name] = res;

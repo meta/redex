@@ -200,13 +200,18 @@ class WholeProgramState {
    * Returns our best approximation of the field value.
    *
    * Bottom means that the field holds no value once initialized. For an
-   * instance field, no reachable code writes it, and every constructor writes
-   * it before any read, so no read of it completes normally.
-   * Relies on L17, L18: neither a racy read nor an object created without a
-   * constructor exposes the field's default. A static field's value, Bottom
-   * included, describes it after its class initializer completes, joined with
-   * what code the initializer runs may read from it earlier (see
-   * analyze_clinits).
+   * instance field, Bottom means that the analysis found no value a read of
+   * it can return normally. The analysis starts a field that every
+   * constructor writes before any read at Bottom and joins in the values it
+   * records for that field. Bottom does not prove that no constructor runs.
+   * Relies on L17 (specbreaker.md): Redex excludes the initial default write
+   * as a source for a racy read of such an instance field. For a `long` or
+   * `double` field, the exclusion applies to each 32-bit half (JLS 17.7).
+   * Relies on L18: for such a field, Redex also disregards the default that an
+   * object created without a constructor would expose. A static field's value,
+   * Bottom included, describes it after its class initializer completes, joined
+   * with the values that code run by the initializer may read from it before
+   * that point (see analyze_clinits).
    *
    * For a non-volatile long or double field, the value also covers what a read
    * that races with a write can see: halves of two different stored values

@@ -170,9 +170,13 @@ void initialize_ifields(
     }
     // For instance fields that every constructor stores before any read, code
     // ordered after a constructor's store cannot see the initial 0 value, so we
-    // don't include it. A read that races with construction could see it, and
-    // so could a read of an object created without a constructor; Redex assumes
-    // neither happens, relying on L17, L18.
+    // don't include it. Relies on L17 (specbreaker.md): a read that races with
+    // construction could still see that initial value, and Redex assumes that
+    // it does not. For a `long` or `double` field, Redex also assumes that such
+    // a read takes neither 32-bit half from that initial value (JLS 17.7). A 0
+    // that the program stores is still included. Relies on
+    // L18: for these fields, Redex also disregards the initial value that an
+    // object created without a constructor would hold.
     auto value = definitely_assigned_ifields.count(field) != 0u
                      ? SignedConstantDomain::bottom()
                      : SignedConstantDomain(0);

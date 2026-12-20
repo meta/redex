@@ -325,10 +325,15 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * based on which constructor was used when initializing the instance. So
  * we are only considering class with only one <init>.
  *
- * The recorded values are those at the end of the constructor.
- * Relies on L17, L18: no read outside the constructor sees a field's default
- * value, neither a racy read nor a read of an object created without a
- * constructor.
+ * The recorded values are those at the end of the constructor. Where one is a
+ * constant, reads elsewhere that the pass can replace get that constant. Relies
+ * on L17 (specbreaker.md): synchronization can rule out the exit constant for a
+ * particular racy read, but the pass still replaces the read with it. When this
+ * pass simplifies another class's constructor, it can also keep a racy read of
+ * the field in place but remove a branch for the default or an overwritten
+ * value that the read can still return. Relies on L18: for these fields, Redex
+ * disregards the default that an object created without a constructor would
+ * expose.
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,

@@ -34,7 +34,8 @@ class RClassReader;
  * on A) makes B the candidate to merge into A, provided nothing references B;
  * with no reference to A, A is the candidate to merge into B.
  * `collect_can_merge` lists the remaining conditions on a pair, and later
- * checks, such as both classes having a `<clinit>`, can still drop it.
+ * checks, such as both classes having a `<clinit>`, or C having a `<clinit>`
+ * that may have an effect outside C, can still drop it.
  */
 class VerticalMergingPass : public Pass {
  public:

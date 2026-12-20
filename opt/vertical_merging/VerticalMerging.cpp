@@ -24,6 +24,7 @@
 #include "LiveRange.h"
 #include "MethodUtil.h"
 #include "PassManager.h"
+#include "Purity.h"
 #include "RClass.h"
 #include "Resolver.h"
 #include "Show.h"
@@ -725,6 +726,34 @@ void remove_both_have_clinit(ClassMap* mergeable_to_merger) {
 }
 
 /**
+ * A merge can run the subclass's static initializer in executions where the
+ * input initializes only the superclass. If the superclass is kept, it gains
+ * that initializer. If the subclass is kept, uses of the superclass's static
+ * members now initialize the subclass.
+ *
+ * Keeps L22: a pair is not merged when `clinit_may_have_side_effects` reports
+ * that the subclass's initializer may have an effect outside its class.
+ * Relies on L02 for an initializer without such an effect: only when it runs
+ * changes. The check can refuse a safe merge: the analysis also reports the
+ * effects of superclass initializers, and the input may never initialize the
+ * superclass without the subclass.
+ */
+void remove_pairs_whose_subclass_clinit_may_have_side_effects(
+    ClassMap* mergeable_to_merger) {
+  const auto pure_methods = get_pure_methods();
+  unordered_erase_if(*mergeable_to_merger, [&](const auto& pair) {
+    const auto& [mergeable, merger] = pair;
+    const auto* subclass =
+        mergeable->get_super_class() == merger->get_type() ? mergeable : merger;
+    return subclass->get_clinit() != nullptr &&
+           method::clinit_may_have_side_effects(
+               subclass, /* allow_benign_method_invocations */ false,
+               /* clinit_has_no_side_effects */ nullptr,
+               /* non_true_virtuals */ nullptr, &pure_methods) != nullptr;
+  });
+}
+
+/**
  * Remove pair of classes from merging if there are potentially name collision
  * for static method that can't be renamed.
  */
@@ -1172,7 +1201,10 @@ void VerticalMergingPass::move_methods(DexClass* from_cls,
       // We have removed pairs that both have clinit, so we can just move
       // clinit to target class.
       // Relies on L02: the moved <clinit> runs when the merged class
-      // initializes, which can change when it runs.
+      // initializes, which can change when it runs. A pair is not merged when
+      // the static initializer analysis reports that the subclass's <clinit>
+      // may have an effect outside its class
+      // (`remove_pairs_whose_subclass_clinit_may_have_side_effects`).
       auto* target_method_ref = DexMethod::get_method(
           target_cls_type, method->get_name(), method->get_proto());
       if (target_method_ref != nullptr) {
@@ -1298,6 +1330,8 @@ size_t VerticalMergingPass::merge_round(
       scope, *ch, xstores, dont_merge_status, &num_single_extend);
 
   remove_both_have_clinit(&mergeable_to_merger);
+  remove_pairs_whose_subclass_clinit_may_have_side_effects(
+      &mergeable_to_merger);
   remove_unrenamable_collisions(&mergeable_to_merger);
   remove_nonvirtual_calls_of_dropped_methods(scope, &mergeable_to_merger);
   resolve_virtual_calls_to_merger(scope, mergeable_to_merger);

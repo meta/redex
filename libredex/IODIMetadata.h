@@ -10,6 +10,7 @@
 #include "DeterministicContainers.h"
 #include "DexClass.h"
 #include "DexStore.h"
+#include "IODIPlan.h"
 
 // This class contains the infra required to use IODI (instruction based
 // debug information). The infra includes the following:
@@ -44,6 +45,10 @@ class IODIMetadata {
   };
   IODILayerMode layer_mode{IODILayerMode::kFull};
 
+  // Prices a byte of an IODI program against a byte of normal debug info when
+  // the debug program plan (iodi::plan_programs) picks which methods use IODI.
+  double program_byte_weight{iodi::kDefaultProgramByteWeight};
+
   static IODILayerMode parseLayerMode(const std::string& v);
 
   // We can initialize this guy for free. If this feature is enabled then
@@ -51,11 +56,13 @@ class IODIMetadata {
   IODIMetadata() {}
 
   // Android builds with min_sdk >= 26 don't need IODI to emit debug info
-  explicit IODIMetadata(uint32_t min_sdk,
-                        IODILayerMode layer_mode = IODILayerMode::kFull)
-      : min_sdk{min_sdk} {
-    this->layer_mode = layer_mode;
-  }
+  explicit IODIMetadata(
+      uint32_t min_sdk,
+      IODILayerMode layer_mode = IODILayerMode::kFull,
+      double program_byte_weight = iodi::kDefaultProgramByteWeight)
+      : min_sdk{min_sdk},
+        layer_mode{layer_mode},
+        program_byte_weight{program_byte_weight} {}
 
   // This fills the internal map of stack trace name -> method. This must be
   // called after the last pass and before anything starts to get lowered.

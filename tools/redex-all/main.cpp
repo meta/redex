@@ -9,6 +9,7 @@
 #include <json/value.h>
 #include <json/writer.h>
 
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -56,6 +57,7 @@
 #include "DuplicateClasses.h"
 #include "GlobalConfig.h"
 #include "IODIMetadata.h"
+#include "IODIPlan.h"
 #include "InstructionLowering.h"
 #include "JarLoader.h"
 #include "JemallocUtil.h"
@@ -1759,11 +1761,20 @@ void redex_backend(ConfigFiles& conf,
   UnorderedMap<DexCode*, std::vector<DebugLineItem>> code_debug_lines;
 
   auto iodi_metadata = [&]() {
-    auto val = conf.get_json_config().get("iodi_layer_mode", Json::Value());
+    const auto& json = conf.get_json_config();
+    auto val = json.get("iodi_layer_mode", Json::Value());
+    auto weight = json.get("iodi_program_byte_weight", Json::Value());
+    const double program_byte_weight =
+        weight.isNull() ? iodi::kDefaultProgramByteWeight : weight.asDouble();
+    always_assert_log(
+        std::isfinite(program_byte_weight) && program_byte_weight >= 0,
+        "iodi_program_byte_weight must be finite and not negative, got %f",
+        program_byte_weight);
     return IODIMetadata(redex_options.min_sdk,
                         val.isNull()
                             ? IODIMetadata::IODILayerMode::kFull
-                            : IODIMetadata::parseLayerMode(val.asString()));
+                            : IODIMetadata::parseLayerMode(val.asString()),
+                        program_byte_weight);
   }();
 
   std::set<uint32_t> signatures;

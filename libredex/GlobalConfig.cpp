@@ -8,6 +8,7 @@
 #include "GlobalConfig.h"
 
 #include "Debug.h"
+#include "IODIPlan.h"
 #include <utility>
 
 void InlinerConfig::bind_config() {
@@ -328,6 +329,7 @@ void GlobalConfig::bind_config() {
   std::unordered_map<std::string, std::string> string_map_param;
   std::vector<std::string> string_vector_param;
   uint32_t uint32_param;
+  double double_param;
   Json::Value json_param;
   // Sorted alphabetically
   bind("agg_method_stats_files", {}, string_vector_param);
@@ -365,6 +367,15 @@ void GlobalConfig::bind_config() {
   bind("iodi_layer_mode", "full", string_param,
        "IODI layer mode. One of \"full\", \"skip-layer-0-at-api-26\" or "
        "\"always-skip-layer-0\"");
+  bind("iodi_program_byte_weight", iodi::kDefaultProgramByteWeight,
+       double_param,
+       "What one byte of a shared IODI debug program costs against one byte "
+       "of a method's own debug info when the dex writer picks which "
+       "methods use IODI. Must be finite and not negative; 1.0 counts both "
+       "as written. IODI program entries are one repeated byte, so an app "
+       "whose dex ships compressed pays far less for them and can set a "
+       "value below 1. At 0 the plan ignores program bytes; the dexlayout "
+       "limits still apply.");
   bind("force_single_dex", false, bool_param);
   bind("emit_incoming_hashes", false, bool_param);
   bind("emit_outgoing_hashes", false, bool_param);

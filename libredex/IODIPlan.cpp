@@ -8,6 +8,7 @@
 #include "IODIPlan.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -50,8 +51,13 @@ Plan plan_programs(std::span<const uint32_t> method_sizes,
                    uint32_t param_size,
                    uint32_t line_start,
                    bool requires_iodi_programs,
-                   size_t max_inflated_size) {
+                   size_t max_inflated_size,
+                   double program_byte_weight) {
   always_assert(method_sizes.size() == normal_debug_sizes.size());
+  always_assert_log(
+      std::isfinite(program_byte_weight) && program_byte_weight >= 0,
+      "IODI program byte weight must be finite and not negative, got %f",
+      program_byte_weight);
   const size_t num_methods = method_sizes.size();
   Plan plan;
   plan.program_of_method.assign(num_methods, Plan::kNoProgram);
@@ -97,6 +103,7 @@ Plan plan_programs(std::span<const uint32_t> method_sizes,
   size_t suffix_normal_size = 0;
   size_t best_first = num_methods;
   size_t best_size = total_normal_size;
+  auto best_cost = static_cast<double>(total_normal_size);
   always_assert_log(
       std::is_sorted(method_sizes.begin(), method_sizes.end(),
                      std::greater<>{}),
@@ -130,16 +137,20 @@ Plan plan_programs(std::span<const uint32_t> method_sizes,
     if (suffix_footprint[i] > max_inflated_size) {
       continue;
     }
-    const size_t total_size =
-        total_normal_size - suffix_normal_size + suffix_program_size[i];
-    if (total_size < best_size) {
-      best_size = total_size;
+    const size_t excluded_size = total_normal_size - suffix_normal_size;
+    const double cost =
+        static_cast<double>(excluded_size) +
+        program_byte_weight * static_cast<double>(suffix_program_size[i]);
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_size = excluded_size + suffix_program_size[i];
       best_first = i;
     }
   }
 
   plan.first_iodi_index = best_first;
   plan.total_debug_size = best_size;
+  plan.cost = best_cost;
   for (size_t i = best_first; i < num_methods; i = next_start[i]) {
     const auto users = static_cast<uint32_t>(next_start[i] - i);
     plan.programs.push_back(

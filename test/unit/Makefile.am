@@ -254,6 +254,7 @@ check_PROGRAMS = \
     unreachable_lowering_pass_test \
     up_code_motion_test \
     used_vars_test \
+    vertical_merging_no_optimizations_test \
     virtual_merging_test \
     virtual_scopes_test \
     walkers_test \
@@ -833,6 +834,8 @@ up_code_motion_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 used_vars_test_SOURCES = object-sensitive-dce/UsedVarsTest.cpp
 used_vars_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+vertical_merging_no_optimizations_test_SOURCES = VerticalMergingNoOptimizationsTest.cpp
 
 virtual_merging_test_SOURCES = VirtualMergingTest.cpp
 

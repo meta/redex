@@ -1744,4 +1744,202 @@ bool matches(const KeepSpec& ks, const DexClass* c) {
 
 } // namespace testing
 
+namespace detail {
+
+namespace {
+
+template <class DexEntity>
+bool resolve_keep_matches(DexEntity* entity,
+                          const std::vector<KeepMatch>& keeps,
+                          bool forbid_obfuscation) {
+  if (keeps.empty()) {
+    return false;
+  }
+  const bool was_deletable = can_delete(entity);
+  const bool had_keep = impl::KeepState::has_keep(entity);
+  bool allow_shrinking = !had_keep || impl::KeepState::allowshrinking(entity);
+  bool allow_obfuscation =
+      (!had_keep || impl::KeepState::allowobfuscation(entity)) &&
+      !forbid_obfuscation;
+  bool any_includedescriptorclasses = false;
+  bool any_regular_root = false;
+
+  for (const auto& match : keeps) {
+    always_assert(match.spec != nullptr);
+    const KeepSpec& spec = *match.spec;
+    if (!spec.allowshrinking) {
+      allow_shrinking = false;
+      if (!match.is_blanket_native) {
+        any_regular_root = true;
+      }
+    }
+    if (!spec.allowobfuscation) {
+      allow_obfuscation = false;
+    }
+    if (match.source == KeepMatchSource::Direct &&
+        spec.includedescriptorclasses) {
+      any_includedescriptorclasses = true;
+    }
+  }
+
+  if (allow_shrinking) {
+    impl::KeepState::set_allowshrinking(entity);
+  } else {
+    impl::KeepState::unset_allowshrinking(entity);
+  }
+  if (allow_obfuscation) {
+    impl::KeepState::set_allowobfuscation(entity);
+  } else {
+    impl::KeepState::unset_allowobfuscation(entity);
+  }
+  if (any_includedescriptorclasses) {
+    impl::KeepState::set_includedescriptorclasses(entity);
+  }
+
+  for (const auto& match : keeps) {
+    impl::KeepState::set_has_keep(
+        entity, (match.origin != nullptr) ? match.origin : match.spec);
+  }
+
+  return was_deletable && !can_delete(entity) && !any_regular_root;
+}
+
+template <class SetFn, class UnsetFn>
+void resolve_assume_values(const std::vector<AssumeValueMatch>& assume_values,
+                           const DexType* value_type,
+                           SetFn&& set_fn,
+                           UnsetFn&& unset_fn) {
+  if (assume_values.empty()) {
+    return;
+  }
+  std::vector<const AssumeValueMatch*> ordered;
+  ordered.reserve(assume_values.size());
+  for (const auto& entry : assume_values) {
+    ordered.push_back(&entry);
+  }
+  std::stable_sort(ordered.begin(), ordered.end(),
+                   [](const AssumeValueMatch* a, const AssumeValueMatch* b) {
+                     return a->order < b->order;
+                   });
+
+  std::optional<AssumeReturnValue> resolved;
+  for (const auto* entry : ordered) {
+    switch (entry->value.value_type) {
+    case AssumeReturnValue::ValueBool:
+      always_assert(type::is_boolean(value_type));
+      if (!resolved) {
+        resolved = entry->value;
+      }
+      break;
+    case AssumeReturnValue::ValueNull:
+      // A primitive or void member cannot hold null; the rule gives it no
+      // value (clearing any earlier assumed value).
+      if (type::is_object(value_type)) {
+        if (!resolved) {
+          resolved = entry->value;
+        }
+      } else {
+        resolved.reset();
+      }
+      break;
+    case AssumeReturnValue::ValueNone:
+      resolved.reset();
+      break;
+    }
+  }
+  if (resolved) {
+    set_fn(*resolved);
+  } else {
+    unset_fn();
+  }
+}
+
+} // namespace
+
+void resolve_class_matches(DexClass* cls, const ClassMatchSet& matches) {
+  if (matches.whyareyoukeeping) {
+    cls->rstate.set_whyareyoukeeping();
+  }
+  if (resolve_keep_matches(cls, matches.keeps,
+                           /* forbid_obfuscation */ false)) {
+    g_redex->blanket_native_root_classes.insert(cls);
+  }
+  if (cls->rstate.report_whyareyoukeeping()) {
+    for (const auto& match : matches.keeps) {
+      if (match.source == KeepMatchSource::Descriptor) {
+        TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(cls),
+              show_keep(*match.spec).c_str());
+      } else {
+        TRACE(
+            PGR, 2, "whyareyoukeeping Class %s kept by %s",
+            java_names::internal_to_external(cls->get_deobfuscated_name().str())
+                .c_str(),
+            show_keep(*match.spec).c_str());
+      }
+    }
+  }
+  if (matches.keep_annotation) {
+    impl::KeepState::set_has_keep(cls, keep_reason::ANNO);
+    if (cls->rstate.report_whyareyoukeeping()) {
+      TRACE(PGR,
+            2,
+            "whyareyoukeeping Class %s kept because it is an annotation "
+            "class\n",
+            java_names::internal_to_external(
+                cls->get_deobfuscated_name_or_empty())
+                .c_str());
+    }
+  }
+}
+
+void resolve_field_matches(DexField* field, const MemberMatchSet& matches) {
+  if (matches.whyareyoukeeping) {
+    field->rstate.set_whyareyoukeeping();
+  }
+  resolve_keep_matches(field, matches.keeps, /* forbid_obfuscation */ false);
+  if (field->rstate.report_whyareyoukeeping()) {
+    for (const auto& match : matches.keeps) {
+      TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(field),
+            show_keep(*match.spec).c_str());
+    }
+  }
+  if (matches.assume_no_side_effects) {
+    field->rstate.set_assumenosideeffects();
+  }
+  resolve_assume_values(
+      matches.assume_values,
+      field->get_type(),
+      [field](AssumeReturnValue& val) { g_redex->set_field_value(field, val); },
+      [field]() { g_redex->unset_field_value(field); });
+}
+
+void resolve_method_matches(DexMethod* method, const MemberMatchSet& matches) {
+  if (matches.whyareyoukeeping) {
+    method->rstate.set_whyareyoukeeping();
+  }
+  const bool is_init = method->get_name()->str() == "<init>";
+  if (resolve_keep_matches(method, matches.keeps,
+                           /* forbid_obfuscation */ is_init)) {
+    g_redex->blanket_native_root_methods.insert(method);
+  }
+  if (method->rstate.report_whyareyoukeeping()) {
+    for (const auto& match : matches.keeps) {
+      TRACE(PGR, 2, "whyareyoukeeping %s kept by %s", SHOW(method),
+            show_keep(*match.spec).c_str());
+    }
+  }
+  if (matches.assume_no_side_effects) {
+    method->rstate.set_assumenosideeffects();
+  }
+  resolve_assume_values(
+      matches.assume_values,
+      method->get_proto()->get_rtype(),
+      [method](AssumeReturnValue& val) {
+        g_redex->set_return_value(method, val);
+      },
+      [method]() { g_redex->unset_return_value(method); });
+}
+
+} // namespace detail
+
 } // namespace keep_rules

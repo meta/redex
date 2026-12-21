@@ -983,32 +983,61 @@ inline void visit_all_leafs(
   }
 }
 
+// The binary operations below (`merge_trees`, `intersect_trees` and
+// `diff_trees`) call `leaf_combine(left, right)` with the leaf of their left
+// operand `s` first and the leaf of their right operand `t` second, whichever
+// tree they update, so that the combining function need not be commutative (a
+// widening or a narrowing is not). They do not call it where they know the
+// result without it, e.g. for a subtree that both operands share.
+
+// Combines `left` with `right`, updating `left`.
 template <typename IntegerType, typename Value, typename LeafCombine>
 inline intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> combine_leafs(
     LeafCombine&& leaf_combine,
-    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> other,
-    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> leaf) {
+    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> left,
+    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> right) {
   return update_leaf(
       [leaf_combine = fwd_capture(std::forward<LeafCombine>(leaf_combine)),
-       &other](auto leaf) mutable {
-        return leaf_combine.get()(std::move(leaf), std::move(other));
+       &right](auto left) mutable {
+        return leaf_combine.get()(std::move(left), std::move(right));
       },
-      std::move(leaf));
+      std::move(left));
 }
 
+// Combines the leaf at the key of `right` in `left_tree` with `right`,
+// updating `left_tree`.
 template <typename IntegerType, typename Value, typename LeafCombine>
-inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> combine_leafs_by_key(
+inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>
+combine_right_leaf_into_left_tree(
     LeafCombine&& leaf_combine,
-    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> other,
-    IntegerType key,
-    const intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>& tree) {
+    const intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>& left_tree,
+    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> right) {
+  const auto key = right->key();
   return update_leaf_by_key(
       [leaf_combine = fwd_capture(std::forward<LeafCombine>(leaf_combine)),
-       &other](auto leaf) mutable {
-        return leaf_combine.get()(std::move(leaf), std::move(other));
+       &right](auto left) mutable {
+        return leaf_combine.get()(std::move(left), std::move(right));
       },
       key,
-      tree);
+      left_tree);
+}
+
+// Combines `left` with the leaf at its key in `right_tree`, updating
+// `right_tree`.
+template <typename IntegerType, typename Value, typename LeafCombine>
+inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>
+combine_left_leaf_into_right_tree(
+    LeafCombine&& leaf_combine,
+    intrusive_ptr<PatriciaTreeLeaf<IntegerType, Value>> left,
+    const intrusive_ptr<PatriciaTreeNode<IntegerType, Value>>& right_tree) {
+  const auto key = left->key();
+  return update_leaf_by_key(
+      [leaf_combine = fwd_capture(std::forward<LeafCombine>(leaf_combine)),
+       &left](auto right) mutable {
+        return leaf_combine.get()(std::move(left), std::move(right));
+      },
+      key,
+      right_tree);
 }
 
 template <typename IntegerType, typename Value, typename LeafCombine>
@@ -1029,15 +1058,15 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> merge_trees(
   // Otherwise, if s and t are both leaves, we would end up inserting s into t.
   // This would violate the assumptions required by `reference_equals()`.
   if (t->is_leaf()) {
-    auto t_leaf =
-        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(t);
-    const auto t_key = t_leaf->key();
-    return combine_leafs_by_key(leaf_combine, std::move(t_leaf), t_key, s);
+    return combine_right_leaf_into_left_tree(
+        leaf_combine,
+        s,
+        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(t));
   } else if (s->is_leaf()) {
-    auto s_leaf =
-        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s);
-    const auto s_key = s_leaf->key();
-    return combine_leafs_by_key(leaf_combine, std::move(s_leaf), s_key, t);
+    return combine_left_leaf_into_right_tree(
+        leaf_combine,
+        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s),
+        t);
   }
   const auto* s_branch = s->as_branch();
   const auto* t_branch = t->as_branch();
@@ -1137,8 +1166,8 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> intersect_trees(
     } else {
       return combine_leafs(
           leaf_combine,
-          std::move(key_in_t),
-          boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s));
+          boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s),
+          std::move(key_in_t));
     }
   } else if (const auto* t_leaf = t->as_leaf()) {
     auto key_in_s = clone_leaf_pointer_by_key(t_leaf->key(), s);
@@ -1203,14 +1232,14 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> diff_trees(
     } else {
       return combine_leafs(
           leaf_combine,
-          std::move(key_in_t),
-          boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s));
+          boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(s),
+          std::move(key_in_t));
     }
   } else if (t->is_leaf()) {
-    auto t_leaf =
-        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(t);
-    const auto t_key = t_leaf->key();
-    return combine_leafs_by_key(leaf_combine, std::move(t_leaf), t_key, s);
+    return combine_right_leaf_into_left_tree(
+        leaf_combine,
+        s,
+        boost::static_pointer_cast<PatriciaTreeLeaf<IntegerType, Value>>(t));
   }
   const auto* s_branch = s->as_branch();
   const auto* t_branch = t->as_branch();

@@ -829,7 +829,10 @@ void remove_nonvirtual_calls_of_dropped_methods(const Scope& scope,
 }
 
 /**
- * A field that cannot be renamed keeps its type and its class from being merged
+ * Merging retypes every field of the mergeable's type and moves the
+ * mergeable's fields to the class it merges into. A field whose keep rules do
+ * not allow that (`keep_allows_changes`), such as one kept with
+ * `-keep,allowobfuscation`, keeps its type and its class from being merged
  * away. A static field's value can name classes as class literals and
  * type-like strings, like code does.
  */
@@ -846,7 +849,7 @@ size_t record_field_reference(const Scope& scope,
           strings, record_type_like_string_refs, dont_merge_status);
       record_method_handle_values(*value, dont_merge_status);
     }
-    if (!can_rename(field)) {
+    if (!keep_allows_changes(field)) {
       record_dont_merge_state(field->get_type(), kConditional,
                               dont_merge_status);
       record_dont_merge_state(field->get_class(), kConditional,

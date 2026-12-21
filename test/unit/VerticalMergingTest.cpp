@@ -348,6 +348,61 @@ TEST_F(VerticalMergingTest, keepsAbstractSubclassWithNativeMethod) {
 
 namespace {
 
+// Java: `class Holder { Base e; }`.
+DexClass* create_holder() {
+  ClassCreator creator(DexType::make_type("Lcom/redextest/Holder;"));
+  creator.set_super(type::java_lang_Object());
+  auto* field =
+      DexField::make_field("Lcom/redextest/Holder;.e:Lcom/redextest/Base;")
+          ->make_concrete(ACC_PUBLIC);
+  creator.add_field(field);
+  return creator.create();
+}
+
+void apply_keep_rule(const Scope& scope, const std::string& rule) {
+  const ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  keep_rules::ProguardConfiguration pg_config;
+  std::istringstream rules(rule);
+  keep_rules::proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                     pg_config,
+                                     /* keep_all_annotation_classes */ false);
+}
+
+} // namespace
+
+// Without a keep rule, the field's type follows `Base` into `Impl`.
+TEST_F(VerticalMergingTest, retypesFieldWithoutKeepRule) {
+  auto* holder = create_holder();
+  auto* field = holder->get_ifields().front();
+
+  EXPECT_EQ(run_pass_on({base, impl, holder, create_user(kNewImpl)}), 3);
+  EXPECT_EQ(field->get_type(), impl->get_type());
+}
+
+// `-keep,allowobfuscation` lets `Holder.e` be renamed but keeps it, so
+// reflection may still find it without its name, for example a serializer
+// that walks `getDeclaredFields()` and reads `getType()`. Its type must stay
+// `Base`, not become `Impl`.
+TEST_F(VerticalMergingTest, keepsTypeOfKeptObfuscatableField) {
+  auto* holder = create_holder();
+  auto* field = holder->get_ifields().front();
+  auto* user = create_user(kNewImpl);
+  apply_keep_rule({base, impl, holder, user},
+                  "-keep,allowobfuscation class com.redextest.Holder { "
+                  "com.redextest.Base e; }");
+  ASSERT_TRUE(root(field));
+  ASSERT_TRUE(can_rename(field));
+
+  run_pass_on({base, impl, holder, user});
+
+  EXPECT_EQ(field->get_type(), base->get_type());
+}
+
+namespace {
+
 // Every place a class literal can name a class `X`.
 enum class Site {
   kConstClass, // `const-class` in code

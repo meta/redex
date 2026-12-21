@@ -11,6 +11,8 @@
 #include <gtest/gtest.h>
 #include <initializer_list>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <boost/concept/assert.hpp>
 #include <boost/concept_check.hpp>
@@ -209,6 +211,71 @@ TEST(PatriciaTreeMapTest, difference) {
                 .get_difference_with(substract,
                                      create_pt_map({{2, 1}, {4, 1}, {6, 1}})),
             create_pt_map({{1, 3}, {3, 3}, {5, 3}}));
+}
+
+TEST(PatriciaTreeMapTest, combiningFunctionKeepsOperandOrder) {
+  // `x.union_with(f, y)` and `x.intersection_with(f, y)` call `f` with the
+  // value of x first and the value of y second, whatever the shapes of the
+  // two trees. `keep_left` keeps its first argument unless that is 0, the
+  // default: it is idempotent, has 0 as its identity on both sides, never
+  // returns 0 for two non-zero values, and shows the order: the result is 1
+  // from x, not 2 from y.
+  auto keep_left = [](uint32_t x, uint32_t y) -> uint32_t {
+    return x != 0 ? x : y;
+  };
+
+  // Both maps are leaves.
+  EXPECT_EQ(create_pt_map({{1, 1}}).get_union_with(keep_left,
+                                                   create_pt_map({{1, 2}})),
+            create_pt_map({{1, 1}}));
+  EXPECT_EQ(create_pt_map({{1, 1}}).get_intersection_with(
+                keep_left, create_pt_map({{1, 2}})),
+            create_pt_map({{1, 1}}));
+
+  // lhs is a branch, rhs is a leaf.
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 3}})
+                .get_union_with(keep_left, create_pt_map({{1, 2}})),
+            create_pt_map({{1, 1}, {2, 3}}));
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 3}})
+                .get_intersection_with(keep_left, create_pt_map({{1, 2}})),
+            create_pt_map({{1, 1}}));
+
+  // lhs is a leaf, rhs is a branch.
+  EXPECT_EQ(create_pt_map({{1, 1}}).get_union_with(
+                keep_left, create_pt_map({{1, 2}, {2, 3}})),
+            create_pt_map({{1, 1}, {2, 3}}));
+  EXPECT_EQ(create_pt_map({{1, 1}}).get_intersection_with(
+                keep_left, create_pt_map({{1, 2}, {2, 3}})),
+            create_pt_map({{1, 1}}));
+
+  // Both maps are branches with the same prefix, and below it a leaf of lhs
+  // (key 8) meets a branch of rhs (keys 2 and 8).
+  EXPECT_EQ(
+      create_pt_map({{1, 1}, {8, 1}})
+          .get_union_with(keep_left, create_pt_map({{1, 2}, {2, 3}, {8, 2}})),
+      create_pt_map({{1, 1}, {2, 3}, {8, 1}}));
+  EXPECT_EQ(create_pt_map({{1, 1}, {8, 1}})
+                .get_intersection_with(keep_left,
+                                       create_pt_map({{1, 2}, {2, 3}, {8, 2}})),
+            create_pt_map({{1, 1}, {8, 1}}));
+
+  // lhs is a leaf whose key rhs lacks: if the union calls the combining
+  // function for that key, the default stands in for the missing value, as
+  // the second argument. (Calls for the keys only rhs holds, with the
+  // default first, are allowed too.)
+  std::vector<std::pair<uint32_t, uint32_t>> calls;
+  auto recording = [&calls](uint32_t x, uint32_t y) -> uint32_t {
+    calls.emplace_back(x, y);
+    return x != 0 ? x : y;
+  };
+  EXPECT_EQ(create_pt_map({{1, 7}}).get_union_with(
+                recording, create_pt_map({{2, 2}, {4, 4}})),
+            create_pt_map({{1, 7}, {2, 2}, {4, 4}}));
+  for (const auto& call : calls) {
+    if (call.first == 7 || call.second == 7) {
+      EXPECT_EQ(call, std::make_pair(uint32_t{7}, uint32_t{0}));
+    }
+  }
 }
 
 TEST(PatriciaTreeMapTest, movableOperators) {

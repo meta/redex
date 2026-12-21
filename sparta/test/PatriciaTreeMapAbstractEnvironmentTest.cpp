@@ -7,6 +7,7 @@
 
 #include <sparta/HashedAbstractEnvironment.h>
 #include <sparta/HashedSetAbstractDomain.h>
+#include <sparta/IntervalDomain.h>
 #include <sparta/PatriciaTreeMapAbstractEnvironment.h>
 
 #include <cstdint>
@@ -248,6 +249,42 @@ TEST_F(PatriciaTreeMapAbstractEnvironmentTest, whiteBox) {
   EXPECT_TRUE(e.bindings().reference_equals(before));
   e.join_with(e);
   EXPECT_TRUE(e.bindings().reference_equals(before));
+}
+
+TEST_F(PatriciaTreeMapAbstractEnvironmentTest, widenAndNarrowKeepOperandOrder) {
+  // `x.widen_with(y)` and `x.narrow_with(y)` combine each binding of x with the
+  // binding of y in that order, whatever the shapes of the two trees: interval
+  // widening and narrowing are not commutative.
+  using Interval = IntervalDomain<int>;
+  using IntervalEnvironment =
+      PatriciaTreeMapAbstractEnvironment<uint32_t, Interval>;
+  const auto widened = Interval::finite(0, 0).widening(Interval::finite(0, 1));
+  ASSERT_EQ(widened, Interval::bounded_below(0));
+  const auto narrowed =
+      Interval::bounded_below(0).narrowing(Interval::finite(1, 5));
+  ASSERT_EQ(narrowed, Interval::finite(0, 5));
+
+  // Both operands are single bindings (leaves).
+  const IntervalEnvironment old1({{1, Interval::finite(0, 0)}});
+  const IntervalEnvironment new1({{1, Interval::finite(0, 1)}});
+  EXPECT_EQ(old1.widening(new1), IntervalEnvironment({{1, widened}}));
+  const IntervalEnvironment wide1({{1, Interval::bounded_below(0)}});
+  const IntervalEnvironment tight1({{1, Interval::finite(1, 5)}});
+  EXPECT_EQ(wide1.narrowing(tight1), IntervalEnvironment({{1, narrowed}}));
+
+  // The left operand of the widening has two bindings (a branch), the right
+  // one has one. A key missing from an environment stands for top, so the
+  // widening drops key 2.
+  const IntervalEnvironment old2(
+      {{1, Interval::finite(0, 0)}, {2, Interval::finite(5, 5)}});
+  EXPECT_EQ(old2.widening(new1), IntervalEnvironment({{1, widened}}));
+
+  // The right operand of the narrowing has two bindings, the left one has one.
+  // The narrowing keeps key 2, which only the right operand binds.
+  const IntervalEnvironment tight2(
+      {{1, Interval::finite(1, 5)}, {2, Interval::finite(5, 5)}});
+  EXPECT_EQ(wide1.narrowing(tight2),
+            IntervalEnvironment({{1, narrowed}, {2, Interval::finite(5, 5)}}));
 }
 
 TEST_F(PatriciaTreeMapAbstractEnvironmentTest, erase_all_matching) {

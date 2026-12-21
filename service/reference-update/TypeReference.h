@@ -47,6 +47,15 @@ class TypeRefUpdater final {
   explicit TypeRefUpdater(
       const UnorderedMap<const DexType*, DexType*>& old_to_new);
 
+  /**
+   * Replaces each old type, also as an array element type, with its new type
+   * in every method and field spec in `scope` and in the references to them.
+   * That retypes each method whose parameter or return type names an old type
+   * and each field of such a type, and renames all of them but constructors.
+   * So the caller must pass only old types for which keep rules allow changing
+   * every such method and field (`keep_allows_changes`, L08). The updater
+   * asserts that for each member it changes; a violation aborts Redex.
+   */
   void update_methods_fields(const Scope& scope);
 
  private:

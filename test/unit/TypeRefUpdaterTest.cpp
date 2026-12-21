@@ -12,6 +12,9 @@
 #include "DexCallSite.h"
 #include "DexMethodHandle.h"
 #include "IRAssembler.h"
+#include "ProguardConfiguration.h"
+#include "ReachableClasses.h"
+#include "RedexException.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 
@@ -301,4 +304,52 @@ TEST_F(TypeRefUpdaterTest, method_type_of_static_field_value) {
                 field->get_static_value())
                 ->proto(),
             DexProto::make_proto("(LBar;)[LBar;"));
+}
+
+namespace {
+
+// Applies `-keep,allowobfuscation` to `member`: Redex may rename it, but keep
+// rules forbid changing its type.
+template <class DexMember>
+void keep_allowing_obfuscation(DexMember* member) {
+  keep_rules::impl::KeepState::set_has_keep(member, keep_reason::UNKNOWN);
+  keep_rules::impl::KeepState::set_allowobfuscation(member);
+  always_assert(can_rename(member) && !keep_allows_changes(member));
+}
+
+} // namespace
+
+// Keep rules forbid retyping the method's parameter, so the updater asserts.
+TEST_F(TypeRefUpdaterTest, kept_method_naming_old_type_asserts) {
+  auto* take = DexMethod::make_method("LUser;.take:(LFoo;)V")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  take->set_code(assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (return-void)
+    )
+  )"));
+  keep_allowing_obfuscation(take);
+  EXPECT_THROW(update_foo_to_bar(take), RedexException);
+}
+
+// The same for a field of the old type.
+TEST_F(TypeRefUpdaterTest, kept_field_of_old_type_asserts) {
+  auto* foo = DexType::make_type("LFoo;");
+  ClassCreator foo_creator(foo);
+  foo_creator.set_super(type::java_lang_Object());
+  auto* foo_cls = foo_creator.create();
+
+  auto* held = DexField::make_field("LUser;.held:LFoo;")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  keep_allowing_obfuscation(held);
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  user_creator.add_field(held);
+  auto* user_cls = user_creator.create();
+
+  Scope scope{foo_cls, user_cls};
+  UnorderedMap<DexType*, DexType*> mapping{{foo, DexType::make_type("LBar;")}};
+  EXPECT_THROW(TypeRefUpdater(mapping).update_methods_fields(scope),
+               RedexException);
 }

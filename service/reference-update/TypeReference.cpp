@@ -262,17 +262,19 @@ class TypeRefUpdaterImpl {
 
   void update_methods_fields(const Scope& scope) {
     // Change specs of all the other methods and fields if their specs contain
-    // any candidate types.
+    // any candidate types; see the contract of `update_methods_fields`.
     walk::parallel::methods(scope, [this](DexMethod* method) {
       if (mangling(method)) {
-        always_assert_log(
-            can_rename(method), "Method %s can not be renamed\n", SHOW(method));
+        always_assert_log(keep_allows_changes(method),
+                          "Keep rules forbid changing method %s\n",
+                          SHOW(method));
       }
     });
     walk::parallel::fields(scope, [this](DexField* field) {
       if (mangling(field)) {
-        always_assert_log(
-            can_rename(field), "Field %s can not be renamed\n", SHOW(field));
+        always_assert_log(keep_allows_changes(field),
+                          "Keep rules forbid changing field %s\n",
+                          SHOW(field));
       }
     });
     // Update all the method refs and field refs.

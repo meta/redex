@@ -969,10 +969,13 @@ void ArtProfileWriterPass::run_pass(DexStoresVector& stores,
     if (!strip_classes) {
       class_write_stats[bp_name] = write_classes(bp, root_types, ofs);
     }
-    // Only the default config becomes the shipped baseline.prof. The others
-    // exist to measure deltas against it, and the manual profile lands in a
-    // file the post-processor does not pick up, so padding either would
-    // perturb a comparison without reaching a device.
+    // `topoff_target_entries` (off by default) is a measurement aid for
+    // the default profile: for size or startup comparisons, it can add
+    // eligible methods to bring that profile toward a target method
+    // count, a target set for the default profile. Leave the other named
+    // profiles and `manual_profile` unpadded: another build step may use
+    // each of them, for example to choose methods for devices, and should
+    // see only the methods selected for it.
     auto bp_write_config = write_config;
     bp_write_config.topoff_target_entries =
         bp_name == baseline_profiles::DEFAULT_BASELINE_PROFILE_CONFIG_NAME

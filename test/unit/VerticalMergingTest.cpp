@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <sstream>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -15,6 +16,11 @@
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "PassManager.h"
+#include "ProguardConfiguration.h"
+#include "ProguardMap.h"
+#include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
 #include "TypeUtil.h"
@@ -124,6 +130,45 @@ TEST_F(VerticalMergingTest, keepsClassOfProtectedMethod) {
   EXPECT_EQ(run_pass(user), 3);
   EXPECT_EQ(impl->get_super_class(), base->get_type());
   EXPECT_EQ(base_init->get_proto()->get_args()->size(), 0);
+}
+
+// Java: `-keep,allowobfuscation class Handler { void handle(Base); }`. The
+// rule lets `handle` be renamed but keeps it, so reflection may still find it
+// without its name, by its parameter types (for example `getDeclaredMethods()`
+// filtered on `getParameterTypes()`), and call it with a `Base`. Merging `Base`
+// into its only subclass would rewrite that prototype.
+TEST_F(VerticalMergingTest, keepsTypesInPrototypeOfKeptRenamableMethod) {
+  ClassCreator handler_creator(DexType::make_type("Lcom/redextest/Handler;"));
+  handler_creator.set_access(ACC_PUBLIC);
+  handler_creator.set_super(type::java_lang_Object());
+  auto* handle = DexMethod::make_method(
+                     "Lcom/redextest/Handler;.handle:(Lcom/redextest/"
+                     "Base;)V")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
+  handle->set_code(
+      assembler::ircode_from_string("((load-param-object v0) (return-void))"));
+  handler_creator.add_method(handle);
+  auto* handler = handler_creator.create();
+  auto* user = create_user(kNewImpl);
+
+  Scope scope{base, impl, user, handler};
+  const ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  keep_rules::ProguardConfiguration pg_config;
+  std::istringstream rules(
+      "-keep,allowobfuscation class com.redextest.Handler { "
+      "void handle(com.redextest.Base); }");
+  keep_rules::proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
+                                     pg_config,
+                                     /* keep_all_annotation_classes */ false);
+  ASSERT_TRUE(root(handle));
+  ASSERT_TRUE(can_rename(handle));
+
+  EXPECT_EQ(run_pass_on(scope), 4);
+  EXPECT_EQ(impl->get_super_class(), base->get_type());
+  EXPECT_EQ(handle->get_proto()->get_args()->at(0), base->get_type());
 }
 
 // Merging `Impl` away would rewrite the protected method that creates it.

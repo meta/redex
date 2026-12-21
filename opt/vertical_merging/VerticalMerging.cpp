@@ -621,9 +621,11 @@ size_t record_code_reference(const Scope& scope,
 }
 
 /**
- * When a method is native or not renamable, we can not change its signature.
- * Record a type as don't merge as a mergeable if it's used in a such method's
- * signature.
+ * Merging replaces the mergeable in the prototype of every method that names
+ * it, so the types in the prototype of a method whose signature may not change
+ * (see `method::can_change_signature`) are not merged away. That includes a
+ * method kept by `-keep,allowobfuscation`: reflection may find it by its
+ * parameter types without its name.
  *
  * A native method is also bound to its declaring class: the runtime links it by
  * the class's name, and a `static synchronized` native method locks the class's
@@ -637,7 +639,7 @@ void record_method_signature(const Scope& scope,
       record_dont_merge_state(method->get_class(), kConditional,
                               dont_merge_status);
     }
-    if (is_native(method) || !can_rename(method)) {
+    if (!method::can_change_signature(method)) {
       DexProto* proto = method->get_proto();
       record_dont_merge_state(proto->get_rtype(), kConditional,
                               dont_merge_status);

@@ -1040,6 +1040,8 @@ combine_left_leaf_into_right_tree(
       right_tree);
 }
 
+// `leaf_combine` may drop a key present in both trees, so a merged subtree can
+// be empty; a branch is never built with an empty child.
 template <typename IntegerType, typename Value, typename LeafCombine>
 inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> merge_trees(
     LeafCombine&& leaf_combine,
@@ -1087,8 +1089,7 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> merge_trees(
     } else if (new_left == t0 && new_right == t1) {
       return t;
     } else {
-      return PatriciaTreeBranch<IntegerType, Value>::make(
-          p, m, std::move(new_left), std::move(new_right));
+      return make_branch(p, m, std::move(new_left), std::move(new_right));
     }
   } else if (m < n && match_prefix(q, p, m)) {
     // q contains p. Merge t with a subtree of s.
@@ -1097,16 +1098,14 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> merge_trees(
       if (s0 == new_left) {
         return s;
       } else {
-        return PatriciaTreeBranch<IntegerType, Value>::make(
-            p, m, std::move(new_left), s1);
+        return make_branch(p, m, std::move(new_left), s1);
       }
     } else {
       auto new_right = merge_trees(leaf_combine, s1, t);
       if (s1 == new_right) {
         return s;
       } else {
-        return PatriciaTreeBranch<IntegerType, Value>::make(
-            p, m, s0, std::move(new_right));
+        return make_branch(p, m, s0, std::move(new_right));
       }
     }
   } else if (m > n && match_prefix(p, q, n)) {
@@ -1116,16 +1115,14 @@ inline intrusive_ptr<PatriciaTreeNode<IntegerType, Value>> merge_trees(
       if (t0 == new_left) {
         return t;
       } else {
-        return PatriciaTreeBranch<IntegerType, Value>::make(
-            q, n, std::move(new_left), t1);
+        return make_branch(q, n, std::move(new_left), t1);
       }
     } else {
       auto new_right = merge_trees(leaf_combine, s, t1);
       if (t1 == new_right) {
         return t;
       } else {
-        return PatriciaTreeBranch<IntegerType, Value>::make(
-            q, n, t0, std::move(new_right));
+        return make_branch(q, n, t0, std::move(new_right));
       }
     }
   }

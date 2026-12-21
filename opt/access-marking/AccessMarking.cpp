@@ -30,7 +30,7 @@ size_t mark_classes_final(const Scope& scope) {
   ClassHierarchy ch = build_type_hierarchy(scope);
   size_t n_classes_finalized = 0;
   for (auto const& cls : scope) {
-    if (!can_rename(cls) || is_abstract(cls) || is_final(cls)) {
+    if (!keep_allows_changes(cls) || is_abstract(cls) || is_final(cls)) {
       continue;
     }
     auto const& children = get_children(ch, cls->get_type());
@@ -49,10 +49,10 @@ size_t mark_methods_final(const Scope& scope,
   size_t n_methods_finalized = 0;
   for (auto const& cls : scope) {
     for (auto const& method : cls->get_vmethods()) {
-      bool is_can_rename = mark_do_not_strip_as_final
-                               ? !method->rstate.no_optimizations()
-                               : can_rename(method);
-      if (!is_can_rename || is_abstract(method) || is_final(method)) {
+      bool may_finalize = mark_do_not_strip_as_final
+                              ? !method->rstate.no_optimizations()
+                              : keep_allows_changes(method);
+      if (!may_finalize || is_abstract(method) || is_final(method)) {
         continue;
       }
       if (override_graph.get_node(method).children.empty()) {
@@ -75,7 +75,7 @@ size_t mark_fields_final(const Scope& scope,
   for (auto& pair : UnorderedIterable(field_stats)) {
     auto* field = pair.first;
     auto& stats = pair.second;
-    if (stats.init_writes == stats.writes && can_rename(field) &&
+    if (stats.init_writes == stats.writes && keep_allows_changes(field) &&
         !is_final(field) && !is_volatile(field) && !field->is_external()) {
       if (!consider_unwritten_fields && stats.writes == 0) {
         continue;
@@ -109,7 +109,7 @@ ConcurrentSet<DexMethod*> find_private_methods(
   ConcurrentSet<DexMethod*> candidates;
   auto is_excluded = [](DexMethod* m) {
     TRACE(ACCESS, 3, "Considering for privatization: %s", SHOW(m));
-    return method::is_clinit(m) || !can_rename(m) || is_abstract(m) ||
+    return method::is_clinit(m) || !keep_allows_changes(m) || is_abstract(m) ||
            is_private(m);
   };
   workqueue_run<DexClass*>(

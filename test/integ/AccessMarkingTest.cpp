@@ -15,7 +15,25 @@
 #include "RedexTest.h"
 #include "Show.h"
 
-class AccessMarkingTest : public RedexIntegrationTest {};
+class AccessMarkingTest : public RedexIntegrationTest {
+ protected:
+  void run_access_marking(
+      std::unique_ptr<keep_rules::ProguardConfiguration> pg_config = nullptr) {
+    std::vector<Pass*> passes = {
+        new AccessMarkingPass(),
+    };
+
+    auto* config_file_env = std::getenv("config_file");
+    always_assert_log(config_file_env,
+                      "Config file must be specified to AccessMarkingTest.\n");
+
+    std::ifstream config_file(config_file_env, std::ifstream::binary);
+    Json::Value cfg;
+    config_file >> cfg;
+
+    run_passes(passes, std::move(pg_config), cfg);
+  }
+};
 
 namespace {
 
@@ -38,19 +56,7 @@ IRInstruction* find_invoke(DexMethod* method) {
 } // namespace
 
 TEST_F(AccessMarkingTest, test_all) {
-  std::vector<Pass*> passes = {
-      new AccessMarkingPass(),
-  };
-
-  auto* config_file_env = std::getenv("config_file");
-  always_assert_log(config_file_env,
-                    "Config file must be specified to AccessMarkingTest.\n");
-
-  std::ifstream config_file(config_file_env, std::ifstream::binary);
-  Json::Value cfg;
-  config_file >> cfg;
-
-  run_passes(passes, nullptr, cfg);
+  run_access_marking();
 
   // Check finalization of fields
 
@@ -131,4 +137,75 @@ TEST_F(AccessMarkingTest, callee_of_optimizable_method_becomes_private) {
   ASSERT_NE(invoke, nullptr);
   EXPECT_EQ(invoke->opcode(), OPCODE_INVOKE_DIRECT) << show(invoke);
   EXPECT_EQ(invoke->get_method(), callee) << show(invoke);
+}
+
+// A `-keep,allowobfuscation` rule lets Redex rename what it matches but still
+// forbids making it final or private: ProGuard does that only when the rule
+// adds `allowoptimization`, which Redex does not implement. Code may find such
+// a member by reflection without its name, and a reflective write to an
+// unwritten field that became final throws `IllegalAccessException`, as does
+// a reflective call from another class to a method that became private.
+TEST_F(AccessMarkingTest,
+       keep_rules_with_allowobfuscation_forbid_final_and_private) {
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keep,allowobfuscation
+      class com.facebook.redextest.KeptAllowObfuscation { *; }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  ASSERT_EQ(pg_config->keep_rules.size(), 1);
+
+  run_access_marking(std::move(pg_config));
+
+  auto get_class = [](const std::string& cls) {
+    auto* type = DexType::get_type("Lcom/facebook/redextest/" + cls + ";");
+    EXPECT_NE(type, nullptr) << cls;
+    return type == nullptr ? nullptr : type_class(type);
+  };
+  auto get_field = [](const std::string& cls, const std::string& name) {
+    auto* ref = DexField::get_field("Lcom/facebook/redextest/" + cls + ";." +
+                                    name + ":I");
+    EXPECT_NE(ref, nullptr) << cls << "." << name;
+    return ref == nullptr ? nullptr : ref->as_def();
+  };
+  auto get_method = [](const std::string& cls, const std::string& name) {
+    auto* ref = DexMethod::get_method("Lcom/facebook/redextest/" + cls + ";." +
+                                      name + ":()V");
+    EXPECT_NE(ref, nullptr) << cls << "." << name;
+    return ref == nullptr ? nullptr : ref->as_def();
+  };
+
+  auto* kept = get_class("KeptAllowObfuscation");
+  ASSERT_NE(kept, nullptr);
+  EXPECT_FALSE(is_final(kept));
+  auto* kept_unwritten_static =
+      get_field("KeptAllowObfuscation", "unwritten_static");
+  ASSERT_NE(kept_unwritten_static, nullptr);
+  EXPECT_FALSE(is_final(kept_unwritten_static));
+  auto* kept_unwritten = get_field("KeptAllowObfuscation", "unwritten");
+  ASSERT_NE(kept_unwritten, nullptr);
+  EXPECT_FALSE(is_final(kept_unwritten));
+  auto* kept_called = get_method("KeptAllowObfuscation", "called");
+  ASSERT_NE(kept_called, nullptr);
+  EXPECT_FALSE(is_final(kept_called));
+  auto* kept_uncalled = get_method("KeptAllowObfuscation", "uncalled");
+  ASSERT_NE(kept_uncalled, nullptr);
+  EXPECT_FALSE(is_final(kept_uncalled));
+  EXPECT_TRUE(is_public(kept_uncalled));
+
+  // Without a keep rule, the same class and members change.
+  auto* unkept = get_class("Unkept");
+  ASSERT_NE(unkept, nullptr);
+  EXPECT_TRUE(is_final(unkept));
+  auto* unwritten_static = get_field("Unkept", "unwritten_static");
+  ASSERT_NE(unwritten_static, nullptr);
+  EXPECT_TRUE(is_final(unwritten_static));
+  auto* unwritten = get_field("Unkept", "unwritten");
+  ASSERT_NE(unwritten, nullptr);
+  EXPECT_TRUE(is_final(unwritten));
+  auto* called = get_method("Unkept", "called");
+  ASSERT_NE(called, nullptr);
+  EXPECT_TRUE(is_final(called));
+  auto* uncalled = get_method("Unkept", "uncalled");
+  ASSERT_NE(uncalled, nullptr);
+  EXPECT_TRUE(is_private(uncalled));
 }

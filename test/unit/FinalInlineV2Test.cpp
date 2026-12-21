@@ -6236,3 +6236,119 @@ TEST_F(FinalInlineTest, fieldNotWrittenByCalleeKeepsItsValue) {
 
   EXPECT_EQ(field_y->get_static_value()->value(), 1);
 }
+
+namespace {
+
+DexClass* create_class_with_methods(const char* type,
+                                    DexType* super,
+                                    const std::vector<const char*>& methods) {
+  ClassCreator creator(DexType::make_type(type));
+  creator.set_super(super);
+  for (const auto* method : methods) {
+    creator.add_method(assembler::method_from_string(method));
+  }
+  return creator.create();
+}
+
+} // namespace
+
+// `B` extends `A`, and `C` and `D` extend `B`. `C()` calls `A`'s constructor
+// on `this`, so no `B` constructor runs for a `C`. `make` calls `A`'s
+// constructor on a new `D`, so neither `D`'s nor `B`'s constructors run for it.
+// Every other constructor calls a constructor of its own class or of its
+// direct superclass on `this`, and `make` also calls `A`'s constructor on a new
+// `A`. These calls skip nothing.
+TEST_F(FinalInlineTest, classesWithSkippedConstructors) {
+  auto* a = create_class_with_methods("LA;", type::java_lang_Object(), {R"(
+    (method (public constructor) "LA;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* b = create_class_with_methods("LB;", a->get_type(),
+                                      {R"(
+    (method (public constructor) "LB;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "LA;.<init>:()V")
+      (return-void)))
+  )",
+                                       R"(
+    (method (public constructor) "LB;.<init>:(I)V"
+     ((load-param-object v0)
+      (load-param v1)
+      (invoke-direct (v0) "LB;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* c = create_class_with_methods("LC;", b->get_type(), {R"(
+    (method (public constructor) "LC;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "LA;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* d = create_class_with_methods("LD;", b->get_type(), {R"(
+    (method (public constructor) "LD;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "LB;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* factory =
+      create_class_with_methods("LFactory;", type::java_lang_Object(), {R"(
+    (method (public static) "LFactory;.make:()LD;"
+     ((new-instance "LD;")
+      (move-result-pseudo-object v0)
+      (move-object v1 v0)
+      (invoke-direct (v1) "LA;.<init>:()V")
+      (new-instance "LA;")
+      (move-result-pseudo-object v2)
+      (invoke-direct (v2) "LA;.<init>:()V")
+      (return-object v0)))
+  )"});
+  const Scope scope{a, b, c, d, factory};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  const auto skipped =
+      constant_propagation::gather_classes_with_skipped_constructors(scope);
+
+  EXPECT_EQ(skipped.size(), 2u);
+  EXPECT_EQ(skipped.count(a->get_type()), 0u);
+  EXPECT_EQ(skipped.count(b->get_type()), 1u);
+  EXPECT_EQ(skipped.count(d->get_type()), 1u);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
+// A constructor call that resolves to no constructor of an ancestor skips the
+// object's class and all its superclasses in scope, but never java.lang.Object,
+// even when Object is defined.
+TEST_F(FinalInlineTest, unresolvedConstructorCallSkipsEveryClass) {
+  create_object_class();
+  auto* a = create_class_with_methods("LA;", type::java_lang_Object(), {R"(
+    (method (public constructor) "LA;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* b = create_class_with_methods("LB;", a->get_type(), {R"(
+    (method (public constructor) "LB;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "LA;.<init>:()V")
+      (return-void)))
+  )"});
+  auto* factory =
+      create_class_with_methods("LFactory;", type::java_lang_Object(), {R"(
+    (method (public static) "LFactory;.make:()LB;"
+     ((new-instance "LB;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LMissing;.<init>:()V")
+      (return-object v0)))
+  )"});
+  const Scope scope{a, b, factory};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  const auto skipped =
+      constant_propagation::gather_classes_with_skipped_constructors(scope);
+
+  EXPECT_EQ(skipped.size(), 2u);
+  EXPECT_EQ(skipped.count(a->get_type()), 1u);
+  EXPECT_EQ(skipped.count(b->get_type()), 1u);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}

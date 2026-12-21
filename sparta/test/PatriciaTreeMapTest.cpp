@@ -278,6 +278,51 @@ TEST(PatriciaTreeMapTest, combiningFunctionKeepsOperandOrder) {
   }
 }
 
+TEST(PatriciaTreeMapTest, unionRemovingKeys) {
+  // Keeps the value both maps agree on and drops a key whose values
+  // disagree, by mapping it to the default value.
+  auto agree = [](uint32_t x, uint32_t y) -> uint32_t {
+    if (x == 0) {
+      return y;
+    }
+    if (y == 0) {
+      return x;
+    }
+    return x == y ? x : 0;
+  };
+
+  // Same prefix: the right subtree of the union (key 1) is empty.
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 3}})
+                .get_union_with(agree, create_pt_map({{1, 2}, {2, 3}})),
+            create_pt_map({{2, 3}}));
+  // Same prefix: the left subtree of the union (key 2) is empty.
+  EXPECT_EQ(create_pt_map({{1, 3}, {2, 1}})
+                .get_union_with(agree, create_pt_map({{1, 3}, {2, 2}})),
+            create_pt_map({{1, 3}}));
+  // Same prefix: both subtrees of the union are empty.
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 1}})
+                .get_union_with(agree, create_pt_map({{1, 2}, {2, 2}})),
+            pt_map());
+
+  // rhs is included in the left subtree of lhs, which becomes empty.
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 1}, {4, 1}})
+                .get_union_with(agree, create_pt_map({{2, 2}, {4, 2}})),
+            create_pt_map({{1, 1}}));
+  // rhs is included in the right subtree of lhs, which becomes empty.
+  EXPECT_EQ(create_pt_map({{1, 1}, {2, 1}, {3, 1}})
+                .get_union_with(agree, create_pt_map({{1, 2}, {3, 2}})),
+            create_pt_map({{2, 1}}));
+
+  // lhs is included in the left subtree of rhs, which becomes empty.
+  EXPECT_EQ(create_pt_map({{2, 2}, {4, 2}})
+                .get_union_with(agree, create_pt_map({{1, 1}, {2, 1}, {4, 1}})),
+            create_pt_map({{1, 1}}));
+  // lhs is included in the right subtree of rhs, which becomes empty.
+  EXPECT_EQ(create_pt_map({{1, 2}, {3, 2}})
+                .get_union_with(agree, create_pt_map({{1, 1}, {2, 1}, {3, 1}})),
+            create_pt_map({{2, 1}}));
+}
+
 TEST(PatriciaTreeMapTest, movableOperators) {
   pt_map p = create_pt_map({{0, 1}, {1, 2}});
 

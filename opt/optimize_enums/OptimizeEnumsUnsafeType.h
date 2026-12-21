@@ -30,7 +30,9 @@ enum class UnsafeType {
   kComplexField,
   kKeptConstantOrSynthField,
   kUsage,
-  kUsageUnrenamableFieldType,
+  // A field declared as the enum or an array of it, for which
+  // `keep_allows_changes` is false: boxing would retype it.
+  kUsageKeptFieldType,
   kUsageKeptMethodRef,
   kUsageAnnotationMethodRef,
   // Previously called Reason
@@ -106,8 +108,8 @@ inline std::ostream& operator<<(std::ostream& os, const UnsafeType& u) {
   case UnsafeType::kUsage:
     os << "Usage";
     break;
-  case UnsafeType::kUsageUnrenamableFieldType:
-    os << "UsageUnrenamableFieldType";
+  case UnsafeType::kUsageKeptFieldType:
+    os << "UsageKeptFieldType";
     break;
   case UnsafeType::kUsageKeptMethodRef:
     os << "UsageKeptMethodRef";

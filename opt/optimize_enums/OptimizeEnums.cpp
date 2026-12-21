@@ -355,7 +355,7 @@ class OptimizeEnums {
       for (auto* sfield : cls->get_sfields()) {
         if ((optimize_enums::is_enum_constant(sfield) ||
              check_required_access_flags(synth_access, sfield->get_access())) &&
-            optimize_enums::is_kept_field(sfield)) {
+            !keep_allows_changes(sfield)) {
           utypes.insert(UnsafeType::kKeptConstantOrSynthField);
           break;
         }

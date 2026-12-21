@@ -1228,14 +1228,17 @@ void reject_unsafe_enums(
 
   walk::parallel::fields(
       classes, [candidate_enums, &rejected_enums, &reject_fn](DexField* field) {
-        if (can_rename(field)) {
+        // Boxing retypes every remaining field declared as a candidate or an
+        // array of it, which `keep_allows_changes` forbids for a field kept
+        // without allowshrinking even when keep rules let Redex rename it.
+        if (keep_allows_changes(field)) {
           return;
         }
         auto* type = const_cast<DexType*>(
             type::make_element_type_if_array(field->get_type()));
         if (candidate_enums->count_unsafe(type) != 0u) {
           rejected_enums.insert(type);
-          reject_fn(type, UnsafeType::kUsageUnrenamableFieldType);
+          reject_fn(type, UnsafeType::kUsageKeptFieldType);
         }
       });
 
@@ -1403,10 +1406,6 @@ bool writes_own_field(const DexMethod* ctor,
                       const IRInstruction* iput) {
   return iput->get_field()->get_class() == ctor->get_class() &&
          holds_receiver(ctor, use_def_chains, iput, 1);
-}
-
-bool is_kept_field(const DexField* field) {
-  return !can_rename(field) || !can_delete(field);
 }
 
 namespace {

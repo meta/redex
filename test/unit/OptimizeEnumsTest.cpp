@@ -1898,6 +1898,101 @@ TEST_F(OptimizeEnumsTest, keptRenamableValuesFieldKeepsEnum) {
             nullptr);
 }
 
+namespace {
+
+// Adds `class Holder { static Bar held = Bar.Y; }` and returns `held`.
+DexField* add_holder_of_bar(DexStoresVector& stores) {
+  ClassCreator hc(DexType::make_type("LHolder;"));
+  hc.set_super(type::java_lang_Object());
+  hc.set_access(ACC_PUBLIC);
+  auto* held =
+      DexField::make_field("LHolder;.held:LBar;")->make_concrete(ACC_STATIC);
+  hc.add_field(held);
+  auto* clinit = assembler::method_from_string(R"(
+    (method (static constructor) "LHolder;.<clinit>:()V"
+      (
+        (sget-object "LBar;.Y:LBar;")
+        (move-result-pseudo-object v0)
+        (sput-object v0 "LHolder;.held:LBar;")
+        (return-void)
+      )
+    )
+  )");
+  hc.add_method(clinit);
+  clinit->get_code()->build_cfg();
+  stores[0].add_classes({hc.create()});
+  return held;
+}
+
+} // namespace
+
+// Boxing retypes every field of the enum's type to `Integer`. A keep rule on
+// such a field in another class keeps its type, even when it lets Redex rename
+// the field, so the enum stays.
+TEST_F(OptimizeEnumsTest, keptRenamableFieldOfEnumTypeKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  auto* held = add_holder_of_bar(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers,allowobfuscation class Holder {
+      static Bar held;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  ASSERT_TRUE(can_rename(held));
+  ASSERT_FALSE(can_delete(held));
+  run_optimize_enums_with_entries(stores);
+
+  const auto* bar = type_class(DexType::get_type("LBar;"));
+  EXPECT_EQ(bar->get_super_class(), type::java_lang_Enum());
+  EXPECT_EQ(held->get_type(), bar->get_type());
+}
+
+// A rule with both `allowshrinking` and `allowobfuscation` lets Redex change
+// the field, so the enum is still boxed and `held` becomes an `Integer`.
+TEST_F(OptimizeEnumsTest, shrinkableRenamableFieldOfEnumTypeAllowsBoxing) {
+  DexStoresVector stores({create_enum_store()});
+  auto* held = add_holder_of_bar(stores);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers,allowshrinking,allowobfuscation class Holder {
+      static Bar held;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  ASSERT_TRUE(can_rename(held));
+  ASSERT_TRUE(can_delete(held));
+  run_optimize_enums_with_entries(stores);
+
+  EXPECT_NE(type_class(DexType::get_type("LBar;"))->get_super_class(),
+            type::java_lang_Enum());
+  EXPECT_EQ(held->get_type(), type::java_lang_Integer());
+}
+
+// The same for a field of the enum's array type: boxing would retype
+// `static Bar[] held;` to `Integer[]`.
+TEST_F(OptimizeEnumsTest, keptRenamableFieldOfEnumArrayTypeKeepsEnum) {
+  DexStoresVector stores({create_enum_store()});
+  ClassCreator hc(DexType::make_type("LHolder;"));
+  hc.set_super(type::java_lang_Object());
+  hc.set_access(ACC_PUBLIC);
+  auto* held =
+      DexField::make_field("LHolder;.held:[LBar;")->make_concrete(ACC_STATIC);
+  hc.add_field(held);
+  stores[0].add_classes({hc.create()});
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(), R"(
+    -keepclassmembers,allowobfuscation class Holder {
+      static Bar[] held;
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+  ASSERT_TRUE(can_rename(held));
+  ASSERT_FALSE(can_delete(held));
+  run_optimize_enums_with_entries(stores);
+
+  auto* bar_type = DexType::get_type("LBar;");
+  EXPECT_EQ(type_class(bar_type)->get_super_class(), type::java_lang_Enum());
+  EXPECT_EQ(held->get_type(), type::make_array_type(bar_type));
+}
+
 // The same enum keeps its `$ENTRIES` when the app's copy of the factory is
 // marked `no_optimizations`: its code may not be what runs, so it may do more
 // than allocate, and deleting the call could drop that.

@@ -313,8 +313,14 @@ void KotlinLambdaDeduplicationPass::run_pass(DexStoresVector& stores,
       return;
     }
 
-    if (get_singleton_field(cls, instance_name) != nullptr) {
-      // Singleton lambda with INSTANCE field.
+    if (auto* instance = get_singleton_field(cls, instance_name)) {
+      // Singleton lambda with INSTANCE field. The pass renames the INSTANCE
+      // field of each group's canonical lambda. Leaving out, before groups are
+      // formed, every lambda whose INSTANCE field keep rules forbid renaming
+      // keeps any of them from becoming canonical.
+      if (!can_rename(instance)) {
+        return;
+      }
       singleton_tracker.insert(invoke);
     } else {
       // Non-singleton lambda without INSTANCE field.

@@ -387,44 +387,62 @@ DedupStrings::get_strings_to_dedup(
 
   // Do a cost/benefit analysis to figure out which strings to access via
   // factory methods, and where to put to the factory method
+  constexpr size_t hosting_code_size_increase =
+      4 /* switch-target-offset */ + 4 /* const-string */ + 2 /* return */;
+  const auto get_size_reduction = [&non_load_strings](
+                                      const DexString* str, size_t entry_size,
+                                      size_t dexnr, size_t loads) -> size_t {
+    if (non_load_strings[dexnr].contains(str)) {
+      // If there's a non-load string, there's nothing to gain
+      return 0;
+    }
+
+    size_t code_size_increase = loads * (6 /* invoke */ + 2 /* move-result */);
+    if (4 + entry_size < code_size_increase) {
+      // If the string itself is taking up less space than the code size
+      // increase we would incur when referencing the string via a
+      // referenced load method, then there's nothing to gain
+      return 0;
+    }
+
+    return 4 + entry_size - code_size_increase;
+  };
+
   std::vector<std::vector<const DexString*>> strings_in_dexes(dexen.size());
   UnorderedSet<size_t> hosting_dexnrs;
   std::vector<const DexString*> ordered_strings;
   ordered_strings.reserve(occurrences.size());
   for (const auto& p : UnorderedIterable(occurrences)) {
+    const auto* s = p.first;
     const auto& m = p.second;
     always_assert(!m.empty());
     if (m.size() == 1) {
-      continue;
+      const auto [only_dex, loads] = *unordered_any(m);
+      if (get_size_reduction(s, s->get_entry_size(), only_dex, loads) <
+          hosting_code_size_increase) {
+        continue;
+      }
+      bool in_other_dex = false;
+      for (size_t dexnr = 0; dexnr < dexen.size(); ++dexnr) {
+        if (dexnr != only_dex && non_load_strings[dexnr].contains(s)) {
+          in_other_dex = true;
+          break;
+        }
+      }
+      if (!in_other_dex) {
+        continue;
+      }
     }
-    ordered_strings.push_back(p.first);
+    ordered_strings.push_back(s);
   }
   std::sort(ordered_strings.begin(), ordered_strings.end(), compare_dexstrings);
   for (const auto* s : ordered_strings) {
     // We are going to look at the situation of a particular string here
     const auto& m = occurrences.at_unsafe(s);
-    always_assert(m.size() > 1);
+    always_assert(!m.empty());
+    const bool single_occurrence_dex = m.size() == 1;
+    const size_t only_dex = single_occurrence_dex ? unordered_any(m)->first : 0;
     const auto entry_size = s->get_entry_size();
-    const auto get_size_reduction = [entry_size, &non_load_strings](
-                                        const DexString* str, size_t dexnr,
-                                        size_t loads) -> size_t {
-      const auto has_non_load_string = non_load_strings[dexnr].count(str) != 0;
-      if (has_non_load_string) {
-        // If there's a non-load string, there's nothing to gain
-        return 0;
-      }
-
-      size_t code_size_increase =
-          loads * (6 /* invoke */ + 2 /* move-result */);
-      if (4 + entry_size < code_size_increase) {
-        // If the string itself is taking up less space than the code size
-        // increase we would incur when referencing the string via a
-        // referenced load method, then there's nothing to gain
-        return 0;
-      }
-
-      return 4 + entry_size - code_size_increase;
-    };
 
     // First, we identify which dex could and should host the string in
     // its string factory method
@@ -434,9 +452,17 @@ DedupStrings::get_strings_to_dedup(
     };
     std::optional<HostInfo> host_info;
     for (size_t dexnr = 0; dexnr < dexen.size(); ++dexnr) {
+      if (single_occurrence_dex &&
+          (dexnr == only_dex || !non_load_strings[dexnr].contains(s))) {
+        // When only one dex has rewritable loads of `s`, deduplicating it only
+        // saves space if another dex already holds `s` as a non-load (or
+        // perf-sensitive) string and hosts it without adding a new copy.
+        continue;
+      }
+
       // There's a configurable limit of how many factory methods / hosts we
       // can have in total
-      if (hosting_dexnrs.count(dexnr) == 0 &&
+      if (!hosting_dexnrs.contains(dexnr) &&
           hosting_dexnrs.size() == m_max_factory_methods) {
         // We could try a bit harder to determine the optimal set of hosts,
         // but the best fix in this case is probably to raise the limit
@@ -454,7 +480,8 @@ DedupStrings::get_strings_to_dedup(
       // Figure out what the size reduction would be if this dex would *not*
       // be hosting string s, also considering whether we'd keep around a copy
       // of the string in this dex anyway
-      const auto size_reduction = get_size_reduction(s, dexnr, loads);
+      const auto size_reduction =
+          get_size_reduction(s, entry_size, dexnr, loads);
       if (!host_info || size_reduction < host_info->size_reduction) {
         TRACE(DS, 4,
               "[dedup strings] non perf sensitive string: {%s} dex #%zu can "
@@ -490,9 +517,10 @@ DedupStrings::get_strings_to_dedup(
         continue;
       }
 
-      const auto size_reduction = get_size_reduction(s, dexnr, loads);
+      const auto size_reduction =
+          get_size_reduction(s, entry_size, dexnr, loads);
 
-      if (non_load_strings[dexnr].count(s) != 0) {
+      if (non_load_strings[dexnr].contains(s)) {
         always_assert(size_reduction == 0);
         TRACE(DS, 4,
               "[dedup strings] non perf sensitive string: {%s}*%zu is a "
@@ -511,15 +539,12 @@ DedupStrings::get_strings_to_dedup(
       }
     }
 
-    const auto hosting_code_size_increase =
-        (4 /* switch-target-offset */ + 4 /* const-string */ + 2 /* return */);
-
     // Third, we see if there's any overall gain from doing anything about
     // this particular string
     if (total_size_reduction < hosting_code_size_increase) {
       TRACE(DS, 3,
             "[dedup strings] non perf sensitive string: {%s} ignored as %zu < "
-            "%d",
+            "%zu",
             SHOW(s), total_size_reduction, hosting_code_size_increase);
       continue;
     }

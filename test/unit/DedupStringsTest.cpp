@@ -39,11 +39,15 @@ class DedupStringsTest : public RedexTest {
 
   DexMethod* add_method(size_t dexnr,
                         const std::string& cls_name,
-                        const std::string& body) {
+                        const std::string& body,
+                        bool perf_sensitive = false) {
     auto* type = DexType::make_type(cls_name);
     ClassCreator creator(type);
     creator.set_super(type::java_lang_Object());
     auto* cls = creator.create();
+    if (perf_sensitive) {
+      cls->set_perf_sensitive(PerfSensitiveGroup::BETAMAP_ORDERED);
+    }
     auto* method =
         DexMethod::make_method(cls_name + ".load:(I)Ljava/lang/String;")
             ->make_concrete(ACC_PUBLIC | ACC_STATIC, false);
@@ -55,15 +59,31 @@ class DedupStringsTest : public RedexTest {
     return method;
   }
 
-  void run_dedup_strings() {
+  void add_static_string_field(size_t dexnr,
+                               const std::string& cls_name,
+                               const char* str) {
+    auto* type = DexType::make_type(cls_name);
+    ClassCreator creator(type);
+    creator.set_super(type::java_lang_Object());
+    auto* cls = creator.create();
+    auto* field = DexField::make_field(cls_name + ".S:Ljava/lang/String;")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+                                      std::make_unique<DexEncodedValueString>(
+                                          DexString::make_string(str)));
+    cls->add_field(field);
+    m_stores[0].get_dexen().at(dexnr).push_back(cls);
+  }
+
+  DedupStrings::Stats run_dedup_strings(size_t max_factory_methods = 10) {
     method_profiles::MethodProfiles method_profiles;
     baseline_profiles::BaselineProfile baseline_profile;
-    DedupStrings ds(/* max_factory_methods */ 10,
+    DedupStrings ds(max_factory_methods,
                     /* method_profiles_appear_percent_threshold */ 1,
                     DedupStringsPerfMode::EXCLUDE_HOT_METHODS_OR_CLASSES,
                     m_host_class_name_prefix, method_profiles,
                     baseline_profile);
     ds.run(m_stores);
+    return ds.get_stats();
   }
 
   DexStoresVector m_stores;
@@ -266,6 +286,111 @@ TEST_F(DedupStringsTest, LookupMethodWithoutProfiledLoadsHasNoSourceBlocks) {
   for (auto* block : cfg.blocks()) {
     EXPECT_EQ(source_blocks::get_first_source_block(block), nullptr);
   }
+}
+
+std::string single_load_body(const char* str) {
+  return std::string("((load-param v1) (const-string \"") + str +
+         "\") (move-result-pseudo-object v0) (return-object v0))";
+}
+
+bool has_const_string(DexMethod* method, const char* str) {
+  const auto* target = DexString::make_string(str);
+  for (const auto& mie : InstructionIterable(method->get_code()->cfg())) {
+    if (mie.insn->opcode() == OPCODE_CONST_STRING &&
+        mie.insn->get_string() == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST_F(DedupStringsTest,
+       DeduplicatesSingleDexLoadWhenPresentInPerfSensitiveDex) {
+  auto* hot = add_method(1, "LHot;", single_load_body(kStringA),
+                         /* perf_sensitive */ true);
+  auto* cold = add_method(2, "LCold;", single_load_body(kStringA));
+
+  const auto stats = run_dedup_strings();
+
+  EXPECT_EQ(stats.duplicate_strings, 1u);
+  EXPECT_EQ(stats.factory_methods, 1u);
+  EXPECT_TRUE(has_const_string(hot, kStringA));
+  EXPECT_FALSE(has_const_string(cold, kStringA));
+  auto* lookup = find_lookup_method(cold);
+  ASSERT_NE(lookup, nullptr);
+  EXPECT_EQ(show(lookup), "Lcom/redex/Strings$1;.lookup:(I)Ljava/lang/String;");
+}
+
+TEST_F(DedupStringsTest, DeduplicatesSingleDexLoadWhenPresentInPrimaryDex) {
+  auto* primary = add_method(0, "LPrimary;", single_load_body(kStringA));
+  auto* secondary = add_method(2, "LSecondary;", single_load_body(kStringA));
+
+  const auto stats = run_dedup_strings();
+
+  EXPECT_EQ(stats.duplicate_strings, 1u);
+  EXPECT_EQ(stats.factory_methods, 1u);
+  EXPECT_TRUE(has_const_string(primary, kStringA));
+  EXPECT_FALSE(has_const_string(secondary, kStringA));
+  auto* lookup = find_lookup_method(secondary);
+  ASSERT_NE(lookup, nullptr);
+  EXPECT_EQ(show(lookup), "Lcom/redex/Strings$0;.lookup:(I)Ljava/lang/String;");
+}
+
+TEST_F(DedupStringsTest,
+       DeduplicatesSingleDexLoadWhenPresentAsStaticValueInOtherDex) {
+  add_static_string_field(1, "LHolder;", kStringA);
+  auto* user = add_method(2, "LUser;", single_load_body(kStringA));
+
+  const auto stats = run_dedup_strings();
+
+  EXPECT_EQ(stats.duplicate_strings, 1u);
+  EXPECT_EQ(stats.factory_methods, 1u);
+  EXPECT_FALSE(has_const_string(user, kStringA));
+  auto* lookup = find_lookup_method(user);
+  ASSERT_NE(lookup, nullptr);
+  EXPECT_EQ(show(lookup), "Lcom/redex/Strings$1;.lookup:(I)Ljava/lang/String;");
+}
+
+TEST_F(DedupStringsTest,
+       DoesNotMoveSingleDexLoadToDexWithoutStringWhenMaxFactoryMethodsReached) {
+  // Dex 0 holds kStringA and takes the sole factory slot when kStringA (which
+  // sorts before kStringB) is deduplicated from dex 1 and dex 2.
+  add_method(0, "LPrimaryA;", single_load_body(kStringA));
+  add_method(1, "LUserA1;", single_load_body(kStringA));
+  auto* user_a2 = add_method(2, "LUserA2;", single_load_body(kStringA));
+
+  // kStringB exists in dex 1 (perf-sensitive) and dex 2 (non-perf-sensitive),
+  // but not in dex 0. With max_factory_methods == 1, dex 1 cannot become a
+  // host and dex 0 must not host kStringB at a net loss.
+  add_method(1, "LHotB;", single_load_body(kStringB),
+             /* perf_sensitive */ true);
+  auto* cold_b = add_method(2, "LColdB;", single_load_body(kStringB));
+
+  const auto stats = run_dedup_strings(/* max_factory_methods */ 1);
+
+  EXPECT_EQ(stats.factory_methods, 1u);
+  auto* lookup_a = find_lookup_method(user_a2);
+  ASSERT_NE(lookup_a, nullptr);
+  EXPECT_EQ(show(lookup_a),
+            "Lcom/redex/Strings$0;.lookup:(I)Ljava/lang/String;");
+  EXPECT_TRUE(has_const_string(cold_b, kStringB));
+  EXPECT_EQ(find_lookup_method(cold_b), nullptr);
+  EXPECT_GE(stats.excluded_out_of_factory_methods_strings, 1u);
+}
+
+TEST_F(DedupStringsTest, SkipsSingleDexLoadWhenAlsoNonLoadInSameDex) {
+  add_method(1, "LHot1;", single_load_body(kStringA),
+             /* perf_sensitive */ true);
+  add_method(2, "LHot2;", single_load_body(kStringA),
+             /* perf_sensitive */ true);
+  auto* cold2 = add_method(2, "LCold2;", single_load_body(kStringA));
+
+  const auto stats = run_dedup_strings();
+
+  EXPECT_EQ(stats.duplicate_strings, 0u);
+  EXPECT_EQ(stats.factory_methods, 0u);
+  EXPECT_TRUE(has_const_string(cold2, kStringA));
+  EXPECT_EQ(find_lookup_method(cold2), nullptr);
 }
 
 } // namespace

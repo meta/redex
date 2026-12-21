@@ -23,6 +23,9 @@ class KotlinInstanceRewriter {
     size_t kotlin_instance_fields_removed{0};
     size_t kotlin_new_inserted{0};
     size_t kotlin_lambda_without_instance{0};
+    // Lambdas left alone because keep rules forbid deleting their INSTANCE
+    // field (`can_delete`).
+    size_t kotlin_lambda_with_kept_instance{0};
     Stats& operator+=(const Stats& that) {
       kotlin_new_instance += that.kotlin_new_instance;
       kotlin_new_instance_which_escapes +=
@@ -31,6 +34,7 @@ class KotlinInstanceRewriter {
       kotlin_instance_fields_removed += that.kotlin_instance_fields_removed;
       kotlin_new_inserted += that.kotlin_new_inserted;
       kotlin_lambda_without_instance += that.kotlin_lambda_without_instance;
+      kotlin_lambda_with_kept_instance += that.kotlin_lambda_with_kept_instance;
       return *this;
     }
     // Updates metrics tracked by \p mgr corresponding to these statistics.

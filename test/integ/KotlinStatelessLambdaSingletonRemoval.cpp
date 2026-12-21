@@ -17,6 +17,8 @@
 #include "IROpcode.h"
 #include "InsertSourceBlocks.h"
 #include "KotlinStatelessLambdaSingletonRemovalPass.h"
+#include "PassManager.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
 #include "Show.h"
@@ -98,6 +100,63 @@ class KotlinStatelessLambdaSingletonRemovalTest : public RedexIntegrationTest {
            "<init> in "
         << SHOW(code);
   }
+
+  // Runs the pass under a keep rule for the INSTANCE field of the lambda in
+  // `foo` and checks that the field and its uses survive, and that
+  // `kotlin_lambda_with_kept_instance` counts the lambda, exactly when the
+  // rule forbids deleting the field.
+  void run_with_instance_field_rule(const std::string& keep_command,
+                                    bool expect_kept) {
+    constexpr std::string_view lambda_class_name =
+        "LKotlinStatelessLambdaSingletonRemoval$foo$1;";
+    constexpr std::string_view root_method_name =
+        "LKotlinStatelessLambdaSingletonRemoval;.foo:()V";
+    constexpr std::string_view clinit_method_name =
+        "LKotlinStatelessLambdaSingletonRemoval$foo$1;.<clinit>:()V";
+    constexpr std::string_view singleton_field_name =
+        "LKotlinStatelessLambdaSingletonRemoval$foo$1;.INSTANCE:"
+        "LKotlinStatelessLambdaSingletonRemoval$foo$1;";
+    set_root_method(root_method_name);
+
+    auto* lambda_class = type_class(DexType::make_type(lambda_class_name));
+    ASSERT_THAT(lambda_class, NotNull());
+    auto* singleton_field = DexField::get_field(singleton_field_name);
+    ASSERT_THAT(singleton_field, NotNull());
+
+    auto pg = process_and_get_proguard_config(
+        stores[0].get_dexen(),
+        keep_command +
+            " class KotlinStatelessLambdaSingletonRemoval$foo$1 {"
+            " static ** INSTANCE; }");
+    // The rule keeps the field, not its class.
+    ASSERT_TRUE(can_delete(lambda_class));
+    ASSERT_TRUE(can_rename(lambda_class));
+    ASSERT_EQ(can_delete(singleton_field->as_def()), !expect_kept);
+
+    auto* root_code =
+        DexMethod::get_method(root_method_name)->as_def()->get_code();
+    auto* clinit_method = DexMethod::get_method(clinit_method_name)->as_def();
+
+    KotlinStatelessLambdaSingletonRemovalPass pass;
+    run_passes({&pass}, std::move(pg));
+
+    if (expect_kept) {
+      EXPECT_THAT(lambda_class->get_sfields(), Contains(singleton_field))
+          << "Kept singleton field " << SHOW(singleton_field)
+          << " is unexpectedly deleted from " << SHOW(lambda_class);
+      check_opcode_present(root_code, OPCODE_SGET_OBJECT);
+      check_opcode_present(clinit_method->get_code(), OPCODE_SPUT_OBJECT);
+    } else {
+      EXPECT_THAT(lambda_class->get_sfields(), Not(Contains(singleton_field)));
+      check_removal_result_new_instance(root_code, lambda_class_name);
+      check_opcode_absent(clinit_method->get_code(), OPCODE_SPUT_OBJECT);
+    }
+
+    const auto& metrics = pass_manager->get_pass_info()[0].metrics;
+    const auto kept_metric = metrics.find("kotlin_lambda_with_kept_instance");
+    ASSERT_NE(kept_metric, metrics.end());
+    EXPECT_EQ(kept_metric->second, expect_kept ? 1 : 0);
+  }
 };
 
 TEST_F(KotlinStatelessLambdaSingletonRemovalTest, LambdaSingletonIsRemoved) {
@@ -148,6 +207,26 @@ TEST_F(KotlinStatelessLambdaSingletonRemovalTest, LambdaSingletonIsRemoved) {
   code_clinit = clinit_method->get_code();
   ASSERT_THAT(code_clinit, NotNull());
   check_opcode_absent(code_clinit, OPCODE_SPUT_OBJECT);
+}
+
+// A member rule keeps INSTANCE without keeping its class: code that finds the
+// field by name, such as `getField("INSTANCE")`, must still find it.
+TEST_F(KotlinStatelessLambdaSingletonRemovalTest, KeptInstanceField) {
+  run_with_instance_field_rule("-keepclassmembers",
+                               /* expect_kept */ true);
+}
+
+// Permission to rename the field does not imply permission to delete it.
+TEST_F(KotlinStatelessLambdaSingletonRemovalTest,
+       KeptInstanceFieldAllowObfuscation) {
+  run_with_instance_field_rule("-keepclassmembers,allowobfuscation",
+                               /* expect_kept */ true);
+}
+
+// A rule that allows shrinking permits deleting the field.
+TEST_F(KotlinStatelessLambdaSingletonRemovalTest, InstanceFieldAllowShrinking) {
+  run_with_instance_field_rule("-keepclassmembers,allowshrinking",
+                               /* expect_kept */ false);
 }
 
 TEST_F(KotlinStatelessLambdaSingletonRemovalTest, NoEffectOnNamedClass) {

@@ -45,6 +45,7 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::collect_instance_usage(
   // side effects
   KotlinInstanceRewriter::Stats stats{};
   AtomicStatCounter<size_t> lambda_without_instance_count{0};
+  AtomicStatCounter<size_t> lambda_with_kept_instance_count{0};
   walk::parallel::classes(scope, [&](DexClass* cls) {
     if (!can_rename(cls) || !can_delete(cls)) {
       return;
@@ -63,6 +64,13 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::collect_instance_usage(
         clinit != nullptr && !method::is_optimizable(clinit)) {
       return;
     }
+    // The class checks above do not cover INSTANCE: a member rule such as
+    // -keepclassmembers can keep the field alone, and the rewrite would
+    // delete it.
+    if (!can_delete(instance)) {
+      lambda_with_kept_instance_count++;
+      return;
+    }
     if (concurrent_instance_map.count(instance) != 0u) {
       return;
     }
@@ -71,6 +79,7 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::collect_instance_usage(
   });
   stats.kotlin_new_instance = concurrent_instance_map.size();
   stats.kotlin_lambda_without_instance = lambda_without_instance_count;
+  stats.kotlin_lambda_with_kept_instance = lambda_with_kept_instance_count;
   return stats;
 }
 
@@ -287,6 +296,8 @@ void KotlinInstanceRewriter::Stats::report(PassManager& mgr) const {
   mgr.incr_metric("kotlin_new_inserted", kotlin_new_inserted);
   mgr.incr_metric("kotlin_lambda_without_instance",
                   kotlin_lambda_without_instance);
+  mgr.incr_metric("kotlin_lambda_with_kept_instance",
+                  kotlin_lambda_with_kept_instance);
 
   TRACE(KOTLIN_INSTANCE, 1, "kotlin_new_instance = %zu", kotlin_new_instance);
   TRACE(KOTLIN_INSTANCE, 1, "kotlin_new_instance_which_escapes = %zu",
@@ -298,4 +309,6 @@ void KotlinInstanceRewriter::Stats::report(PassManager& mgr) const {
   TRACE(KOTLIN_INSTANCE, 1, "kotlin_new_inserted = %zu", kotlin_new_inserted);
   TRACE(KOTLIN_INSTANCE, 1, "kotlin_lambda_without_instance = %zu",
         kotlin_lambda_without_instance);
+  TRACE(KOTLIN_INSTANCE, 1, "kotlin_lambda_with_kept_instance = %zu",
+        kotlin_lambda_with_kept_instance);
 }

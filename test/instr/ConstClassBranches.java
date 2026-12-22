@@ -45,11 +45,15 @@ public class ConstClassBranches {
       } else if (clazz == java.util.Deque.class) {
           return floop(1003);
       } else {
+        // c is used on both paths so that D8 keeps its const-class here, as an
+        // extra load in the chain, instead of sinking it into a single leaf.
         Class c = java.lang.StringBuilder.class;
         if (clazz == java.util.Iterator.class) {
           return floop(1004 + c.getName().substring(1).length());
+        } else if (clazz == java.util.Collection.class) {
+          return floop(1005);
         } else {
-          return clazz == java.util.Collection.class ? floop(1005) : null;
+          return c.isInterface() ? floop(1006) : null;
         }
       }
     }

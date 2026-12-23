@@ -218,8 +218,21 @@ class PatriciaTreeHashMap final
     throw std::logic_error("not implemented");
   }
 
-  // Requires CombiningFunction to coerce to
-  // std::function<void(mapped_type*, const mapped_type&)>
+  // `union_with`, `intersection_with` and `difference_with` take a function
+  //   void combine(mapped_type* x, const mapped_type& y)
+  // For a key that both maps hold, it updates this map's value x in place
+  // with `other`'s value y. Neither is the default value, which no map
+  // stores; an x equal to the default value afterwards drops the key.
+  //
+  // The maps keep their keys in buckets by hash, held in a `PatriciaTreeMap`,
+  // and the operations skip `combine` for a bucket that both maps hold as the
+  // same node. So for the result to be right, the new x must depend only on
+  // the old x and on y, and `combine` must meet the condition given at each
+  // operation for a y equal to the old x.
+
+  // A key that only one map holds keeps its value without a call. Requires
+  // that x stay unchanged when y equals it, because a shared bucket is kept
+  // without calls.
   template <typename CombiningFunction>
   PatriciaTreeHashMap& union_with(CombiningFunction&& combine,
                                   const PatriciaTreeHashMap& other) {
@@ -233,8 +246,9 @@ class PatriciaTreeHashMap final
     return *this;
   }
 
-  // Requires CombiningFunction to coerce to
-  // std::function<void(mapped_type*, const mapped_type&)>
+  // A key that only one map holds is dropped without a call. Requires that x
+  // stay unchanged when y equals it, because a shared bucket is kept without
+  // calls.
   template <typename CombiningFunction>
   PatriciaTreeHashMap& intersection_with(CombiningFunction&& combine,
                                          const PatriciaTreeHashMap& other) {
@@ -248,7 +262,9 @@ class PatriciaTreeHashMap final
     return *this;
   }
 
-  // Requires that `combine(bottom, ...) = bottom`.
+  // A key that only this map holds keeps its value without a call. Requires
+  // that x become the default value when y equals it, because a shared bucket
+  // is removed without calls.
   template <typename CombiningFunction>
   PatriciaTreeHashMap& difference_with(CombiningFunction&& combine,
                                        const PatriciaTreeHashMap& other) {

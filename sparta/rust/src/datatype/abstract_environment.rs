@@ -439,11 +439,15 @@ where
 
         match (lhs, rhs) {
             (Value(lmap), Value(rmap)) => {
-                lmap.intersect_with(&rmap, |s, t| {
-                    let mut s = s.clone();
-                    operation(&mut s, t.clone());
-                    s
-                });
+                lmap.intersect_with(
+                    &rmap,
+                    |s, t| {
+                        let mut s = s.clone();
+                        operation(&mut s, t.clone());
+                        s
+                    },
+                    D::is_top,
+                );
             }
             (lhs @ Bottom, rhs) => *lhs = rhs,
             (_, Bottom) => {}

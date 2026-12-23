@@ -8,6 +8,7 @@
 mod abstract_environment_test {
     use sparta::datatype::AbstractDomain;
     use sparta::datatype::AbstractEnvironment;
+    use sparta::datatype::DisjointUnion;
     use sparta::datatype::HashMapAbstractEnvironment;
     use sparta::datatype::HashSetAbstractDomain;
     use sparta::datatype::PatriciaTreeMapAbstractEnvironment;
@@ -149,6 +150,44 @@ mod abstract_environment_test {
 
         assert!(e1.clone().meet(Environment::bottom()).is_bottom());
         assert!(e1.clone().meet(Environment::top()) == e1);
+    }
+
+    /// Facts of two kinds that join to top.
+    #[allow(dead_code)]
+    #[derive(Clone, DisjointUnion, PartialEq, Eq)]
+    enum IntsOrLongs {
+        Ints(HashSetAbstractDomain<i32>),
+        Longs(HashSetAbstractDomain<i64>),
+    }
+
+    #[test]
+    fn test_ptmae_join_drops_top_bindings() {
+        type Environment = PatriciaTreeMapAbstractEnvironment<u32, IntsOrLongs>;
+
+        // A variable whose two facts join to top gets top, which the
+        // environment never stores: here every variable does, so the join is
+        // the top environment.
+        let mut e1 = Environment::top();
+        e1.set(1, IntsOrLongs::Ints([1].into_iter().collect()));
+        let mut e2 = Environment::top();
+        e2.set(1, IntsOrLongs::Longs([1].into_iter().collect()));
+
+        let join = e1.join(e2);
+        assert!(join.is_top());
+        assert!(join == Environment::top());
+
+        // When only one side of a branch drops out, the surviving side is
+        // the whole result: variable 1 joins to top, variable 2 stays.
+        let mut e1 = Environment::top();
+        e1.set(1, IntsOrLongs::Ints([1].into_iter().collect()));
+        e1.set(2, IntsOrLongs::Ints([2].into_iter().collect()));
+        let mut e2 = Environment::top();
+        e2.set(1, IntsOrLongs::Longs([1].into_iter().collect()));
+        e2.set(2, IntsOrLongs::Ints([2, 3].into_iter().collect()));
+
+        let mut expected = Environment::top();
+        expected.set(2, IntsOrLongs::Ints([2, 3].into_iter().collect()));
+        assert!(e1.join(e2) == expected);
     }
 
     #[test]

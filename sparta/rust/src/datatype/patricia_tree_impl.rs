@@ -825,8 +825,12 @@ impl<V> PatriciaTree<V> {
         PatriciaTreePostOrderIterator::<V>::from_tree(self)
     }
 
+    /// The leaf combiner of `union_with` and `intersect_with`: no leaf when
+    /// `drop_value` accepts the combined value, the left leaf itself when the
+    /// value is unchanged, else a new leaf.
     fn get_leaf_combine_with_value_op_semantics(
         value_op_on_duplicate_key: impl Fn(&V, &V) -> V,
+        drop_value: impl Fn(&V) -> bool,
     ) -> impl Fn(Arc<Node<V>>, Arc<Node<V>>) -> Option<Arc<Node<V>>>
     where
         V: Eq,
@@ -848,7 +852,9 @@ impl<V> PatriciaTree<V> {
                 },
             ) => {
                 let new_value = value_op_on_duplicate_key(l_value, r_value);
-                if new_value == *l_value {
+                if drop_value(&new_value) {
+                    None
+                } else if new_value == *l_value {
                     // Reuse the left leaf when its value is unchanged, so that
                     // the callers above can recognize and share unchanged
                     // subtrees of the left tree.
@@ -875,19 +881,30 @@ impl<V> PatriciaTree<V> {
             (None, _) => self.root = other.root.clone(),
             (Some(_), None) => {}
             (Some(self_node), Some(other_node)) => {
+                // A union never drops a key: `combine_leaves_by_key` cannot
+                // delete one. That is safe for its map callers, because a
+                // union of two valid operands never produces the value the
+                // map leaves implicit (bottom for a partition, top for an
+                // environment), so it needs no drop test.
                 self.root = Some(Node::merge_trees(
                     self_node,
                     other_node,
-                    &Self::get_leaf_combine_with_value_op_semantics(value_op_on_duplicate_key),
+                    &Self::get_leaf_combine_with_value_op_semantics(
+                        value_op_on_duplicate_key,
+                        |_| false,
+                    ),
                 ));
             }
         }
     }
 
+    /// Keeps the keys both trees hold, with the combined value, and drops a
+    /// key whose combined value `drop_value` accepts.
     pub(crate) fn intersect_with(
         &mut self,
         other: &Self,
         value_op_on_duplicate_key: impl Fn(&V, &V) -> V,
+        drop_value: impl Fn(&V) -> bool,
     ) where
         V: Eq,
     {
@@ -900,7 +917,10 @@ impl<V> PatriciaTree<V> {
                 self.root = Node::intersect_trees(
                     self_node,
                     other_node,
-                    &Self::get_leaf_combine_with_value_op_semantics(value_op_on_duplicate_key),
+                    &Self::get_leaf_combine_with_value_op_semantics(
+                        value_op_on_duplicate_key,
+                        drop_value,
+                    ),
                 );
             }
         }
@@ -1079,7 +1099,7 @@ mod tests {
         assert_eq!(root_ptr(&removed), root);
 
         let mut intersected = tree.clone();
-        intersected.intersect_with(&set_of(0..1500), |_, _| ());
+        intersected.intersect_with(&set_of(0..1500), |_, _| (), |_| false);
         assert_eq!(root_ptr(&intersected), root);
 
         let mut united = tree.clone();
@@ -1203,7 +1223,7 @@ mod tests {
         assert_eq!(union.get(&3u32.into()), Some(&30));
 
         let mut intersection = s.clone();
-        intersection.intersect_with(&t, |l, r| l + r);
+        intersection.intersect_with(&t, |l, r| l + r, |_| false);
         assert_eq!(intersection.len(), 1);
         assert_eq!(intersection.get(&2u32.into()), Some(&25));
     }
@@ -1226,7 +1246,7 @@ mod tests {
 
         fn intersection(s: &[(u32, u32)], t: &[(u32, u32)]) -> PatriciaTree<u32> {
             let mut result = tree_of(s);
-            result.intersect_with(&tree_of(t), keep_left);
+            result.intersect_with(&tree_of(t), keep_left, |_| false);
             result
         }
 

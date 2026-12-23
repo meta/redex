@@ -15,10 +15,11 @@ Building this file checks these things, and fails when any changes:
 1. the exact statement of each main theorem (`#guard_msgs` around `#check`),
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
-   `find?`, `EqTestSound` and the others), the key instances, and the key and
-   value types the compiled operations accept (`RuntimeFaithful` and its
-   closed list `Faithful`), so a changed definition cannot change what a
-   pinned statement means unnoticed;
+   `find?`, `EqTestSound`, the conditions on combining functions and the
+   others), the key instances, and the key and value types the compiled
+   operations accept (`RuntimeFaithful` and its closed list `Faithful`), so
+   a changed definition cannot change what a pinned statement means
+   unnoticed;
 3. every declaration whose compiled code runs a different definition
    (`@[implemented_by]`), with that definition, which must be the shortcut
    operation (`*S`) applied to Lean's address comparison `ptrEq` and to the
@@ -389,6 +390,331 @@ info: @LeanSparta.Tree.transformP_eq : ∀ {K α : Type} [inst : LeanSparta.Patr
 #guard_msgs in
 #check @LeanSparta.Tree.transformP_eq
 
+/--
+info: @LeanSparta.Map.get_update : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} (g : α → α) (k : K) (m : LeanSparta.Map K α d) (k' : K),
+  (LeanSparta.Map.update g k m).get k' = if k' = k then g (m.get k) else m.get k'
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_update
+
+/--
+info: @LeanSparta.Map.get_unionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (hid : LeanSparta.DefaultIsIdentity d f)
+  (m n : LeanSparta.Map K α d) (k : K), (LeanSparta.Map.unionWith f hf hid m n).get k = f (m.get k) (n.get k)
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_unionWith
+
+/--
+info: @LeanSparta.Map.get_intersectionWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.Idempotent f) (m n : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.intersectionWith f hf m n).get k =
+    match m.find? k, n.find? k with
+    | some a, some b => f a b
+    | x, x_1 => d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_intersectionWith
+
+/--
+info: @LeanSparta.Map.get_differenceWith : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} {f : α → α → α} (hf : LeanSparta.SelfDiffIsDefault d f)
+  (habs : LeanSparta.DefaultAbsorbs d f) (m n : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.differenceWith f hf habs m n).get k =
+    match m.find? k, n.find? k with
+    | some a, none => a
+    | some a, some b => f a b
+    | none, x => d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_differenceWith
+
+/--
+info: @LeanSparta.Map.leq_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
+  [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {d : α} (le : α → α → Bool) (hle : ∀ (x : α), le x x = true)
+  (kind : LeanSparta.Tree.DefaultKind) (m n : LeanSparta.Map K α d),
+  LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), LeanSparta.Tree.leqOpt le kind (m.find? k) (n.find? k) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Map.leq_iff
+
+/--
+info: @LeanSparta.Map.leq_iff_get : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {d : α} (le : α → α → Bool)
+  (hle : ∀ (x : α), le x x = true) (kind : LeanSparta.Tree.DefaultKind),
+  (∀ (x : α),
+      x ≠ d →
+        le x d = (kind == LeanSparta.Tree.DefaultKind.top) ∧ le d x = (kind == LeanSparta.Tree.DefaultKind.bottom)) →
+    ∀ (m n : LeanSparta.Map K α d), LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), le (m.get k) (n.get k) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Map.leq_iff_get
+
+/--
+info: @LeanSparta.Map.equals_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} (m n : LeanSparta.Map K α d), m.equals n = true ↔ ∀ (k : K), m.get k = n.get k
+-/
+#guard_msgs in
+#check @LeanSparta.Map.equals_iff
+
+/--
+info: @LeanSparta.Map.ext : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} {m n : LeanSparta.Map K α d},
+  (∀ (k : K), m.get k = n.get k) → m = n
+-/
+#guard_msgs in
+#check @LeanSparta.Map.ext
+
+/--
+info: @LeanSparta.Map.get_transform : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} (g : α → α) (m : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.transform g m).get k =
+    match m.find? k with
+    | some v => g v
+    | none => d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_transform
+
+/--
+info: @LeanSparta.Map.find?_filter : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (pred : K → α → Bool)
+  (m : LeanSparta.Map K α d) (k : K), (LeanSparta.Map.filter pred m).find? k = Option.filter (pred k) (m.find? k)
+-/
+#guard_msgs in
+#check @LeanSparta.Map.find?_filter
+
+/--
+info: @LeanSparta.Map.find?_eraseAllMatching : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (keyMask : K)
+  (m : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.eraseAllMatching keyMask m).find? k = if keyMask &&& k = 0 then m.find? k else none
+-/
+#guard_msgs in
+#check @LeanSparta.Map.find?_eraseAllMatching
+
+/--
+info: @LeanSparta.Map.mem_toList : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (m : LeanSparta.Map K α d) (k : K)
+  (v : α), (k, v) ∈ m.toList ↔ m.find? k = some v
+-/
+#guard_msgs in
+#check @LeanSparta.Map.mem_toList
+
+/--
+info: @LeanSparta.Map.toList_keys_distinct : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α}
+  (m : LeanSparta.Map K α d), (List.map Prod.fst m.toList).Nodup
+-/
+#guard_msgs in
+#check @LeanSparta.Map.toList_keys_distinct
+
+/--
+info: @LeanSparta.Map.size_eq_length_toList : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α}
+  (m : LeanSparta.Map K α d), m.size = m.toList.length
+-/
+#guard_msgs in
+#check @LeanSparta.Map.size_eq_length_toList
+
+/--
+info: @LeanSparta.Map.fold_eq_foldl : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} {β : Type} (f : β → K → α → β)
+  (init : β) (m : LeanSparta.Map K α d),
+  LeanSparta.Map.fold f init m = List.foldl (fun acc kv => f acc kv.fst kv.snd) init m.toList
+-/
+#guard_msgs in
+#check @LeanSparta.Map.fold_eq_foldl
+
+/--
+info: @LeanSparta.Map.get_insertOrAssign : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} (k : K) (v : α) (m : LeanSparta.Map K α d) (k' : K),
+  (LeanSparta.Map.insertOrAssign k v m).get k' = if k' = k then v else m.get k'
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_insertOrAssign
+
+/--
+info: @LeanSparta.Map.get_remove : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] [inst_3 : BEq α]
+  [inst_4 : LawfulBEq α] {d : α} (k : K) (m : LeanSparta.Map K α d) (k' : K),
+  (LeanSparta.Map.remove k m).get k' = if k' = k then d else m.get k'
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_remove
+
+/--
+info: @LeanSparta.Map.find?_eq_none_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} {m : LeanSparta.Map K α d}
+  {k : K}, m.find? k = none ↔ m.get k = d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.find?_eq_none_iff
+
+/--
+info: @LeanSparta.Map.get_empty : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (k : K),
+  LeanSparta.Map.empty.get k = d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_empty
+
+/--
+info: @LeanSparta.Map.isEmpty_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} {m : LeanSparta.Map K α d},
+  m.isEmpty = true ↔ ∀ (k : K), m.get k = d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.isEmpty_iff
+
+/--
+info: @LeanSparta.Map.get_filter : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (pred : K → α → Bool)
+  (m : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.filter pred m).get k = if pred k (m.get k) = true then m.get k else d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_filter
+
+/--
+info: @LeanSparta.Map.get_eraseAllMatching : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (keyMask : K)
+  (m : LeanSparta.Map K α d) (k : K),
+  (LeanSparta.Map.eraseAllMatching keyMask m).get k = if keyMask &&& k = 0 then m.get k else d
+-/
+#guard_msgs in
+#check @LeanSparta.Map.get_eraseAllMatching
+
+/--
+info: @LeanSparta.Set.contains_insert : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (k : K) (s : LeanSparta.Set K) (k' : K),
+  (LeanSparta.Set.insert k s).contains k' = (k' == k || s.contains k')
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_insert
+
+/--
+info: @LeanSparta.Set.contains_remove : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (k : K) (s : LeanSparta.Set K) (k' : K),
+  (LeanSparta.Set.remove k s).contains k' = (k' != k && s.contains k')
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_remove
+
+/--
+info: @LeanSparta.Set.contains_union : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+  (s.union t).contains k = (s.contains k || t.contains k)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_union
+
+/--
+info: @LeanSparta.Set.contains_inter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+  (s.inter t).contains k = (s.contains k && t.contains k)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_inter
+
+/--
+info: @LeanSparta.Set.contains_diff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K) (k : K),
+  (s.diff t).contains k = (s.contains k && !t.contains k)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_diff
+
+/--
+info: @LeanSparta.Set.isSubsetOf_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] (s t : LeanSparta.Set K),
+  s.isSubsetOf t = true ↔ ∀ (k : K), s.contains k = true → t.contains k = true
+-/
+#guard_msgs in
+#check @LeanSparta.Set.isSubsetOf_iff
+
+/--
+info: @LeanSparta.Set.equals_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
+  (s t : LeanSparta.Set K), s.equals t = true ↔ ∀ (k : K), s.contains k = t.contains k
+-/
+#guard_msgs in
+#check @LeanSparta.Set.equals_iff
+
+/--
+info: @LeanSparta.Set.ext : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {s t : LeanSparta.Set K},
+  (∀ (k : K), s.contains k = t.contains k) → s = t
+-/
+#guard_msgs in
+#check @LeanSparta.Set.ext
+
+/--
+info: @LeanSparta.Set.contains_filter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (pred : K → Bool)
+  (s : LeanSparta.Set K) (k : K), (LeanSparta.Set.filter pred s).contains k = (s.contains k && pred k)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_filter
+
+/--
+info: @LeanSparta.Set.contains_eraseAllMatching : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (keyMask : K)
+  (s : LeanSparta.Set K) (k : K),
+  (LeanSparta.Set.eraseAllMatching keyMask s).contains k = (decide (keyMask &&& k = 0) && s.contains k)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_eraseAllMatching
+
+/--
+info: @LeanSparta.Set.mem_toList : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s : LeanSparta.Set K) (k : K),
+  k ∈ s.toList ↔ s.contains k = true
+-/
+#guard_msgs in
+#check @LeanSparta.Set.mem_toList
+
+/--
+info: @LeanSparta.Set.hash_eq_of_contains_eq : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (keyHash : K → UInt64)
+  (combine : UInt64 → UInt64 → UInt64) {s t : LeanSparta.Set K},
+  (∀ (k : K), s.contains k = t.contains k) →
+    LeanSparta.Set.hash keyHash combine s = LeanSparta.Set.hash keyHash combine t
+-/
+#guard_msgs in
+#check @LeanSparta.Set.hash_eq_of_contains_eq
+
+/--
+info: @LeanSparta.Set.toList_nodup : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s : LeanSparta.Set K), s.toList.Nodup
+-/
+#guard_msgs in
+#check @LeanSparta.Set.toList_nodup
+
+/--
+info: @LeanSparta.Set.size_eq_length_toList : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s : LeanSparta.Set K),
+  s.size = s.toList.length
+-/
+#guard_msgs in
+#check @LeanSparta.Set.size_eq_length_toList
+
+/--
+info: @LeanSparta.Set.fold_eq_foldl : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {β : Type} (f : β → K → β) (init : β)
+  (s : LeanSparta.Set K), LeanSparta.Set.fold f init s = List.foldl f init s.toList
+-/
+#guard_msgs in
+#check @LeanSparta.Set.fold_eq_foldl
+
+/--
+info: @LeanSparta.Set.singleton?_eq_some_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {s : LeanSparta.Set K} {k : K},
+  s.singleton? = some k ↔ s.toList = [k]
+-/
+#guard_msgs in
+#check @LeanSparta.Set.singleton?_eq_some_iff
+
+/--
+info: @LeanSparta.Set.contains_empty : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (k : K),
+  LeanSparta.Set.empty.contains k = false
+-/
+#guard_msgs in
+#check @LeanSparta.Set.contains_empty
+
+/--
+info: @LeanSparta.Set.isEmpty_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {s : LeanSparta.Set K},
+  s.isEmpty = true ↔ ∀ (k : K), s.contains k = false
+-/
+#guard_msgs in
+#check @LeanSparta.Set.isEmpty_iff
+
 /-! ## The definitions the statements name
 
 The statements above name these definitions without unfolding them, so they
@@ -648,6 +974,209 @@ info: @LeanSparta.Tree.AllV.eq_def : ∀ {K α : Type} (P : α → Prop) (x : Le
 -/
 #guard_msgs in
 #check @LeanSparta.Tree.AllV.eq_def
+
+/-! The map and set types, and the reads the statements above use to say
+what a map or set holds. -/
+
+/--
+info: structure LeanSparta.Map (K α : Type) [LeanSparta.PatriciaKey K] (d : α) : Type
+number of parameters: 4
+fields:
+  LeanSparta.Map.tree : LeanSparta.Tree K α
+  LeanSparta.Map.wf : self.tree.WF
+  LeanSparta.Map.noDefault : LeanSparta.Tree.AllV (fun x => x ≠ d) self.tree
+constructor:
+  LeanSparta.Map.mk {K α : Type} [LeanSparta.PatriciaKey K] {d : α} (tree : LeanSparta.Tree K α) (wf : tree.WF)
+    (noDefault : LeanSparta.Tree.AllV (fun x => x ≠ d) tree) : LeanSparta.Map K α d
+-/
+#guard_msgs in
+#print LeanSparta.Map
+
+/--
+info: structure LeanSparta.Set (K : Type) [LeanSparta.PatriciaKey K] : Type
+number of parameters: 2
+fields:
+  LeanSparta.Set.tree : LeanSparta.Tree K Unit
+  LeanSparta.Set.wf : self.tree.WF
+constructor:
+  LeanSparta.Set.mk {K : Type} [LeanSparta.PatriciaKey K] (tree : LeanSparta.Tree K Unit) (wf : tree.WF) :
+    LeanSparta.Set K
+-/
+#guard_msgs in
+#print LeanSparta.Set
+
+/--
+info: def LeanSparta.Map.find? : {K α : Type} →
+  [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d → K → Option α :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} m k => m.tree.find? k
+-/
+#guard_msgs in
+#print LeanSparta.Map.find?
+
+/--
+info: def LeanSparta.Map.get : {K α : Type} → [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d → K → α :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} m k => (m.find? k).getD d
+-/
+#guard_msgs in
+#print LeanSparta.Map.get
+
+/--
+info: def LeanSparta.Map.toList : {K α : Type} →
+  [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d → List (K × α) :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} m => m.tree.toList
+-/
+#guard_msgs in
+#print LeanSparta.Map.toList
+
+/--
+info: def LeanSparta.Set.contains : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K → K → Bool :=
+fun {K} [LeanSparta.PatriciaKey K] s k => s.tree.contains k
+-/
+#guard_msgs in
+#print LeanSparta.Set.contains
+
+/--
+info: def LeanSparta.Set.toList : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K → List K :=
+fun {K} [LeanSparta.PatriciaKey K] s => List.map Prod.fst s.tree.toList
+-/
+#guard_msgs in
+#print LeanSparta.Set.toList
+
+/--
+info: def LeanSparta.Set.hash : {K : Type} →
+  [inst : LeanSparta.PatriciaKey K] → (K → UInt64) → (UInt64 → UInt64 → UInt64) → LeanSparta.Set K → UInt64 :=
+fun {K} [LeanSparta.PatriciaKey K] keyHash combine s => LeanSparta.Set.hash.go keyHash combine s.tree
+-/
+#guard_msgs in
+#print LeanSparta.Set.hash
+
+/--
+info: @LeanSparta.Set.hash.go.eq_def : ∀ {K : Type} (keyHash : K → UInt64) (combine : UInt64 → UInt64 → UInt64)
+  (a : LeanSparta.Tree K Unit),
+  LeanSparta.Set.hash.go keyHash combine a =
+    match a with
+    | LeanSparta.Tree.nil => 0
+    | LeanSparta.Tree.leaf k v => keyHash k
+    | LeanSparta.Tree.br p m l r =>
+      combine (combine (combine (combine 0 (keyHash p)) (keyHash m)) (LeanSparta.Set.hash.go keyHash combine l))
+        (LeanSparta.Set.hash.go keyHash combine r)
+-/
+#guard_msgs in
+#check @LeanSparta.Set.hash.go.eq_def
+
+/--
+info: def LeanSparta.Map.isEmpty : {K α : Type} → [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d → Bool :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} m =>
+  match m.tree with
+  | LeanSparta.Tree.nil => true
+  | x => false
+-/
+#guard_msgs in
+#print LeanSparta.Map.isEmpty
+
+/--
+info: def LeanSparta.Set.isEmpty : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K → Bool :=
+fun {K} [LeanSparta.PatriciaKey K] s =>
+  match s.tree with
+  | LeanSparta.Tree.nil => true
+  | x => false
+-/
+#guard_msgs in
+#print LeanSparta.Set.isEmpty
+
+/--
+info: def LeanSparta.Map.size : {K α : Type} → [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d → Nat :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} m => m.tree.size
+-/
+#guard_msgs in
+#print LeanSparta.Map.size
+
+/--
+info: def LeanSparta.Set.size : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K → Nat :=
+fun {K} [LeanSparta.PatriciaKey K] s => s.tree.size
+-/
+#guard_msgs in
+#print LeanSparta.Set.size
+
+/--
+info: def LeanSparta.Map.fold : {K α : Type} →
+  [inst : LeanSparta.PatriciaKey K] → {d : α} → {β : Type} → (β → K → α → β) → β → LeanSparta.Map K α d → β :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} {β} f init m => LeanSparta.Tree.fold f init m.tree
+-/
+#guard_msgs in
+#print LeanSparta.Map.fold
+
+/--
+info: def LeanSparta.Set.fold : {K : Type} →
+  [inst : LeanSparta.PatriciaKey K] → {β : Type} → (β → K → β) → β → LeanSparta.Set K → β :=
+fun {K} [LeanSparta.PatriciaKey K] {β} f init s => LeanSparta.Tree.fold (fun acc k x => f acc k) init s.tree
+-/
+#guard_msgs in
+#print LeanSparta.Set.fold
+
+/--
+info: def LeanSparta.Set.singleton? : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K → Option K :=
+fun {K} [LeanSparta.PatriciaKey K] s => s.tree.leafKey?
+-/
+#guard_msgs in
+#print LeanSparta.Set.singleton?
+
+/--
+info: def LeanSparta.Map.empty : {K α : Type} → [inst : LeanSparta.PatriciaKey K] → {d : α} → LeanSparta.Map K α d :=
+fun {K α} [LeanSparta.PatriciaKey K] {d} => { tree := LeanSparta.Tree.nil, wf := trivial, noDefault := trivial }
+-/
+#guard_msgs in
+#print LeanSparta.Map.empty
+
+/--
+info: def LeanSparta.Set.empty : {K : Type} → [inst : LeanSparta.PatriciaKey K] → LeanSparta.Set K :=
+fun {K} [LeanSparta.PatriciaKey K] => { tree := LeanSparta.Tree.nil, wf := trivial }
+-/
+#guard_msgs in
+#print LeanSparta.Set.empty
+
+/--
+info: @LeanSparta.Tree.leafKey?.eq_def : ∀ {K α : Type} (x : LeanSparta.Tree K α),
+  x.leafKey? =
+    match x with
+    | LeanSparta.Tree.leaf k v => some k
+    | x => none
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.leafKey?.eq_def
+
+/-! ## The conditions on combining functions
+
+The statements above name these conditions without unfolding them, so they
+do not pin what the conditions say; these do. -/
+
+/--
+info: def LeanSparta.Idempotent : {α : Type} → (α → α → α) → Prop :=
+fun {α} f => ∀ (x : α), f x x = x
+-/
+#guard_msgs in
+#print LeanSparta.Idempotent
+
+/--
+info: def LeanSparta.DefaultIsIdentity : {α : Type} → α → (α → α → α) → Prop :=
+fun {α} d f => ∀ (x : α), f d x = x ∧ f x d = x
+-/
+#guard_msgs in
+#print LeanSparta.DefaultIsIdentity
+
+/--
+info: def LeanSparta.SelfDiffIsDefault : {α : Type} → α → (α → α → α) → Prop :=
+fun {α} d f => ∀ (x : α), f x x = d
+-/
+#guard_msgs in
+#print LeanSparta.SelfDiffIsDefault
+
+/--
+info: def LeanSparta.DefaultAbsorbs : {α : Type} → α → (α → α → α) → Prop :=
+fun {α} d f => ∀ (x : α), f d x = d
+-/
+#guard_msgs in
+#print LeanSparta.DefaultAbsorbs
 
 /-! ## The key and value types the compiled operations accept
 

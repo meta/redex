@@ -14,3 +14,6 @@ import LeanSparta.Tree.Canonical
 import LeanSparta.Tree.Filter
 import LeanSparta.Tree.Fold
 import LeanSparta.Tree.Shared
+import LeanSparta.Contracts
+import LeanSparta.Map
+import LeanSparta.Set

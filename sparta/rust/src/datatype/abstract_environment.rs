@@ -6,6 +6,7 @@
  */
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::hash::Hash;
 
 use im::HashMap;
@@ -457,16 +458,25 @@ where
     fn meet_like_operation(lhs: &mut Self, rhs: Self, operation: impl Fn(&mut D, D)) {
         use PatriciaTreeMapAbstractEnvironment::*;
 
-        match (lhs, rhs) {
+        match (&mut *lhs, rhs) {
             (Value(lmap), Value(rmap)) => {
+                // A variable whose fact becomes bottom has no possible value,
+                // which makes the whole environment bottom.
+                let reached_bottom = Cell::new(false);
                 lmap.union_with(&rmap, |s, t| {
                     let mut s = s.clone();
                     operation(&mut s, t.clone());
+                    if s.is_bottom() {
+                        reached_bottom.set(true);
+                    }
                     s
                 });
+                if reached_bottom.get() {
+                    *lhs = Bottom;
+                }
             }
             (Bottom, _) => {}
-            (lhs, rhs @ Bottom) => {
+            (_, rhs @ Bottom) => {
                 *lhs = rhs;
             }
         }

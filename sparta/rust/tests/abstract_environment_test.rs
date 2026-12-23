@@ -152,7 +152,7 @@ mod abstract_environment_test {
         assert!(e1.clone().meet(Environment::top()) == e1);
     }
 
-    /// Facts of two kinds that join to top.
+    /// Facts of two kinds that join to top and meet to bottom.
     #[allow(dead_code)]
     #[derive(Clone, DisjointUnion, PartialEq, Eq)]
     enum IntsOrLongs {
@@ -188,6 +188,23 @@ mod abstract_environment_test {
         let mut expected = Environment::top();
         expected.set(2, IntsOrLongs::Ints([2, 3].into_iter().collect()));
         assert!(e1.join(e2) == expected);
+    }
+
+    #[test]
+    fn test_ptmae_meet_to_bottom_binding_is_bottom() {
+        type Environment = PatriciaTreeMapAbstractEnvironment<u32, IntsOrLongs>;
+
+        // A variable whose two facts meet to bottom has no possible value,
+        // so the whole environment is bottom.
+        let mut e1 = Environment::top();
+        e1.set(1, IntsOrLongs::Ints([1].into_iter().collect()));
+        e1.set(2, IntsOrLongs::Ints([2].into_iter().collect()));
+        let mut e2 = Environment::top();
+        e2.set(1, IntsOrLongs::Longs([1].into_iter().collect()));
+
+        let meet = e1.meet(e2);
+        assert!(meet.is_bottom());
+        assert!(meet == Environment::bottom());
     }
 
     #[test]

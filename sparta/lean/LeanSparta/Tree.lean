@@ -18,7 +18,8 @@ Sparta's `get_branching_bit` does.
 
 A combining function returns `Option α`, and `none` drops the binding, as
 Sparta's `keep_if_non_default` does for the default value. A map built on
-these trees encodes its default as `none`, so it never stores it.
+these trees (`LeanSparta.Map`) encodes its default as `none`, so it never
+stores it.
 
 These are the plain operations, which the proofs in `LeanSparta.Tree.*`
 specify against the map model `find?`. `LeanSparta.Tree.Shared` adds

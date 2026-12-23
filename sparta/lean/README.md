@@ -1,6 +1,6 @@
 # LeanSparta
 
-Sparta's Patricia trees in Lean 4, with machine-checked proofs.
+Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs.
 
 ## Why a second implementation
 
@@ -40,7 +40,18 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
   the plain operations (`LeanSparta/Tree/Shared.lean`). This needs a law
   only for the values the left operand stores: `f x x = x` for union and
   intersection, `f x x` the default for difference, and a reflexive `leq`
-  or equality.
+  or equality;
+- `Map` and `Set` wrap the trees as Sparta offers them, and each of their
+  operations is specified key by key, by `Map.get` and `Set.contains`. Two
+  maps or sets with the same contents are the same map or set (`Map.ext`,
+  `Set.ext`).
+
+The map operations take, as proof arguments, the conditions that
+`PatriciaTreeMap.h` states for their combining functions
+(`LeanSparta/Contracts.lean`). The default as the identity of union's
+function is what makes the union of maps key by key (`Map.get_unionWith`).
+Difference also takes the default absorbing from the left, although only the
+C++ needs it.
 
 | Operation | Theorems |
 |---|---|
@@ -51,13 +62,15 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
 | shape | `Tree.ext` |
 | iteration | `mem_toList`, `toList_keys_distinct`, `fold_eq_foldl`, `size_eq_length_toList` |
 | shortcuts | `alterS_eq`, `unionS_eq`, `interS_eq`, `diffS_eq`, `leqS_eq`, `subsetS_eq`, `equalS_eq`, `transformS_eq` |
+| maps | `Map.get_update` and the other `Map.get_*` theorems, `Map.leq_iff_get`, `Map.equals_iff`, `Map.ext`, `Map.isEmpty_iff` |
+| sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names, and the key and value types that the compiled
-operations accept. It also pins each declaration whose compiled code runs a
-different definition, together with that definition and its body, and
-checks that both sides of each such pair require `RuntimeFaithful` for the
-key and the value type. It checks
+definitions it names, the conditions on combining functions, and the key and
+value types that the compiled operations accept. It also pins each declaration
+whose compiled code runs a different definition, together with that definition
+and its body, and checks that both sides of each such pair require
+`RuntimeFaithful` for the key and the value type. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
 that no declaration except those compiled operations and their
@@ -80,7 +93,11 @@ as Sparta: the same keys and values, in the same shape. It does not model:
   identity (union) or absorbing (difference), the laws Sparta's header asks
   for (`unionOpt`, `diffOpt`);
 - the Booleans that Sparta's `transform` and `erase_all_matching` return,
-  `reference_equals`, and Sparta's hash function;
+  `reference_equals`, and Sparta's hash function (`Set.hash` takes the key
+  hash and the combining function as arguments);
+- Sparta's value interface: values are compared with Lean's equality, where
+  Sparta uses `ValueInterface::equals`, which may treat different values as
+  equal;
 - the key that Sparta's `leq` passes to its comparison, and the pointer and
   hash comparisons with which `leq` and equality stop early;
 - the separate walk of Sparta's `is_subset_of`, which the model computes as
@@ -95,9 +112,11 @@ as Sparta: the same keys and values, in the same shape. It does not model:
   for equal trees. This needs keys and values whose runtime form keeps all
   their information; Lean erases types and propositions at runtime (erased
   proofs do no harm: any two proofs of one proposition are equal). The
-  compiled operations accept only the key and value types that the closed
-  list `Faithful` names, each one this assumption for one type: `UInt8`,
-  `UInt16`, `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit`.
+  compiled operations, and the `Map` and `Set` operations built on them,
+  accept only the key and value types that the closed list `Faithful`
+  names, each one this assumption for one type: `UInt8`, `UInt16`,
+  `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit` (see
+  `LeanSparta/Tree/Shared.lean`).
 - That the trees here are Sparta's trees: no proof covers the C++.
 
 ## Layout
@@ -109,6 +128,8 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 | `LeanSparta/Tree/*.lean` | their proofs |
 | `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees, and the compiled operations |
 | `Audit.lean` | the audit |
+| `LeanSparta/Contracts.lean` | the conditions on combining functions |
+| `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
 
 ## Build
 

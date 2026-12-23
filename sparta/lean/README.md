@@ -34,7 +34,13 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
   top or the bottom of the value order; `is_subset_of` and equality decide
   what they say;
 - two well-formed trees with the same contents are the same tree, and
-  iteration lists each binding exactly once.
+  iteration lists each binding exactly once;
+- Sparta's shortcuts for subtrees that both operands hold as the same node,
+  and its reuse of unchanged leaves and branches, give the same trees as
+  the plain operations (`LeanSparta/Tree/Shared.lean`). This needs a law
+  only for the values the left operand stores: `f x x = x` for union and
+  intersection, `f x x` the default for difference, and a reflexive `leq`
+  or equality.
 
 | Operation | Theorems |
 |---|---|
@@ -44,12 +50,19 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
 | `leq`, `subset`, `equal` | `leq_spec`, `subset_spec`, `equal_spec`, `equal_iff_eq` |
 | shape | `Tree.ext` |
 | iteration | `mem_toList`, `toList_keys_distinct`, `fold_eq_foldl`, `size_eq_length_toList` |
+| shortcuts | `alterS_eq`, `unionS_eq`, `interS_eq`, `diffS_eq`, `leqS_eq`, `subsetS_eq`, `equalS_eq`, `transformS_eq` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names. It checks that every declaration of every module rests
-only on Lean's standard axioms `propext`, `Classical.choice` and
-`Quot.sound` (no `sorry`, no native code), that none runs code the kernel
-never checked, and that Lean's kernel accepts each of them again. It also
+definitions it names, and the key and value types that the compiled
+operations accept. It also pins each declaration whose compiled code runs a
+different definition, together with that definition and its body, and
+checks that both sides of each such pair require `RuntimeFaithful` for the
+key and the value type. It checks
+that every declaration of every module rests only on Lean's standard axioms
+`propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
+that no declaration except those compiled operations and their
+implementations runs code the kernel never checked, and that Lean's kernel
+accepts each declaration again. It also
 checks that the kernel rejects a corrupted proof, and that `LeanSparta.lean`
 imports every module, so that the audit sees them all.
 
@@ -58,8 +71,9 @@ imports every module, so that the audit sees them all.
 The model follows the walk of each operation, so it builds the same trees
 as Sparta: the same keys and values, in the same shape. It does not model:
 
-- Sparta's shortcuts for subtrees that both operands hold as the same node,
-  and which nodes a result reuses;
+- which nodes a result reuses: the proofs are about the trees returned. The
+  model keeps an existing leaf in places where Sparta does not, and the
+  other way around (`LeanSparta/Tree/Shared.lean` lists them);
 - calls of the combining function for a key that only one tree holds. In
   some tree shapes Sparta's maps call it with the default for the missing
   value; the model gives the result that call has when the default is an
@@ -77,6 +91,13 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 ## What is assumed
 
 - Lean's kernel and compiler.
+- The compiled pointer comparison behind the shortcuts answers `true` only
+  for equal trees. This needs keys and values whose runtime form keeps all
+  their information; Lean erases types and propositions at runtime (erased
+  proofs do no harm: any two proofs of one proposition are equal). The
+  compiled operations accept only the key and value types that the closed
+  list `Faithful` names, each one this assumption for one type: `UInt8`,
+  `UInt16`, `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit`.
 - That the trees here are Sparta's trees: no proof covers the C++.
 
 ## Layout
@@ -86,6 +107,7 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 | `LeanSparta/Bits.lean`, `LeanSparta/Key.lean` | bit-vector facts, and keys of any width |
 | `LeanSparta/Tree.lean` | the tree operations |
 | `LeanSparta/Tree/*.lean` | their proofs |
+| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees, and the compiled operations |
 | `Audit.lean` | the audit |
 
 ## Build

@@ -13,3 +13,4 @@ import LeanSparta.Tree.Order
 import LeanSparta.Tree.Canonical
 import LeanSparta.Tree.Filter
 import LeanSparta.Tree.Fold
+import LeanSparta.Tree.Shared

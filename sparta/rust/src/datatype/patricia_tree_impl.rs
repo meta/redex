@@ -354,6 +354,10 @@ impl<V> Node<V> {
         }
     }
 
+    /// Inserts the leaf `other` at `key` into the tree `node`. If `node` has no
+    /// leaf at `key`, `other` goes in as it is. Otherwise the leaf found and
+    /// `other` are replaced by `leaf_combine(found, other)`, which must return
+    /// `Some`.
     fn combine_leaves_by_key(
         node: &Arc<Node<V>>,
         key: &BitVec,
@@ -374,7 +378,10 @@ impl<V> Node<V> {
         s: &Arc<Node<V>>,
         t: &Arc<Node<V>>,
         leaf_combine: &impl Fn(Arc<Node<V>>, Arc<Node<V>>) -> Option<Arc<Node<V>>>,
-    ) -> Arc<Node<V>> {
+    ) -> Arc<Node<V>>
+    where
+        V: Eq,
+    {
         use Node::*;
 
         if Arc::ptr_eq(s, t) {
@@ -384,8 +391,9 @@ impl<V> Node<V> {
         }
 
         match (s.as_ref(), t.as_ref()) {
-            // We check if t is a leaf first, before s. Because the leaf combine
-            // operator may not be commutative when s and t are both leaves.
+            // We check if t is a leaf first, before s: when both are leaves with
+            // the same key, this arm updates s, so an unchanged result can return
+            // s itself. Both arms pass the leaf from s to `leaf_combine` first.
             (
                 _,
                 Leaf {
@@ -404,8 +412,22 @@ impl<V> Node<V> {
                 },
                 _,
             ) => {
-                // Insert s into t
-                Self::combine_leaves_by_key(t, s_key, s.clone(), leaf_combine)
+                // Insert s into t. `combine_leaves_by_key` passes the leaf from t
+                // first, so swap the arguments back. The combiner compares the
+                // new value with s's, not t's, so this arm alone checks whether
+                // t's leaf can stay: when the combined binding equals it, keeping
+                // it returns an unchanged subtree of t as it is. The pointer
+                // check comes first, for the case where the two trees share that
+                // very leaf.
+                Self::combine_leaves_by_key(t, s_key, s.clone(), &|t_leaf, s_leaf| {
+                    leaf_combine(s_leaf, t_leaf.clone()).map(|combined| {
+                        if Arc::ptr_eq(&combined, &t_leaf) || *combined == *t_leaf {
+                            t_leaf
+                        } else {
+                            combined
+                        }
+                    })
+                })
             }
             (
                 Branch {
@@ -811,9 +833,9 @@ impl<V> PatriciaTree<V> {
     {
         use Node::*;
 
-        move |one_leaf: Arc<Node<V>>, other_leaf: Arc<Node<V>>| match (
-            one_leaf.as_ref(),
-            other_leaf.as_ref(),
+        move |left_leaf: Arc<Node<V>>, right_leaf: Arc<Node<V>>| match (
+            left_leaf.as_ref(),
+            right_leaf.as_ref(),
         ) {
             (
                 Leaf {
@@ -827,9 +849,10 @@ impl<V> PatriciaTree<V> {
             ) => {
                 let new_value = value_op_on_duplicate_key(l_value, r_value);
                 if new_value == *l_value {
-                    // Keeping the existing leaf is what lets the callers above
-                    // recognize an unchanged subtree and share it.
-                    Some(one_leaf.clone())
+                    // Reuse the left leaf when its value is unchanged, so that
+                    // the callers above can recognize and share unchanged
+                    // subtrees of the left tree.
+                    Some(left_leaf.clone())
                 } else {
                     Some(Arc::new(Leaf {
                         key: key.clone(),
@@ -1015,6 +1038,14 @@ mod tests {
         tree
     }
 
+    fn tree_of(bindings: &[(u32, u32)]) -> PatriciaTree<u32> {
+        let mut tree = PatriciaTree::new();
+        for &(key, value) in bindings {
+            tree.insert(key.into(), value);
+        }
+        tree
+    }
+
     #[test]
     fn test_update_node_by_key_borrows_matching_node() {
         let key: BitVec = 42u32.into();
@@ -1055,9 +1086,80 @@ mod tests {
         united.union_with(&set_of(0..100), |_, _| ());
         assert_eq!(root_ptr(&united), root);
 
+        // The left tree holds only key 500; the right tree holds that key and
+        // others. `union_with` must then leave the left tree with the right
+        // tree's root if the combined value at 500 equals the right tree's
+        // value. In the set, both trees store `()` at key 500. In the map,
+        // `max(0, 500)` keeps the right tree's value, 500.
+        let mut united_into = set_of(500..501);
+        united_into.union_with(&tree, |_, _| ());
+        assert_eq!(root_ptr(&united_into), root);
+
+        let map = tree_of(&(0u32..1000).map(|i| (i, i)).collect::<Vec<_>>());
+        let mut max_into = tree_of(&[(500, 0)]);
+        max_into.union_with(&map, |l, r| *l.max(r));
+        assert_eq!(root_ptr(&max_into), root_ptr(&map));
+
         let mut inserted = tree.clone();
         inserted.insert(500u32.into(), ());
         assert_eq!(root_ptr(&inserted), root);
+    }
+
+    /// A union whose right tree is a leaf compares the duplicate value once,
+    /// in the combiner, whether the value changes or not. The combiner
+    /// returns the left leaf itself when the value is unchanged, so that leaf
+    /// stays shared, and a fresh leaf only when the values differ.
+    #[test]
+    fn test_union_with_leaf_compares_value_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        #[derive(Clone)]
+        struct Counted {
+            value: u32,
+            comparisons: Arc<AtomicUsize>,
+        }
+
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                self.comparisons.fetch_add(1, Ordering::Relaxed);
+                self.value == other.value
+            }
+        }
+
+        impl Eq for Counted {}
+
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let counted = |value| Counted {
+            value,
+            comparisons: comparisons.clone(),
+        };
+        let mut tree = PatriciaTree::new();
+        tree.insert(1u32.into(), counted(10));
+        tree.insert(2u32.into(), counted(20));
+        let mut duplicate = PatriciaTree::new();
+        duplicate.insert(1u32.into(), counted(10));
+        comparisons.store(0, Ordering::Relaxed);
+
+        let mut united = tree.clone();
+        united.union_with(&duplicate, |left, _right| left.clone());
+
+        assert_eq!(root_ptr(&united), root_ptr(&tree));
+        assert_eq!(comparisons.load(Ordering::Relaxed), 1);
+
+        // A changed value costs one comparison too: the combiner already
+        // knows the new value differs from the left one when it builds the
+        // fresh leaf, so nothing may compare them again afterwards.
+        comparisons.store(0, Ordering::Relaxed);
+        let mut changed = tree.clone();
+        changed.union_with(&duplicate, |left, _right| Counted {
+            value: left.value + 1,
+            comparisons: left.comparisons.clone(),
+        });
+
+        assert_ne!(root_ptr(&changed), root_ptr(&tree));
+        assert_eq!(changed.get(&1u32.into()).map(|v| v.value), Some(11));
+        assert_eq!(comparisons.load(Ordering::Relaxed), 1);
     }
 
     /// Re-inserting an equal binding must be free, but a different value must
@@ -1104,6 +1206,64 @@ mod tests {
         intersection.intersect_with(&t, |l, r| l + r);
         assert_eq!(intersection.len(), 1);
         assert_eq!(intersection.get(&2u32.into()), Some(&25));
+    }
+
+    /// For a key in both trees, `union_with` and `intersect_with` pass the value
+    /// of the left tree first, whatever the shapes of the two trees: a widening
+    /// or a narrowing can depend on that order. `keep_left` returns its first
+    /// argument, so each result shows which value came first.
+    #[test]
+    fn test_combine_keeps_operand_order() {
+        fn keep_left(l: &u32, _r: &u32) -> u32 {
+            *l
+        }
+
+        fn union(s: &[(u32, u32)], t: &[(u32, u32)]) -> PatriciaTree<u32> {
+            let mut result = tree_of(s);
+            result.union_with(&tree_of(t), keep_left);
+            result
+        }
+
+        fn intersection(s: &[(u32, u32)], t: &[(u32, u32)]) -> PatriciaTree<u32> {
+            let mut result = tree_of(s);
+            result.intersect_with(&tree_of(t), keep_left);
+            result
+        }
+
+        // Both trees are leaves.
+        assert_eq!(union(&[(1, 1)], &[(1, 2)]), tree_of(&[(1, 1)]));
+        assert_eq!(intersection(&[(1, 1)], &[(1, 2)]), tree_of(&[(1, 1)]));
+
+        // The left tree is a branch, the right one a leaf.
+        assert_eq!(
+            union(&[(1, 1), (2, 3)], &[(1, 2)]),
+            tree_of(&[(1, 1), (2, 3)])
+        );
+        assert_eq!(
+            intersection(&[(1, 1), (2, 3)], &[(1, 2)]),
+            tree_of(&[(1, 1)])
+        );
+
+        // The left tree is a leaf, the right one a branch.
+        assert_eq!(
+            union(&[(1, 1)], &[(1, 2), (2, 3)]),
+            tree_of(&[(1, 1), (2, 3)])
+        );
+        assert_eq!(
+            intersection(&[(1, 1)], &[(1, 2), (2, 3)]),
+            tree_of(&[(1, 1)])
+        );
+
+        // Both trees are branches, and below them the left tree has a leaf
+        // where the right one has a branch.
+        assert_eq!(
+            union(&[(1, 1), (8, 1)], &[(1, 2), (2, 3), (8, 2)]),
+            tree_of(&[(1, 1), (2, 3), (8, 1)])
+        );
+        assert_eq!(
+            intersection(&[(1, 1), (8, 1)], &[(1, 2), (2, 3), (8, 2)]),
+            tree_of(&[(1, 1), (8, 1)])
+        );
     }
 
     #[test]

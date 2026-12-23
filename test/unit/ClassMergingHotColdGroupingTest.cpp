@@ -168,6 +168,61 @@ class ClassMergingHotColdGroupingTest : public ClassMergingTest {
   Json::Value m_pass_config{Json::objectValue};
 };
 
+class ClassMergingClinitEffectTest : public ClassMergingHotColdGroupingTest {
+ protected:
+  void SetUp() override {
+    m_scope = create_empty_scope();
+    auto* log = make_class("Lclinit/Log;", type::java_lang_Object());
+    log->add_field(DexField::make_field("Lclinit/Log;.count:I")
+                       ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+    m_base = make_class("Lclinit/Base;", type::java_lang_Object());
+    add_ctor(m_base);
+    add_virtual(m_base, "run");
+    m_a = make_mergeable("Lclinit/A;");
+    make_mergeable("Lclinit/B;");
+    make_mergeable("Lclinit/C;");
+    m_make =
+        add_method(make_class("Lclinit/Maker;", type::java_lang_Object()), R"(
+      (method (public static) "Lclinit/Maker;.make:()Ljava/lang/Object;"
+       (
+        (new-instance "Lclinit/A;")
+        (move-result-pseudo-object v0)
+        (invoke-direct (v0) "Lclinit/A;.<init>:()V")
+        (return-object v0)
+       )
+      )
+    )");
+  }
+
+  int64_t run() {
+    Json::Value model;
+    model["enabled"] = true;
+    model["name"] = "Clinit";
+    model["class_name_prefix"] = "Clinit";
+    model["roots"].append(m_base->get_type()->str_copy());
+    model["interdex_grouping"] = "disabled";
+    model["include_primary_dex"] = true;
+    return run_merging({model}).at(" total_class_merged");
+  }
+
+  bool contains_class(const DexClass* cls) const {
+    return std::find(m_scope.begin(), m_scope.end(), cls) != m_scope.end();
+  }
+
+  // The type that the new-instance in Maker.make() creates.
+  const DexType* made_type() const {
+    for (const auto& mie : InstructionIterable(m_make->get_code())) {
+      if (mie.insn->opcode() == OPCODE_NEW_INSTANCE) {
+        return mie.insn->get_type();
+      }
+    }
+    return nullptr;
+  }
+
+  DexClass* m_a{nullptr};
+  DexMethod* m_make{nullptr};
+};
+
 } // namespace
 
 TEST_F(ClassMergingHotColdGroupingTest, DedupTransfersProfilesToSurvivor) {
@@ -326,4 +381,75 @@ TEST_F(ClassMergingHotColdGroupingTest, AllHotIsNotSplit) {
   EXPECT_EQ(merger_groups(true, &stats),
             (std::vector<std::vector<std::string>>{{"LA;", "LB;", "LC;"}}));
   EXPECT_EQ(stats.m_hot_cold_split_groups, 0u);
+}
+
+// class A extends Base { static { Log.count = 1; } }
+//
+// After Maker.make(), Log.count is always 1: `new A()` initializes A. If A
+// were merged, make() would create an instance of the class A merges into
+// instead, and nothing would run the static initializer of A any more. So A
+// must not merge.
+TEST_F(ClassMergingClinitEffectTest, InitializerWithOutsideEffectStays) {
+  add_method(m_a, R"(
+    (method (static constructor) "Lclinit/A;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "Lclinit/Log;.count:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 2);
+  EXPECT_TRUE(contains_class(m_a));
+  EXPECT_EQ(m_a->get_super_class(), m_base->get_type());
+  EXPECT_EQ(made_type(), m_a->get_type());
+}
+
+// class A extends Base {
+//   static int seen;
+//   static { seen = Log.count; }
+// }
+//
+// A's static initializer has no effect outside its class: Log has no static
+// initializer, so reading Log.count runs no other code. Exercises L02: the
+// static initializer of A need not run once A is merged, so A merges.
+TEST_F(ClassMergingClinitEffectTest, InitializerWithoutOutsideEffectMerges) {
+  m_a->add_field(DexField::make_field("Lclinit/A;.seen:I")
+                     ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  add_method(m_a, R"(
+    (method (static constructor) "Lclinit/A;.<clinit>:()V"
+     (
+      (sget "Lclinit/Log;.count:I")
+      (move-result-pseudo v0)
+      (sput v0 "Lclinit/A;.seen:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 3);
+  EXPECT_NE(made_type(), m_a->get_type());
+}
+
+// class Base { static { Log.count = 1; } }
+// class A extends Base {}
+//
+// The static initializer with an effect outside its class is Base's, not A's.
+// The class that A, B and C merge into extends Base, so creating it still
+// initializes Base, and A merges.
+TEST_F(ClassMergingClinitEffectTest,
+       SuperclassInitializerWithOutsideEffectMerges) {
+  add_method(m_base, R"(
+    (method (static constructor) "Lclinit/Base;.<clinit>:()V"
+     (
+      (const v0 1)
+      (sput v0 "Lclinit/Log;.count:I")
+      (return-void)
+     )
+    )
+  )");
+
+  EXPECT_EQ(run(), 3);
+  EXPECT_NE(made_type(), m_a->get_type());
 }

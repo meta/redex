@@ -802,6 +802,14 @@ std::vector<DexClass*> ModelMerger::merge_model(
                            // Purge merged cls w/o static fields.
                            return true;
                          } else {
+                           // Kept for its static fields or static
+                           // initializer. Code that created an instance of it
+                           // or called its static methods now uses the merger
+                           // and no longer initializes it, so
+                           // MergeabilityChecker lets a class merge only when
+                           // InitClassesWithSideEffects finds no effect of its
+                           // static initializer outside its class.
+                           //
                            // Purge dmethods other than the clinit.
                            // For the original dmethods on the merged classes,
                            // we dedup them and relocate the selected ones to

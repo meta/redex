@@ -1,6 +1,7 @@
 # LeanSparta
 
-Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs.
+Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs,
+and a differential test that compares them with Sparta's C++ in CI.
 
 ## Why a second implementation
 
@@ -15,6 +16,21 @@ these trees, so a proven model of them is the base for later proven checks
 of analysis results. This is verification-guided development, as AWS did
 for its Cedar authorization language: a proven model in a proof language,
 compared with the production code by tests rather than by proofs.
+
+The link here is `test/DifferentialTest.cpp`. In CI it runs Sparta's
+`PatriciaTreeMap` and `PatriciaTreeSet` and the compiled `Map` and `Set`
+side by side on random operations, and after every step compares their
+contents and their exact tree shapes. Patricia trees with equal contents
+have equal shapes, so a matching shape pins the C++ to the proven trees.
+The two must change together only when results or the contract change: a
+C++ change that keeps every result (a speedup, more node reuse) needs no
+Lean change; one that changes a result fails the test once its random
+operations reach the change, until the C++ or the Lean model and its
+proofs are fixed. A change to the conditions on combining
+functions changes `PatriciaTreeMap.h`, `LeanSparta/Contracts.lean` and
+`Audit.lean` together. Sparta's Rust crate has its own trees and is not
+part of the test yet, so they are neither proven nor tested against this
+model.
 
 ## What is proven
 
@@ -117,7 +133,9 @@ as Sparta: the same keys and values, in the same shape. It does not model:
   names, each one this assumption for one type: `UInt8`, `UInt16`,
   `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit` (see
   `LeanSparta/Tree/Shared.lean`).
-- That the trees here are Sparta's trees: no proof covers the C++.
+- That the trees here are Sparta's trees: no proof covers the C++. The
+  differential test checks it on random operations, comparing contents and
+  shapes after every step.
 
 ## Layout
 
@@ -130,12 +148,14 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 | `Audit.lean` | the audit |
 | `LeanSparta/Contracts.lean` | the conditions on combining functions |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
+| `test/LeanSpartaExport.lean` | the C interface the differential test calls |
+| `test/DifferentialTest.cpp` | the differential test |
 
 ## Build
 
 ```
 buck2 build fbsource//xplat/sparta/lean:LeanSparta
-buck2 test fbsource//xplat/sparta/lean:audit
+buck2 test fbsource//xplat/sparta/lean:
 ```
 
 With Lake, using the toolchain's installation directory:

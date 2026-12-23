@@ -188,8 +188,24 @@ class PatriciaTreeMap final
     return m_core.erase_all_matching(key_mask);
   }
 
-  // Requires CombiningFunction to coerce to
-  // std::function<mapped_type(const mapped_type&, const mapped_type&)>
+  // `union_with`, `intersection_with` and `difference_with` take a function
+  //   mapped_type combine(const mapped_type& x, const mapped_type& y)
+  // For a key that both maps hold, the result maps the key to combine(x, y),
+  // with x this map's value and y `other`'s value. A result equal to the
+  // default value d drops the key. Below, `==` is `ValueInterface::equals`.
+  //
+  // The operations skip `combine` where they know its result, so for the
+  // result to be right, `combine` must depend only on x and y and meet the
+  // conditions given at each operation. Several of them concern a subtree
+  // that both maps share, i.e. that both hold as the same node.
+
+  // A key that only one map holds keeps its value. Requires, for every
+  // value x:
+  // - combine(x, x) == x, because a shared subtree is kept without calls;
+  // - combine(d, x) == x and combine(x, d) == x, because a binding that only
+  //   one map holds is kept without a call when the merge keeps the subtree
+  //   that holds it, but goes through `combine`, with d for the missing value,
+  //   when the merge inserts it as a single leaf into the other map's tree.
   template <typename CombiningFunction>
   PatriciaTreeMap& union_with(CombiningFunction&& combine,
                               const PatriciaTreeMap& other) {
@@ -198,6 +214,9 @@ class PatriciaTreeMap final
     return *this;
   }
 
+  // A key that only one map holds is dropped without a call. Requires
+  // combine(x, x) == x for every value x, because a shared subtree is kept
+  // without calls.
   template <typename CombiningFunction>
   PatriciaTreeMap& intersection_with(CombiningFunction&& combine,
                                      const PatriciaTreeMap& other) {
@@ -206,7 +225,12 @@ class PatriciaTreeMap final
     return *this;
   }
 
-  // Requires that `combine(bottom, ...) = bottom`.
+  // A key that only this map holds keeps its value without a call. Requires,
+  // for every value x:
+  // - combine(x, x) == d, because a shared subtree is removed without calls;
+  // - combine(d, x) == d, because when `other`'s side is a single leaf and
+  //   this map's side is a branch, that leaf goes through `combine`, with d
+  //   for this map's value, even if this map lacks its key.
   template <typename CombiningFunction>
   PatriciaTreeMap& difference_with(CombiningFunction&& combine,
                                    const PatriciaTreeMap& other) {

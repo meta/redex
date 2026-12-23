@@ -1,0 +1,14 @@
+name = "LeanSparta"
+version = "0.1.0"
+defaultTargets = ["LeanSparta", "Audit"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "LeanSparta"
+
+# Building `Audit.lean` runs the audit.
+[[lean_lib]]
+name = "Audit"

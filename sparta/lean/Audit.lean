@@ -15,27 +15,34 @@ Building this file checks these things, and fails when any changes:
 1. the exact statement of each main theorem (`#guard_msgs` around `#check`),
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
-   `find?` and the others), and the key instances, so a changed definition
-   cannot change what a pinned statement means unnoticed;
-3. every declaration of every LeanSparta module, private ones and the ones
+   `find?`, `EqTestSound` and the others), the key instances, and the key and
+   value types the compiled operations accept (`RuntimeFaithful` and its
+   closed list `Faithful`), so a changed definition cannot change what a
+   pinned statement means unnoticed;
+3. every declaration whose compiled code runs a different definition
+   (`@[implemented_by]`), with that definition, which must be the shortcut
+   operation (`*S`) applied to Lean's address comparison `ptrEq` and to the
+   definition's own parameters, in order; the declaration and the definition
+   must each require `RuntimeFaithful` for the key and the value type;
+4. every declaration of every LeanSparta module, private ones and the ones
    Lean generates included: none is an axiom; each rests only on Lean's
    standard axioms `propext`, `Classical.choice` and `Quot.sound`, so no
    `sorry` (`sorryAx`) and no native-code axiom (`Lean.ofReduceBool`,
    `bv_decide`'s) is behind any of them; none is `opaque`, `@[extern]` or
    `@[csimp]`; and none is `unsafe` or `@[implemented_by]` unless
    `compiledCode` lists it;
-4. that Lean's kernel accepts every declaration of every LeanSparta module
+5. that Lean's kernel accepts every declaration of every LeanSparta module
    when they are added again, so none was stored without its check (as
    `debug.skipKernelTC` allows), and that no LeanSparta module uses the
    module system;
-5. that Lean's kernel rejects a corrupted proof: the proof of
+6. that Lean's kernel rejects a corrupted proof: the proof of
    `find?_inter` offered for the statement of `find?_union`. The same check
    with `find?_union`'s own proof must pass, so the rejection comes from the
    proof, not from how the check is set up.
 
 Running it (`buck2 test fbsource//xplat/sparta/lean:audit`) also checks that
 every module of `:LeanSparta` is among the modules this file imports, so
-that checks 3 and 4 see every declaration.
+that checks 4 and 5 see every declaration.
 -/
 
 open Lean Elab Command
@@ -220,6 +227,167 @@ info: @LeanSparta.Tree.contains_iff : ∀ {K α : Type} [inst : LeanSparta.Patri
 -/
 #guard_msgs in
 #check @LeanSparta.Tree.contains_iff
+
+/--
+info: @LeanSparta.Tree.alterS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool} {veq : α → α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    LeanSparta.Tree.EqTestSound veq →
+      ∀ (g : Option α → Option α) (k : K) {t : LeanSparta.Tree K α},
+        t.WF → LeanSparta.Tree.alterS same veq g k t = LeanSparta.Tree.alter g k t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.alterS_eq
+
+/--
+info: @LeanSparta.Tree.unionS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool} {veq : α → α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    LeanSparta.Tree.EqTestSound veq →
+      ∀ {f : α → α → Option α} {s t : LeanSparta.Tree K α},
+        s.WF →
+          t.WF →
+            LeanSparta.Tree.AllV (fun x => f x x = some x) s →
+              LeanSparta.Tree.unionS same veq f s t = LeanSparta.Tree.union f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.unionS_eq
+
+/--
+info: @LeanSparta.Tree.interS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool} {veq : α → α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    LeanSparta.Tree.EqTestSound veq →
+      ∀ {f : α → α → Option α} {s t : LeanSparta.Tree K α},
+        s.WF →
+          LeanSparta.Tree.AllV (fun x => f x x = some x) s →
+            LeanSparta.Tree.interS same veq f s t = LeanSparta.Tree.inter f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.interS_eq
+
+/--
+info: @LeanSparta.Tree.diffS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool} {veq : α → α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    LeanSparta.Tree.EqTestSound veq →
+      ∀ {f : α → α → Option α} {s t : LeanSparta.Tree K α},
+        s.WF →
+          LeanSparta.Tree.AllV (fun x => f x x = none) s →
+            LeanSparta.Tree.diffS same veq f s t = LeanSparta.Tree.diff f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.diffS_eq
+
+/--
+info: @LeanSparta.Tree.leqS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    ∀ {le : α → α → Bool} (kind : LeanSparta.Tree.DefaultKind) {s t : LeanSparta.Tree K α},
+      LeanSparta.Tree.AllV (fun x => le x x = true) s →
+        LeanSparta.Tree.leqS same le kind s t = LeanSparta.Tree.leq le kind s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.leqS_eq
+
+/--
+info: @LeanSparta.Tree.subsetS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    ∀ {s t : LeanSparta.Tree K α},
+      LeanSparta.Tree.leqS same (fun x x_1 => true) LeanSparta.Tree.DefaultKind.bottom s t = s.subset t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.subsetS_eq
+
+/--
+info: @LeanSparta.Tree.equalS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    ∀ {eq : α → α → Bool} {s t : LeanSparta.Tree K α},
+      LeanSparta.Tree.AllV (fun x => eq x x = true) s →
+        LeanSparta.Tree.equalS same eq s t = LeanSparta.Tree.equal eq s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.equalS_eq
+
+/--
+info: @LeanSparta.Tree.transformS_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  {same : LeanSparta.Tree K α → LeanSparta.Tree K α → Bool} {veq : α → α → Bool},
+  LeanSparta.Tree.EqTestSound same →
+    LeanSparta.Tree.EqTestSound veq →
+      ∀ (g : α → Option α) {t : LeanSparta.Tree K α},
+        t.WF → LeanSparta.Tree.transformS same veq g t = LeanSparta.Tree.transform g t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.transformS_eq
+
+/--
+info: @LeanSparta.Tree.alterP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
+  {g : Option α → Option α} {k : K} {t : LeanSparta.Tree K α} {w : t.WF} {hv : LeanSparta.Tree.EqTestSound veq},
+  LeanSparta.Tree.alterP veq g k t w hv = LeanSparta.Tree.alter g k t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.alterP_eq
+
+/--
+info: @LeanSparta.Tree.unionP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
+  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
+  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = some x} {hv : LeanSparta.Tree.EqTestSound veq},
+  LeanSparta.Tree.unionP veq f s t ws wt hP hf hv = LeanSparta.Tree.union f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.unionP_eq
+
+/--
+info: @LeanSparta.Tree.interP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
+  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
+  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = some x} {hv : LeanSparta.Tree.EqTestSound veq},
+  LeanSparta.Tree.interP veq f s t ws wt hP hf hv = LeanSparta.Tree.inter f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.interP_eq
+
+/--
+info: @LeanSparta.Tree.diffP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
+  {P : α → Prop} {f : α → α → Option α} {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF}
+  {hP : LeanSparta.Tree.AllV P s} {hf : ∀ (x : α), P x → f x x = none} {hv : LeanSparta.Tree.EqTestSound veq},
+  LeanSparta.Tree.diffP veq f s t ws wt hP hf hv = LeanSparta.Tree.diff f s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.diffP_eq
+
+/--
+info: @LeanSparta.Tree.leqP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : LeanSparta.Tree.RuntimeFaithful K]
+  [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {P : α → Prop} {le : α → α → Bool} {kind : LeanSparta.Tree.DefaultKind}
+  {s t : LeanSparta.Tree K α} {ws : s.WF} {wt : t.WF} {hP : LeanSparta.Tree.AllV P s}
+  {hle : ∀ (x : α), P x → le x x = true},
+  LeanSparta.Tree.leqP le kind s t ws wt hP hle = LeanSparta.Tree.leq le kind s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.leqP_eq
+
+/--
+info: @LeanSparta.Tree.equalP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {P : α → Prop}
+  {eq : α → α → Bool} {s t : LeanSparta.Tree K α} {hP : LeanSparta.Tree.AllV P s}
+  {heq : ∀ (x : α), P x → eq x x = true}, LeanSparta.Tree.equalP eq s t hP heq = LeanSparta.Tree.equal eq s t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.equalP_eq
+
+/--
+info: @LeanSparta.Tree.transformP_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K]
+  [inst_1 : LeanSparta.Tree.RuntimeFaithful K] [inst_2 : LeanSparta.Tree.RuntimeFaithful α] {veq : α → α → Bool}
+  {g : α → Option α} {t : LeanSparta.Tree K α} {w : t.WF} {hv : LeanSparta.Tree.EqTestSound veq},
+  LeanSparta.Tree.transformP veq g t w hv = LeanSparta.Tree.transform g t
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.transformP_eq
 
 /-! ## The definitions the statements name
 
@@ -463,14 +631,176 @@ fun {α} le kind x x_1 =>
 #guard_msgs in
 #print LeanSparta.Tree.leqOpt
 
+/--
+info: def LeanSparta.Tree.EqTestSound : {β : Type} → (β → β → Bool) → Prop :=
+fun {β} test => ∀ (a b : β), test a b = true → a = b
+-/
+#guard_msgs in
+#print LeanSparta.Tree.EqTestSound
+
+/--
+info: @LeanSparta.Tree.AllV.eq_def : ∀ {K α : Type} (P : α → Prop) (x : LeanSparta.Tree K α),
+  LeanSparta.Tree.AllV P x =
+    match x with
+    | LeanSparta.Tree.nil => True
+    | LeanSparta.Tree.leaf k v => P v
+    | LeanSparta.Tree.br p m l r => LeanSparta.Tree.AllV P l ∧ LeanSparta.Tree.AllV P r
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.AllV.eq_def
+
+/-! ## The key and value types the compiled operations accept
+
+`RuntimeFaithful` and its closed list `Faithful`. -/
+
+/--
+info: class LeanSparta.Tree.RuntimeFaithful (β : Type) : Prop
+number of parameters: 1
+fields:
+  LeanSparta.Tree.RuntimeFaithful.faithful : LeanSparta.Tree.Faithful β
+constructor:
+  LeanSparta.Tree.RuntimeFaithful.mk {β : Type} (faithful : LeanSparta.Tree.Faithful β) :
+    LeanSparta.Tree.RuntimeFaithful β
+-/
+#guard_msgs in
+#print LeanSparta.Tree.RuntimeFaithful
+
+/--
+info: inductive LeanSparta.Tree.Faithful : Type → Prop
+number of parameters: 0
+constructors:
+LeanSparta.Tree.Faithful.uint8 : LeanSparta.Tree.Faithful UInt8
+LeanSparta.Tree.Faithful.uint16 : LeanSparta.Tree.Faithful UInt16
+LeanSparta.Tree.Faithful.uint32 : LeanSparta.Tree.Faithful UInt32
+LeanSparta.Tree.Faithful.uint64 : LeanSparta.Tree.Faithful UInt64
+LeanSparta.Tree.Faithful.nat : LeanSparta.Tree.Faithful Nat
+LeanSparta.Tree.Faithful.bool : LeanSparta.Tree.Faithful Bool
+LeanSparta.Tree.Faithful.unit : LeanSparta.Tree.Faithful Unit
+-/
+#guard_msgs in
+#print LeanSparta.Tree.Faithful
+
+/-! ## Code that runs other than its definition
+
+`@[implemented_by]` makes compiled code run another definition than the one
+the proofs see, so the theorems say nothing about that code unless a
+theorem relates the two. This lists every such declaration in LeanSparta
+with its implementation and that implementation's body. Each body must be
+the shortcut operation (`*S`) applied to Lean's address comparison `ptrEq`
+and to the implementation's own parameters, in order (`runsShortcut`); the
+shortcut theorems (`*S_eq`) cover that code for every sound `same`. A new or
+redirected one, or a changed body, fails the build here.
+
+Both sides of each pair must also take `RuntimeFaithful` instances for the
+key and the value type (`requiresRuntimeFaithful`). That check belongs
+here, on the definitions themselves: the `*P_eq` theorems get those
+instances from their section variables, so their statements keep naming
+`RuntimeFaithful` even when a definition drops its own. -/
+
+/-- The shortcut operation `*S` that the compiled operation `*P` runs. -/
+def shortcutOf : Name → Name
+  | .str p s => .str p (String.ofList s.toList.dropLast ++ "S")
+  | n => n
+
+/-- The number of implicit and instance parameters before the first
+explicit one in the type `type`. -/
+def implicitPrefix : Expr → Nat
+  | .forallE _ _ body binderInfo => if binderInfo.isExplicit then 0 else implicitPrefix body + 1
+  | _ => 0
+
+/-- Whether `body`, the body of an implementation with parameters `xs`, is
+`op` applied to implicit or instance parameters of the implementation (the
+key and value types first), then to `ptrEq` on trees, then to each of the
+implementation's explicit parameters that is not a proof, in order. -/
+def runsShortcut (op : Name) (xs : Array Expr) (body : Expr) : MetaM Bool := do
+  let some opInfo := (← getEnv).find? op | return false
+  unless body.getAppFn.isConstOf op && xs.size ≥ 2 do
+    return false
+  let args := body.getAppArgs
+  let n := implicitPrefix opInfo.type
+  let mut data := #[]
+  for x in xs do
+    if (← x.fvarId!.getBinderInfo).isExplicit && !(← Meta.isProof x) then
+      data := data.push x
+  let mut implicitArgs := true
+  for a in args.extract 0 n do
+    match a with
+    | .fvar id =>
+      if !xs.contains a || (← id.getBinderInfo).isExplicit then
+        implicitArgs := false
+    | _ => implicitArgs := false
+  let tree := mkApp2 (mkConst ``LeanSparta.Tree) xs[0]! xs[1]!
+  return implicitArgs && args[0]? == xs[0]? && args[1]? == xs[1]? &&
+    args[n]? == some (mkApp (mkConst ``ptrEq [Level.zero]) tree) &&
+    args.extract (n + 1) == data
+
+/-- Whether a declaration takes `RuntimeFaithful` instances for its first two
+parameters. In a compiled pair those are the key and value types:
+`runsShortcut` checks the implementation's first two parameters against the
+tree it compares, and `@[implemented_by]` requires the two sides to have the
+same type. -/
+def requiresRuntimeFaithful (type : Expr) : MetaM Bool := do
+  Meta.forallTelescope type fun xs _ => do
+    unless xs.size ≥ 2 do
+      return false
+    let mut key := false
+    let mut value := false
+    for x in xs do
+      if (← x.fvarId!.getBinderInfo) == .instImplicit then
+        let binderType ← Meta.inferType x
+        if binderType == mkApp (mkConst ``LeanSparta.Tree.RuntimeFaithful) xs[0]! then
+          key := true
+        if binderType == mkApp (mkConst ``LeanSparta.Tree.RuntimeFaithful) xs[1]! then
+          value := true
+    return key && value
+
+/--
+info: LeanSparta.Tree.alterP runs LeanSparta.Tree.alterImpl: LeanSparta.Tree.alterS ptrEq veq g k t
+LeanSparta.Tree.diffP runs LeanSparta.Tree.diffImpl: LeanSparta.Tree.diffS ptrEq veq f s t
+LeanSparta.Tree.equalP runs LeanSparta.Tree.equalImpl: LeanSparta.Tree.equalS ptrEq eq s t
+LeanSparta.Tree.interP runs LeanSparta.Tree.interImpl: LeanSparta.Tree.interS ptrEq veq f s t
+LeanSparta.Tree.leqP runs LeanSparta.Tree.leqImpl: LeanSparta.Tree.leqS ptrEq le kind s t
+LeanSparta.Tree.transformP runs LeanSparta.Tree.transformImpl: LeanSparta.Tree.transformS ptrEq veq g t
+LeanSparta.Tree.unionP runs LeanSparta.Tree.unionImpl: LeanSparta.Tree.unionS ptrEq veq f s t
+-/
+#guard_msgs in
+run_cmd do
+  let env ← getEnv
+  let mut lines : Array String := #[]
+  for (name, _) in env.constants.toList do
+    let some mod := env.getModuleIdxFor? name | continue
+    unless (`LeanSparta).isPrefixOf env.header.moduleNames[mod.toNat]! do continue
+    if let some impl := Lean.Compiler.implementedByAttr.getParam? env name then
+      let some declInfo := env.find? name | throwError "{name} is missing"
+      let some (.defnInfo implInfo) := env.find? impl | throwError "{impl} is not a definition"
+      for (decl, type) in [(name, declInfo.type), (impl, implInfo.type)] do
+        unless ← liftTermElabM <| requiresRuntimeFaithful type do
+          throwError "{decl} does not require RuntimeFaithful keys and values"
+      let (runs, body) ← liftTermElabM <| Meta.lambdaTelescope implInfo.value fun xs body =>
+        return (← runsShortcut (shortcutOf name) xs body, ← Meta.ppExpr body)
+      unless runs do
+        throwError "{impl} is not {shortcutOf name} applied to ptrEq and its own parameters"
+      let userName := fun (n : Name) => (privateToUserName? n).getD n
+      lines := lines.push s!"{userName name} runs {userName impl}: {body}"
+  logInfo (String.intercalate "\n" (lines.qsort (· < ·)).toList)
+
 /-! ## Every declaration -/
 
 /-- The declarations whose compiled code runs another definition
 (`@[implemented_by]`): each with the module of that definition and its name.
 The definition must be private to that module, and these are the only
 `unsafe` declarations allowed. A private name is unique only within its
-module, so the module is part of the entry. -/
-def compiledCode : List (Name × Name × Name) := []
+module, so the module is part of the entry. The private names take one
+backtick: two would resolve them, and a private name does not resolve
+outside its module. -/
+def compiledCode : List (Name × Name × Name) := [
+  (``LeanSparta.Tree.alterP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.alterImpl),
+  (``LeanSparta.Tree.unionP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.unionImpl),
+  (``LeanSparta.Tree.interP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.interImpl),
+  (``LeanSparta.Tree.diffP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.diffImpl),
+  (``LeanSparta.Tree.leqP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.leqImpl),
+  (``LeanSparta.Tree.equalP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.equalImpl),
+  (``LeanSparta.Tree.transformP, `LeanSparta.Tree.Shared, `LeanSparta.Tree.transformImpl)]
 
 /-- Whether `name` is the private declaration `user` of the module `module`. -/
 def isPrivateIn (env : Environment) (name module user : Name) : Bool :=

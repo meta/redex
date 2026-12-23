@@ -21,7 +21,8 @@ Sparta's `keep_if_non_default` does for the default value. A map built on
 these trees encodes its default as `none`, so it never stores it.
 
 These are the plain operations, which the proofs in `LeanSparta.Tree.*`
-specify against the map model `find?`.
+specify against the map model `find?`. `LeanSparta.Tree.Shared` adds
+Sparta's shortcuts for shared subtrees and proves them equal to these.
 -/
 
 namespace LeanSparta

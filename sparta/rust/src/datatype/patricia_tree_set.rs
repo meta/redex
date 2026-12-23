@@ -137,7 +137,8 @@ where
     }
 
     fn intersection_with(&mut self, other: &Self) {
-        self.storage.intersect_with(&other.storage, |_, _| ())
+        self.storage
+            .intersect_with(&other.storage, |_, _| (), |_| false)
     }
 
     fn union_with(&mut self, other: Self) {

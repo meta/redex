@@ -151,13 +151,18 @@ impl<K: Into<BitVec>, D: AbstractDomain> PatriciaTreeMap<K, D> {
             .union_with(&other.storage, value_op_on_duplicate_key)
     }
 
+    /// Keeps the keys both maps hold, with the combined value, and drops a
+    /// key whose combined value `drop_value` accepts: the value that
+    /// partitions and environments leave implicit (bottom or top), as
+    /// Sparta's C++ maps drop a key whose combined value is the default.
     pub(crate) fn intersect_with(
         &mut self,
         other: &Self,
         value_op_on_duplicate_key: impl Fn(&D, &D) -> D,
+        drop_value: impl Fn(&D) -> bool,
     ) {
         self.storage
-            .intersect_with(&other.storage, value_op_on_duplicate_key)
+            .intersect_with(&other.storage, value_op_on_duplicate_key, drop_value)
     }
 }
 

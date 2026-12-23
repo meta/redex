@@ -453,11 +453,15 @@ where
             }
             (_, Top) => {}
             (Value(lmap), Value(rmap)) => {
-                lmap.intersect_with(&rmap, |s, t| {
-                    let mut s = s.clone();
-                    operation(&mut s, t.clone());
-                    s
-                });
+                lmap.intersect_with(
+                    &rmap,
+                    |s, t| {
+                        let mut s = s.clone();
+                        operation(&mut s, t.clone());
+                        s
+                    },
+                    D::is_bottom,
+                );
             }
         }
     }

@@ -9,6 +9,7 @@ mod abstract_partition_test {
     use im::HashSet;
     use sparta::datatype::AbstractDomain;
     use sparta::datatype::AbstractPartition;
+    use sparta::datatype::DisjointUnion;
     use sparta::datatype::HashMapAbstractPartition;
     use sparta::datatype::HashSetAbstractDomain;
     use sparta::datatype::PatriciaTreeMapAbstractPartition;
@@ -167,6 +168,44 @@ mod abstract_partition_test {
 
         assert!(p1.clone().meet(Partition::bottom()).is_bottom());
         assert!(p1.clone().meet(Partition::top()) == p1);
+    }
+
+    /// Facts of two kinds that meet to bottom.
+    #[allow(dead_code)]
+    #[derive(Clone, DisjointUnion, PartialEq, Eq)]
+    enum IntsOrLongs {
+        Ints(HashSetAbstractDomain<i32>),
+        Longs(HashSetAbstractDomain<i64>),
+    }
+
+    #[test]
+    fn test_ptmap_meet_drops_bottom_bindings() {
+        type Partition = PatriciaTreeMapAbstractPartition<u32, IntsOrLongs>;
+
+        // A label whose two facts meet to bottom gets bottom, which the
+        // partition never stores: here every label does, so the meet is the
+        // bottom partition.
+        let mut p1 = Partition::bottom();
+        p1.set(1, IntsOrLongs::Ints([1].into_iter().collect()));
+        let mut p2 = Partition::bottom();
+        p2.set(1, IntsOrLongs::Longs([1].into_iter().collect()));
+
+        let meet = p1.meet(p2);
+        assert!(meet.is_bottom());
+        assert!(meet == Partition::bottom());
+
+        // When only one side of a branch drops out, the surviving side is
+        // the whole result: label 1 meets to bottom, label 2 stays.
+        let mut p1 = Partition::bottom();
+        p1.set(1, IntsOrLongs::Ints([1].into_iter().collect()));
+        p1.set(2, IntsOrLongs::Ints([2, 3].into_iter().collect()));
+        let mut p2 = Partition::bottom();
+        p2.set(1, IntsOrLongs::Longs([1].into_iter().collect()));
+        p2.set(2, IntsOrLongs::Ints([2].into_iter().collect()));
+
+        let mut expected = Partition::bottom();
+        expected.set(2, IntsOrLongs::Ints([2].into_iter().collect()));
+        assert!(p1.meet(p2) == expected);
     }
 
     #[test]

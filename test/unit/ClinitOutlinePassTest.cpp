@@ -6,7 +6,6 @@
  */
 
 #include <algorithm>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -22,10 +21,6 @@
 #include "IRAssembler.h"
 #include "MethodProfiles.h"
 #include "PassManager.h"
-#include "ProguardConfiguration.h"
-#include "ProguardMap.h"
-#include "ProguardMatcher.h"
-#include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 
@@ -34,8 +29,8 @@ class ClinitOutlinePassTest : public RedexTest {
   // Builds a class that models the static initializer of
   //   class C { static final int K;
   //     static { K = f(1) + f(2) + f(3) + f(4); } static int f(int x) ... }
-  // applies `rules` with the ProGuard parser and matcher, marks `<clinit>`
-  // hot and runs ClinitOutlinePass. Returns the class.
+  // Then runs `run_with_rules` on it with the keep `rules` and returns the
+  // class.
   DexClass* run_on_class_with_rules(const std::string& rules) {
     auto* cls = assembler::class_from_string(R"(
       (class (public) "LC;"
@@ -69,16 +64,14 @@ class ClinitOutlinePassTest : public RedexTest {
         )
       )
     )");
-    Scope scope{cls};
-    const ProguardMap pg_map;
-    apply_deobfuscated_names({scope}, pg_map);
-    keep_rules::ProguardConfiguration pg_config;
-    std::istringstream rules_stream(rules);
-    keep_rules::proguard_parser::parse(rules_stream, &pg_config);
-    EXPECT_TRUE(pg_config.ok);
-    keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
-                                       pg_config,
-                                       /* keep_all_annotation_classes */ false);
+    run_with_rules(cls, rules);
+    return cls;
+  }
+
+  // Applies the keep `rules` to `cls`, marks its `<clinit>` hot and runs
+  // ClinitOutlinePass.
+  static void run_with_rules(DexClass* cls, const std::string& rules) {
+    apply_keep_rules(Scope{cls}, rules);
 
     DexStore store("classes");
     store.add_classes({cls});
@@ -96,7 +89,6 @@ class ClinitOutlinePassTest : public RedexTest {
     ClinitOutlinePass pass;
     PassManager manager({&pass}, conf, RedexOptions{});
     manager.run_passes(stores, conf);
-    return cls;
   }
 
   static bool is_outlined(const DexClass* cls) {
@@ -160,4 +152,53 @@ TEST_F(ClinitOutlinePassTest,
   ASSERT_TRUE(keep_allows_changes(field_k()));
   EXPECT_TRUE(is_outlined(cls));
   EXPECT_FALSE(is_final(field_k()));
+}
+
+// The `<clinit>` stores two final static fields, `J` and then `K`. The pass
+// removes `final` from a field only when keep rules allow both deleting and
+// renaming it. Here `-keep` forbids both for `K`, so `K` must stay final.
+// Only its class's `<clinit>` may store a final static field, so the pass
+// cannot move this `<clinit>`'s body into a new method. `J` must stay final
+// as well: the pass must not remove `final` from `J` before it reaches `K`.
+TEST_F(ClinitOutlinePassTest, kept_and_unkept_fields_both_stay_final) {
+  auto* cls = assembler::class_from_string(R"(
+    (class (public) "LC;"
+      (field (public static final) "LC;.J:I")
+      (field (public static final) "LC;.K:I")
+      (method (public static) "LC;.f:(I)I"
+        (
+          (load-param v0)
+          (return v0)
+        )
+      )
+      (method (static constructor) "LC;.<clinit>:()V"
+        (
+          (const v0 1)
+          (invoke-static (v0) "LC;.f:(I)I")
+          (move-result v0)
+          (const v1 2)
+          (invoke-static (v1) "LC;.f:(I)I")
+          (move-result v1)
+          (add-int v0 v0 v1)
+          (sput v0 "LC;.J:I")
+          (const v0 3)
+          (invoke-static (v0) "LC;.f:(I)I")
+          (move-result v0)
+          (const v1 4)
+          (invoke-static (v1) "LC;.f:(I)I")
+          (move-result v1)
+          (add-int v0 v0 v1)
+          (sput v0 "LC;.K:I")
+          (return-void)
+        )
+      )
+    )
+  )");
+  run_with_rules(cls, "-keep class C { static int K; }");
+  auto* field_j = DexField::get_field("LC;.J:I")->as_def();
+  ASSERT_TRUE(root(field_k()));
+  ASSERT_TRUE(keep_allows_changes(field_j));
+  EXPECT_FALSE(is_outlined(cls));
+  EXPECT_TRUE(is_final(field_k()));
+  EXPECT_TRUE(is_final(field_j));
 }

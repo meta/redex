@@ -46,7 +46,9 @@ class ClinitOutlinePass : public Pass {
            "methods that ART can compile, leaving each initializer to call "
            "its outlined method. The helper inherits the original method's "
            "profile data, and static fields assigned by the moved code lose "
-           "`final` if necessary.";
+           "`final` if necessary. When keep rules forbid deleting or renaming "
+           "a final static field that a static initializer stores, the pass "
+           "does not move that initializer's body.";
   }
 
   redex_properties::PropertyInteractions get_property_interactions()

@@ -6,7 +6,6 @@
  */
 
 #include <fstream>
-#include <sstream>
 
 #include <gtest/gtest.h>
 
@@ -19,10 +18,6 @@
 #include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "PassManager.h"
-#include "ProguardConfiguration.h"
-#include "ProguardMap.h"
-#include "ProguardMatcher.h"
-#include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -170,22 +165,6 @@ class ClinitBatchingPassTest : public RedexTest {
     cfg["ClinitBatchingPass"]["interaction_pattern"] = "ColdStart";
     stores[0].add_classes(classes);
     return run_pass(cfg);
-  }
-
-  // Applies the ProGuard `rules` to `classes`, as Redex does when it loads
-  // its input.
-  static void apply_keep_rules(const std::vector<DexClass*>& classes,
-                               const std::string& rules) {
-    Scope scope(classes.begin(), classes.end());
-    const ProguardMap pg_map;
-    apply_deobfuscated_names({scope}, pg_map);
-    keep_rules::ProguardConfiguration pg_config;
-    std::istringstream input(rules);
-    keep_rules::proguard_parser::parse(input, &pg_config);
-    always_assert(pg_config.ok);
-    keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
-                                       pg_config,
-                                       /* keep_all_annotation_classes */ false);
   }
 
   // Runs the early class loads analysis with `attach_code` as the body of
@@ -430,7 +409,7 @@ TEST_F(ClinitBatchingPassTest, ClinitWritingFinalRootFieldIsNotBatched) {
          (return-void)))
     )
   )");
-  apply_keep_rules({kept}, R"(
+  apply_keep_rules(Scope{kept}, R"(
     -keepclassmembers class Kept { static java.lang.Object CACHE; }
   )");
   auto* field = kept->get_sfields().front();
@@ -464,7 +443,7 @@ TEST_F(ClinitBatchingPassTest, ClinitWritingFinalKeepnamesFieldIsNotBatched) {
          (return-void)))
     )
   )");
-  apply_keep_rules({kept}, R"(
+  apply_keep_rules(Scope{kept}, R"(
     -keepclassmembernames class Kept { static java.lang.Object CACHE; }
   )");
   auto* field = kept->get_sfields().front();
@@ -495,7 +474,7 @@ TEST_F(ClinitBatchingPassTest, ClinitWritingFinalShrinkableFieldIsCandidate) {
          (return-void)))
     )
   )");
-  apply_keep_rules({kept}, R"(
+  apply_keep_rules(Scope{kept}, R"(
     -keepclassmembers,allowshrinking,allowobfuscation class Kept {
       static java.lang.Object CACHE;
     }

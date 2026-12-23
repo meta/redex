@@ -7,7 +7,6 @@
 
 #include <gtest/gtest.h>
 #include <optional>
-#include <sstream>
 
 #include "ApiLevelChecker.h"
 #include "ClassUtil.h"
@@ -27,10 +26,6 @@
 #include "MethodOverrideGraph.h"
 #include "PartialInliner.h"
 #include "PassManager.h"
-#include "ProguardConfiguration.h"
-#include "ProguardMap.h"
-#include "ProguardMatcher.h"
-#include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
@@ -5570,17 +5565,9 @@ TEST_F(MethodInlineTest, kept_obfuscatable_private_method_is_not_made_static) {
         auto* foo_cls = type_class(callee->get_class());
         foo_cls->add_field(DexField::make_field("LFoo;.INSTANCE:LFoo;")
                                ->make_concrete(ACC_PUBLIC | ACC_STATIC));
-        Scope scope{foo_cls};
-        const ProguardMap pg_map;
-        apply_deobfuscated_names({scope}, pg_map);
-        keep_rules::ProguardConfiguration pg_config;
-        std::istringstream rules(
+        apply_keep_rules(
+            Scope{foo_cls},
             "-keep,allowobfuscation class Foo { private void helper(); }");
-        keep_rules::proguard_parser::parse(rules, &pg_config);
-        ASSERT_TRUE(pg_config.ok);
-        keep_rules::process_proguard_rules(
-            pg_map, scope, /* external */ {}, pg_config,
-            /* keep_all_annotation_classes */ false);
         auto* helper = DexMethod::get_method("LFoo;.helper:()V")->as_def();
         ASSERT_TRUE(root(helper));
         ASSERT_TRUE(can_rename(helper));

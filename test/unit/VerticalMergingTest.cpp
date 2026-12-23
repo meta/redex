@@ -5,7 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <sstream>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -16,10 +15,6 @@
 #include "DexClass.h"
 #include "IRAssembler.h"
 #include "PassManager.h"
-#include "ProguardConfiguration.h"
-#include "ProguardMap.h"
-#include "ProguardMatcher.h"
-#include "ProguardParser.h"
 #include "ReachableClasses.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
@@ -152,17 +147,9 @@ TEST_F(VerticalMergingTest, keepsTypesInPrototypeOfKeptRenamableMethod) {
   auto* user = create_user(kNewImpl);
 
   Scope scope{base, impl, user, handler};
-  const ProguardMap pg_map;
-  apply_deobfuscated_names({scope}, pg_map);
-  keep_rules::ProguardConfiguration pg_config;
-  std::istringstream rules(
-      "-keep,allowobfuscation class com.redextest.Handler { "
-      "void handle(com.redextest.Base); }");
-  keep_rules::proguard_parser::parse(rules, &pg_config);
-  ASSERT_TRUE(pg_config.ok);
-  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
-                                     pg_config,
-                                     /* keep_all_annotation_classes */ false);
+  apply_keep_rules(scope,
+                   "-keep,allowobfuscation class com.redextest.Handler { "
+                   "void handle(com.redextest.Base); }");
   ASSERT_TRUE(root(handle));
   ASSERT_TRUE(can_rename(handle));
 
@@ -359,18 +346,6 @@ DexClass* create_holder() {
   return creator.create();
 }
 
-void apply_keep_rule(const Scope& scope, const std::string& rule) {
-  const ProguardMap pg_map;
-  apply_deobfuscated_names({scope}, pg_map);
-  keep_rules::ProguardConfiguration pg_config;
-  std::istringstream rules(rule);
-  keep_rules::proguard_parser::parse(rules, &pg_config);
-  ASSERT_TRUE(pg_config.ok);
-  keep_rules::process_proguard_rules(pg_map, scope, /* external */ {},
-                                     pg_config,
-                                     /* keep_all_annotation_classes */ false);
-}
-
 } // namespace
 
 // Without a keep rule, the field's type follows `Base` into `Impl`.
@@ -390,9 +365,9 @@ TEST_F(VerticalMergingTest, keepsTypeOfKeptObfuscatableField) {
   auto* holder = create_holder();
   auto* field = holder->get_ifields().front();
   auto* user = create_user(kNewImpl);
-  apply_keep_rule({base, impl, holder, user},
-                  "-keep,allowobfuscation class com.redextest.Holder { "
-                  "com.redextest.Base e; }");
+  apply_keep_rules(Scope{base, impl, holder, user},
+                   "-keep,allowobfuscation class com.redextest.Holder { "
+                   "com.redextest.Base e; }");
   ASSERT_TRUE(root(field));
   ASSERT_TRUE(can_rename(field));
 

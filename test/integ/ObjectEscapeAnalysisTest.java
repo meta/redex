@@ -613,6 +613,31 @@ public class ObjectEscapeAnalysisTest {
     Q.allocator();
   }
 
+  static class U {
+    public U() {}
+
+    static class UU {}
+
+    public static U allocator() {
+      // Like Q.allocator, a root that allocates and returns, until shrinking
+      // removes the return...
+      new UU();
+      U u = new U();
+      Object x = null;
+      x.getClass();
+      return u;
+    }
+
+    // ... which this method then also loses.
+    public static U forward() {
+      return allocator();
+    }
+  }
+
+  public static void loseReturnsThroughShrinking() {
+    U.forward();
+  }
+
   interface R {}
 
   static class S implements R {

@@ -1765,7 +1765,8 @@ void redex_backend(ConfigFiles& conf,
                         val.isNull()
                             ? IODIMetadata::IODILayerMode::kFull
                             : IODIMetadata::parseLayerMode(val.asString()),
-                        program_byte_weight);
+                        program_byte_weight,
+                        json.get("iodi_share_sparse_programs", false));
   }();
 
   std::set<uint32_t> signatures;

@@ -1805,6 +1805,60 @@ struct ParamSizeOrder {
   }
 };
 
+// The offsets at which `method`'s positions start, as its debug line map
+// records them, or nothing when a sparse program would change what a crash at
+// some offset reports. A method with no position, or whose first position
+// starts after offset 0, reports no line before that position with its normal
+// debug info, while a sparse program has an entry at 0 for every user. A
+// boundary past kIODIDataMask would spill into the layer bits of its line.
+std::vector<uint32_t> sparse_boundaries(
+    const DexMethod* method,
+    const UnorderedMap<DexCode*, std::vector<DebugLineItem>>& code_debug_map) {
+  auto it = code_debug_map.find(const_cast<DexMethod*>(method)->get_dex_code());
+  if (it == code_debug_map.end()) {
+    return {};
+  }
+  std::vector<uint32_t> boundaries;
+  boundaries.reserve(it->second.size());
+  for (const auto& item : it->second) {
+    boundaries.push_back(item.offset);
+  }
+  std::sort(boundaries.begin(), boundaries.end());
+  boundaries.erase(std::unique(boundaries.begin(), boundaries.end()),
+                   boundaries.end());
+  if (boundaries.empty() || boundaries.front() != 0 ||
+      boundaries.back() > DexOutput::kIODIDataMask) {
+    return {};
+  }
+  return boundaries;
+}
+
+// The instructions of a sparse IODI program (iodi::SparseProgram): an entry
+// at offset 0, then one step per gap between boundaries, each emitting an entry
+// whose line advances with the offset.
+std::vector<std::unique_ptr<DexDebugInstruction>> sparse_program_instructions(
+    const std::vector<uint32_t>& boundaries) {
+  std::vector<std::unique_ptr<DexDebugInstruction>> ops;
+  ops.push_back(DexDebugInstruction::create_line_entry(0, 0));
+  for (size_t i = 1; i < boundaries.size(); ++i) {
+    uint32_t gap = boundaries[i] - boundaries[i - 1];
+    if (iodi::sparse_gap_uses_advance(gap)) {
+      ops.push_back(std::make_unique<DexDebugInstruction>(DBG_ADVANCE_PC, gap));
+      ops.push_back(std::make_unique<DexDebugInstruction>(
+          DBG_ADVANCE_LINE, static_cast<int32_t>(gap)));
+      ops.push_back(DexDebugInstruction::create_line_entry(0, 0));
+      continue;
+    }
+    for (; gap > iodi::kMaxSparseStep; gap -= iodi::kMaxSparseStep) {
+      ops.push_back(DexDebugInstruction::create_line_entry(
+          iodi::kMaxSparseStep, iodi::kMaxSparseStep));
+    }
+    ops.push_back(DexDebugInstruction::create_line_entry(
+        static_cast<int8_t>(gap), static_cast<uint8_t>(gap)));
+  }
+  return ops;
+}
+
 uint64_t emit_instruction_offset_debug_info_helper(
     DexOutputIdx* dodx,
     PositionMapper* pos_mapper,
@@ -1962,6 +2016,8 @@ uint64_t emit_instruction_offset_debug_info_helper(
     //   2.1.1) Do not cause an OOM in dexlayout on Android 8+
     //   2.1.2) Minimize the debug info's configured cost (encoded bytes at
     //          the default iodi_program_byte_weight)
+    //   2.1.3) With iodi_share_sparse_programs, let the methods it leaves out
+    //          share sparse programs where that writes fewer bytes
 
     // 2.1.1) Android 8+ dexlayout inflates each shared debug program once per
     // referencing method. Bound both each program and the total footprint so
@@ -1969,8 +2025,9 @@ uint64_t emit_instruction_offset_debug_info_helper(
     // those limits and splits one arity across several programs when needed.
     using Iter = DebugMethodMap::const_iterator;
 
-    // Returns the plan's cost (iodi::Plan::cost); unless this is a dry run,
-    // also emits the programs and records each method's assignment.
+    // Returns the plan's cost (iodi::Plan::cost) less the bytes sparse
+    // programs save; unless this is a dry run, also emits the programs and
+    // records each method's assignment.
     auto compute = [&](const auto& sizes, bool dry_run) -> double {
       std::vector<uint32_t> method_sizes;
       std::vector<uint64_t> normal_debug_sizes;
@@ -1992,14 +2049,46 @@ uint64_t emit_instruction_offset_debug_info_helper(
           method_sizes, normal_debug_sizes, static_cast<uint32_t>(param_size),
           line_addin, requires_iodi_programs, iodi::kMaxInflatedSize,
           iodi_metadata.program_byte_weight);
-      if (dry_run) {
-        return plan.cost;
-      }
-
       const Iter end = sizes.end();
       const Iter first_iodi = std::next(sizes.begin(), plan.first_iodi_index);
-      // Mark excluded methods to emit normal debug info below.
+
+      // 2.1.3) Methods the plan leaves out may still share sparse programs
+      // (iodi::plan_sparse_programs) within the inflation the dense programs
+      // leave. Their boundaries come from the debug line map, the table the
+      // symbolicator resolves them with.
+      std::vector<const DexMethod*> sparse_candidates;
+      iodi::SparsePlan sparse_plan;
+      if (iodi_metadata.share_sparse_programs && code_debug_map != nullptr) {
+        std::vector<iodi::SparseCandidate> candidates;
+        for (auto it = sizes.begin(); it != first_iodi; ++it) {
+          auto boundaries =
+              sparse_boundaries(it->first.method, *code_debug_map);
+          if (boundaries.empty()) {
+            continue;
+          }
+          candidates.push_back({std::move(boundaries), it->second});
+          sparse_candidates.push_back(it->first.method);
+        }
+        sparse_plan = iodi::plan_sparse_programs(
+            candidates, static_cast<uint32_t>(param_size), line_addin,
+            iodi::kMaxInflatedSize - plan.total_inflated_footprint);
+      }
+      const double cost =
+          plan.cost - static_cast<double>(sparse_plan.saved_size);
+      if (dry_run) {
+        return cost;
+      }
+
+      UnorderedSet<const DexMethod*> sparse_users;
+      for (const auto& program : sparse_plan.programs) {
+        for (size_t user : program.users) {
+          sparse_users.insert(sparse_candidates[user]);
+        }
+      }
       for (auto big = sizes.begin(); big != first_iodi; ++big) {
+        if (sparse_users.count(big->first.method) != 0u) {
+          continue;
+        }
         iodi_metadata.mark_method_huge(big->first.method);
         TRACE(IODI, 3,
               "[IODI] %s is too large to benefit from IODI: %u vs %" PRIu64,
@@ -2009,10 +2098,30 @@ uint64_t emit_instruction_offset_debug_info_helper(
       TRACE(IODI, 2,
             "[IODI] @%" PRIu64
             "(%d): Of %zu methods %zu were too big, %zu use %zu "
-            "programs inflating to %zu entries and costing %zu bytes",
-            offset, param_size, sizes.size(), plan.first_iodi_index, num_users,
+            "programs inflating to %zu entries and costing %zu bytes; %zu "
+            "share %zu sparse programs inflating to %zu entries and costing "
+            "%zu bytes",
+            offset, param_size, sizes.size(),
+            plan.first_iodi_index - sparse_users.size(), num_users,
             plan.programs.size(), plan.total_inflated_footprint,
-            plan.total_debug_size);
+            plan.total_debug_size, sparse_users.size(),
+            sparse_plan.programs.size(), sparse_plan.total_inflated_footprint,
+            sparse_plan.total_encoded_size);
+
+      // Writes one debug program of this arity at `offset` and returns the
+      // bytes written.
+      auto write_program =
+          [&](const std::vector<std::unique_ptr<DexDebugInstruction>>& ops,
+              const std::function<std::string()>& describe) -> uint64_t {
+        const auto arity = static_cast<uint32_t>(param_size);
+        const uint64_t bound =
+            check_debug_item_fits(DexDebugItem::max_encoded_size(arity, ops),
+                                  offset, capacity, checked_through);
+        return checked_encoded_size_within(
+            DexDebugItem::encode(nullptr, output + offset, line_addin, arity,
+                                 ops),
+            bound, "DexDebugItem::encode", describe);
+      };
 
       // 2.2) Emit the planned IODI programs.
       const uint64_t programs_start = offset;
@@ -2034,9 +2143,6 @@ uint64_t emit_instruction_offset_debug_info_helper(
           }
         }
         const auto arity = static_cast<uint32_t>(param_size);
-        uint64_t bound =
-            check_debug_item_fits(DexDebugItem::max_encoded_size(arity, dbgops),
-                                  offset, capacity, checked_through);
         const std::function<std::string()> describe_program =
             [arity, program_size = program.size,
              user_count = program.user_count, offset]() {
@@ -2045,10 +2151,7 @@ uint64_t emit_instruction_offset_debug_info_helper(
                      ", methods=" + std::to_string(user_count) +
                      ", offset=" + std::to_string(offset);
             };
-        uint64_t encoded = checked_encoded_size_within(
-            DexDebugItem::encode(nullptr, output + offset, line_addin, arity,
-                                 dbgops),
-            bound, "DexDebugItem::encode", describe_program);
+        uint64_t encoded = write_program(dbgops, describe_program);
         always_assert_log(
             encoded == program.encoded_size,
             "IODI planner predicted %zu bytes for arity %u, size %u, and %u "
@@ -2099,7 +2202,33 @@ uint64_t emit_instruction_offset_debug_info_helper(
         }
       }
 
-      return plan.cost;
+      // 2.3) Emit the planned sparse programs.
+      for (const auto& program : sparse_plan.programs) {
+        TRACE(IODI, 3, "  - %zu methods in a sparse program of %zu entries",
+              program.users.size(), program.entries);
+        const uint64_t encoded = write_program(
+            sparse_program_instructions(program.boundaries), [&program]() {
+              return "sparse IODI program: entries=" +
+                     std::to_string(program.entries) +
+                     ", methods=" + std::to_string(program.users.size());
+            });
+        always_assert_log(encoded == program.encoded_size,
+                          "sparse IODI program encoded %" PRIu64
+                          " bytes, planned %zu",
+                          encoded, program.encoded_size);
+        always_assert_log(offset <= UINT32_MAX,
+                          "sparse IODI program sits at offset %" PRIu64
+                          ", past what debug_info_off can address",
+                          offset);
+        for (size_t user : program.users) {
+          method_to_debug_meta.at(sparse_candidates[user]).dci->debug_info_off =
+              static_cast<uint32_t>(offset);
+        }
+        offset += encoded;
+        *dbgcount += 1;
+      }
+
+      return cost;
     };
     auto mark_clusters_as_skip = [&](const auto& sizes) {
       // Mark methods in clusters as skip and remove them from param_to_sizes.

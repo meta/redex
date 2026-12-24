@@ -784,6 +784,12 @@ void GlobalConfig::bind_config() {
        "whose dex ships compressed pays far less for them and can set a "
        "value below 1. At 0 the plan ignores program bytes; the dexlayout "
        "limits still apply.");
+  bind("iodi_share_sparse_programs", false, bool_param,
+       "Lets methods that IODI's dense debug programs leave out share sparse "
+       "programs, with a line entry at each offset where a user's position "
+       "starts rather than at every offset, "
+       "instead of each keeping its normal debug info, wherever a shared "
+       "program writes fewer bytes. Stays within the same dexlayout limits.");
   bind("force_single_dex", false, bool_param,
        "Combines the input dex files into one before the passes run. "
        "InterDex then keeps everything in that one dex instead of "

@@ -87,4 +87,70 @@ Plan plan_programs(std::span<const uint32_t> method_sizes,
                    size_t max_inflated_size = kMaxInflatedSize,
                    double program_byte_weight = kDefaultProgramByteWeight);
 
+// The largest step a sparse IODI program takes with one line entry: a special
+// opcode advances the line by at most 10, and in a sparse program the line
+// advances with the instruction offset.
+inline constexpr uint32_t kMaxSparseStep = 10;
+
+// A method the dense plan leaves out, as a candidate user of a sparse program.
+struct SparseCandidate {
+  // Instruction offsets at which the method's positions start, ascending and
+  // distinct, starting with 0: the offsets the debug line map records for it.
+  std::vector<uint32_t> boundaries;
+  // Bytes of the method's normal debug program.
+  uint64_t normal_debug_size{0};
+};
+
+// One sparse IODI program. It has a line entry at each offset in `boundaries`,
+// the union of its users' boundaries, plus intermediate entries where a gap
+// takes several steps; as in a dense program, each entry's line is its offset
+// plus the program's line start. ART and the symbolicator
+// both resolve an offset to the last entry at or before it, so a user's
+// reported line lies between its own last boundary and the offset, and maps
+// back to the same position: the entries the other users add are harmless.
+struct SparseProgram {
+  // Indices into the candidates, ascending.
+  std::vector<size_t> users;
+  std::vector<uint32_t> boundaries;
+  // Position entries the program emits; dexlayout inflates them once per user.
+  size_t entries{0};
+  // Bytes `DexDebugItem::encode` writes for the program.
+  size_t encoded_size{0};
+};
+
+struct SparsePlan {
+  std::vector<SparseProgram> programs;
+  // Entries dexlayout inflates for `programs`: the sum of entries times users.
+  size_t total_inflated_footprint{0};
+  // Bytes `DexDebugItem::encode` writes for `programs`.
+  size_t total_encoded_size{0};
+  // The users' normal debug bytes minus the bytes of their programs.
+  size_t saved_size{0};
+};
+
+// Whether a sparse program crosses a gap of `gap` instruction offsets with
+// DBG_ADVANCE_PC and DBG_ADVANCE_LINE before a single line entry, rather than
+// with line entries of up to kMaxSparseStep offsets each. It picks whichever
+// writes fewer bytes, and the advance opcodes on a tie, since they emit fewer
+// entries for dexlayout to inflate.
+bool sparse_gap_uses_advance(uint32_t gap);
+
+// Groups the candidates of one arity, in the given order, into sparse programs.
+// `param_size` and `line_start` are the encoding parameters shared by the
+// arity's programs.
+//
+// Consecutive candidates join a group while its entries times its users stay
+// within kMaxBucketInflatedSize and the inflation left; groups are not searched
+// beyond that. A group
+// becomes a program only when it has at least two users, its program costs
+// fewer bytes than its users' normal debug programs, and the plan's footprint
+// stays within `max_inflated_size`, the part of the arity's inflation limit the
+// dense programs leave. Program bytes count in full: unlike a dense program,
+// whose entries are one repeated byte, a sparse program carries the same offset
+// steps as normal debug info.
+SparsePlan plan_sparse_programs(std::span<const SparseCandidate> candidates,
+                                uint32_t param_size,
+                                uint32_t line_start,
+                                size_t max_inflated_size);
+
 } // namespace iodi

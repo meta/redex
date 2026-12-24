@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -42,6 +43,44 @@ size_t max_program_users(uint32_t size) {
     return std::numeric_limits<size_t>::max();
   }
   return std::max<size_t>(1, kMaxBucketInflatedSize / size);
+}
+
+// Bytes of the three-opcode step: DBG_ADVANCE_PC, DBG_ADVANCE_LINE and a
+// special opcode that emits the entry without moving further.
+size_t advance_step_size(uint32_t gap) {
+  return 3 + uleb128_encoding_size(gap) +
+         sleb128_encoding_size(static_cast<int32_t>(gap));
+}
+
+// Line entries, one byte each, that step over `gap` offsets kMaxSparseStep at
+// a time.
+size_t special_steps(uint32_t gap) {
+  return (size_t{gap} + kMaxSparseStep - 1) / kMaxSparseStep;
+}
+
+struct SparseEncoding {
+  size_t entries{0};
+  size_t size{0};
+};
+
+// The entries and bytes of a sparse program over `boundaries`: the header, an
+// entry at offset 0, one step per gap, and DBG_END_SEQUENCE.
+SparseEncoding encode_sparse(std::span<const uint32_t> boundaries,
+                             uint32_t param_size,
+                             uint32_t line_start) {
+  SparseEncoding result{
+      1, encoded_program_size(/*size=*/1, param_size, line_start)};
+  for (size_t i = 1; i < boundaries.size(); ++i) {
+    const uint32_t gap = boundaries[i] - boundaries[i - 1];
+    if (sparse_gap_uses_advance(gap)) {
+      result.entries += 1;
+      result.size += advance_step_size(gap);
+    } else {
+      result.entries += special_steps(gap);
+      result.size += special_steps(gap);
+    }
+  }
+  return result;
 }
 
 } // namespace
@@ -162,6 +201,70 @@ Plan plan_programs(std::span<const uint32_t> method_sizes,
     plan.total_inflated_footprint += size_t{method_sizes[i]} * users;
   }
   redex_assert(plan.total_inflated_footprint == suffix_footprint[best_first]);
+  return plan;
+}
+
+bool sparse_gap_uses_advance(uint32_t gap) {
+  return advance_step_size(gap) <= special_steps(gap);
+}
+
+SparsePlan plan_sparse_programs(std::span<const SparseCandidate> candidates,
+                                uint32_t param_size,
+                                uint32_t line_start,
+                                size_t max_inflated_size) {
+  SparsePlan plan;
+  std::vector<size_t> group;
+  std::vector<uint32_t> boundaries;
+  SparseEncoding encoding;
+  auto close_group = [&]() {
+    uint64_t normal_size = 0;
+    for (size_t user : group) {
+      normal_size += candidates[user].normal_debug_size;
+    }
+    const size_t footprint = encoding.entries * group.size();
+    // A lone user's program steps over the same offsets as its normal debug
+    // info, so it saves next to nothing; sharing is what saves bytes.
+    if (group.size() >= 2 && encoding.size < normal_size &&
+        footprint <= max_inflated_size - plan.total_inflated_footprint) {
+      plan.total_inflated_footprint += footprint;
+      plan.total_encoded_size += encoding.size;
+      plan.saved_size += normal_size - encoding.size;
+      plan.programs.push_back(SparseProgram{std::move(group),
+                                            std::move(boundaries),
+                                            encoding.entries, encoding.size});
+    }
+    group.clear();
+    boundaries.clear();
+  };
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& own = candidates[i].boundaries;
+    always_assert_log(
+        !own.empty() && own.front() == 0 &&
+            own.back() <=
+                static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) &&
+            std::adjacent_find(own.begin(), own.end(),
+                               std::greater_equal<>{}) == own.end(),
+        "Sparse IODI boundaries must ascend from offset 0 within int32");
+    std::vector<uint32_t> merged;
+    std::set_union(boundaries.begin(), boundaries.end(), own.begin(), own.end(),
+                   std::back_inserter(merged));
+    auto merged_encoding = encode_sparse(merged, param_size, line_start);
+    // A group stops growing at the per-program bound, or earlier at the
+    // inflation still left, so that no profitable group overshoots it.
+    const size_t group_limit =
+        std::min(kMaxBucketInflatedSize,
+                 max_inflated_size - plan.total_inflated_footprint);
+    if (!group.empty() &&
+        merged_encoding.entries * (group.size() + 1) > group_limit) {
+      close_group();
+      merged = own;
+      merged_encoding = encode_sparse(merged, param_size, line_start);
+    }
+    group.push_back(i);
+    boundaries = std::move(merged);
+    encoding = merged_encoding;
+  }
+  close_group();
   return plan;
 }
 

@@ -28,8 +28,9 @@
 //   (get_too_large_cluster_canonical_methods): its methods cannot use IODI.
 // - IODI emission skips methods with no debug item or no instructions. Of the
 //   rest, those in a too-large cluster or excluded by the size plan
-//   (iodi::plan_programs) are marked huge (mark_method_huge, is_huge) and get
-//   normal debug info; a method that uses IODI records its layer
+//   (iodi::plan_programs), unless they share a sparse program
+//   (share_sparse_programs), are marked huge (mark_method_huge, is_huge) and
+//   get normal debug info; a method that uses IODI records its layer
 //   (set_iodi_layer). Use has_iodi_layer, not !is_huge, to find the methods
 //   that use IODI.
 // - write() writes the stack trace name of each method that uses IODI, with
@@ -55,6 +56,11 @@ class IODIMetadata {
   // the debug program plan (iodi::plan_programs) picks which methods use IODI.
   double program_byte_weight{iodi::kDefaultProgramByteWeight};
 
+  // Lets methods the debug program plan leaves out share sparse IODI programs
+  // (an entry at each offset where a user's position starts, rather than at
+  // every offset) instead of each keeping normal debug info.
+  bool share_sparse_programs{false};
+
   static IODILayerMode parseLayerMode(const std::string& v);
 
   // We can initialize this guy for free. If this feature is enabled then
@@ -65,10 +71,12 @@ class IODIMetadata {
   explicit IODIMetadata(
       uint32_t min_sdk,
       IODILayerMode layer_mode = IODILayerMode::kFull,
-      double program_byte_weight = iodi::kDefaultProgramByteWeight)
+      double program_byte_weight = iodi::kDefaultProgramByteWeight,
+      bool share_sparse_programs = false)
       : min_sdk{min_sdk},
         layer_mode{layer_mode},
-        program_byte_weight{program_byte_weight} {}
+        program_byte_weight{program_byte_weight},
+        share_sparse_programs{share_sparse_programs} {}
 
   // This fills the internal map of stack trace name -> method. This must be
   // called after the last pass and before anything starts to get lowered.

@@ -225,6 +225,17 @@ inline uint8_t* write_uleb128p1(uint8_t* ptr, uint32_t val) {
   return write_uleb128(ptr, val + 1);
 }
 
+/*
+ * Number of bytes write_sleb128 writes for a particular integer.
+ */
+inline uint8_t sleb128_encoding_size(int32_t v) {
+  uint8_t bytes = 1;
+  for (; v < -64 || v > 63; v >>= 7) {
+    ++bytes;
+  }
+  return bytes;
+}
+
 inline uint8_t* write_sleb128(uint8_t* ptr, int32_t val) {
   while (true) {
     uint8_t v = val & 0x7f;

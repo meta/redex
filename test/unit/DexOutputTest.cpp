@@ -36,6 +36,7 @@
 #include <json/value.h>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <sstream>
 
@@ -999,6 +1000,119 @@ TEST(IODIPlan, ExhaustedCandidatesFallBackToNormalDebugInfo) {
   EXPECT_TRUE(plan.programs.empty());
   EXPECT_EQ(plan.total_debug_size, 7);
   verify_plan(plan, method_sizes);
+}
+
+namespace {
+
+iodi::SparsePlan sparse_plan_for(
+    const std::vector<iodi::SparseCandidate>& candidates,
+    size_t max_inflated_size = iodi::kMaxInflatedSize) {
+  return iodi::plan_sparse_programs(candidates, /*param_size=*/0,
+                                    /*line_start=*/0, max_inflated_size);
+}
+
+std::vector<uint32_t> every_offset_below(uint32_t end) {
+  std::vector<uint32_t> offsets(end);
+  std::iota(offsets.begin(), offsets.end(), 0);
+  return offsets;
+}
+
+} // namespace
+
+TEST(IODIPlan, SharesASparseProgramAcrossTheUsersBoundaries) {
+  const std::vector<iodi::SparseCandidate> candidates{{{0, 1000, 3000}, 40},
+                                                      {{0, 2000}, 30}};
+
+  const auto plan = sparse_plan_for(candidates);
+
+  ASSERT_EQ(plan.programs.size(), 1);
+  const auto& program = plan.programs.front();
+  EXPECT_EQ(program.users, (std::vector<size_t>{0, 1}));
+  EXPECT_EQ(program.boundaries, (std::vector<uint32_t>{0, 1000, 2000, 3000}));
+  // Each 1000-offset gap is one advance step of 7 bytes: two opcodes with
+  // two-byte operands and the entry. Add the 2-byte header, the entry at
+  // offset 0 and DBG_END_SEQUENCE.
+  EXPECT_EQ(program.entries, 4);
+  EXPECT_EQ(program.encoded_size, 25);
+  EXPECT_EQ(plan.total_inflated_footprint, 8);
+  EXPECT_EQ(plan.total_encoded_size, 25);
+  EXPECT_EQ(plan.saved_size, 70 - 25);
+}
+
+TEST(IODIPlan, LeavesALoneMethodOnNormalDebugInfo) {
+  const auto plan = sparse_plan_for({{{0, 1000}, 100}});
+
+  EXPECT_TRUE(plan.programs.empty());
+  EXPECT_EQ(plan.saved_size, 0);
+}
+
+TEST(IODIPlan, KeepsNormalDebugInfoWhenTheSparseProgramCostsMore) {
+  const auto plan = sparse_plan_for({{{0, 1000}, 5}, {{0, 2000}, 5}});
+
+  EXPECT_TRUE(plan.programs.empty());
+  EXPECT_EQ(plan.total_inflated_footprint, 0);
+}
+
+TEST(IODIPlan, StartsANewSparseProgramAtThePerProgramBound) {
+  // Two users of 3000 entries inflate 6000, within the bound; a third would
+  // inflate 9000. The third, alone, keeps its normal debug info.
+  const auto boundaries = every_offset_below(3000);
+  const auto plan = sparse_plan_for(
+      {{boundaries, 5000}, {boundaries, 5000}, {boundaries, 5000}});
+
+  ASSERT_EQ(plan.programs.size(), 1);
+  EXPECT_EQ(plan.programs.front().users, (std::vector<size_t>{0, 1}));
+  EXPECT_EQ(plan.programs.front().entries, 3000);
+  EXPECT_EQ(plan.total_inflated_footprint, 6000);
+  EXPECT_EQ(plan.saved_size, 10000 - plan.programs.front().encoded_size);
+}
+
+TEST(IODIPlan, KeepsSparseProgramsWithinTheInflationLeft) {
+  const std::vector<iodi::SparseCandidate> candidates{{{0, 1000, 3000}, 40},
+                                                      {{0, 2000}, 30}};
+
+  EXPECT_TRUE(
+      sparse_plan_for(candidates, /*max_inflated_size=*/7).programs.empty());
+  EXPECT_EQ(
+      sparse_plan_for(candidates, /*max_inflated_size=*/8).programs.size(), 1);
+}
+
+TEST(IODIPlan, StopsGrowingASparseGroupAtTheInflationLeft) {
+  // Three users of 1000 entries would inflate 3000, more than the 2500 left;
+  // the group stops at two, which fit, rather than failing as three.
+  const auto boundaries = every_offset_below(1000);
+  const auto plan = sparse_plan_for(
+      {{boundaries, 2000}, {boundaries, 2000}, {boundaries, 2000}},
+      /*max_inflated_size=*/2500);
+
+  ASSERT_EQ(plan.programs.size(), 1);
+  EXPECT_EQ(plan.programs.front().users, (std::vector<size_t>{0, 1}));
+  EXPECT_EQ(plan.total_inflated_footprint, 2000);
+}
+
+TEST(IODIPlan, StepsOverEachGapWithTheShorterEncoding) {
+  // Line entries cost a byte per 10 offsets; the advance step costs 5 bytes
+  // up to a gap of 63 and emits one entry. From 41 to 50 the bytes tie and
+  // the single entry decides; above 50 the advance step is shorter.
+  EXPECT_FALSE(iodi::sparse_gap_uses_advance(1));
+  EXPECT_FALSE(iodi::sparse_gap_uses_advance(iodi::kMaxSparseStep));
+  EXPECT_FALSE(iodi::sparse_gap_uses_advance(40));
+  EXPECT_TRUE(iodi::sparse_gap_uses_advance(41));
+  EXPECT_TRUE(iodi::sparse_gap_uses_advance(1000));
+
+  const auto plan = sparse_plan_for({{{0, 25}, 100}, {{0, 25}, 100}});
+  ASSERT_EQ(plan.programs.size(), 1);
+  // A 25-offset gap is three line entries of one byte each.
+  EXPECT_EQ(plan.programs.front().entries, 4);
+  EXPECT_EQ(plan.programs.front().encoded_size, 7);
+}
+
+TEST(IODIPlan, RejectsSparseBoundariesThatDoNotAscendFromZero) {
+  for (const auto& boundaries :
+       {std::vector<uint32_t>{}, std::vector<uint32_t>{5},
+        std::vector<uint32_t>{0, 7, 7}, std::vector<uint32_t>{0, 9, 3}}) {
+    EXPECT_THROW(sparse_plan_for({{boundaries, 100}}), RedexException);
+  }
 }
 
 class CallSiteOrderTest : public RedexTest {};

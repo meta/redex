@@ -10,6 +10,8 @@
 #include <array>
 #include <bitset>
 #include <fstream>
+#include <map>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -581,6 +583,218 @@ TEST_F(IODITest, multiDexHelperInitializesColdMethodProfiles) {
     EXPECT_EQ(serial.positions, parallel.positions);
     EXPECT_EQ(serial.iodi, parallel.iodi);
   }
+}
+
+// Writes five large static methods with dense, overlapping positions, too
+// large for dense IODI programs, and reloads them. Records each method's
+// debug line map offsets and instruction size by name, and the IODI metadata,
+// before the reload.
+class IODISparseTest : public IODITest {
+ public:
+  UnorderedMap<std::string, std::vector<uint32_t>> own_offsets;
+  UnorderedMap<std::string, uint32_t> code_sizes;
+  std::string iodi_data;
+
+  // Methods 0 to 2 start a position every 8 instructions, method 3 every 16,
+  // offset by 4, so its boundaries fall between theirs. All four start one at
+  // offset 0 and skip instructions 1000 to 1143 but for 1040 and 1140, leaving
+  // gaps of 88 and 200 code units. Method 4 starts its first position at
+  // offset 8. Each `const v0 1000` takes 2 code units.
+  static bool starts_position(size_t method, size_t i) {
+    if (method == 4) {
+      return i % 8 == 4;
+    }
+    if (i == 0 || i == 1040 || i == 1140) {
+      return true;
+    }
+    if (i > 996 && i < 1144) {
+      return false;
+    }
+    return method < 3 ? i % 8 == 0 : i % 16 == 4;
+  }
+
+  // Unlayered, the methods are m0 to m4, taking no parameter. Layered, they
+  // are the overloads f(I), f(Z), g(I) and g(Z), with the patterns of methods
+  // 0 to 3: each name's two overloads go to different layers, so each layer
+  // holds an f and a g.
+  DexClasses emit(bool share_sparse_programs, bool layered = false) {
+    reset_redex();
+    ClassCreator creator(DexType::make_type("LSparseIodi;"));
+    creator.set_super(type::java_lang_Object());
+    const std::vector<std::string> layered_names{"f:(I)V", "f:(Z)V", "g:(I)V",
+                                                 "g:(Z)V"};
+    for (size_t m = 0; m < (layered ? 4 : 5); ++m) {
+      const auto name =
+          "LSparseIodi;." +
+          (layered ? layered_names[m] : "m" + std::to_string(m) + ":()V");
+      std::string body = layered ? "((load-param v1) " : "(";
+      for (size_t i = 0; i < 2100; ++i) {
+        if (starts_position(m, i)) {
+          body += "(.pos \"" + name + "\" \"SparseIodi.java\" \"" +
+                  std::to_string(i + 1) + "\") ";
+        }
+        body += "(const v0 1000) ";
+      }
+      body += "(return-void))";
+      auto* method = DexMethod::make_method(name)->make_concrete(
+          ACC_PUBLIC | ACC_STATIC, false);
+      auto code = assembler::ircode_from_string(body);
+      code->set_debug_item(std::make_unique<DexDebugItem>());
+      method->set_code(std::move(code));
+      creator.add_method(method);
+    }
+    DexMetadata dm;
+    dm.set_id("classes");
+    DexStore root_store(dm);
+    root_store.add_classes({creator.create()});
+    std::vector<DexStore> stores;
+    stores.emplace_back(std::move(root_store));
+    instruction_lowering::normalize_cfg(stores);
+    instruction_lowering::run(stores);
+
+    std::unique_ptr<PositionMapper> pos_mapper(PositionMapper::make("tmp"));
+    UnorderedMap<DexMethod*, uint64_t> method_to_id;
+    UnorderedMap<DexCode*, std::vector<DebugLineItem>> code_debug_lines;
+    IODIMetadata iodi_metadata;
+    iodi_metadata.share_sparse_programs = share_sparse_programs;
+    iodi_metadata.mark_methods(stores, layered);
+    Json::Value conf_obj = Json::nullValue;
+    ConfigFiles dummy_cfg(conf_obj);
+    auto& dexen = only(stores).get_dexen();
+    DexOutput output("tmp.dex", dexen.data(),
+                     std::make_shared<GatheredTypes>(dexen.data()), false, 0,
+                     nullptr, 0,
+                     layered ? DebugInfoKind::InstructionOffsetsLayered
+                             : DebugInfoKind::InstructionOffsets,
+                     &iodi_metadata, dummy_cfg, pos_mapper.get(), &method_to_id,
+                     &code_debug_lines);
+    output.prepare(SortMode::DEFAULT, {SortMode::DEFAULT}, dummy_cfg,
+                   "dex\n035\0"s);
+    for (const auto& [code, lines] : UnorderedIterable(code_debug_lines)) {
+      for (const auto& [method, id] : UnorderedIterable(method_to_id)) {
+        if (method->get_dex_code() != code) {
+          continue;
+        }
+        auto& offsets = own_offsets[show(method)];
+        for (const auto& line : lines) {
+          offsets.push_back(line.offset);
+        }
+        std::sort(offsets.begin(), offsets.end());
+        code_sizes[show(method)] = code->size();
+      }
+    }
+    std::stringstream metadata;
+    iodi_metadata.write(metadata, method_to_id);
+    iodi_data = metadata.str();
+    reset_redex();
+    auto data = DexOutputTestHelper::output_bytes(output);
+    return load_classes_from_dex(
+        reinterpret_cast<const dex_header*>(data.data()),
+        DexLocation::make_location("", "tmp.dex"), /*balloon=*/false);
+  }
+};
+
+// The offset of the last of `offsets` at or before `pc`, as ART and the
+// symbolicator resolve an offset; nullopt when none is.
+std::optional<uint32_t> last_at_or_before(const std::vector<uint32_t>& offsets,
+                                          uint32_t pc) {
+  auto it = std::upper_bound(offsets.begin(), offsets.end(), pc);
+  if (it == offsets.begin()) {
+    return std::nullopt;
+  }
+  return *std::prev(it);
+}
+
+// Checks every program two or more methods share: each entry's line is its
+// offset plus the program's layer, and at every offset of each user, the line
+// the program reports resolves through that user's own line map to the same
+// position as the offset itself. Returns each layer's shared programs, as the
+// sorted names of their users.
+using SharedPrograms = std::map<size_t, std::set<std::vector<std::string>>>;
+SharedPrograms check_shared_programs(IODISparseTest& test,
+                                     const DexClasses& classes) {
+  SharedPrograms shared;
+  for (auto& [debug_item, methods] : test.debug_to_methods(classes)) {
+    if (methods.size() < 2) {
+      continue;
+    }
+    const auto layer_bits =
+        debug_item->get_line_start() & DexOutput::kIODILayerMask;
+    std::vector<uint32_t> entry_offsets;
+    for (const auto& entry : debug_item->get_entries()) {
+      if (entry.type == DexDebugEntryType::Position) {
+        EXPECT_EQ(entry.pos->line, layer_bits | entry.addr);
+        entry_offsets.push_back(entry.addr);
+      }
+    }
+    std::vector<std::string> users;
+    for (const auto* method : methods) {
+      users.push_back(show(method));
+      const auto& own = test.own_offsets.at(show(method));
+      for (uint32_t pc = 0; pc < test.code_sizes.at(show(method)); ++pc) {
+        const auto reported = last_at_or_before(entry_offsets, pc);
+        EXPECT_TRUE(reported) << show(method) << " at " << pc;
+        const auto position = last_at_or_before(own, pc);
+        EXPECT_TRUE(position) << show(method) << " at " << pc;
+        if (!reported || !position) {
+          return shared;
+        }
+        EXPECT_EQ(last_at_or_before(own, *reported), position)
+            << show(method) << " at " << pc;
+      }
+    }
+    std::sort(users.begin(), users.end());
+    shared[layer_bits >> DexOutput::kIODILayerShift].insert(std::move(users));
+  }
+  return shared;
+}
+
+TEST_F(IODISparseTest, sparseProgramsResolveEveryOffsetToTheUsersPosition) {
+  auto classes = emit(/*share_sparse_programs=*/true);
+  const auto shared = check_shared_programs(*this, classes);
+  // Method 4 starts its first position past offset 0, so a shared program
+  // would give it a line its normal debug info does not report; it keeps its
+  // own debug info and stays out of the IODI metadata.
+  EXPECT_EQ(shared, (SharedPrograms{
+                        {0,
+                         {{"LSparseIodi;.m0:()V", "LSparseIodi;.m1:()V",
+                           "LSparseIodi;.m2:()V", "LSparseIodi;.m3:()V"}}}}));
+  for (size_t m = 0; m < 4; ++m) {
+    EXPECT_NE(iodi_data.find("SparseIodi.m" + std::to_string(m)),
+              std::string::npos)
+        << m;
+  }
+  EXPECT_EQ(iodi_data.find("SparseIodi.m4"), std::string::npos);
+}
+
+TEST_F(IODISparseTest, layeredSparseProgramsCarryTheLayerInEveryLine) {
+  auto classes = emit(/*share_sparse_programs=*/true, /*layered=*/true);
+  const auto shared = check_shared_programs(*this, classes);
+  EXPECT_EQ(
+      shared,
+      (SharedPrograms{{0, {{"LSparseIodi;.f:(Z)V", "LSparseIodi;.g:(Z)V"}}},
+                      {1, {{"LSparseIodi;.f:(I)V", "LSparseIodi;.g:(I)V"}}}}));
+  // Each name appears once bare, for layer 0, and once with "@1".
+  for (const std::string name : {"SparseIodi.f", "SparseIodi.g"}) {
+    size_t count = 0;
+    for (auto at = iodi_data.find(name); at != std::string::npos;
+         at = iodi_data.find(name, at + 1)) {
+      ++count;
+    }
+    EXPECT_EQ(count, 2) << name;
+    EXPECT_NE(iodi_data.find(name + "@1"), std::string::npos) << name;
+  }
+}
+
+TEST_F(IODISparseTest, largeMethodsKeepNormalDebugInfoWithoutSparsePrograms) {
+  auto classes = emit(/*share_sparse_programs=*/false);
+  size_t debug_items = 0;
+  for (auto& [debug_item, methods] : debug_to_methods(classes)) {
+    EXPECT_EQ(methods.size(), 1);
+    EXPECT_FALSE(is_iodi(*debug_item));
+    ++debug_items;
+  }
+  EXPECT_EQ(debug_items, 5);
 }
 
 TEST_F(IODITest, avoidDexLayoutOOM) {

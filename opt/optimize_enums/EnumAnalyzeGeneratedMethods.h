@@ -17,11 +17,13 @@ namespace optimize_enums {
 
 /**
  * We want to remove the generated static methods `SubEnum.valueOf()` and
- * `SubEnum.values()`. We cannot use `RemoveUnreachablePass` to remove them
- * because `Class.isEnum()` and `Class.getEnumConstants()` which use these
- * methods are commonly used in (de)serialization libraries so that we need
- * Proguard rule to keep these methods. There are two reasons why we wouldn't be
- * able to remove them.
+ * `SubEnum.values()`. `RemoveUnreachablePass` does not remove them: apps keep
+ * them with blanket keep rules, such as `-keepclassmembers enum * { ... }`,
+ * because libraries find them by reflection; `Class.getEnumConstants()`, for
+ * example, calls `values()`. Relies on L28: this class removes them when only
+ * blanket keep rules keep them. It also ignores a rule that names the enum or
+ * requires an annotation and keeps them but not the class, which is bug
+ * T301109925. There are two reasons why we wouldn't be able to remove them.
  * 1. The method is called directly, e.g., `SubEnum.valueOf("ONE")`.
  * 2. The method is called reflectively, e.g., `Class.getDeclaredMethod("...")`
  *    and `Class.getEnumConstants()`.

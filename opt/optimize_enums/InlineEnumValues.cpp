@@ -90,6 +90,10 @@ Result run(DexClass* cls) {
   }
 
   auto* dollar_values = find_dollar_values(cls);
+  // Relies on L28: `$values()` may be deleted when only blanket keep rules
+  // keep it. Its keep state is not checked, so this also ignores a rule that
+  // names the enum or requires an annotation, and any other reason Redex made
+  // it a root, which is bug T305370022.
   if (dollar_values == nullptr || !method::is_optimizable(dollar_values)) {
     return Result::kIneligible;
   }

@@ -15,6 +15,9 @@ namespace optimize_enums {
 // allowshrinking, so their classes and values() methods can go.
 // Relies on L19: helpers load enum names and constant string field values as
 // literals when called, not in <clinit>.
+// Relies on L28, which allows removing an enum's values() and
+// valueOf(String), and with `inline_enum_values` its $values(), when only
+// blanket keep rules keep them.
 class OptimizeEnumsPass : public Pass {
 
  public:

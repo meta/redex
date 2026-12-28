@@ -1278,12 +1278,14 @@ void reject_unsafe_enums(
       return;
     }
 
-    // When doing static analysis, simply skip the javac-generated methods
-    // values() and valueOf(String) of a candidate. Skip unconditionally: these
-    // methods have known-safe patterns and are only ever analyzed (under the
-    // old rejected-class gate) once the enum is already rejected, so skipping
-    // them never changes which enums are rejected -- it only avoids recording
-    // spurious, scheduling-dependent reasons against an already-rejected enum.
+    // When doing static analysis, skip the javac-generated methods values()
+    // and valueOf(String) of a candidate: boxing deletes them, so their own
+    // uses of the enum, such as valueOf(String) passing the class object to
+    // `Enum.valueOf`, go away with them.
+    // Relies on L28: the skip also bypasses the keep-rule check below, so
+    // boxing goes ahead when only blanket keep rules keep these methods. This
+    // also ignores a rule that names the enum or requires an annotation and
+    // keeps them but not the class, which is bug T301109925.
     const bool is_candidate_method =
         candidate_enums->count_unsafe(method->get_class()) != 0u;
     if (is_candidate_method &&

@@ -332,6 +332,9 @@ class OptimizeEnums {
       if (!is_final(cls)) {
         utypes.insert(UnsafeType::kNotFinal);
       }
+      // Relies on L10: unless a keep rule without allowshrinking keeps an enum,
+      // code supplied at runtime creates no instance of it, so its constants
+      // are its only instances.
       if (!can_delete(cls)) {
         utypes.insert(UnsafeType::kCannotDelete);
       }
@@ -378,6 +381,10 @@ class OptimizeEnums {
       // method static. A keep rule preserves a method's signature for code
       // Redex does not see, even when it lets Redex rename the method.
       for (const auto& dmethod : cls->get_dmethods()) {
+        // Relies on L28: boxing deletes values() and valueOf(String) when only
+        // blanket keep rules keep them. This also ignores a rule that names the
+        // enum or requires an annotation and keeps them but not the class,
+        // which is bug T301109925.
         if (is_static(dmethod)) {
           continue;
         }
@@ -511,6 +518,10 @@ class OptimizeEnums {
     auto should_consider_enum = [&](DexClass* cls) {
       // Only consider enums that are final, not external, do not have
       // interfaces, and are not instance fields of any classes.
+      // Relies on L28: values() and valueOf(String) may go when only blanket
+      // keep rules keep them. This also ignores a rule that names the enum or
+      // requires an annotation and keeps them but not the class, which is bug
+      // T301109925.
       return is_enum(cls) && !cls->is_external() && is_final(cls) &&
              can_delete(cls) && cls->get_interfaces()->empty() &&
              (types_used_as_instance_fields.count(cls->get_type()) == 0u);

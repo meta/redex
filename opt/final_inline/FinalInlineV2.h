@@ -53,8 +53,13 @@ class FinalInlinePassV2 : public Pass {
     bind("inline_instance_field", true, m_config.inline_instance_field,
          "Replaces eligible instance-field reads with constants when Redex "
          "can prove the field has the same value after construction. It "
-         "skips classes with multiple constructors and leaves reads inside "
-         "the field's own class constructors alone.");
+         "skips classes with multiple constructors. It also skips a class "
+         "`C` when a constructor call may initialize an object of `C`, or of "
+         "a subclass, without running any constructor of `C`. For example, "
+         "once Redex inlines a constructor of `C` into a constructor of a "
+         "subclass, or into code that creates a `C`, that code may call a "
+         "constructor of a superclass of `C` instead of a constructor of `C`. "
+         "It leaves reads inside the field's own class constructors alone.");
     bind("blocklist_types",
          {},
          m_config.blocklist_types,

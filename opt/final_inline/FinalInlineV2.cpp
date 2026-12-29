@@ -334,6 +334,24 @@ cp::WholeProgramState analyze_and_simplify_clinits(
  * value that the read can still return. Relies on L18: for these fields, Redex
  * disregards the default that an object created without a constructor would
  * expose.
+ *
+ * Accounts for L15 (specbreaker.md), which lets a constructor of any
+ * superclass, not only of the direct one, initialize an object: without the
+ * `relaxed_init_inline` option, the inliner inlines a constructor that calls a
+ * superclass's constructor only at a `this(...)` call in another constructor of
+ * its own class. With the option, it may inline such a constructor into any
+ * caller, such as a subclass's constructor or the code that creates an object.
+ * The caller then calls that superclass's constructor directly on the object.
+ * For example, `M()` sets an `int` field `x` to 1, and `T()`, the constructor
+ * of `M`'s subclass `T`, calls the empty `M(boolean)`. Once `M(boolean)` is
+ * inlined into `T()` and deleted, `T()` calls `Object`'s constructor directly.
+ * `M()` is then the only constructor of `M`, but `x` stays 0 on a new `T`, and
+ * replacing reads of `x` on a `T` with 1 would be wrong. So the values at the
+ * end of a class's constructor need not hold for every object of the class or
+ * of its subclasses. This analysis therefore leaves out every class that
+ * `gather_classes_with_skipped_constructors` returns: each class of the app
+ * whose constructors a constructor call in `scope` may skip (never
+ * `java.lang.Object`, whose constructor sets no field).
  */
 cp::WholeProgramState analyze_and_simplify_inits(
     const Scope& scope,
@@ -355,9 +373,12 @@ cp::WholeProgramState analyze_and_simplify_inits(
   // reads fields of, which earlier levels have recorded, and no others. A
   // class it reads through a cycle comes in a later level, and a field written
   // outside its own class's <init> is never recorded.
+  const auto classes_with_skipped_constructors =
+      cp::gather_classes_with_skipped_constructors(scope);
   auto analyze_and_simplify_init =
       [&](DexClass* cls) -> std::optional<FieldEnvironment> {
-    if (cls->is_external()) {
+    if (cls->is_external() ||
+        classes_with_skipped_constructors.count(cls->get_type()) != 0u) {
       return std::nullopt;
     }
     auto ctors = cls->get_ctors();

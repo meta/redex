@@ -6,6 +6,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <set>
 #include <sstream>
 
 #include "Creators.h"
@@ -210,6 +211,40 @@ struct FinalInlineTest : public RedexTest {
     enum_cc.create();
   }
 
+  // The instructions of `method` with opcode `op`, in order.
+  static std::vector<const IRInstruction*> find_insns(DexMethod* method,
+                                                      IROpcode op) {
+    std::vector<const IRInstruction*> insns;
+    for (const auto& mie : InstructionIterable(method->get_code())) {
+      if (mie.insn->opcode() == op) {
+        insns.push_back(mie.insn);
+      }
+    }
+    return insns;
+  }
+
+  // gather_inferable_ifields's observed_from for the classes in `scope`: for
+  // each field that code may read during construction, the constructor
+  // instructions at or after which it may.
+  static UnorderedMap<const DexFieldRef*, std::set<const IRInstruction*>>
+  gather_observed_from(const Scope& scope) {
+    walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+    auto inferable = constant_propagation::gather_inferable_ifields(
+        scope,
+        constant_propagation::gather_constructor_only_ifields(
+            scope, local_pointers::analyze_constructors(scope, {}),
+            method::gather_method_handle_pins(scope)),
+        {}, *method_override_graph::build_graph(scope));
+    walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+    UnorderedMap<const DexFieldRef*, std::set<const IRInstruction*>>
+        observed_from;
+    for (const auto& [field, insns] :
+         UnorderedIterable(inferable.observed_from)) {
+      observed_from[field].insert(insns.begin(), insns.end());
+    }
+    return observed_from;
+  }
+
   std::unique_ptr<ClassCreator> m_cc;
 };
 
@@ -270,6 +305,149 @@ TEST_F(FinalInlineTest, storeOfExcludedConstructorIsNotConstructorOnly) {
                 .count(count),
             0u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
+TEST_F(FinalInlineTest, escapeObservesEveryFieldFromThere) {
+  // class Foo {
+  //   final int count;
+  //   private int other;
+  //   Foo() { count = 7; Registry.saved = this; }
+  // }
+  // Storing `this` in Registry.saved lets any code get the object and read
+  // any field, so the store is recorded for both fields.
+  std::vector<DexClass*> classes;
+  create_registry(&classes);
+  add_count_field();
+  add_instance_field("LFoo;.other:I");
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  classes.push_back(m_cc->create());
+  const auto escapes = find_insns(ctor, OPCODE_SPUT_OBJECT);
+
+  auto observed_from = gather_observed_from(classes);
+
+  const std::set<const IRInstruction*> from_escape(escapes.begin(),
+                                                   escapes.end());
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")], from_escape);
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.other:I")], from_escape);
+  EXPECT_EQ(observed_from.size(), 2u);
+}
+
+TEST_F(FinalInlineTest, callReadingOneFieldObservesOnlyThatField) {
+  // class Foo {
+  //   final int count;
+  //   private int other;
+  //   Foo() { count = 7; getCount(this); other = 3; }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  add_count_field();
+  add_instance_field("LFoo;.other:I");
+  add_count_reader();
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (const v1 3)
+       (iput v1 v0 "LFoo;.other:I")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const Scope scope{m_cc->create()};
+  const auto calls = find_insns(ctor, OPCODE_INVOKE_STATIC);
+
+  auto observed_from = gather_observed_from(scope);
+
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")],
+            std::set<const IRInstruction*>(calls.begin(), calls.end()));
+  EXPECT_EQ(observed_from.count(DexField::get_field("LFoo;.other:I")), 0u);
+}
+
+TEST_F(FinalInlineTest, twoCallsReachingOneReaderAreBothRecorded) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { log(this); getCount(this); count = 7; }
+  //   static void log(Foo foo) { getCount(foo); }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  // Visiting log() from the first call also visits getCount(). The second
+  // call is recorded for count only if its visit reaches getCount() again.
+  add_count_field();
+  add_count_reader();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.log:(LFoo;)V"
+      ((load-param-object v0)
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (return-void)))
+  )"));
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.log:(LFoo;)V")
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const Scope scope{m_cc->create()};
+  const auto calls = find_insns(ctor, OPCODE_INVOKE_STATIC);
+  ASSERT_EQ(calls.size(), 2u);
+
+  auto observed_from = gather_observed_from(scope);
+
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")],
+            std::set<const IRInstruction*>(calls.begin(), calls.end()));
+}
+
+TEST_F(FinalInlineTest, externalCallObservesEveryField) {
+  // class Foo {
+  //   final int count;
+  //   private int other;
+  //   Foo() { count = 7; ExtSink.take(this); }
+  // }
+  // ExtSink is an external class, so take() runs code Redex cannot see.
+  ClassCreator sink_cc(DexType::make_type("LExtSink;"));
+  sink_cc.set_super(type::java_lang_Object());
+  sink_cc.set_external();
+  auto* take = dynamic_cast<DexMethod*>(
+      DexMethod::make_method("LExtSink;.take:(Ljava/lang/Object;)V"));
+  take->set_access(ACC_PUBLIC | ACC_STATIC);
+  take->set_external();
+  sink_cc.add_method(take);
+  sink_cc.create();
+  add_count_field();
+  add_instance_field("LFoo;.other:I");
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (invoke-static (v0) "LExtSink;.take:(Ljava/lang/Object;)V")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const Scope scope{m_cc->create()};
+  const auto calls = find_insns(ctor, OPCODE_INVOKE_STATIC);
+  ASSERT_EQ(calls.size(), 1u);
+
+  auto observed_from = gather_observed_from(scope);
+
+  const std::set<const IRInstruction*> from_call(calls.begin(), calls.end());
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")], from_call);
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.other:I")], from_call);
 }
 
 // FinalInlineV2 skips a class whose single constructor takes its own type, so

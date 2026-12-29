@@ -21,6 +21,19 @@
 namespace {
 
 /*
+ * The types that `this` may be an instance of in a class's constructor, as far
+ * as the class definitions show (see DispatchTargets::this_types()), and
+ * whether a superclass missing from the input hides the types above it.
+ */
+struct ThisTypes {
+  UnorderedSet<const DexType*> known;
+  bool extends_missing_class{false};
+
+  bool contains(const DexType* type) const { return known.contains(type); }
+  auto insert(const DexType* type) { return known.insert(type); }
+};
+
+/*
  * A virtual or interface call runs the method its receiver's class implements,
  * not necessarily the method it resolves to. When the receiver is an instance
  * of a given class, which `this` is in that class's constructor, the call can
@@ -33,31 +46,20 @@ class DispatchTargets {
   DispatchTargets(const method_override_graph::Graph& graph,
                   const ClassHierarchy& hierarchy,
                   const DexClass* cls)
-      : m_graph(graph), m_hierarchy(hierarchy), m_type(cls->get_type()) {
+      : m_graph(graph),
+        m_type(cls->get_type()),
+        m_classes(get_all_children(hierarchy, m_type)) {
+    m_classes.insert(m_type);
     collect_inherited_candidates(cls);
+    collect_subclass_types();
   }
 
-  // Whether `type` may be the class, one of its superclasses or an interface
-  // they implement, including those without a definition. A superclass
-  // missing from the input hides the types above it: if Foo extends HashMap
-  // and AbstractMap is missing, the class definitions do not show that a Foo
-  // is an Object. Relies on L10 (specbreaker.md): no type missing from the
-  // input extends or implements a class or interface of the app, so every
-  // class or interface above such a superclass is `java.lang.Object` or is not
-  // part of the app. Below a missing superclass, the check therefore accepts
-  // `Object` and every class or interface that is not part of the app, without
-  // knowing which of them are above it.
-  bool is_supertype(const DexType* type) const {
-    if (m_supertypes.count(type) != 0u) {
-      return true;
-    }
-    if (!m_extends_missing_class) {
-      return false;
-    }
-    return type == type::java_lang_Object() ||
-           (type::is_object(type) && !type::is_array(type) &&
-            type_class_internal(type) == nullptr);
-  }
+  // The types that `this` may be an instance of in the class's constructor,
+  // as far as the class definitions show: the class, its superclasses, its
+  // known subclasses, and the interfaces they implement. A superclass or
+  // interface missing from the input is included, but the types above it are
+  // not (see check_this::may_be_instance_of).
+  const ThisTypes& this_types() const { return m_this_types; }
 
   // Calls `f` on each method other than `callee` that `insn`, which resolves to
   // `callee`, may run on an instance of the class.
@@ -117,13 +119,12 @@ class DispatchTargets {
         /* include_interfaces */ true);
   }
 
-  // Whether the class or a subclass implements `intf`.
+  // Whether `intf`, an interface with a definition, is in this_types(): whether
+  // the class, a superclass or a subclass implements it. It returns false for
+  // an interface that the class implements only through a superclass or
+  // interface missing from the input.
   bool is_implemented_in_hierarchy(const DexType* intf) const {
-    auto types = get_all_children(m_hierarchy, m_type);
-    types.insert(m_type);
-    return std::any_of(types.begin(), types.end(), [&](const DexType* type) {
-      return type::check_cast(type, intf);
-    });
+    return m_this_types.contains(intf);
   }
 
   static bool matches(const DexMethod* method, const DexMethod* callee) {
@@ -132,45 +133,84 @@ class DispatchTargets {
   }
 
   // Collects the classes of the superclass chain, the default methods of all
-  // interfaces they implement, and the types of both. A superclass or
-  // interface without a definition makes the class's inherited
+  // interfaces they implement, and the types of both in this_types(). A
+  // superclass or interface without a definition makes the class's inherited
   // implementations unknown.
   void collect_inherited_candidates(const DexClass* cls) {
     std::vector<const DexType*> interfaces;
     while (cls != nullptr) {
       m_superclass_chain.push_back(cls);
-      m_supertypes.insert(cls->get_type());
+      m_this_types.insert(cls->get_type());
       for (const auto* intf : *cls->get_interfaces()) {
         interfaces.push_back(intf);
       }
       const auto* super_type = cls->get_super_class();
       cls = super_type == nullptr ? nullptr : type_class(super_type);
       if (super_type != nullptr && cls == nullptr) {
-        m_supertypes.insert(super_type);
+        m_this_types.insert(super_type);
         m_inherited_known = false;
-        m_extends_missing_class = true;
+        m_this_types.extends_missing_class = true;
       }
     }
-    while (!interfaces.empty()) {
-      const auto* intf = interfaces.back();
-      interfaces.pop_back();
-      if (!m_supertypes.insert(intf).second) {
+    const bool missing_interface =
+        add_interfaces(std::move(interfaces), [&](const DexClass* intf_cls) {
+          for (const auto* method : intf_cls->get_vmethods()) {
+            if (!is_abstract(method)) {
+              m_default_methods.push_back(method);
+            }
+          }
+        });
+    if (missing_interface) {
+      m_inherited_known = false;
+    }
+  }
+
+  // Adds the class, its subclasses and the interfaces they implement to
+  // this_types(). Must run after collect_inherited_candidates(): both pass
+  // this_types() to add_interfaces() as the interfaces already seen, and
+  // add_interfaces() calls `f` and reports a missing interface only for an
+  // interface it adds. Run first, this would make
+  // collect_inherited_candidates() skip the interfaces that both reach, and
+  // lose their default methods and whether one of them is missing.
+  void collect_subclass_types() {
+    std::vector<const DexType*> interfaces;
+    for (const auto* type : m_classes) {
+      m_this_types.insert(type);
+      // m_classes holds the class and its subclasses, which the hierarchy
+      // records from their definitions.
+      const auto* subclass = type_class(type);
+      redex_assert(subclass != nullptr);
+      for (const auto* intf : *subclass->get_interfaces()) {
+        interfaces.push_back(intf);
+      }
+    }
+    add_interfaces(std::move(interfaces), [](const DexClass*) {});
+  }
+
+  // Adds the interfaces in `pending` and their superinterfaces to
+  // this_types(), and calls `f` on each one it adds that has a definition.
+  // Returns true if an interface it adds is missing from the input.
+  template <typename F>
+  bool add_interfaces(std::vector<const DexType*> pending, const F& f) {
+    bool missing = false;
+    while (!pending.empty()) {
+      const auto* intf = pending.back();
+      pending.pop_back();
+      const bool inserted = m_this_types.insert(intf).second;
+      if (!inserted) {
         continue;
       }
       const auto* intf_cls = type_class(intf);
       if (intf_cls == nullptr) {
-        m_inherited_known = false;
+        missing = true;
         continue;
       }
-      for (const auto* method : intf_cls->get_vmethods()) {
-        if (!is_abstract(method)) {
-          m_default_methods.push_back(method);
-        }
-      }
+      f(intf_cls);
       for (const auto* super_intf : *intf_cls->get_interfaces()) {
-        interfaces.push_back(super_intf);
+        pending.push_back(super_intf);
       }
     }
+    return missing;
   }
 
   // Calls `f` on each implementation of `callee` that the class may inherit:
@@ -209,19 +249,83 @@ class DispatchTargets {
   }
 
   const method_override_graph::Graph& m_graph;
-  const ClassHierarchy& m_hierarchy;
   const DexType* m_type;
+  TypeSet m_classes;
   std::vector<const DexClass*> m_superclass_chain;
   std::vector<const DexMethod*> m_default_methods;
   bool m_inherited_known{true};
-  bool m_extends_missing_class{false};
-  UnorderedSet<const DexType*> m_supertypes;
+  ThisTypes m_this_types;
 };
 
 namespace check_this {
 using ThisDomain = sparta::ConstantAbstractDomain<bool>;
 using ThisEnvironment =
     sparta::PatriciaTreeMapAbstractEnvironment<uint32_t, ThisDomain>;
+
+/**
+ * Whether "this", the object under construction, may be an instance of the
+ * type: the type is one of this_types, or may be above a superclass missing
+ * from the input.
+ *
+ * The object's class is the app class whose constructor runs, or a subclass
+ * of it. this_types comes from a class hierarchy of the app classes in the
+ * analysis's scope and the external classes of the input. Relies on L10
+ * (specbreaker.md): a type missing from the input is not a subtype of any
+ * class or interface of the app. So when the scope holds every app class,
+ * this_types has every possible subclass.
+ *
+ * this_types lacks two kinds of types the object may still have. One is the
+ * superinterfaces of an interface missing from the input. In the methods the
+ * constructor calls, a call of a method of such an interface is skipped
+ * although it may run on the object, whether or not the call resolves,
+ * unless a parameter type of the call may hold the object.
+ *
+ * The other is the classes above a superclass missing from the input, and the
+ * interfaces of the missing superclass and of those classes: if Foo extends
+ * HashMap and AbstractMap is missing, Object is not in this_types. Relies on
+ * L10 (specbreaker.md), as above: every class or interface above the missing
+ * superclass is `java.lang.Object` or is not part of the app. Below a missing
+ * superclass, the check therefore accepts `Object` and every class or
+ * interface that is not part of the app, without knowing which of them are
+ * above it.
+ */
+bool may_be_instance_of(const ThisTypes& this_types, const DexType* type) {
+  if (this_types.contains(type)) {
+    return true;
+  }
+  if (!this_types.extends_missing_class) {
+    return false;
+  }
+  return type == type::java_lang_Object() ||
+         (type::is_object(type) && !type::is_array(type) &&
+          type_class_internal(type) == nullptr);
+}
+
+/**
+ * Whether a value of the type may be "this", the object under construction,
+ * or an array that holds it. That is the case when the object may be an
+ * instance of the type, or when the type is an interface: the verifier
+ * accepts any reference where an interface is expected. A type without a
+ * definition may be an interface. An array counts when its element type
+ * may hold the object.
+ */
+bool may_have_this_type(const ThisTypes& this_types, const DexType* type) {
+  const auto* element = type::get_element_type_if_array(type);
+  // get_element_type_if_array() returns nullptr when no DexType exists for
+  // the element type. Such a type has no definition, so it may be an
+  // interface.
+  if (element == nullptr) {
+    return true;
+  }
+  if (!type::is_object(element)) {
+    return false;
+  }
+  if (may_be_instance_of(this_types, element)) {
+    return true;
+  }
+  const auto* cls = type_class(element);
+  return cls == nullptr || is_interface(cls);
+}
 
 /**
  * Fixpoint analysis to track register that may hold "this" object, so that we
@@ -346,7 +450,8 @@ class EarlyReadFinder {
       : m_dispatch_targets(dispatch_targets),
         m_allowlist_method_names(allowlist_method_names),
         m_ifield_cls(ifield_cls),
-        m_blocklist_ifields(blocklist_ifields) {}
+        m_blocklist_ifields(blocklist_ifields),
+        m_this_types(dispatch_targets.this_types()) {}
 
   /**
    * Visits the methods that `insn` may call, and blocklists every field when
@@ -372,26 +477,23 @@ class EarlyReadFinder {
         callee->get_code() != nullptr) {
       return visit_method(callee);
     }
-    // Every other call is checked only when it may receive the object: when
-    // the constructor's dataflow found that an operand may hold the object,
-    // or, where the operands were not tracked, when a parameter type or the
-    // class of the call's method is ifield_cls, a superclass or an interface
-    // of either. Below a superclass missing from the input, `Object` and every
-    // class or interface that is not part of the app count as such a
-    // superclass or interface (DispatchTargets::is_supertype).
+    // Every other call is followed when the constructor's dataflow found that
+    // an operand may hold the object. Otherwise it is followed only when a
+    // parameter type may hold the object, or when the object may be an
+    // instance of the class of the call's method.
     //
     // Whether a parameter type (not the receiver) of the named method may hold
     // the object.
     const auto* args = insn_method->get_proto()->get_args();
     bool args_may_be_this =
         std::any_of(args->begin(), args->end(), [&](const DexType* type) {
-          return m_dispatch_targets.is_supertype(type);
+          return check_this::may_have_this_type(m_this_types, type);
         });
     if (direct_or_static) {
-      bool may_receive_this =
-          receives_this || args_may_be_this ||
-          (insn->opcode() == OPCODE_INVOKE_DIRECT &&
-           m_dispatch_targets.is_supertype(insn_method->get_class()));
+      bool may_receive_this = receives_this || args_may_be_this ||
+                              (insn->opcode() == OPCODE_INVOKE_DIRECT &&
+                               check_this::may_be_instance_of(
+                                   m_this_types, insn_method->get_class()));
       if (!may_receive_this) {
         return true;
       }
@@ -418,15 +520,16 @@ class EarlyReadFinder {
       return visit_method(callee);
     }
     // A call that the constructor's dataflow found may receive the object is
-    // always followed. In the methods the constructor calls, values are not
-    // tracked. There a call is followed only when ifield_cls, a superclass or
-    // an interface of either is one of its parameter types or the class of
-    // its method: the class of the method it resolves to, or the named
+    // always followed. In the methods that this check follows from the
+    // constructor, values are not tracked. There a call is followed only when
+    // a parameter type may hold the object, alone or in an array (see
+    // may_have_this_type), or when the object may be an instance of the class
+    // of its method: the class of the method it resolves to, or the named
     // method's class when it does not resolve.
     const auto* resolved_cls =
         callee != nullptr ? callee->get_class() : insn_method->get_class();
     if (!receives_this && !args_may_be_this &&
-        !m_dispatch_targets.is_supertype(resolved_cls)) {
+        !check_this::may_be_instance_of(m_this_types, resolved_cls)) {
       return true;
     }
     // A callee that did not resolve makes visit_method give up on the class.
@@ -479,7 +582,7 @@ class EarlyReadFinder {
             // read the fields of an object passed to it.
             const auto* args = insn->get_callsite_proto()->get_args();
             if (std::any_of(args->begin(), args->end(), [&](const DexType* t) {
-                  return m_dispatch_targets.is_supertype(t);
+                  return check_this::may_have_this_type(m_this_types, t);
                 })) {
               if (!visit_method(/* method */ nullptr)) {
                 res = false;
@@ -556,6 +659,9 @@ class EarlyReadFinder {
   const UnorderedSet<std::string>& m_allowlist_method_names;
   const DexClass* m_ifield_cls;
   InsertOnlyConcurrentSet<DexField*>* m_blocklist_ifields;
+  // The types that the object under construction may be an instance of (see
+  // DispatchTargets::this_types()).
+  const ThisTypes& m_this_types;
   UnorderedSet<const DexMethod*> m_visited;
 };
 

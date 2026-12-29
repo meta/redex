@@ -7394,10 +7394,11 @@ TEST_F(FinalInlineTest,
   // }
   // Like externalConstructorBelowMissingSuperclassBlocksInference, but the
   // superclass missing from the input is above an app class, and the config
-  // allowlists `<init>`, so the check skips Bar() and the call of Missing's
-  // constructor in it. Counting Object as a possible supertype of Foo is what
-  // makes the check follow describe()'s call of Object.toString(), which runs
-  // Foo.toString() while count is still 0.
+  // allowlists `<init>`. The check counts Object as a possible supertype of
+  // Foo, so it follows describe()'s call of Object.toString(), which runs
+  // Foo.toString() while count is still 0. The allowlist covers only the
+  // field reads in Bar()'s own code, so the call of Missing's constructor in
+  // Bar() also blocks the fold.
   auto* missing_type = DexType::make_type("LMissing;");
   ClassCreator bar_cc(DexType::make_type("LBar;"));
   bar_cc.set_super(missing_type);
@@ -7564,14 +7565,15 @@ TEST_F(FinalInlineTest, nativeMethodReceivingObjectBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
 }
 
-TEST_F(FinalInlineTest, allowlistedExternalCallAllowsInference) {
+TEST_F(FinalInlineTest, allowlistedExternalCallBlocksInference) {
   // class Foo {
   //   final int count;
   //   Foo() { ExtInjector.injectMe(this); count = 7; }
   // }
-  // ExtInjector is an external class. The config allowlists injectMe, which
-  // tells Redex that the call reads no field of Foo, so Redex folds the read
-  // in getCount to 7.
+  // ExtInjector is an external class: Redex has the declaration of injectMe
+  // but not its code, which may read count before Foo() sets it. The config
+  // allowlists injectMe, but that exempts only the field reads in a method's
+  // code, so no field of Foo is eligible.
   auto* injector_type = DexType::make_type("LExtInjector;");
   ClassCreator injector_cc(injector_type);
   injector_cc.set_super(type::java_lang_Object());
@@ -7594,23 +7596,74 @@ TEST_F(FinalInlineTest, allowlistedExternalCallAllowsInference) {
   m_cc->add_method(foo_ctor);
   auto* reader = add_count_reader();
   auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
 
   run({cls}, /* xstores */ nullptr, /* create_init_class_insns */ false,
       {"injectMe"});
 
-  auto expected = assembler::ircode_from_string(R"(
-    (
-      (load-param-object v0)
-      (const v0 7)
-      (return v0)
-    )
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       allowlistedAppConstructorReachingExternalConstructorBlocksInference) {
+  // class AppBase extends ExtBase { AppBase() { super(); } }
+  // class Foo extends AppBase {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void hook() { observed = count; }
+  // }
+  // Like externalConstructorReachedThroughAppSuperclassBlocksInference, but
+  // the config allowlists `<init>`. That exempts AppBase()'s own field reads
+  // only: its call of ExtBase(), which may call hook() while count is still 0,
+  // is still checked.
+  auto* ext = create_external_base();
+  auto* app_base_type = DexType::make_type("LAppBase;");
+  ClassCreator app_base_cc(app_base_type);
+  app_base_cc.set_super(ext->get_type());
+  auto* app_base_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LAppBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (return-void)))
   )");
-  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+  app_base_cc.add_method(app_base_ctor);
+  auto* app_base = app_base_cc.create();
+
+  m_cc->set_super(app_base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAppBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({app_base, cls}, /* xstores */ nullptr,
+      /* create_init_class_insns */ false, {"<init>"});
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
 }
 
 TEST_F(FinalInlineTest, unresolvedAllowlistedCallBlocksInference) {
-  // Like allowlistedExternalCallAllowsInference, but MissingInjector has no
-  // definition, so the call does not resolve and the allowlist cannot apply.
+  // Like allowlistedExternalCallBlocksInference, but MissingInjector has no
+  // definition, so the call does not resolve, and a call that does not
+  // resolve makes the check give up whatever its name.
   add_count_field();
   auto* foo_ctor = assembler::method_from_string(R"(
     (method (public constructor) "LFoo;.<init>:()V"
@@ -9185,6 +9238,45 @@ TEST_F(FinalInlineTest, readThroughReferenceSavedByCalleeBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
 }
 
+TEST_F(FinalInlineTest,
+       readThroughReferenceSavedByAllowlistedCalleeBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { save(this); Registry.observe(); count = 7; }
+  //   static void save(Foo foo) { Registry.saved = foo; }
+  // }
+  // save() stores the object in Registry.saved, and observe() reads count
+  // through Registry.saved before Foo() sets count, so observe() must see 0.
+  // The config allowlists save, but that exempts only the field reads in its
+  // code: the store is still checked.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.save:(LFoo;)V")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.save:(LFoo;)V"
+      ((load-param-object v0)
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"save"});
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
 TEST_F(FinalInlineTest, readThroughThrownObjectBlocksInference) {
   // Defensive: a call of the framework's Throwable constructor, which Redex
   // has no code for, would already make every field ineligible. So the test
@@ -9624,6 +9716,57 @@ TEST_F(FinalInlineTest, objectPassedAsOtherInterfaceStoredBlocksInference) {
   run({j, keeper, cls}, /* xstores */ nullptr);
 
   EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       allowlistedCallbackInheritedFromMissingSuperclassBlocksInference) {
+  // interface Injectable { void injectMe(Object o); }
+  // class Injected extends MissingBase implements Injectable {}
+  // class Foo {
+  //   static Injectable injector;
+  //   final int count;
+  //   Foo() { injector.injectMe(this); count = 7; }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  // MissingBase is missing from the input. The injectMe() that an Injected
+  // inherits from it may save the object, so a later read through the saved
+  // reference may see 0. The config allowlists injectMe, but that exempts
+  // only the field reads in a method's code, and Redex has no code for the
+  // injectMe() that the call may run.
+  ClassCreator injectable_cc(DexType::make_type("LInjectable;"));
+  injectable_cc.set_super(type::java_lang_Object());
+  injectable_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  injectable_cc.add_method(
+      DexMethod::make_method("LInjectable;.injectMe:(Ljava/lang/Object;)V")
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+  auto* injectable = injectable_cc.create();
+
+  ClassCreator injected_cc(DexType::make_type("LInjected;"));
+  injected_cc.set_super(DexType::make_type("LMissingBase;"));
+  injected_cc.add_interface(injectable->get_type());
+  auto* injected = injected_cc.create();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.injector:LInjectable;", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (sget-object "LFoo;.injector:LInjectable;")
+       (move-result-pseudo-object v1)
+       (invoke-interface (v1 v0) "LInjectable;.injectMe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({injectable, injected, cls}, /* xstores */ nullptr,
+      /* create_init_class_insns */ false, {"injectMe"});
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
 }
 
 TEST_F(FinalInlineTest, missingInterfaceDefinitionBlocksInference) {

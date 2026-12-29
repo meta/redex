@@ -151,9 +151,8 @@ class DispatchTargets {
   // that no such external class or interface overrides a method of the app. A
   // proxy can implement an app interface at run time (B09). Walking the known
   // overrides of that interface method does not follow the proxy's call to its
-  // handler. For a method that allowlist_method_names does not name,
-  // visit_method treats an abstract declaration as unknown and checks the body
-  // of an optimizable default method.
+  // handler. visit_method treats an abstract declaration as unknown and checks
+  // the body of an optimizable default method.
   template <typename F>
   void for_each_other_target_on_any_receiver(const DexMethod* callee,
                                              const F& f) const {
@@ -421,10 +420,9 @@ class ThisObjectAnalysis final
    * call that may receive "this", or an array that holds it, may return "this"
    * or such an array, unless its return type rules that out (see
    * may_have_this_type). A value loaded from such an array is not taken to be
-   * "this". "this" gets into an array only through a store, and a store that
-   * visit_constructor or keeps_this_out_of_heap sees makes every field
-   * ineligible; only a store in a method that allowlist_method_names names is
-   * not seen.
+   * "this". "this" gets into an array only through a store that
+   * visit_constructor or keeps_this_out_of_heap sees, and such a store makes
+   * every field ineligible.
    */
   explicit ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
                               const DexMethod* method,
@@ -606,25 +604,20 @@ class EarlyReadFinder {
         return true;
       }
       // Object's constructor runs no code (jvm_rules.md, "Object's
-      // constructor runs no code"), so it cannot read the object. Every other
-      // constructor Redex has no code for, of an external class or one that
-      // did not resolve, lets the object escape, as in IPCP's
-      // DefinitelyAssignedIFields (ConstructorAccesses); keep the two in step.
-      // This check comes before visit_method, which skips the methods that
-      // allowlist_method_names names, so that a constructor stays blocking
-      // when the option names `<init>`.
+      // constructor runs no code"), so it cannot read the object. IPCP's
+      // DefinitelyAssignedIFields (ConstructorAccesses) also exempts it and
+      // lets the object escape at every other constructor Redex has no code
+      // for; keep the two in step.
       if (insn_method == method::java_lang_Object_ctor()) {
         return true;
       }
-      // Guards B01: an external superclass constructor may call an app
-      // override that reads a field before the subclass constructor stores it.
-      if (method::is_init(insn_method)) {
-        return blocklist_all();
-      }
-      // Any other method that Redex has no code for, an external or native
-      // method or one that did not resolve, may call the object's overrides
-      // or hand the object to other code. visit_method gives up on the class
-      // unless the callee resolves and allowlist_method_names names it.
+      // Here the callee is code Redex cannot see: an external or native
+      // method, such as an external superclass constructor, or a method that
+      // did not resolve. It may receive the object and then call the object's
+      // overrides or hand the object to other code, so visit_method gives up
+      // on the class. Guards B01: an external superclass constructor may call
+      // an app override that reads a field before the subclass constructor
+      // stores it.
       return visit_method(callee);
     }
     // A call that the constructor's dataflow found may receive the object is
@@ -640,9 +633,7 @@ class EarlyReadFinder {
     // get the object only from a field or an array, or by catching it, so only
     // after some code stored or threw it. When the constructor
     // (visit_constructor) or a followed method (keeps_this_out_of_heap) may do
-    // that, every field of the class is already ineligible. A method that
-    // allowlist_method_names names is not followed, so a store or throw in it
-    // is not seen.
+    // that, every field of the class is already ineligible.
     const auto* resolved_cls =
         callee != nullptr ? callee->get_class() : insn_method->get_class();
     if (!receives_this && !args_may_be_this &&
@@ -666,17 +657,6 @@ class EarlyReadFinder {
     if (!m_visited.emplace(method).second) {
       return true;
     }
-    if (method != nullptr) {
-      for (const auto& name : UnorderedIterable(m_allowlist_method_names)) {
-        // Allowed methods name from config, ignore.
-        // We have this allowlist so that we can ignore some methods that
-        // are safe and won't read instance field.
-        // TODO: Switch to a proper interprocedural fixpoint analysis.
-        if (method->get_name()->str() == name) {
-          return true;
-        }
-      }
-    }
     // A method excluded from optimization may run code other than the body
     // Redex sees, so it is as unknown as a method without code.
     if (method == nullptr || !method::is_optimizable(method)) {
@@ -686,6 +666,16 @@ class EarlyReadFinder {
     if (!keeps_this_out_of_heap(method)) {
       return blocklist_all();
     }
+    // A name in the config exempts the methods so named only from the search
+    // for field reads. Such a method may still receive the object, so it gets
+    // every other check of any method: above, that Redex has code for it and
+    // may optimize it, and that it neither stores the object to the heap nor
+    // throws it; below, the calls it makes.
+    // TODO: Switch to a proper interprocedural fixpoint analysis.
+    const bool reads_exempt = unordered_any_of(
+        m_allowlist_method_names, [&](const std::string& name) {
+          return method->get_name()->str() == name;
+        });
     bool res = true;
     cfg_adapter::iterate_with_iterator(
         const_cast<IRCode*>(method->get_code()),
@@ -696,7 +686,7 @@ class EarlyReadFinder {
             // to blocklist.
             auto* field =
                 resolve_field(insn->get_field(), FieldSearch::Instance);
-            if (field != nullptr &&
+            if (!reads_exempt && field != nullptr &&
                 field->get_class() == m_ifield_cls->get_type()) {
               m_blocklist_ifields->insert(field);
             }

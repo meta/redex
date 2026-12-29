@@ -5,7 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <optional>
 #include <string>
 
 #include "Creators.h"
@@ -97,6 +99,57 @@ struct TypedefAnnoCheckerTest : public RedexIntegrationTest {
         strdef_constants, intdef_constants, config, method_override_graph);
     checker.run(method);
     return checker;
+  }
+
+  // Checks `caller_ir`, a method of `LGraphQLInputCaller;`, beside the output
+  // enum `GraphQLFoo` of the root `com/crossapp/graphql/facebook` and the
+  // runtime helper `EnumInputValues.inputValueOrNull`. Returns the error, if
+  // any.
+  std::optional<std::string> check_graphql_caller(
+      const std::string& caller_ir) {
+    ClassCreator enum_creator(
+        DexType::make_type("Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;"));
+    enum_creator.set_super(type::java_lang_Enum());
+    enum_creator.set_access(ACC_PUBLIC | ACC_FINAL | ACC_ENUM);
+    enum_creator.add_method(assembler::method_from_string(R"(
+      (method (public) "Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;.toString:()Ljava/lang/String;"
+       (
+        (load-param-object v0)
+        (const-string "ACTIVE")
+        (move-result-pseudo-object v1)
+        (return-object v1)
+       )
+      )
+    )"));
+    ClassCreator helper_creator(
+        DexType::make_type("Lcom/facebook/graphql/enums/EnumInputValues;"));
+    helper_creator.set_super(type::java_lang_Object());
+    helper_creator.add_method(assembler::method_from_string(R"(
+      (method (public static) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;"
+       (
+        (load-param-object v0)
+        (invoke-virtual (v0) "Ljava/lang/Enum;.toString:()Ljava/lang/String;")
+        (move-result-object v0)
+        (return-object v0)
+       )
+      )
+    )"));
+    ClassCreator caller_creator(DexType::make_type("LGraphQLInputCaller;"));
+    caller_creator.set_super(type::java_lang_Object());
+    auto* caller = assembler::method_from_string(caller_ir);
+    caller_creator.add_method(caller);
+    auto scope = build_class_scope(stores);
+    scope.push_back(enum_creator.create());
+    scope.push_back(helper_creator.create());
+    scope.push_back(caller_creator.create());
+    build_cfg(scope);
+    auto method_override_graph = mog::build_graph(scope);
+
+    auto checker = run_checker(scope, caller, *method_override_graph);
+    if (checker.complete()) {
+      return std::nullopt;
+    }
+    return checker.error();
   }
 };
 
@@ -2299,4 +2352,72 @@ TEST_F(TypedefAnnoCheckerTest, TestPatcherSkipsParamWithConflictingTypedefs) {
 
   auto checker = run_checker(scope, method, *method_override_graph);
   EXPECT_FALSE(checker.complete());
+}
+
+// T306708102 is the real case: `inputValueOrNull()` sends a GraphQL output enum
+// to the input enum typedef of the same schema. Its result is accepted only for
+// the output enum of the typedef's own root and simple name.
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfSameSchemaEnum) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;)V"
+     (
+      (load-param-object v0)
+      (invoke-static (v0) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  EXPECT_FALSE(error.has_value()) << *error;
+}
+
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfOtherEnum) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLBar;)V"
+     (
+      (load-param-object v0)
+      (invoke-static (v0) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_THAT(*error, ::testing::HasSubstr("inputValueOrNull"));
+}
+
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfOtherRootEnum) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/other/enums/GraphQLFoo;)V"
+     (
+      (load-param-object v0)
+      (invoke-static (v0) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_THAT(*error, ::testing::HasSubstr("inputValueOrNull"));
+}
+
+// On `UNSET_OR_UNRECOGNIZED_ENUM_VALUE`, `toString()` returns a string that is
+// no value of the input typedef.
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLEnumToString) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;)V"
+     (
+      (load-param-object v0)
+      (invoke-virtual (v0) "Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;.toString:()Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_THAT(*error, ::testing::HasSubstr("GraphQLFoo;.toString"));
 }

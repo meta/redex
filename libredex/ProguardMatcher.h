@@ -18,6 +18,9 @@ using Scope = std::vector<DexClass*>;
 
 struct ProguardRuleRecorder {
  public:
+  size_t conditional_binding_limit_rules{0};
+  size_t conditional_effects{0};
+  size_t conditional_class_scans{0};
   void record_accessed_rules(const std::string& used_rule_path,
                              const std::string& unused_rule_path);
   ConcurrentSet<const KeepSpec*> unused_keep_rules;
@@ -28,6 +31,14 @@ struct ProguardRuleRecorder {
   ConcurrentSet<const KeepSpec*> used_assumevalues_rules;
 };
 
+// With evaluate_if_rules enabled, conditions are tested against input program
+// classes before the ordinary KEEP batch, including classes not reachable from
+// roots. A matching condition applies its consequent with captured wildcard
+// text. A binding-limit hit applies a widened keep rule and warns with its
+// file/line; literal name prefixes/suffixes remain and exclusions with unknown
+// captures are removed. Identical fired consequents with no capture references
+// enter the ordinary KEEP batch once, while used-rule reports retain every
+// source origin.
 ProguardRuleRecorder process_proguard_rules(
     const ProguardMap& pg_map,
     const Scope& classes,

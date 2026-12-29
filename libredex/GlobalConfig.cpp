@@ -225,6 +225,9 @@ void MethodSimilarityOrderingConfig::bind_config() {
 }
 
 void ProguardConfig::bind_config() {
+  bind("evaluate_if_rules", evaluate_if_rules, evaluate_if_rules,
+       "Evaluate -if conditions by class/member presence. Disabled by default; "
+       "when disabled, following keep rules remain unconditional.");
   bind("blocklist", blocklist, blocklist);
   bind("disable_default_blocklist", disable_default_blocklist,
        disable_default_blocklist);

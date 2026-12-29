@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <map>
 #include <optional>
 #include <set>
 
@@ -710,6 +711,176 @@ bool CompiledKeepTemplate::targets_matched_classes(size_t capture) const {
   return class_only_substitution() && names.size() == 1 &&
          !names.front().negated &&
          names.front().name == "<" + std::to_string(capture + 1) + ">";
+}
+
+std::vector<ClassSpecification::ClassNameSpec>
+CompiledKeepTemplate::class_names(const Captures& captures) const {
+  auto result = m_impl->source->class_spec.classNames;
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i].name = m_impl->names[i].render(captures);
+  }
+  return result;
+}
+
+std::optional<BoundMemberTypes> CompiledKeepTemplate::bind_member_types(
+    const std::vector<Binding>& bindings) const {
+  if (!m_impl->annotation.constant() ||
+      !m_impl->extends_annotation.constant() ||
+      !m_impl->extends_name.constant() ||
+      !std::all_of(m_impl->names.begin(), m_impl->names.end(),
+                   [](const auto& name) { return name.constant(); })) {
+    return std::nullopt;
+  }
+  const DescriptorTemplate* varying = nullptr;
+  BoundMemberTypes result{};
+  for (bool method : {false, true}) {
+    const auto& members = method ? m_impl->methods : m_impl->fields;
+    for (size_t i = 0; i < members.size(); ++i) {
+      const auto& member = members[i];
+      if (!member.annotation.constant() || !member.name.constant()) {
+        return std::nullopt;
+      }
+      if (member.descriptor.constant()) {
+        continue;
+      }
+      if (varying != nullptr) {
+        return std::nullopt;
+      }
+      varying = &member.descriptor;
+      result.index = i;
+      result.method = method;
+    }
+  }
+  if (varying == nullptr) {
+    return std::nullopt;
+  }
+  for (const auto& binding : bindings) {
+    auto descriptor = varying->render(binding.captures);
+    if (descriptor.find_first_of("*?%") != std::string::npos ||
+        descriptor.find("...") != std::string::npos) {
+      return std::nullopt;
+    }
+    result.descriptors.insert(std::move(descriptor));
+  }
+  return result;
+}
+
+struct BoundClassNames::Impl {
+  static constexpr int STAR = 256, DOUBLE_STAR = 257, QUESTION = 258,
+                       TYPE_STAR = 259;
+  struct Node {
+    std::map<int, size_t> edges;
+    int repeat{0};
+    std::vector<std::pair<size_t, size_t>> ends;
+  };
+  std::vector<Node> nodes{1};
+  std::vector<std::vector<ClassSpecification::ClassNameSpec>> filters;
+
+  static bool accepts(int token, unsigned char ch) {
+    if (token == TYPE_STAR) {
+      return true;
+    }
+    if (token == DOUBLE_STAR) {
+      return ch != '[';
+    }
+    return ch != '/' && ch != '[';
+  }
+  void close(std::vector<size_t>& active) const {
+    std::set<size_t> seen(active.begin(), active.end());
+    for (size_t i = 0; i < active.size(); ++i) {
+      for (const auto& [token, next] : nodes.at(active.at(i)).edges) {
+        if ((token == STAR || token == DOUBLE_STAR || token == TYPE_STAR) &&
+            seen.insert(next).second) {
+          active.push_back(next);
+        }
+      }
+    }
+  }
+};
+
+BoundClassNames::BoundClassNames(
+    const std::vector<std::vector<ClassSpecification::ClassNameSpec>>& names)
+    : m_impl(std::make_unique<Impl>()) {
+  m_impl->filters = names;
+  for (size_t group = 0; group < names.size(); ++group) {
+    for (size_t filter = 0; filter < names[group].size(); ++filter) {
+      auto pattern =
+          proguard_parser::convert_wildcard_type(names[group][filter].name);
+      if (pattern == "L*;" || pattern == "L**;") {
+        pattern = "***";
+      }
+      size_t node = 0;
+      for (size_t i = 0; i < pattern.size(); ++i) {
+        int token = static_cast<unsigned char>(pattern[i]);
+        if (pattern[i] == '*') {
+          token = Impl::STAR;
+          if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+            token = Impl::DOUBLE_STAR;
+            ++i;
+            if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+              token = Impl::TYPE_STAR;
+              ++i;
+            }
+          }
+        } else if (pattern[i] == '?') {
+          token = Impl::QUESTION;
+        }
+        auto [it, inserted] =
+            m_impl->nodes[node].edges.try_emplace(token, m_impl->nodes.size());
+        auto next = it->second;
+        if (inserted) {
+          m_impl->nodes.emplace_back();
+          if (token == Impl::STAR || token == Impl::DOUBLE_STAR ||
+              token == Impl::TYPE_STAR) {
+            m_impl->nodes[next].repeat = token;
+          }
+        }
+        node = next;
+      }
+      m_impl->nodes[node].ends.emplace_back(group, filter);
+    }
+  }
+}
+BoundClassNames::~BoundClassNames() = default;
+std::vector<size_t> BoundClassNames::match(std::string_view descriptor) const {
+  std::vector<size_t> active{0};
+  m_impl->close(active);
+  for (unsigned char ch : descriptor) {
+    std::set<size_t> next;
+    for (auto node : active) {
+      const auto& state = m_impl->nodes[node];
+      if ((state.repeat != 0) && Impl::accepts(state.repeat, ch)) {
+        next.insert(node);
+      }
+      for (const auto& [token, target] : state.edges) {
+        if (token == ch ||
+            (token == Impl::QUESTION && Impl::accepts(token, ch))) {
+          next.insert(target);
+        }
+      }
+    }
+    active.assign(next.begin(), next.end());
+    if (active.empty()) {
+      return {};
+    }
+    m_impl->close(active);
+  }
+  std::map<size_t, size_t> first;
+  for (auto node : active) {
+    for (auto [group, filter] : m_impl->nodes[node].ends) {
+      auto [it, inserted] = first.emplace(group, filter);
+      if (!inserted) {
+        it->second = std::min(it->second, filter);
+      }
+    }
+  }
+  std::vector<size_t> result;
+  for (auto [group, filter] : first) {
+    if (!m_impl->filters[group][filter].negated) {
+      result.push_back(group);
+    }
+  }
+  return result;
 }
 
 } // namespace keep_rules::conditional

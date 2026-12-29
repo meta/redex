@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <json/value.h>
 #include <optional>
+#include <sstream>
 
 #if __has_include(<unistd.h>)
 #include <unistd.h>
@@ -139,6 +140,23 @@ struct RedexTest : public testing::Test {
     std::string android_sdk = get_env("sdk_path");
     std::string android_target(get_env("android_target"));
     return android_sdk + "/platforms/" + android_target + "/android.jar";
+  }
+
+  static std::unique_ptr<keep_rules::ProguardConfiguration>
+  process_and_get_proguard_config(const std::vector<DexClasses>& dexen,
+                                  const std::string& config) {
+    auto pg_config = std::make_unique<keep_rules::ProguardConfiguration>();
+    std::istringstream pg_config_text(config);
+    keep_rules::proguard_parser::parse(pg_config_text, pg_config.get());
+
+    ProguardMap pm;
+    // We aren't loading any external jars for this test
+    // so external_classes is empty
+    Scope external_classes;
+    apply_deobfuscated_names(dexen, pm);
+    Scope scope = build_class_scope(dexen);
+    process_proguard_rules(pm, scope, external_classes, *pg_config, true);
+    return pg_config;
   }
 
  private:
@@ -277,23 +295,6 @@ struct RedexIntegrationTest : public RedexTest {
     const auto it = std::find(vmethods.begin(), vmethods.end(),
                               DexMethod::make_method(cls, name, rtype, args));
     return it == vmethods.end() ? nullptr : *it;
-  }
-
-  std::unique_ptr<keep_rules::ProguardConfiguration>
-  process_and_get_proguard_config(const std::vector<DexClasses>& dexen,
-                                  const std::string& config) {
-    auto pg_config = std::make_unique<keep_rules::ProguardConfiguration>();
-    std::istringstream pg_config_text(config);
-    keep_rules::proguard_parser::parse(pg_config_text, pg_config.get());
-
-    ProguardMap pm;
-    // We aren't loading any external jars for this test
-    // so external_classes is empty
-    Scope external_classes;
-    apply_deobfuscated_names(dexen, pm);
-    Scope scope = build_class_scope(dexen);
-    process_proguard_rules(pm, scope, external_classes, *pg_config, true);
-    return pg_config;
   }
 };
 

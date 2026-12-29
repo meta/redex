@@ -72,25 +72,23 @@ UnorderedSet<const DexType*> gather_classes_with_skipped_constructors(
 // return type rules that out; such a result counts as the object. In methods
 // called by the constructor, Redex tracks values only to find stores and throws
 // of the object, and assumes that each parameter, including the receiver, may
-// hold the object if its declared type allows it. It always checks direct and
-// static calls to methods with code. It checks any other call when a parameter
-// type at the call site could hold the object, directly or inside an array. It
-// also checks a direct, virtual, interface or super call when the object may be
-// an instance of the class that declares the resolved method or, if the call
-// does not resolve, of the class it names. A checked call to a method excluded
-// from optimization rules out every field. The object may be an instance of its
-// class, a superclass, a known subclass, or an interface that the class
-// definitions show one of these implements. If one of those superclasses is
-// missing from the input, such as a missing `java.lang.Enum`, it may also be an
-// instance of `Object` or of any class or interface that is not part of the
-// app. If the object's class, a superclass or a known subclass implements an
-// interface missing from the input, the object may also be the receiver of a
-// call on a type that is missing from the input or is an external interface.
-// That type is the class that declares the resolved method, or else the class
-// the call names. A type could hold the object if the object may be an instance
-// of it, if it is missing from the input, or if it is an interface (the
-// verifier accepts any reference where an interface is expected). A call of
-// `Object`'s or `Enum`'s constructor reads no field and neither stores nor
+// hold the object if its declared type allows it. It checks a call when a
+// parameter type at the call site could hold the object, directly or inside an
+// array. It also checks a direct, virtual, interface or super call when the
+// object may be an instance of the class that declares the resolved method or,
+// if the call does not resolve, of the class it names. The object may be an
+// instance of its class, a superclass, a known subclass, or an interface that
+// the class definitions show one of these implements. If one of those
+// superclasses is missing from the input, such as a missing `java.lang.Enum`,
+// it may also be an instance of `Object` or of any class or interface that is
+// not part of the app. If the object's class, a superclass or a known subclass
+// implements an interface missing from the input, the object may also be the
+// receiver of a call on a type that is missing from the input or is an external
+// interface. That type is the class that declares the resolved method, or else
+// the class the call names. A type could hold the object if the object may be
+// an instance of it, if it is missing from the input, or if it is an interface
+// (the verifier accepts any reference where an interface is expected). A call
+// of `Object`'s or `Enum`'s constructor reads no field and neither stores nor
 // throws the object: `Object()` is empty, and `Enum(String, int)` calls
 // `Object()` and sets only `name` and `ordinal`
 // (`method::is_platform_ctor_only_initializing_own_fields`). The field reads in

@@ -564,10 +564,10 @@ class EarlyReadFinder {
    * invoke-polymorphic. A virtual or interface call may also run an override
    * of the method that the reference resolves to. Set `receives_this` when
    * the constructor's dataflow found that an operand may hold the object.
-   * False means that the operands were not tracked. Then a direct or static
-   * call of a method with code is still followed, and any other call only
-   * when its declared types show that it may receive the object, as the
-   * comments below say. Returns false once every field is blocklisted.
+   * False means that the operands were not tracked, as for a call in a method
+   * reached from the constructor; the call's receiver and parameter types
+   * then decide whether it is skipped. Returns false once every field is
+   * blocklisted.
    */
   bool visit_invoke(const IRInstruction* insn,
                     const DexMethod* caller,
@@ -576,13 +576,6 @@ class EarlyReadFinder {
     auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
     const bool direct_or_static = insn->opcode() == OPCODE_INVOKE_DIRECT ||
                                   insn->opcode() == OPCODE_INVOKE_STATIC;
-    // A direct or static call to a method that has code is followed whatever
-    // types it names. When that method is excluded from optimization,
-    // visit_method gives up on the class.
-    if (direct_or_static && callee != nullptr &&
-        callee->get_code() != nullptr) {
-      return visit_method(callee);
-    }
     // Whether a parameter type (not the receiver) of the named method may hold
     // the object. may_have_this_type accepts every interface and every type
     // missing from the input, so the superinterfaces of a missing interface
@@ -625,6 +618,9 @@ class EarlyReadFinder {
       return true;
     }
     if (direct_or_static) {
+      if (callee != nullptr && method::is_optimizable(callee)) {
+        return visit_method(callee);
+      }
       // Object() is empty, and Enum(String, int) only sets the fields `name`
       // and `ordinal` (jvm_rules.md, "Platform facts"), so neither reads a
       // field of the object or hands it to other code. IPCP's
@@ -634,13 +630,15 @@ class EarlyReadFinder {
       if (method::is_platform_ctor_only_initializing_own_fields(insn_method)) {
         return true;
       }
-      // Here the callee is code Redex cannot see: an external or native
-      // method, such as an external superclass constructor, or a method that
-      // did not resolve. It may receive the object and then call the object's
-      // overrides or hand the object to other code, so visit_method gives up
-      // on the class. Guards B01: an external superclass constructor may call
-      // an app override that reads a field before the subclass constructor
-      // stores it.
+      // The call may give the object to code that Redex does not know: the
+      // call did not resolve, or it resolves to an external or native method
+      // or to one excluded from optimization, whose code at run time may
+      // differ from the code Redex sees. Such code, like a superclass
+      // constructor, may call a method that the object's class overrides or
+      // hand the object to other code, so visit_method makes every field of
+      // the class ineligible. Guards B01: an external superclass constructor
+      // may call an app override that reads a field before the subclass
+      // constructor stores it.
       return visit_method(callee);
     }
     // A callee that did not resolve makes visit_method give up on the class.

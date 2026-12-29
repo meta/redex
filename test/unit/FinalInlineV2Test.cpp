@@ -10250,6 +10250,84 @@ TEST_F(FinalInlineTest,
   EXPECT_EQ(assembler::to_s_expr(run_method->get_code()), original);
 }
 
+TEST_F(FinalInlineTest, staticCallThatCannotReceiveObjectKeepsFieldEligible) {
+  // interface Listener {
+  //   void run();
+  // }
+  // class Listeners {
+  //   static Listener instance;
+  //   static void fire() { instance.run(); }
+  // }
+  // class Foo implements Listener {
+  //   final int count;
+  //   Foo() { helper(this); count = 7; }
+  //   static void helper(Foo foo) { Listeners.fire(); }
+  //   public void run() {}
+  // }
+  // fire() has no parameters, and no code stores the Foo under construction,
+  // so fire() cannot get it. Its call instance.run() therefore never runs on
+  // that Foo, although instance, a Listener, may hold another Foo. The call
+  // of fire() has neither a receiver nor parameters, so the check skips it
+  // and never reaches the abstract Listener.run(), which has no code and
+  // would make the check give up on Foo.
+  ClassCreator listener_cc(DexType::make_type("LListener;"));
+  listener_cc.set_super(type::java_lang_Object());
+  listener_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  listener_cc.add_method(
+      DexMethod::make_method("LListener;.run:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true));
+  auto* listener = listener_cc.create();
+  ClassCreator listeners_cc(DexType::make_type("LListeners;"));
+  listeners_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LListeners;.instance:LListener;",
+                               &listeners_cc);
+  listeners_cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LListeners;.fire:()V"
+      ((sget-object "LListeners;.instance:LListener;")
+       (move-result-pseudo-object v0)
+       (invoke-interface (v0) "LListener;.run:()V")
+       (return-void)))
+  )"));
+  auto* listeners = listeners_cc.create();
+
+  m_cc->add_interface(listener->get_type());
+  auto* count = DexField::make_field("LFoo;.count:I")
+                    ->make_concrete(ACC_PUBLIC | ACC_FINAL);
+  m_cc->add_field(count);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.helper:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:(LFoo;)V"
+      ((load-param-object v0)
+       (invoke-static () "LListeners;.fire:()V")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public) "LFoo;.run:()V"
+      ((load-param-object v0)
+       (return-void)))
+  )"));
+  auto* cls = m_cc->create();
+  const Scope scope{listener, listeners, cls};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  auto eligible =
+      constant_propagation::gather_safely_inferable_ifield_candidates(
+          scope,
+          constant_propagation::gather_constructor_only_ifields(
+              scope, local_pointers::analyze_constructors(scope, {}),
+              method::gather_method_handle_pins(scope)),
+          {}, *method_override_graph::build_graph(scope));
+  EXPECT_EQ(eligible.count(count), 1u);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {
   // Java-like code where Foo's superclass is missing from the input, so the
   // input does not show that a Foo is an Object:

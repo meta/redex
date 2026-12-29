@@ -162,6 +162,44 @@ struct FinalInlineTest : public RedexTest {
     )");
   }
 
+  // Creates `Linker`, whose link() stores only its second argument:
+  //   class Linker {
+  //     static Callback other;
+  //     static Callback saved;
+  //     static int seen;
+  //     static void link(Callback first, Callback second) { saved = second; }
+  //     static void observe() { seen = ((Foo) saved).count; }
+  //   }
+  // and returns observe().
+  DexMethod* create_linker(std::vector<DexClass*>* classes) {
+    ClassCreator cc(DexType::make_type("LLinker;"));
+    cc.set_super(type::java_lang_Object());
+    create_field_with_zero_value("LLinker;.other:LCallback;", &cc);
+    create_field_with_zero_value("LLinker;.saved:LCallback;", &cc);
+    create_field_with_zero_value("LLinker;.seen:I", &cc);
+    cc.add_method(assembler::method_from_string(R"(
+      (method (public static) "LLinker;.link:(LCallback;LCallback;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (sput-object v1 "LLinker;.saved:LCallback;")
+         (return-void)))
+    )"));
+    auto* observe = assembler::method_from_string(R"(
+      (method (public static) "LLinker;.observe:()V"
+        ((sget-object "LLinker;.saved:LCallback;")
+         (move-result-pseudo-object v0)
+         (check-cast v0 "LFoo;")
+         (move-result-pseudo-object v0)
+         (iget v0 "LFoo;.count:I")
+         (move-result-pseudo v1)
+         (sput v1 "LLinker;.seen:I")
+         (return-void)))
+    )");
+    cc.add_method(observe);
+    classes->push_back(cc.create());
+    return observe;
+  }
+
   // Runs FinalInlinePassV2 alone through a PassManager with its default
   // configuration, so that its run_pass gathers the fields.
   static void run_configured_pass(const Scope& scope) {
@@ -12172,6 +12210,516 @@ TEST_F(FinalInlineTest, callOnGetterResultOtherThanThisAllowsInference) {
     )
   )");
   EXPECT_CODE_EQ(inspect->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, superclassConstructorCallOnOtherObjectAllowsInference) {
+  // class OtherBase {
+  //   static Object other;
+  //   OtherBase() { other.hashCode(); }  // never sees the Foo being built
+  // }
+  // class Foo extends OtherBase {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  // }
+  // Every read of count sees 7.
+  ClassCreator base_cc(DexType::make_type("LOtherBase;"));
+  base_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LOtherBase;.other:Ljava/lang/Object;",
+                               &base_cc);
+  base_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LOtherBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (sget-object "LOtherBase;.other:Ljava/lang/Object;")
+       (move-result-pseudo-object v1)
+       (invoke-virtual (v1) "Ljava/lang/Object;.hashCode:()I")
+       (return-void)))
+  )"));
+  auto* base = base_cc.create();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LOtherBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+namespace {
+
+// Creates `Callback` and `ChainBase`:
+//   interface Callback {}
+//   abstract class ChainBase implements Callback {
+//     Callback next;
+//     ChainBase(Callback next) { this.next = next; }
+//   }
+DexClass* create_chain_base(std::vector<DexClass*>* classes) {
+  ClassCreator callback_cc(DexType::make_type("LCallback;"));
+  callback_cc.set_super(type::java_lang_Object());
+  callback_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* callback = callback_cc.create();
+  classes->push_back(callback);
+  ClassCreator base_cc(DexType::make_type("LChainBase;"));
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  base_cc.add_interface(callback->get_type());
+  base_cc.add_field(DexField::make_field("LChainBase;.next:LCallback;")
+                        ->make_concrete(ACC_PUBLIC));
+  base_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LChainBase;.<init>:(LCallback;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iput-object v1 v0 "LChainBase;.next:LCallback;")
+       (return-void)))
+  )"));
+  auto* base = base_cc.create();
+  classes->push_back(base);
+  return base;
+}
+
+} // namespace
+
+TEST_F(FinalInlineTest,
+       superclassConstructorStoringOtherArgumentAllowsInference) {
+  // class Foo extends ChainBase {
+  //   final int count;
+  //   Foo(Callback next) { super(next); count = 7; }
+  // }
+  // ChainBase() stores its argument, which may have the object's type but is
+  // never the object, so every read of count sees 7.
+  std::vector<DexClass*> classes;
+  auto* base = create_chain_base(&classes);
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LCallback;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LChainBase;.<init>:(LCallback;)V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  classes.push_back(m_cc->create());
+
+  run(classes, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, objectPassedInUnstoredPositionAllowsInference) {
+  // class Foo extends ChainBase {
+  //   final int count;
+  //   Foo(Callback next) {
+  //     super(next);
+  //     Linker.link(this, Linker.other);  // stores Linker.other, not the Foo
+  //     Linker.observe();
+  //     count = 7;
+  //   }
+  // }
+  std::vector<DexClass*> classes;
+  auto* base = create_chain_base(&classes);
+  create_linker(&classes);
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LCallback;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LChainBase;.<init>:(LCallback;)V")
+       (sget-object "LLinker;.other:LCallback;")
+       (move-result-pseudo-object v2)
+       (invoke-static (v0 v2) "LLinker;.link:(LCallback;LCallback;)V")
+       (invoke-static () "LLinker;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  classes.push_back(m_cc->create());
+
+  run(classes, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, objectPassedInStoredPositionLaterBlocksInference) {
+  // Like objectPassedInUnstoredPositionAllowsInference, but the constructor
+  // then also calls Linker.link(Linker.other, this), which stores the Foo, and
+  // observe() reads count through it while it is still 0.
+  std::vector<DexClass*> classes;
+  auto* base = create_chain_base(&classes);
+  auto* observe = create_linker(&classes);
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LCallback;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LChainBase;.<init>:(LCallback;)V")
+       (sget-object "LLinker;.other:LCallback;")
+       (move-result-pseudo-object v2)
+       (invoke-static (v0 v2) "LLinker;.link:(LCallback;LCallback;)V")
+       (invoke-static (v2 v0) "LLinker;.link:(LCallback;LCallback;)V")
+       (invoke-static () "LLinker;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectAfterWideArgumentStoredBlocksInference) {
+  // Like objectPassedInStoredPositionLaterBlocksInference, but the object
+  // follows a long argument: WideLinker.store(1L, this) stores it.
+  std::vector<DexClass*> classes;
+  auto* observe = create_linker(&classes);
+  ClassCreator store_cc(DexType::make_type("LWideLinker;"));
+  store_cc.set_super(type::java_lang_Object());
+  store_cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LWideLinker;.store:(JLCallback;)V"
+      ((load-param-wide v0)
+       (load-param-object v2)
+       (sput-object v2 "LLinker;.saved:LCallback;")
+       (return-void)))
+  )"));
+  classes.push_back(store_cc.create());
+  auto* base = create_chain_base(&classes);
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LCallback;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LChainBase;.<init>:(LCallback;)V")
+       (const-wide v2 1)
+       (invoke-static (v2 v0) "LWideLinker;.store:(JLCallback;)V")
+       (invoke-static () "LLinker;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       laterCallReadsReferenceSavedByAllowlistedMethodBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { helper(this); count = 7; }
+  //   static void helper(Foo foo) {
+  //     save(foo);
+  //     Registry.observe();  // observe() sees 0
+  //   }
+  //   static void save(Foo foo) { Registry.saved = foo; }
+  // }
+  // The config allowlists save, which exempts only its own field reads.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.helper:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:(LFoo;)V"
+      ((load-param-object v0)
+       (invoke-static (v0) "LFoo;.save:(LFoo;)V")
+       (invoke-static () "LRegistry;.observe:()V")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.save:(LFoo;)V"
+      ((load-param-object v0)
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"save"});
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, sameCallWithObjectInOtherParameterBlocksInference) {
+  // class Base { void take(Object a, Object b) {} }
+  // class Impl extends Base {
+  //   void take(Object a, Object b) {
+  //     if (a != null) Foo.getCount((Foo) a);
+  //   }
+  // }
+  // class Foo {
+  //   static Base sink;
+  //   final int count;
+  //   Foo() { sink.take(null, this); sink.take(this, null); count = 7; }
+  //   static int getCount(Foo foo) { return foo.count; }  // 0
+  // }
+  // When sink is an Impl, the first call passes the object to Impl.take() in
+  // b. After each call that Foo() makes, record() clears the list of methods
+  // the check has visited, so the check visits Impl.take() afresh for the
+  // second call, with the object in a. There it finds that Impl.take() can
+  // call getCount() while count is 0.
+  ClassCreator base_cc(DexType::make_type("LBase;"));
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LBase;.take:(Ljava/lang/Object;Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param-object v2)
+       (return-void)))
+  )"));
+  auto* base = base_cc.create();
+
+  ClassCreator impl_cc(DexType::make_type("LImpl;"));
+  impl_cc.set_super(base->get_type());
+  impl_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LImpl;.take:(Ljava/lang/Object;Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param-object v2)
+       (if-eqz v1 :skip)
+       (check-cast v1 "LFoo;")
+       (move-result-pseudo-object v1)
+       (invoke-static (v1) "LFoo;.getCount:(LFoo;)I")
+       (:skip)
+       (return-void)))
+  )"));
+  auto* impl = impl_cc.create();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.sink:LBase;", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (sget-object "LFoo;.sink:LBase;")
+       (move-result-pseudo-object v1)
+       (const v2 0)
+       (invoke-virtual (v1 v2 v0) "LBase;.take:(Ljava/lang/Object;Ljava/lang/Object;)V")
+       (invoke-virtual (v1 v0 v2) "LBase;.take:(Ljava/lang/Object;Ljava/lang/Object;)V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({base, impl, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, inheritedMethodCalledOnOtherObjectAllowsInference) {
+  // class Base { void describe() {} }
+  // class Other extends Base {}
+  // class Foo extends Base {
+  //   final int count;
+  //   Foo(Other other) { helper(this, other); count = 7; }
+  //   static void helper(Foo foo, Other other) { other.describe(); }
+  //   void describe() { observed = count; }
+  // }
+  // other.describe() resolves to Base.describe(), which Foo overrides, but
+  // the call is never handed the Foo being built, so every read of count
+  // sees 7.
+  ClassCreator base_cc(DexType::make_type("LBase;"));
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )"));
+  base_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LBase;.describe:()V"
+      ((load-param-object v0) (return-void)))
+  )"));
+  auto* base = base_cc.create();
+  ClassCreator other_cc(DexType::make_type("LOther;"));
+  other_cc.set_super(base->get_type());
+  auto* other = other_cc.create();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LOther;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "LBase;.<init>:()V")
+       (invoke-static (v0 v1) "LFoo;.helper:(LFoo;LOther;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:(LFoo;LOther;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-virtual (v1) "LOther;.describe:()V")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public) "LFoo;.describe:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({base, other, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, otherObjectPassedAsInterfaceAllowsInference) {
+  // interface Marker {}
+  // class Foo {
+  //   static Marker saved;
+  //   final int count;
+  //   Foo(Marker marker) { save(this, marker); count = 7; }
+  //   static void save(Foo foo, Marker marker) { saved = marker; }
+  // }
+  // save() stores its Marker parameter. The verifier would accept a Foo for
+  // that parameter, although Foo does not implement Marker. Here it holds
+  // another object.
+  ClassCreator marker_cc(DexType::make_type("LMarker;"));
+  marker_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  marker_cc.set_super(type::java_lang_Object());
+  auto* marker = marker_cc.create();
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:LMarker;", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LMarker;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0 v1) "LFoo;.save:(LFoo;LMarker;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.save:(LFoo;LMarker;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (sput-object v1 "LFoo;.saved:LMarker;")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({marker, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, otherObjectOfMissingTypeAllowsInference) {
+  // class Foo {
+  //   static Missing saved;  // Missing has no definition in the input
+  //   final int count;
+  //   Foo(Missing missing) { save(this, missing); count = 7; }
+  //   static void save(Foo foo, Missing missing) { saved = missing; }
+  // }
+  // save() stores its Missing parameter, which may be an interface that
+  // accepts a Foo. Here it holds another object.
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:LMissing;", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LMissing;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0 v1) "LFoo;.save:(LFoo;LMissing;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.save:(LFoo;LMissing;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (sput-object v1 "LFoo;.saved:LMissing;")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
 }
 
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {

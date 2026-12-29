@@ -8,6 +8,8 @@
 #include "IFieldAnalysisUtil.h"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <queue>
 
 #include "ClassHierarchy.h"
@@ -437,10 +439,10 @@ UnorderedSet<reg_t> get_this_param_regs(const DexMethod* method,
  *
  * A value that the method loads from a field or an array does not count as
  * "this". "this" gets into the heap only through an escape that EarlyReadFinder
- * sees (visit_constructor, keeps_this_out_of_heap), or through code it cannot
- * see that receives "this", other than the constructors of Object and Enum,
- * which run no code of the app on it. From either point on, EarlyReadFinder
- * already counts every field as read (observe_all).
+ * sees (visit_constructor, find_invokes_on_this), or through code it cannot see
+ * that receives "this", other than the constructors of Object and Enum, which
+ * run no code of the app on it. From either point on, EarlyReadFinder already
+ * counts every field as read (observe_all).
  *
  * Unknown code may return "this": a call that does not resolve, an unknown
  * inherited implementation (both nullptr), a method without code, and one
@@ -505,6 +507,15 @@ class ReturnSummaries {
 };
 
 /**
+ * A call that may receive "this", with one flag per operand that says whether
+ * the operand may hold "this".
+ */
+struct ThisInvoke {
+  const IRInstruction* insn;
+  std::vector<bool> this_args;
+};
+
+/**
  * Tracks the registers that may hold the object under construction ("this"),
  * starting from the parameters in this_param_regs. Collects the calls,
  * escapes and returns through which "this" may leave those registers (see
@@ -541,8 +552,8 @@ class ThisObjectAnalysis final
 
   // The instructions through which "this" may leave the method's registers.
   struct Uses {
-    // Calls with an operand that may hold "this".
-    std::vector<const IRInstruction*> invokes;
+    // Calls that may receive "this" (see ThisInvoke).
+    std::vector<ThisInvoke> invokes;
     // Instructions that may store "this" into a field or array, or throw it,
     // so that code this check does not follow may get the object.
     std::vector<const IRInstruction*> escapes;
@@ -561,9 +572,14 @@ class ThisObjectAnalysis final
         auto op = insn->opcode();
         const auto& srcs = insn->srcs();
         if (opcode::is_an_invoke(op)) {
-          if (std::any_of(srcs.begin(), srcs.end(),
-                          [&](reg_t src) { return may_hold_this(env, src); })) {
-            uses.invokes.push_back(insn);
+          std::vector<bool> this_args;
+          this_args.reserve(srcs.size());
+          for (auto src : srcs) {
+            this_args.push_back(may_hold_this(env, src));
+          }
+          if (std::any_of(this_args.begin(), this_args.end(),
+                          std::identity{})) {
+            uses.invokes.push_back({insn, std::move(this_args)});
           }
         } else if (op == OPCODE_IPUT_OBJECT || op == OPCODE_SPUT_OBJECT ||
                    op == OPCODE_APUT_OBJECT) {
@@ -763,72 +779,46 @@ class EarlyReadFinder {
         m_return_summaries(dispatch_targets) {}
 
   /**
-   * Visits the methods that `insn` may call, and counts every field as read
-   * when the call may give the object to a method that Redex has no code for,
-   * with the exceptions below. `insn` has a method reference
-   * (`IRInstruction::has_method`); callers handle invoke-custom and
-   * invoke-polymorphic. A virtual or interface call may also run an override
-   * of the method that the reference resolves to. Set `receives_this` when
-   * the constructor's dataflow found that an operand may hold the object.
-   * False means that the operands were not tracked, as for a call in a method
-   * reached from the constructor; the call's receiver and parameter types
-   * then decide whether it is skipped. Returns false only after
-   * observe_all(), not when the reads found cover every field: until the
-   * next record(), further search cannot add a field.
+   * Visits the methods that the invoke instruction may call. Returns false
+   * only after observe_all(), not when the reads found cover every field:
+   * until the next record(), further search cannot add a field.
    */
-  bool visit_invoke(const IRInstruction* insn,
-                    const DexMethod* caller,
-                    bool receives_this) {
+  bool visit_invoke(const check_this::ThisInvoke& invoke,
+                    const DexMethod* caller) {
+    const auto* insn = invoke.insn;
+    if (!insn->has_method()) {
+      // invoke-polymorphic and invoke-custom run unknown code, which can read
+      // the fields of an object passed to it.
+      return observe_all();
+    }
     auto* insn_method = insn->get_method();
     auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
     const bool direct_or_static = insn->opcode() == OPCODE_INVOKE_DIRECT ||
                                   insn->opcode() == OPCODE_INVOKE_STATIC;
-    // Whether a parameter type (not the receiver) of the named method may hold
-    // the object. may_have_this_type accepts every interface and every type
-    // missing from the input, so the superinterfaces of a missing interface
-    // need no entry in m_this_types.
-    const auto* args = insn_method->get_proto()->get_args();
-    bool args_may_be_this =
-        std::any_of(args->begin(), args->end(), [&](const DexType* type) {
-          return check_this::may_have_this_type(m_this_types, type);
-        });
-    // In the constructor, the check never skips a call because of its types:
-    // there the dataflow decides whether the call may receive the object under
-    // construction. In a method entered from the constructor, the check tracks
-    // which operands may hold the object only to find stores and throws (see
-    // keeps_this_out_of_heap), not to tell whether a call receives the object.
-    // There, the call's types decide whether to skip that call. A call is
-    // skipped when no parameter type of the named method may hold the object,
-    // alone or in an array (see may_have_this_type), and its receiver, if it
-    // has one, cannot be the object (see may_be_receiver).
-    // The receiver is judged by the class of the method the call resolves to,
-    // or by the class the call names when it does not resolve. For a direct
-    // call, both are the class it names, because a direct call resolves only
-    // in that class.
-    //
-    // A skipped call can get the object only from a field or an array, or by
-    // catching it, so only after some code stored or threw it. If the
-    // constructor may store the object in the heap or throw it, the check
-    // treats every field as possibly read at that instruction and at every
-    // point after it. If a callee may do so, every field counts as possibly
-    // read at the constructor's call that leads to that callee and at every
-    // point after it (see visit_constructor, visit_method and
-    // keeps_this_out_of_heap). A read in the skipped call is already covered
-    // from that constructor instruction. A superclass missing from the input
-    // can hide some of the object's supertypes from m_this_types. So when a
-    // superclass is missing, may_be_receiver also accepts `Object` and every
-    // class or interface that is not part of the app (see may_be_instance_of).
+    auto this_args = invoke.this_args;
+    // The receiver, operand 0 of a call that has one, is not the object when
+    // the object cannot be an instance of the receiver's type (see
+    // may_be_receiver). That type is the class of the method the call
+    // resolves to, or the class the call names when it does not resolve. ART
+    // checks the receiver of a virtual or super call against the class of the
+    // resolved method, and a direct call resolves only in the class it names.
+    // Redex assumes that the receiver of an interface call implements the
+    // interface (jvm_rules.md, "A value reaching `invoke-interface I`
+    // implements `I`"). A superclass missing from the input does not rule
+    // the object out as a receiver: may_be_receiver also counts the types that
+    // the missing definition hides (see may_be_instance_of).
     const auto* resolved_cls =
         callee != nullptr ? callee->get_class() : insn_method->get_class();
-    const bool receiver_may_be_this =
-        insn->invoke_has_receiver() &&
-        check_this::may_be_receiver(m_dispatch_targets, resolved_cls);
-    if (!receives_this && !args_may_be_this && !receiver_may_be_this) {
+    if (insn->invoke_has_receiver() &&
+        !check_this::may_be_receiver(m_dispatch_targets, resolved_cls)) {
+      this_args[0] = false;
+    }
+    if (std::none_of(this_args.begin(), this_args.end(), std::identity{})) {
       return true;
     }
     if (direct_or_static) {
       if (callee != nullptr && method::is_optimizable(callee)) {
-        return visit_method(callee);
+        return visit_method(callee, this_args);
       }
       // Object() is empty, and Enum(String, int) only sets the fields `name`
       // and `ordinal` (jvm_rules.md, "Platform facts"), so neither reads a
@@ -847,26 +837,42 @@ class EarlyReadFinder {
       // hand the object to other code, so visit_method counts every field as
       // read. Guards B01: an external superclass constructor may call an app
       // override that reads a field before the subclass constructor stores it.
-      return visit_method(callee);
+      return visit_method(callee, this_args);
     }
+    // Virtual, super and interface calls always have a receiver operand.
+    bool args_may_be_this =
+        std::any_of(this_args.begin() + 1, this_args.end(), std::identity{});
     // A callee that did not resolve makes visit_method count every field as
-    // read: unknown code may read any field of the object. When a parameter
-    // type of the call may hold the object, the object may arrive as an
-    // argument, as in `w.observe(this)`. The receiver may then be another
-    // object, so any override may run.
-    return visit_dispatch_targets(insn, callee,
+    // read: unknown code may read any field of the object. When an operand
+    // other than the receiver may hold the object, as in `w.observe(this)`,
+    // the receiver may be another object, so any override may run.
+    return visit_dispatch_targets(insn, callee, this_args,
                                   /* any_receiver */ args_may_be_this);
   }
 
   /**
    * Observes the instance fields of ifield_cls that the method reads,
-   * directly or through its callees. Returns false only after observe_all(),
-   * not when the reads found cover every field: until the next record(),
-   * further search cannot add a field.
+   * directly or through its callees, when the parameters marked in this_args
+   * may hold the object. Returns false only after observe_all(), not when the
+   * reads found cover every field: until the next record(), further search
+   * cannot add a field.
    */
-  bool visit_method(const DexMethod* method) {
-    if (!m_visited.emplace(method).second) {
-      return true;
+  bool visit_method(const DexMethod* method,
+                    const std::vector<bool>& this_args) {
+    // Visit a method again when a parameter not seen before may hold the
+    // object; the visit uses every parameter seen so far.
+    std::vector<bool> visited_params;
+    // Only the method's first visit since record() scans its field reads.
+    auto it = m_visited.find(method);
+    const bool first_visit =
+        it == m_visited.end() ||
+        std::none_of(it->second.begin(), it->second.end(), std::identity{});
+    {
+      auto& seen = m_visited[method];
+      if (!mark_params(this_args, &seen)) {
+        return true;
+      }
+      visited_params = seen;
     }
     // A method excluded from optimization may run code other than the body
     // Redex sees, so it is as unknown as a method without code.
@@ -874,55 +880,48 @@ class EarlyReadFinder {
       // Its code is unknown, so every field of ifield_cls counts as read.
       return observe_all();
     }
-    if (!keeps_this_out_of_heap(method)) {
+    auto invokes = find_invokes_on_this(method, visited_params);
+    if (!invokes) {
       return observe_all();
     }
     // A name in the config exempts the methods so named only from the search
     // for field reads. Such a method may still receive the object, so it gets
     // every other check of any method: above, that Redex has code for it and
     // may optimize it, and that it neither stores the object to the heap nor
-    // throws it; below, the calls it makes.
+    // throws it; below, that its calls that may receive the object are
+    // followed.
     // TODO: Switch to a proper interprocedural fixpoint analysis.
     const bool reads_exempt = unordered_any_of(
         m_allowlist_method_names, [&](const std::string& name) {
           return method->get_name()->str() == name;
         });
-    bool res = true;
-    cfg_adapter::iterate_with_iterator(
-        const_cast<IRCode*>(method->get_code()),
-        [&](const IRList::iterator& it) {
-          auto* insn = it->insn;
-          if (opcode::is_an_iget(insn->opcode())) {
-            // A read of a field of ifield_cls counts whatever object it reads
-            // from: that object may be the one under construction.
-            auto* field =
-                resolve_field(insn->get_field(), FieldSearch::Instance);
-            if (!reads_exempt && field != nullptr &&
-                field->get_class() == m_ifield_cls->get_type()) {
-              m_observed.insert(field);
-            }
-          } else if (opcode::is_an_invoke(insn->opcode()) &&
-                     !insn->has_method()) {
-            // invoke-polymorphic and invoke-custom run unknown code, which can
-            // read the fields of an object passed to it.
-            const auto* args = insn->get_callsite_proto()->get_args();
-            if (std::any_of(args->begin(), args->end(), [&](const DexType* t) {
-                  return check_this::may_have_this_type(m_this_types, t);
-                })) {
-              if (!visit_method(/* method */ nullptr)) {
-                res = false;
-                return cfg_adapter::LOOP_BREAK;
-              }
-            }
-          } else if (opcode::is_a_method_invoke(insn->opcode())) {
-            // Recusive check every methods accessed from <init>.
-            if (!visit_invoke(insn, method, /* receives_this */ false)) {
-              res = false;
-              return cfg_adapter::LOOP_BREAK;
-            }
+    // The scan records every read of a field of ifield_cls, whatever object
+    // it reads, so a later visit with more parameters finds no other read.
+    if (first_visit && !reads_exempt) {
+      for (const auto& mie : InstructionIterable(method->get_code()->cfg())) {
+        auto* insn = mie.insn;
+        if (opcode::is_an_iget(insn->opcode())) {
+          // A read of a field of ifield_cls counts whatever object it reads
+          // from: that object may be the one under construction.
+          auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
+          if (field != nullptr &&
+              field->get_class() == m_ifield_cls->get_type()) {
+            m_observed.insert(field);
           }
-          return cfg_adapter::LOOP_CONTINUE;
-        });
+        }
+      }
+    }
+    // This method neither stores the object to the heap nor throws it (see
+    // find_invokes_on_this). So of the code it runs, only the calls that may
+    // receive the object can reach the object.
+    bool res = true;
+    for (const auto& invoke : *invokes) {
+      // Recursively check the methods that these calls may run.
+      if (!visit_invoke(invoke, method)) {
+        res = false;
+        break;
+      }
+    }
     return res;
   }
 
@@ -947,14 +946,9 @@ class EarlyReadFinder {
     // include the superclass constructor and any constructor that gets
     // this as an argument: each can run code that reads this object's
     // fields.
-    for (const auto* insn : uses.invokes) {
-      if (!insn->has_method()) {
-        // invoke-polymorphic and invoke-custom run unknown code.
-        observe_all();
-      } else {
-        visit_invoke(insn, ctor, /* receives_this */ true);
-      }
-      record(insn);
+    for (const auto& invoke : uses.invokes) {
+      visit_invoke(invoke, ctor);
+      record(invoke.insn);
     }
   }
 
@@ -964,70 +958,107 @@ class EarlyReadFinder {
   /**
    * Visits the callee of the invoke instruction, and the other methods that
    * it may dispatch to on an instance of ifield_cls or, when any_receiver is
-   * set, on any receiver. Returns false only after observe_all(), not when
-   * the reads found cover every field: until the next record(), further
-   * search cannot add a field.
+   * set, on any receiver, for the operands marked in this_args. Returns false
+   * only after observe_all(), not when the reads found cover every field:
+   * until the next record(), further search cannot add a field.
    */
   bool visit_dispatch_targets(const IRInstruction* insn,
                               const DexMethod* callee,
+                              const std::vector<bool>& this_args,
                               bool any_receiver) {
-    bool keep_going = visit_method(callee);
-    // Visit the other targets once for each callee and value of any_receiver
-    // until the next record(), because they depend on nothing else. The
-    // callee is marked before the walk starts, which also ends recursion: a
-    // recursive call that finds it marked returns at once. This walk still
-    // visits the remaining targets until observe_all() makes every field count
-    // as read.
+    bool keep_going = visit_method(callee, this_args);
+    // The other targets depend only on the callee and on any_receiver. They
+    // are enumerated again only when this_args marks a parameter that no
+    // earlier call since the last record() marked for the callee. Otherwise
+    // earlier calls have visited each target with these parameters, or are
+    // still visiting them and stop early only once every field counts as read.
+    if (!DispatchTargets::dispatches(insn)) {
+      return keep_going;
+    }
     auto& dispatched =
         any_receiver ? m_dispatched_on_any_receiver : m_dispatched_on_this;
-    if (!DispatchTargets::dispatches(insn) ||
-        !dispatched.insert(callee).second) {
+    if (!mark_params(this_args, &dispatched[callee])) {
       return keep_going;
     }
     m_dispatch_targets.for_each_other_target(
         insn, callee, any_receiver, [&](const DexMethod* target) {
-          keep_going = keep_going && visit_method(target);
+          keep_going = keep_going && visit_method(target, this_args);
         });
     return keep_going;
   }
 
   /**
-   * Whether the method keeps the object away from code this check does not
-   * follow: it stores neither the object nor an array that may hold it in a
-   * field or an array, and does not throw the object. Such code could load a
-   * stored object, and a handler could catch a thrown one. Any parameter
-   * whose type may hold the object, alone or in an array, is taken to hold
-   * it, and so is a value ThisObjectAnalysis tracks from one: a copy, a cast,
-   * or the result of a call that m_return_summaries says may return it.
+   * Returns the calls in the method that may receive the object when the
+   * parameters marked in this_args may hold it. Returns std::nullopt if the
+   * method may store the object in a field or an array, or throw it: code
+   * that this check does not follow could then read it.
    * record() clears the visited methods after each constructor instruction
    * it records, so the check may ask about a method many times; the answer is
-   * cached per method. Caching is safe: the answer depends only on the
-   * method, the class definitions Redex sees (external classes included),
-   * m_this_types and the summaries in m_return_summaries. The finder changes
-   * neither the class definitions nor m_this_types: DispatchTargets fills
-   * m_this_types in its constructor and hands it out only by const
-   * reference. m_return_summaries only gains summaries. Computing one never
-   * calls back into the finder, so the finder reads only finished summaries,
-   * which ReturnSummaries keeps and never recomputes.
+   * cached per method and this_args. Caching is safe: the answer depends only
+   * on the method, the class definitions Redex sees (external classes
+   * included), this_args and the summaries in m_return_summaries.
+   * m_return_summaries only gains summaries. Computing one never calls back
+   * into the finder, so the finder reads only finished summaries, which
+   * ReturnSummaries keeps and never recomputes.
    */
-  bool keeps_this_out_of_heap(const DexMethod* method) {
-    auto it = m_keeps_this_out_of_heap.find(method);
-    if (it != m_keeps_this_out_of_heap.end()) {
-      return it->second;
+  std::optional<std::vector<check_this::ThisInvoke>> find_invokes_on_this(
+      const DexMethod* method, const std::vector<bool>& this_args) {
+    auto& answers = m_invokes_on_this[method];
+    for (const auto& answer : answers) {
+      if (answer.this_args == this_args) {
+        return answer.invokes;
+      }
     }
-    auto this_param_regs =
-        check_this::get_this_param_regs(method, m_this_types);
-    bool res = true;
+    redex_assert(method->get_code() != nullptr);
+    const auto& cfg = method->get_code()->cfg();
+    UnorderedSet<reg_t> this_param_regs;
+    size_t index = 0;
+    for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
+      // collect_uses records one entry per call operand, and this_args
+      // combines those entries over the calls that reach this method. For
+      // invoke-static, Redex matches direct methods by name and prototype.
+      // With separate compilation it can find a private instance method in a
+      // superclass. That method loads a receiver before its arguments. The
+      // static call supplies no receiver and cannot enter that body. Its
+      // entries, one position off, can only add marks, and each extra mark
+      // only makes the check follow more calls or count more escapes. If no
+      // other call reaches the method, this_args has no entry for the
+      // trailing load, which stays unmarked.
+      if (index < this_args.size() && this_args[index]) {
+        this_param_regs.insert(mie.insn->dest());
+      }
+      ++index;
+    }
+    std::optional<std::vector<check_this::ThisInvoke>> invokes =
+        std::vector<check_this::ThisInvoke>();
     if (!this_param_regs.empty()) {
-      check_this::ThisObjectAnalysis fixpoint(&method->get_code()->cfg(),
-                                              method,
-                                              std::move(this_param_regs),
-                                              m_return_summaries);
+      check_this::ThisObjectAnalysis fixpoint(
+          &cfg, method, std::move(this_param_regs), m_return_summaries);
       fixpoint.run(check_this::ThisEnvironment());
-      res = fixpoint.collect_uses().escapes.empty();
+      auto uses = fixpoint.collect_uses();
+      if (uses.escapes.empty()) {
+        invokes = std::move(uses.invokes);
+      } else {
+        invokes = std::nullopt;
+      }
     }
-    m_keeps_this_out_of_heap.emplace(method, res);
-    return res;
+    answers.push_back({this_args, invokes});
+    return invokes;
+  }
+
+  // Marks in seen the parameters marked in params. Returns whether one of them
+  // was not marked before.
+  static bool mark_params(const std::vector<bool>& params,
+                          std::vector<bool>* seen) {
+    bool new_param = false;
+    seen->resize(std::max(seen->size(), params.size()));
+    for (size_t i = 0; i < params.size(); ++i) {
+      if (params[i] && !(*seen)[i]) {
+        (*seen)[i] = true;
+        new_param = true;
+      }
+    }
+    return new_param;
   }
 
   bool observe_all() {
@@ -1039,7 +1070,7 @@ class EarlyReadFinder {
    * Records insn for each field observed since the last record(), or for
    * every field after observe_all(). Then forgets the visited methods: a
    * method that this instruction reached may also run from a later one, and
-   * its reads must be recorded there too. keeps_this_out_of_heap's cache
+   * its reads must be recorded there too. find_invokes_on_this's cache
    * stays: its answers do not depend on the constructor instruction.
    */
   void record(const IRInstruction* insn) {
@@ -1063,16 +1094,26 @@ class EarlyReadFinder {
   const ThisTypes& m_this_types;
   // Per class: every summary depends on m_this_types.
   check_this::ReturnSummaries m_return_summaries;
-  // For each method, keeps_this_out_of_heap's answer. Like the rest of the
-  // finder, only one thread uses it: find_early_observations builds a finder
-  // per class.
-  UnorderedMap<const DexMethod*, bool> m_keeps_this_out_of_heap;
-  UnorderedSet<const DexMethod*> m_visited;
-  // The callees whose other targets visit_dispatch_targets has started to
-  // visit for a call on an instance of ifield_cls or of a subclass.
-  UnorderedSet<const DexMethod*> m_dispatched_on_this;
-  // The same, for a call whose receiver may be another object.
-  UnorderedSet<const DexMethod*> m_dispatched_on_any_receiver;
+  // What find_invokes_on_this returned for a method when its parameters
+  // marked in this_args may hold the object.
+  struct InvokesOnThis {
+    std::vector<bool> this_args;
+    std::optional<std::vector<check_this::ThisInvoke>> invokes;
+  };
+  // For each method, find_invokes_on_this's answers. Like the rest of the
+  // finder, only one thread uses them: find_early_observations builds a
+  // finder per class.
+  UnorderedMap<const DexMethod*, std::vector<InvokesOnThis>> m_invokes_on_this;
+  // For each visited method, the parameters it was visited with that may hold
+  // the object.
+  UnorderedMap<const DexMethod*, std::vector<bool>> m_visited;
+  // For each callee, the union of this_args over the calls for which
+  // visit_dispatch_targets has enumerated the callee's other targets on an
+  // instance of ifield_cls or a subclass.
+  UnorderedMap<const DexMethod*, std::vector<bool>> m_dispatched_on_this;
+  // The same, for the other targets on a receiver that may be another object.
+  UnorderedMap<const DexMethod*, std::vector<bool>>
+      m_dispatched_on_any_receiver;
   // The fields observed since the last record(). When m_observes_all is set,
   // every field counts as observed, whatever this set holds.
   UnorderedSet<const DexField*> m_observed;

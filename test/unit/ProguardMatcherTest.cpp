@@ -8,12 +8,16 @@
 #include <gtest/gtest.h>
 
 #include <optional>
+#include <sstream>
 #include <vector>
 
 #include "Creators.h"
 #include "DexClass.h"
 #include "ProguardConfiguration.h"
+#include "ProguardMap.h"
 #include "ProguardMatcher.h"
+#include "ProguardParser.h"
+#include "ReachableClasses.h"
 #include "RedexTest.h"
 
 using namespace keep_rules;
@@ -282,4 +286,42 @@ TEST_F(ProguardMatcherTest, assume_null_value) {
   auto* obj_value = g_redex->get_field_value(obj);
   ASSERT_NE(obj_value, nullptr);
   EXPECT_EQ(obj_value->value_type, keep_rules::AssumeReturnValue::ValueNull);
+}
+
+// `includedescriptorclasses` keeps the classes named in the descriptors of the
+// members a rule keeps, including the element classes of array types:
+//
+//   class Holder { native Other[][] bind(Peer[] peers); }
+//
+// Native code registers `bind` by its signature
+// `([Lcom/example/Peer;)[[Lcom/example/Other;`, so neither `Peer` nor `Other`
+// may be renamed.
+TEST_F(ProguardMatcherTest, includedescriptorclasses_keeps_array_elements) {
+  auto* peer = create_class("Lcom/example/Peer;");
+  auto* other = create_class("Lcom/example/Other;");
+  ClassCreator holder_creator{DexType::make_type("Lcom/example/Holder;")};
+  holder_creator.set_super(type::java_lang_Object());
+  holder_creator.add_method(
+      DexMethod::make_method(
+          "Lcom/example/Holder;.bind:([Lcom/example/Peer;)[[Lcom/example/"
+          "Other;")
+          ->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true));
+  auto* holder = holder_creator.create();
+
+  ProguardConfiguration pg_config;
+  std::istringstream rules(
+      "-keepclasseswithmembernames,includedescriptorclasses class * {\n"
+      "  native <methods>;\n"
+      "}\n");
+  proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+
+  Scope scope{peer, other, holder};
+  ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  process_proguard_rules(pg_map, scope, /* external_classes */ {}, pg_config,
+                         /* keep_all_annotation_classes */ false);
+
+  EXPECT_FALSE(can_rename(peer));
+  EXPECT_FALSE(can_rename(other));
 }

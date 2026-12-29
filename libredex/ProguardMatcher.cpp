@@ -521,6 +521,177 @@ struct CompiledMemberSpecs {
   }
 };
 
+bool classname_contains_wildcard(const std::string& classname) {
+  for (char ch : classname) {
+    if (ch == '*' || ch == '?' || ch == '!' || ch == '%' || ch == ',') {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True when `ClassMatcher::match(cls)` is guaranteed to hold for every class
+// without inspecting its name, access flags, annotations, or hierarchy, and
+// without evaluating member conditions (`-keepclasseswithmembers`).
+bool is_unconditional_blanket_rule(const KeepSpec& rule) {
+  if (rule.mark_conditionally) {
+    return false;
+  }
+  const auto& cs = rule.class_spec;
+  if (cs.setAccessFlags != DexAccessFlags(0) ||
+      cs.unsetAccessFlags != DexAccessFlags(0) || !cs.annotationType.empty() ||
+      !cs.extendsClassName.empty() || !cs.extendsAnnotationType.empty()) {
+    return false;
+  }
+  bool has_wildcard_all = false;
+  for (const auto& cn : cs.classNames) {
+    if (cn.negated) {
+      return false;
+    }
+    if (cn.name == "*" || cn.name == "**") {
+      has_wildcard_all = true;
+    }
+  }
+  return has_wildcard_all;
+}
+
+bool check_mark_conditionally(const KeepSpec& keep_rule,
+                              const CompiledMemberSpecs& compiled_members,
+                              const DexClass* cls) {
+  const auto& class_spec = keep_rule.class_spec;
+  if (class_spec.fieldSpecifications.empty() &&
+      class_spec.methodSpecifications.empty()) {
+    std::cerr << "WARNING: A keepclasseswithmembers rule for class "
+              << class_spec.class_names_str()
+              << " has no field or member specifications.\n";
+  }
+  return compiled_members.all_field_keeps_match(cls) &&
+         compiled_members.all_method_keeps_match(cls);
+}
+
+/*
+ * Dense index over all classes in scope (app classes first, then external
+ * classes) with precomputed non-external superclass indices for fast,
+ * lock-free hierarchy propagation.
+ */
+struct ScopeClassIndex {
+  std::vector<DexClass*> all_classes;
+  UnorderedMap<const DexClass*, uint32_t> class_to_idx;
+  // Index of each non-external class's non-external superclass, or -1 if none.
+  std::vector<int32_t> super_idx;
+  uint32_t num_app_classes{0};
+  uint32_t num_scope_classes{0};
+  // End index of out-of-scope non-external superclasses reachable from
+  // `m_classes` (before any extra classes added via `get_or_add`).
+  uint32_t num_scope_and_super_classes{0};
+
+  ScopeClassIndex(const Scope& classes, const Scope& external_classes) {
+    all_classes.reserve(classes.size() + external_classes.size());
+    class_to_idx.reserve(classes.size() + external_classes.size());
+    for (auto* cls : classes) {
+      if (cls == nullptr) {
+        continue;
+      }
+      auto [it, inserted] =
+          class_to_idx.emplace(cls, static_cast<uint32_t>(all_classes.size()));
+      if (inserted) {
+        all_classes.push_back(cls);
+      }
+    }
+    num_app_classes = static_cast<uint32_t>(all_classes.size());
+    for (auto* cls : external_classes) {
+      if (cls == nullptr) {
+        continue;
+      }
+      auto [it, inserted] =
+          class_to_idx.emplace(cls, static_cast<uint32_t>(all_classes.size()));
+      if (inserted) {
+        all_classes.push_back(cls);
+      }
+    }
+    num_scope_classes = static_cast<uint32_t>(all_classes.size());
+    super_idx.assign(all_classes.size(), -1);
+    for (uint32_t i = 0; i < num_app_classes; ++i) {
+      link_super_chain(i);
+    }
+    num_scope_and_super_classes = static_cast<uint32_t>(all_classes.size());
+  }
+
+  // Looks up an existing class index or registers an out-of-scope class found
+  // via `find_single_class`. Must be called on a single thread.
+  uint32_t get_or_add(DexClass* cls) {
+    auto it = class_to_idx.find(cls);
+    if (it != class_to_idx.end()) {
+      return it->second;
+    }
+    auto idx = static_cast<uint32_t>(all_classes.size());
+    all_classes.push_back(cls);
+    class_to_idx.emplace(cls, idx);
+    super_idx.push_back(-1);
+    if (!cls->is_external()) {
+      link_super_chain(idx);
+    }
+    return idx;
+  }
+
+ private:
+  void link_super_chain(uint32_t start_idx) {
+    uint32_t cur = start_idx;
+    while (true) {
+      DexClass* cls = all_classes[cur];
+      if (cls->is_external()) {
+        return;
+      }
+      auto* super_type = cls->get_super_class();
+      if (super_type == nullptr) {
+        return;
+      }
+      auto* super_cls = type_class(super_type);
+      if (super_cls == nullptr || super_cls->is_external()) {
+        return;
+      }
+      auto it = class_to_idx.find(super_cls);
+      if (it != class_to_idx.end()) {
+        super_idx[cur] = static_cast<int32_t>(it->second);
+        return;
+      }
+      auto next_idx = static_cast<uint32_t>(all_classes.size());
+      all_classes.push_back(super_cls);
+      class_to_idx.emplace(super_cls, next_idx);
+      super_idx.push_back(-1);
+      super_idx[cur] = static_cast<int32_t>(next_idx);
+      cur = next_idx;
+    }
+  }
+};
+
+/*
+ * Result of Stage 1 (class-level matching and superclass propagation) for one
+ * ProGuard rule.
+ */
+struct RuleClassMatches {
+  const KeepSpec* spec{nullptr};
+  bool is_unconditional_blanket{false};
+  bool run_parallel{false};
+  std::optional<CompiledMemberSpecs> compiled_members;
+  // Deduplicated indices of directly matched classes (empty when
+  // `is_unconditional_blanket` is true, in which case all eligible scope
+  // classes match).
+  std::vector<uint32_t> direct_classes;
+  // Deduplicated indices of classes whose members should be matched against
+  // this rule (for KEEP/KEEP_NATIVE, includes non-external superclasses of
+  // `direct_classes`). Empty when `is_unconditional_blanket` is true or the
+  // rule has no member specifications.
+  std::vector<uint32_t> member_classes;
+
+  const CompiledMemberSpecs& members() {
+    if (!compiled_members) {
+      compiled_members.emplace(spec->class_spec);
+    }
+    return *compiled_members;
+  }
+};
+
 /*
  * This class contains the logic for matching against a single keep rule.
  */
@@ -528,13 +699,13 @@ class KeepRuleMatcher {
  public:
   KeepRuleMatcher(RuleType rule_type,
                   const KeepSpec& keep_rule,
+                  const CompiledMemberSpecs* compiled_members,
                   ClassLocks& class_locks,
-                  const KeepSpec* origin = nullptr,
-                  const conditional::BoundMemberTypes* bound_types = nullptr)
+                  const KeepSpec* origin = nullptr)
       : m_rule_type(rule_type),
         m_keep_rule(keep_rule),
         m_origin((origin != nullptr) ? origin : &keep_rule),
-        m_bound_types(bound_types),
+        m_compiled_members(compiled_members),
         m_class_locks(class_locks) {}
 
   ~KeepRuleMatcher() {
@@ -542,16 +713,9 @@ class KeepRuleMatcher {
           show_keep(m_keep_rule).c_str(), m_class_matches, m_member_matches);
   }
 
-  void keep_processor(DexClass*);
+  void apply_class_match(DexClass* cls);
 
-  void mark_class_and_members_for_keep(DexClass* cls);
-
-  void process_whyareyoukeeping(DexClass* cls);
-
-  bool process_mark_conditionally(const DexClass* cls);
-
-  void process_assumenosideeffects(DexClass* cls);
-  void process_assumevalues(DexClass* cls);
+  void apply_member_matches(DexClass* cls);
 
   template <class DexMember>
   void apply_rule(DexMember*);
@@ -575,13 +739,6 @@ class KeepRuleMatcher {
   }
 
  private:
-  const CompiledMemberSpecs& compiled_members() {
-    if (!m_compiled_members) {
-      m_compiled_members.emplace(m_keep_rule.class_spec, m_bound_types);
-    }
-    return *m_compiled_members;
-  }
-
   void maybe_warn(const std::string& warning) {
     std::unique_lock<std::mutex> lock{m_warn_mutex};
     if (m_already_warned.count(warning) > 0) {
@@ -596,8 +753,7 @@ class KeepRuleMatcher {
   RuleType m_rule_type;
   const KeepSpec& m_keep_rule;
   const KeepSpec* m_origin;
-  const conditional::BoundMemberTypes* m_bound_types;
-  std::optional<CompiledMemberSpecs> m_compiled_members;
+  const CompiledMemberSpecs* m_compiled_members;
   ClassLocks& m_class_locks;
   // The classes that `includedescriptorclasses` names in the descriptors of
   // the members this rule kept, which `keep_descriptor_classes` keeps once the
@@ -615,7 +771,8 @@ class ProguardMatcher {
                   const Scope& external_classes)
       : m_pg_map(pg_map),
         m_classes(classes),
-        m_external_classes(external_classes) {
+        m_external_classes(external_classes),
+        m_class_index(classes, external_classes) {
     build_extends_or_implements_hierarchy(m_classes, &m_hierarchy);
     // We need to include external classes in the hierarchy because keep rules
     // may, for instance, forbid renaming of all classes that inherit from a
@@ -629,6 +786,11 @@ class ProguardMatcher {
   void classify_rules(const KeepRuleMatcher& rule_matcher,
                       const RuleType& rule_type,
                       const KeepSpec* keep_rule);
+  std::vector<RuleClassMatches> collect_class_matches(
+      KeepSpecSet::iterator keep_rules_begin,
+      KeepSpecSet::iterator keep_rules_end,
+      RuleType rule_type,
+      bool process_external);
   void process_keep(KeepSpecSet::iterator keep_rules_begin,
                     KeepSpecSet::iterator keep_rules_end,
                     RuleType rule_type,
@@ -656,6 +818,7 @@ class ProguardMatcher {
   const ProguardMap& m_pg_map;
   const Scope& m_classes;
   const Scope& m_external_classes;
+  ScopeClassIndex m_class_index;
   ClassHierarchy m_hierarchy;
   ProguardRuleRecorder m_recorder;
   UnorderedMap<const KeepSpec*, std::vector<const KeepSpec*>>
@@ -766,7 +929,10 @@ void KeepRuleMatcher::keep_fields(const Container& fields,
 }
 
 void KeepRuleMatcher::apply_field_keeps(const DexClass* cls) {
-  for (const auto& field_matcher : compiled_members().fields) {
+  if (m_compiled_members == nullptr) {
+    return;
+  }
+  for (const auto& field_matcher : m_compiled_members->fields) {
     keep_fields(cls->get_ifields(), field_matcher);
     keep_fields(cls->get_sfields(), field_matcher);
   }
@@ -803,92 +969,72 @@ void KeepRuleMatcher::keep_methods(const CompiledMemberSpec& method_matcher,
 }
 
 void KeepRuleMatcher::apply_method_keeps(const DexClass* cls) {
-  for (const auto& method_matcher : compiled_members().methods) {
+  if (m_compiled_members == nullptr) {
+    return;
+  }
+  for (const auto& method_matcher : m_compiled_members->methods) {
     keep_methods(method_matcher, cls->get_vmethods());
     keep_methods(method_matcher, cls->get_dmethods());
   }
 }
 
-bool classname_contains_wildcard(const std::string& classname) {
-  for (char ch : classname) {
-    if (ch == '*' || ch == '?' || ch == '!' || ch == '%' || ch == ',') {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool KeepRuleMatcher::process_mark_conditionally(const DexClass* cls) {
-  const auto& class_spec = m_keep_rule.class_spec;
-  if (class_spec.fieldSpecifications.empty() &&
-      class_spec.methodSpecifications.empty()) {
-    std::cerr << "WARNING: A keepclasseswithmembers rule for class "
-              << class_spec.class_names_str()
-              << " has no field or member specifications.\n";
-  }
-  const auto& members = compiled_members();
-  return members.all_field_keeps_match(cls) &&
-         members.all_method_keeps_match(cls);
-}
-
 // Once a match has been made against a class i.e. the class name
 // matches, the annotations match, the extends clause matches and the
-// access modifier filters match, then start to apply the keep control
-// bits to the class, members and appropriate classes and members
-// in the class hierarchy.
+// access modifier filters match, apply the class-level keep control bits.
 //
 // This function runs concurrently for different rules; see `ClassLocks` for
 // how it writes the keep state of each class it reaches.
-void KeepRuleMatcher::mark_class_and_members_for_keep(DexClass* cls) {
-  // First check to see if we need to mark conditionally to see if all
-  // field and method rules match i.e. we have a -keepclasseswithmembers
-  // rule to process.
-  if (m_keep_rule.mark_conditionally) {
-    // If this class does not incur at least one match for each field
-    // and method rule, then don't mark this class or its members.
-    if (!process_mark_conditionally(cls)) {
-      return;
-    }
-  }
-  if (m_keep_rule.allowoptimization) {
-    std::ostringstream oss;
-    oss << "WARNING: 'allowoptimization' keep modifier is NOT implemented: "
-        << show_keep(m_keep_rule);
-    maybe_warn(oss.str());
-  }
-  if (m_keep_rule.mark_classes || m_keep_rule.mark_conditionally) {
+void KeepRuleMatcher::apply_class_match(DexClass* cls) {
+  switch (m_rule_type) {
+  case RuleType::WHY_ARE_YOU_KEEPING: {
     auto lock = m_class_locks.lock(cls);
-    bool could_delete = can_delete(cls);
-    apply_keep_modifiers(m_keep_rule, cls);
-    impl::KeepState::set_has_keep(cls, m_origin);
-    if (m_rule_type == RuleType::KEEP_NATIVE) {
-      if (could_delete && !can_delete(cls)) {
-        g_redex->blanket_native_root_classes.insert(cls);
-      }
+    cls->rstate.set_whyareyoukeeping();
+    break;
+  }
+  case RuleType::KEEP:
+  case RuleType::KEEP_NATIVE: {
+    if (m_keep_rule.allowoptimization) {
+      std::ostringstream oss;
+      oss << "WARNING: 'allowoptimization' keep modifier is NOT implemented: "
+          << show_keep(m_keep_rule);
+      maybe_warn(oss.str());
     }
-    ++m_class_matches;
-    if (cls->rstate.report_whyareyoukeeping()) {
-      TRACE(PGR, 2, "whyareyoukeeping Class %s kept by %s",
+    if (m_keep_rule.mark_classes || m_keep_rule.mark_conditionally) {
+      auto lock = m_class_locks.lock(cls);
+      bool could_delete = can_delete(cls);
+      apply_keep_modifiers(m_keep_rule, cls);
+      impl::KeepState::set_has_keep(cls, m_origin);
+      if (m_rule_type == RuleType::KEEP_NATIVE) {
+        if (could_delete && !can_delete(cls)) {
+          g_redex->blanket_native_root_classes.insert(cls);
+        }
+      }
+      ++m_class_matches;
+      if (cls->rstate.report_whyareyoukeeping()) {
+        TRACE(
+            PGR, 2, "whyareyoukeeping Class %s kept by %s",
             java_names::internal_to_external(cls->get_deobfuscated_name().str())
                 .c_str(),
             show_keep(m_keep_rule).c_str());
+      }
     }
+    break;
   }
-  // Walk up the hierarchy performing seed marking.
-  DexClass* class_to_mark = cls;
-  while (class_to_mark != nullptr && !class_to_mark->is_external()) {
-    {
-      // Mark unconditionally.
-      auto lock = m_class_locks.lock(class_to_mark);
-      apply_field_keeps(class_to_mark);
-      apply_method_keeps(class_to_mark);
-    }
+  case RuleType::ASSUME_NO_SIDE_EFFECTS:
+  case RuleType::ASSUME_VALUES:
+    ++m_class_matches;
+    break;
+  }
+}
+
+void KeepRuleMatcher::apply_member_matches(DexClass* cls) {
+  {
+    auto lock = m_class_locks.lock(cls);
+    apply_field_keeps(cls);
+    apply_method_keeps(cls);
+  }
+  if (rule_type_is_keep(m_rule_type)) {
     keep_descriptor_classes();
-    auto* typ = class_to_mark->get_super_class();
-    if (typ == nullptr) {
-      break;
-    }
-    class_to_mark = type_class(typ);
   }
 }
 
@@ -904,31 +1050,6 @@ void KeepRuleMatcher::keep_descriptor_classes() {
     }
   }
   m_descriptor_classes.clear();
-}
-
-// This function is also executed concurrently.
-void KeepRuleMatcher::process_whyareyoukeeping(DexClass* cls) {
-  cls->rstate.set_whyareyoukeeping();
-
-  apply_field_keeps(cls);
-  // Set any method-level keep whyareyoukeeping bits.
-  apply_method_keeps(cls);
-}
-
-// This function is also executed concurrently.
-void KeepRuleMatcher::process_assumenosideeffects(DexClass* cls) {
-  ++m_class_matches;
-  apply_field_keeps(cls);
-  // Apply any method-level keep specifications.
-  apply_method_keeps(cls);
-}
-
-// This function is also executed concurrently.
-void KeepRuleMatcher::process_assumevalues(DexClass* cls) {
-  ++m_class_matches;
-  apply_field_keeps(cls);
-  // Apply any method-level keep specifications.
-  apply_method_keeps(cls);
 }
 
 // The types in a member's descriptor: a field's type, or a method's return and
@@ -978,30 +1099,6 @@ void KeepRuleMatcher::apply_rule(DexMember* member) {
   }
 }
 
-void KeepRuleMatcher::keep_processor(DexClass* cls) {
-  switch (m_rule_type) {
-  case RuleType::WHY_ARE_YOU_KEEPING: {
-    auto lock = m_class_locks.lock(cls);
-    process_whyareyoukeeping(cls);
-    break;
-  }
-  case RuleType::KEEP:
-  case RuleType::KEEP_NATIVE:
-    mark_class_and_members_for_keep(cls);
-    break;
-  case RuleType::ASSUME_NO_SIDE_EFFECTS: {
-    auto lock = m_class_locks.lock(cls);
-    process_assumenosideeffects(cls);
-    break;
-  }
-  case RuleType::ASSUME_VALUES: {
-    auto lock = m_class_locks.lock(cls);
-    process_assumevalues(cls);
-    break;
-  }
-  }
-}
-
 DexClass* ProguardMatcher::find_single_class(
     const std::string& descriptor) const {
   auto const& dsc = java_names::external_to_internal(descriptor);
@@ -1046,45 +1143,61 @@ void ProguardMatcher::classify_rules(const KeepRuleMatcher& rule_matcher,
   }
 }
 
-void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
-                                   KeepSpecSet::iterator keep_rules_end,
-                                   RuleType rule_type,
-                                   bool process_external) {
-  Timer t("Process keep for " + to_string(rule_type));
+std::vector<RuleClassMatches> ProguardMatcher::collect_class_matches(
+    KeepSpecSet::iterator keep_rules_begin,
+    KeepSpecSet::iterator keep_rules_end,
+    RuleType rule_type,
+    bool process_external) {
+  const auto num_rules =
+      static_cast<size_t>(std::distance(keep_rules_begin, keep_rules_end));
+  std::vector<RuleClassMatches> results(num_rules);
+  for (size_t r = 0; r < num_rules; ++r) {
+    results[r].spec = *(keep_rules_begin + static_cast<ptrdiff_t>(r));
+  }
 
-  ClassLocks class_locks;
-
-  auto process_single_keep = [process_external](ClassMatcher& class_match,
-                                                KeepRuleMatcher& rule_matcher,
-                                                DexClass* cls) {
-    // Skip external classes.
+  const bool walk_superclasses = rule_type_is_keep(rule_type);
+  auto matches_class_and_condition = [process_external,
+                                      rule_type](ClassMatcher& class_match,
+                                                 RuleClassMatches& entry,
+                                                 DexClass* cls) -> bool {
+    // Skip external classes unless requested.
     if (cls == nullptr || (!process_external && cls->is_external())) {
-      return;
+      return false;
     }
-    if (class_match.match(cls)) {
-      rule_matcher.keep_processor(cls);
+    if (!class_match.match(cls)) {
+      return false;
     }
+    if (rule_type_is_keep(rule_type) && entry.spec->mark_conditionally) {
+      return check_mark_conditionally(*entry.spec, entry.members(), cls);
+    }
+    return true;
   };
 
-  // We only parallelize if keep_rule needs to be applied to all classes.
-  auto wq = workqueue_foreach<const KeepSpec*>([&](const KeepSpec* keep_rule) {
-    ClassMatcher class_match(*keep_rule, &m_matching_strings_cache);
-    KeepRuleMatcher rule_matcher(rule_type, *keep_rule, class_locks);
-
-    for (const auto& cls : m_classes) {
-      process_single_keep(class_match, rule_matcher, cls);
-    }
-    if (process_external) {
-      for (const auto& cls : m_external_classes) {
-        process_single_keep(class_match, rule_matcher, cls);
+  // Slow wildcard rules scan every class in parallel, writing only to their
+  // own `RuleClassMatches::direct_classes` slot (no locks on ReferencedState).
+  auto wq = workqueue_foreach<size_t>([&](size_t r) {
+    auto& entry = results[r];
+    ClassMatcher class_match(*entry.spec, &m_matching_strings_cache);
+    const uint32_t limit = process_external ? m_class_index.num_scope_classes
+                                            : m_class_index.num_app_classes;
+    for (uint32_t idx = 0; idx < limit; ++idx) {
+      if (matches_class_and_condition(class_match, entry,
+                                      m_class_index.all_classes[idx])) {
+        entry.direct_classes.push_back(idx);
       }
     }
-
-    classify_rules(rule_matcher, rule_type, keep_rule);
   });
 
-  for (auto it = keep_rules_begin; it != keep_rules_end; ++it) {
-    const auto& keep_rule = *(*it);
+  for (size_t r = 0; r < num_rules; ++r) {
+    auto& entry = results[r];
+    const auto& keep_rule = *entry.spec;
+
+    if (is_unconditional_blanket_rule(keep_rule)) {
+      entry.is_unconditional_blanket = true;
+      entry.run_parallel = true;
+      continue;
+    }
+
     ClassMatcher class_match(keep_rule, &m_matching_strings_cache);
 
     bool has_negation = std::any_of(keep_rule.class_spec.classNames.begin(),
@@ -1092,19 +1205,21 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
                                     [](const auto& v) { return v.negated; });
 
     if (!has_negation) {
-      // This case is very fast. Just process it immediately in the main thread.
       bool class_with_wildcard = false;
       for (const auto& className : keep_rule.class_spec.classNames) {
-        if (!classname_contains_wildcard(className.name)) {
-          DexClass* cls = find_single_class(className.name);
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, class_locks);
-          process_single_keep(class_match, rule_matcher, cls);
-          classify_rules(rule_matcher, rule_type, &keep_rule);
-        } else {
+        if (classname_contains_wildcard(className.name)) {
           class_with_wildcard = true;
+          break;
         }
       }
       if (!class_with_wildcard) {
+        // This case is very fast. Process it immediately in the main thread.
+        for (const auto& className : keep_rule.class_spec.classNames) {
+          DexClass* cls = find_single_class(className.name);
+          if (matches_class_and_condition(class_match, entry, cls)) {
+            entry.direct_classes.push_back(m_class_index.get_or_add(cls));
+          }
+        }
         continue;
       }
 
@@ -1114,23 +1229,137 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
           !classname_contains_wildcard(extendsClassName)) {
         DexClass* super = find_single_class(extendsClassName);
         if (super != nullptr) {
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, class_locks);
           auto children = get_all_children(m_hierarchy, super->get_type());
-          process_single_keep(class_match, rule_matcher, super);
-          for (auto const* type : children) {
-            process_single_keep(class_match, rule_matcher, type_class(type));
+          if (matches_class_and_condition(class_match, entry, super)) {
+            entry.direct_classes.push_back(m_class_index.get_or_add(super));
           }
-          classify_rules(rule_matcher, rule_type, &keep_rule);
+          for (auto const* type : children) {
+            auto* child = type_class(type);
+            if (matches_class_and_condition(class_match, entry, child)) {
+              entry.direct_classes.push_back(m_class_index.get_or_add(child));
+            }
+          }
         }
         continue;
       }
     }
 
     TRACE(PGR, 2, "Slow rule: %s", show_keep(keep_rule).c_str());
-    // Otherwise, it might take a longer time. Add to the work queue.
-    wq.add_item(&keep_rule);
+    entry.run_parallel = true;
+    wq.add_item(r);
   }
 
+  wq.run_all();
+
+  // Deduplicate direct matches and propagate member applicability up the
+  // non-external superclass chain once per rule.
+  std::vector<uint32_t> direct_stamp(m_class_index.all_classes.size(), 0);
+  std::vector<uint32_t> member_stamp(m_class_index.all_classes.size(), 0);
+  for (size_t r = 0; r < num_rules; ++r) {
+    auto& entry = results[r];
+    const bool has_member_specs =
+        !entry.spec->class_spec.fieldSpecifications.empty() ||
+        !entry.spec->class_spec.methodSpecifications.empty();
+    if (entry.is_unconditional_blanket) {
+      if (has_member_specs) {
+        entry.members();
+      }
+      continue;
+    }
+    if (entry.direct_classes.empty()) {
+      continue;
+    }
+    const auto stamp = static_cast<uint32_t>(r + 1);
+    std::vector<uint32_t> unique_direct;
+    unique_direct.reserve(entry.direct_classes.size());
+    for (uint32_t idx : entry.direct_classes) {
+      if (direct_stamp[idx] != stamp) {
+        direct_stamp[idx] = stamp;
+        unique_direct.push_back(idx);
+      }
+    }
+    entry.direct_classes = std::move(unique_direct);
+
+    if (!has_member_specs) {
+      continue;
+    }
+    entry.members();
+    if (!walk_superclasses) {
+      entry.member_classes = entry.direct_classes;
+      continue;
+    }
+    entry.member_classes.reserve(entry.direct_classes.size());
+    for (uint32_t start_idx : entry.direct_classes) {
+      int32_t cur = static_cast<int32_t>(start_idx);
+      while (cur >= 0) {
+        if (member_stamp[cur] == stamp) {
+          break;
+        }
+        member_stamp[cur] = stamp;
+        entry.member_classes.push_back(static_cast<uint32_t>(cur));
+        cur = m_class_index.super_idx[cur];
+      }
+    }
+  }
+
+  return results;
+}
+
+void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
+                                   KeepSpecSet::iterator keep_rules_end,
+                                   RuleType rule_type,
+                                   bool process_external) {
+  Timer t("Process keep for " + to_string(rule_type));
+
+  auto matches = collect_class_matches(keep_rules_begin, keep_rules_end,
+                                       rule_type, process_external);
+
+  ClassLocks class_locks;
+  const uint32_t blanket_limit = process_external
+                                     ? m_class_index.num_scope_classes
+                                     : m_class_index.num_app_classes;
+
+  auto apply_entry = [&](const RuleClassMatches& entry) {
+    const CompiledMemberSpecs* compiled =
+        entry.compiled_members ? &*entry.compiled_members : nullptr;
+    KeepRuleMatcher rule_matcher(rule_type, *entry.spec, compiled, class_locks);
+    if (entry.is_unconditional_blanket) {
+      for (uint32_t idx = 0; idx < blanket_limit; ++idx) {
+        auto* cls = m_class_index.all_classes[idx];
+        rule_matcher.apply_class_match(cls);
+        if (compiled != nullptr) {
+          rule_matcher.apply_member_matches(cls);
+        }
+      }
+      // If any out-of-scope non-external superclass exists for an app class,
+      // apply member matches there too.
+      if (rule_type_is_keep(rule_type) && compiled != nullptr) {
+        for (uint32_t idx = m_class_index.num_scope_classes;
+             idx < m_class_index.num_scope_and_super_classes;
+             ++idx) {
+          rule_matcher.apply_member_matches(m_class_index.all_classes[idx]);
+        }
+      }
+    } else {
+      for (uint32_t idx : entry.direct_classes) {
+        rule_matcher.apply_class_match(m_class_index.all_classes[idx]);
+      }
+      for (uint32_t idx : entry.member_classes) {
+        rule_matcher.apply_member_matches(m_class_index.all_classes[idx]);
+      }
+    }
+    classify_rules(rule_matcher, rule_type, entry.spec);
+  };
+
+  auto wq =
+      workqueue_foreach<size_t>([&](size_t r) { apply_entry(matches[r]); });
+  for (size_t r = 0; r < matches.size(); ++r) {
+    if (matches[r].run_parallel) {
+      wq.add_item(r);
+    } else {
+      apply_entry(matches[r]);
+    }
+  }
   wq.run_all();
 }
 
@@ -1143,6 +1372,11 @@ void ProguardMatcher::apply_effects(
     const conditional::BoundMemberTypes* bound_types) {
   Timer timer("Process keep for conditional effects");
   ClassLocks class_locks;
+  std::vector<CompiledMemberSpecs> compiled_effects;
+  compiled_effects.reserve(effects.size());
+  for (const auto& effect : effects) {
+    compiled_effects.emplace_back(effect->class_spec, bound_types);
+  }
   constexpr size_t CHUNK = 4096;
   auto scan = [&](size_t chunk) {
     std::vector<std::unique_ptr<ClassMatcher>> class_matchers(effects.size());
@@ -1152,10 +1386,29 @@ void ProguardMatcher::apply_effects(
         class_matchers[group] = std::make_unique<ClassMatcher>(
             *effects[group], &m_matching_strings_cache);
         rule_matchers[group] = std::make_unique<KeepRuleMatcher>(
-            RuleType::KEEP, *effects[group], class_locks, origin, bound_types);
+            RuleType::KEEP, *effects[group], &compiled_effects[group],
+            class_locks, origin);
       }
-      if (class_matchers[group]->match(cls)) {
-        rule_matchers[group]->keep_processor(cls);
+      if (!class_matchers[group]->match(cls)) {
+        return;
+      }
+      if (effects[group]->mark_conditionally &&
+          !check_mark_conditionally(*effects[group], compiled_effects[group],
+                                    cls)) {
+        return;
+      }
+      rule_matchers[group]->apply_class_match(cls);
+      if (compiled_effects[group].empty()) {
+        return;
+      }
+      DexClass* class_to_mark = cls;
+      while (class_to_mark != nullptr && !class_to_mark->is_external()) {
+        rule_matchers[group]->apply_member_matches(class_to_mark);
+        auto* typ = class_to_mark->get_super_class();
+        if (typ == nullptr) {
+          break;
+        }
+        class_to_mark = type_class(typ);
       }
     };
     for (size_t i = chunk * CHUNK;

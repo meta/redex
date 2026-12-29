@@ -60,6 +60,43 @@ bool field_name_eq(DexField* field, const char* name) {
   return strcmp(name, field->get_name()->c_str()) == 0;
 }
 
+// The names of the fields that the virtual method `method_name` of
+// `class_name` accesses.
+std::unordered_set<std::string> fields_accessed_by(DexClasses& classes,
+                                                   const char* class_name,
+                                                   const char* method_name) {
+  auto* cls = find_class_named(classes, class_name);
+  EXPECT_NE(nullptr, cls);
+  if (cls == nullptr) {
+    return {};
+  }
+  auto* method = find_vmethod_named(*cls, method_name);
+  EXPECT_NE(nullptr, method);
+  if (method == nullptr) {
+    return {};
+  }
+  // Without code, every check that a field is not accessed would pass.
+  EXPECT_NE(nullptr, method->get_dex_code());
+  if (method->get_dex_code() == nullptr) {
+    return {};
+  }
+  return get_fields_name_accessed(method);
+}
+
+// The opcode and field name of each instruction of `method` that accesses a
+// field, in order.
+std::vector<std::pair<DexOpcode, std::string>> field_accesses(
+    DexMethod* method) {
+  std::vector<std::pair<DexOpcode, std::string>> accesses;
+  for (auto* insn : method->get_dex_code()->get_instructions()) {
+    if (insn->has_field()) {
+      auto* field = dynamic_cast<DexOpcodeField*>(insn)->get_field();
+      accesses.emplace_back(insn->opcode(), field->get_name()->str());
+    }
+  }
+  return accesses;
+}
+
 /*
  * Ensure that we are actually replacing inlineable instance fields by checking
  * that they exist in the pre-redexed binary.
@@ -354,4 +391,53 @@ TEST_F(PostVerify, InlineFinalInstanceField) {
   // NotAccessedString fields (s and x). Only the escaping AccessedString
   // reads (s and x) remain.
   EXPECT_EQ(2, count_igets(code->cfg()));
+}
+
+// Every getter of the early-read classes reads count before Redex runs.
+TEST_F(PreVerify, InlineFinalInstanceFieldReadsAfterEscape) {
+  for (const auto* cls :
+       {"Lredex/CapturedAfterStore;", "Lredex/CapturedBeforeStore;",
+        "Lredex/OverwrittenBeforeEscape;"}) {
+    EXPECT_THAT(fields_accessed_by(classes, cls, "count"),
+                ::testing::Contains("count"))
+        << cls;
+  }
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/CapturedAfterStore$1;", "get"),
+      ::testing::Contains("count"));
+  // Both stores of count reach Redex before the store of `this`, so its
+  // input overwrites the field before `this` escapes.
+  auto* overwritten =
+      find_class_named(classes, "Lredex/OverwrittenBeforeEscape;");
+  ASSERT_NE(nullptr, overwritten);
+  auto* overwritten_ctor = find_dmethod_named(*overwritten, "<init>");
+  ASSERT_NE(nullptr, overwritten_ctor);
+  ASSERT_NE(nullptr, overwritten_ctor->get_dex_code());
+  EXPECT_THAT(
+      field_accesses(overwritten_ctor),
+      ::testing::ElementsAre(::testing::Pair(DOPCODE_IPUT, "count"),
+                             ::testing::Pair(DOPCODE_IPUT, "count"),
+                             ::testing::Pair(DOPCODE_SPUT_OBJECT, "last")));
+}
+
+// count already holds its final value wherever other code may first read it
+// in CapturedAfterStore and OverwrittenBeforeEscape, so their reads become
+// constants. CapturedBeforeStore's anonymous class reads count before the
+// constructor stores it, so its reads stay.
+TEST_F(PostVerify, InlineFinalInstanceFieldReadsAfterEscape) {
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/CapturedAfterStore;", "count"),
+      ::testing::Not(::testing::Contains("count")));
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/CapturedAfterStore$1;", "get"),
+      ::testing::Not(::testing::Contains("count")));
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/OverwrittenBeforeEscape;", "count"),
+      ::testing::Not(::testing::Contains("count")));
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/CapturedBeforeStore;", "count"),
+      ::testing::Contains("count"));
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/CapturedBeforeStore$1;", "get"),
+      ::testing::Contains("count"));
 }

@@ -654,14 +654,22 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(
         scope, local_pointers::analyze_constructors(scope, {}),
         method_handle_pins);
-    // gather_safely_inferable_ifield_candidates leaves out every field that
-    // gather_inferable_ifields would list in observed_from, so there are no
-    // observations to pass.
-    cp::InferableIfields inferable_ifields{
-        cp::gather_safely_inferable_ifield_candidates(
-            scope, constructor_only_ifields, m_config.allowlist_method_names,
-            *method_override_graph),
-        /* observed_from */ {}};
+    // Relies on L17 (specbreaker.md): consider the stores the constructor
+    // makes to a field before the first point where another thread could get
+    // the object or code outside the constructor could read the field. Redex
+    // treats those stores as already done, in constructor order, for a thread
+    // that gets the object through a data race. For each field, the early-read
+    // check records the constructor instructions where it finds a possible
+    // read or escape. When it checks a callee whose name the option
+    // allowlist_methods_name_checking_ifields_read lists, it skips only the
+    // field reads in that callee's own code.
+    // run_inline_ifields may replace reads outside the constructor with a
+    // constant inferred at normal return. The field must already hold that
+    // constant at every recorded instruction and keep it on every path from
+    // there, including paths that throw.
+    const auto inferable_ifields = cp::gather_inferable_ifields(
+        scope, constructor_only_ifields, m_config.allowlist_method_names,
+        *method_override_graph);
     ifield_stats = run_inline_ifields(
         scope, conf, min_sdk, init_classes_with_side_effects, &xstores,
         inferable_ifields, constructor_only_ifields, null_check_methods,

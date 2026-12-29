@@ -272,7 +272,10 @@ constructor. This pass does not inline instance fields that are:
 1. Modified outside of their class `<init>`.
 2. In a class that have more than one constructor.
 3. Accessed by reflection or native code anywhere in code.
-4. Accessed in another method that is called inside of the constructor.
+4. Possibly read by other code before `<init>` returns or after it throws,
+   while the field may hold a value other than its value at the end of
+   `<init>`. Such code includes a method that `<init>` calls and any code that
+   gets `this` from where `<init>` stored it.
 
 Note that this pass does not inline the `CharSequence` type for static or
 instance fields because older Dalvik VMs cannot handle this class.

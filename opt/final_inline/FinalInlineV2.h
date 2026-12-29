@@ -35,7 +35,13 @@ class FinalInlinePassV2 : public Pass {
            "definition and removes redundant initializer code. Replaces "
            "eligible reads of constant `static final` fields, preserving "
            "class initialization where needed; `inline_instance_field` "
-           "extends this to eligible instance fields. Run before "
+           "extends this to eligible instance fields: reads of such a field "
+           "outside its class's single constructor can be replaced with the "
+           "constant that every normal return of the constructor leaves in "
+           "the field. If other code may read the field during "
+           "construction, the field must already hold that constant at "
+           "every point where such a read could start and keep it from "
+           "there on, including on paths that throw. Run before "
            "`InitClassLoweringPass`.";
   }
 
@@ -52,15 +58,19 @@ class FinalInlinePassV2 : public Pass {
 
   void bind_config() override {
     bind("inline_instance_field", true, m_config.inline_instance_field,
-         "Replaces eligible instance-field reads with constants when Redex "
-         "can prove the field has the same value after construction. It "
-         "skips classes with multiple constructors. It also skips a class "
-         "`C` when a constructor call may initialize an object of `C`, or of "
-         "a subclass, without running any constructor of `C`. For example, "
-         "once Redex inlines a constructor of `C` into a constructor of a "
-         "subclass, or into code that creates a `C`, that code may call a "
-         "constructor of a superclass of `C` instead of a constructor of `C`. "
-         "It leaves reads inside the field's own class constructors alone.");
+         "Replaces eligible instance-field reads with constants. To use "
+         "the value at the end of construction, Redex must prove that "
+         "every object of the class holds the same constant then and keeps "
+         "it, and that other code cannot see a different value during "
+         "construction. It skips classes with multiple constructors. It "
+         "also skips a class `C` when a constructor call may initialize an "
+         "object of `C`, or of a subclass, without running any constructor "
+         "of `C`. For example, once Redex inlines a constructor of `C` into "
+         "a constructor of a subclass, or into code that creates a `C`, "
+         "that code may call a constructor of a superclass of `C` instead "
+         "of a constructor of `C`. In a constructor of the field's class, "
+         "it replaces a read only when it can prove the field's value at "
+         "that read; the value after construction alone is not enough.");
     bind("blocklist_types",
          {},
          m_config.blocklist_types,
@@ -69,11 +79,11 @@ class FinalInlinePassV2 : public Pass {
          {},
          m_config.allowlist_method_names,
          "Names of methods whose instance field reads are ignored when "
-         "checking which fields may be read while an object is constructed. "
-         "Only the reads in their own code are ignored: their calls, and any "
-         "store or throw of the object, are still checked. A method that "
-         "Redex has no code for, or that is excluded from optimization, is "
-         "never exempt.");
+         "finding the fields that methods called by a constructor may read "
+         "during construction. Only the reads in their own code are ignored: "
+         "the calls those methods make, and any store or throw of the object, "
+         "are still checked. A method that Redex has no code for, or that is "
+         "excluded from optimization, is never exempt.");
   }
 
   struct Stats {

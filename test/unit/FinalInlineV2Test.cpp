@@ -18,6 +18,7 @@
 #include "IRCode.h"
 #include "InitDeps.h"
 #include "MethodOverrideGraph.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "Show.h"
@@ -148,6 +149,20 @@ struct FinalInlineTest : public RedexTest {
     )");
   }
 
+  // Runs FinalInlinePassV2 alone through a PassManager with its default
+  // configuration, so that its run_pass gathers the fields.
+  static void run_configured_pass(const Scope& scope) {
+    FinalInlinePassV2 pass;
+    PassManager manager({&pass});
+    ConfigFiles config(Json::nullValue);
+    config.parse_global_config();
+    DexStore store("classes");
+    store.add_classes(scope);
+    std::vector<DexStore> stores;
+    stores.emplace_back(std::move(store));
+    manager.run_passes(stores, config);
+  }
+
   static void run(
       const Scope& scope,
       const XStoreRefs* xstores,
@@ -222,6 +237,27 @@ struct FinalInlineTest : public RedexTest {
       )
     )"));
     return by_mode_cc.create();
+  }
+
+  // Creates the class javac emits for `new Object() { ... }` in a constructor
+  // of Foo. It keeps Foo.this in its field this$0:
+  //   class Foo$1 { final Foo this$0; Foo$1(Foo f) { super(); this$0 = f; } }
+  // (javac may store this$0 before calling super(); the tests do not depend
+  // on that order.)
+  static DexClass* create_capturing_anonymous_class() {
+    ClassCreator cc(DexType::make_type("LFoo$1;"));
+    cc.set_super(type::java_lang_Object());
+    auto* outer_ref = DexField::make_field("LFoo$1;.this$0:LFoo;");
+    cc.add_field(outer_ref->make_concrete(ACC_FINAL | ACC_SYNTHETIC));
+    cc.add_method(assembler::method_from_string(R"(
+      (method (public constructor) "LFoo$1;.<init>:(LFoo;)V"
+        ((load-param-object v0)
+         (load-param-object v1)
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (iput-object v1 v0 "LFoo$1;.this$0:LFoo;")
+         (return-void)))
+    )"));
+    return cc.create();
   }
 
   // Creates the class `Enum`, which is not part of the app, with its
@@ -11095,6 +11131,220 @@ TEST_F(FinalInlineTest, callReadingOneFieldAllowsInferenceOfAnother) {
     )
   )");
   EXPECT_CODE_EQ(other_reader->get_code(), other_expected.get());
+}
+
+TEST_F(FinalInlineTest,
+       anonymousClassCapturingObjectAfterStoreAllowsInference) {
+  // class Foo {
+  //   final int count;
+  //   final Object task;
+  //   Foo() {
+  //     count = 500;
+  //     task = new Object() { ... };  // Foo$1 keeps Foo.this
+  //   }
+  // }
+  // Reads of count may start at the call of Foo$1's constructor, which gets
+  // the Foo. count already holds 500 there and keeps it, so getCount() reads
+  // 500.
+  auto* anon = create_capturing_anonymous_class();
+  add_count_field();
+  add_instance_field("LFoo;.task:Ljava/lang/Object;", ACC_PUBLIC | ACC_FINAL);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 500)
+       (iput v1 v0 "LFoo;.count:I")
+       (new-instance "LFoo$1;")
+       (move-result-pseudo-object v2)
+       (invoke-direct (v2 v0) "LFoo$1;.<init>:(LFoo;)V")
+       (iput-object v2 v0 "LFoo;.task:Ljava/lang/Object;")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run_configured_pass({anon, cls});
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 500)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest,
+       anonymousClassCapturingObjectBeforeStoreBlocksInference) {
+  // class Foo {
+  //   static Object saved;
+  //   final int count;
+  //   Foo() {
+  //     saved = new Object() { ... };  // Foo$1 keeps Foo.this
+  //     count = 500;
+  //   }
+  // }
+  // Code that gets the Foo through saved may read count while it is 0.
+  auto* anon = create_capturing_anonymous_class();
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:Ljava/lang/Object;", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (new-instance "LFoo$1;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1 v0) "LFoo$1;.<init>:(LFoo;)V")
+       (sput-object v1 "LFoo;.saved:Ljava/lang/Object;")
+       (const v2 500)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run_configured_pass({anon, cls});
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, laterEscapeKeepsEarlierPublishedReadBlocked) {
+  // final class Foo extends ExtBase {
+  //   static volatile Foo published;
+  //   static int seen;
+  //   final int count;
+  //   Foo() { super(); seen = read(); count = 7; published = this; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // ExtBase() stores the object in ExtBase.last, and read() reads count from
+  // there while it is still 0. ExtBase is an external class, so reads may
+  // start at the call of ExtBase(), not only at the store to published, where
+  // count already holds 7.
+  auto* base = create_publishing_base();
+  m_cc->set_super(base->get_type());
+  m_cc->set_access(ACC_PUBLIC | ACC_FINAL);
+  add_count_field();
+  create_field_with_zero_value("LFoo;.seen:I", m_cc.get());
+  create_field_with_zero_value("LFoo;.published:LFoo;", m_cc.get(),
+                               ACC_PUBLIC | ACC_STATIC | ACC_VOLATILE);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (invoke-static () "LFoo;.read:()I")
+       (move-result v1)
+       (sput v1 "LFoo;.seen:I")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LFoo;.published:LFoo;")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(read->get_code());
+
+  run_configured_pass({cls});
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, nonFinalFieldOverwrittenBeforeEscapeAllowsInference) {
+  // class Foo {
+  //   int count;  // not final, so javac accepts both stores
+  //   Foo() {
+  //     count = 1;
+  //     count = 7;
+  //     Registry.saved = this;
+  //     Registry.observe();
+  //   }
+  // }
+  // count holds 7 from the escape on and keeps it, so observe() and
+  // getCount() read 7. The store of 1 happens before any other code could
+  // get the object (L17).
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_instance_field("LFoo;.count:I", ACC_PUBLIC);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 1)
+       (iput v1 v0 "LFoo;.count:I")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  classes.push_back(m_cc->create());
+
+  run_configured_pass(classes);
+
+  // The configured pass also deletes the load of Registry.saved, whose value
+  // is no longer used.
+  auto expected_observe = assembler::ircode_from_string(R"(
+    (
+      (const v1 7)
+      (sput v1 "LRegistry;.seen:I")
+      (return-void)
+    )
+  )");
+  EXPECT_CODE_EQ(observe->get_code(), expected_observe.get());
+  auto expected_reader = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected_reader.get());
+}
+
+TEST_F(FinalInlineTest, nonFinalFieldChangedAfterEscapeBlocksInference) {
+  // class Foo {
+  //   int count;  // not final, so javac accepts all three stores
+  //   Foo() {
+  //     count = 7;
+  //     Registry.saved = this;
+  //     Registry.observe();
+  //     count = 1;
+  //     count = 7;
+  //   }
+  // }
+  // Another thread that gets the object through Registry.saved may read 1,
+  // so neither read becomes 7.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_instance_field("LFoo;.count:I", ACC_PUBLIC);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v2 1)
+       (iput v2 v0 "LFoo;.count:I")
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* reader = add_count_reader();
+  classes.push_back(m_cc->create());
+  const auto original_observe = assembler::to_s_expr(observe->get_code());
+  const auto original_reader = assembler::to_s_expr(reader->get_code());
+
+  run_configured_pass(classes);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original_observe);
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original_reader);
 }
 
 TEST_F(FinalInlineTest,

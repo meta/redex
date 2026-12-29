@@ -99,14 +99,8 @@ class CacheAligned {
 
 template <typename T>
 inline CacheAligned<T>::operator T&() {
-  // TODO: Restore assertion.
-  // struct Canary {
-  //   int x;
-  //   CacheAligned<T> aligned;
-  // };
-  // static_assert(offsetof(Canary, aligned) % CACHE_LINE_SIZE == 0,
-  //              "Expecting alignment to cache line size.");
-
+  static_assert(alignof(CacheAligned<T>) % CACHE_LINE_SIZE == 0,
+                "Expecting alignment to cache line size.");
   return m_aligned;
 }
 

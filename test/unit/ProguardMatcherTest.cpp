@@ -90,6 +90,26 @@ class ProguardMatcherTest : public RedexTest {
   }
 };
 
+TEST_F(ProguardMatcherTest, DefaultConditionalConsequentRemainsUnconditional) {
+  auto* foo = create_class("Lk/Foo;");
+  auto* foo_serializer = create_class("Lk/Foo$$serializer;");
+  auto* bar_serializer = create_class("Lk/Bar$$serializer;");
+  ProguardConfiguration config;
+  std::istringstream input(
+      "-keep class k.Foo "
+      "-if class k.Missing -keep class k.Foo$$serializer "
+      "-if class k.Bar -keep class k.Bar$$serializer");
+  auto stats = proguard_parser::parse(input, &config);
+  EXPECT_EQ(0, stats.parse_errors);
+  EXPECT_EQ(2, stats.skipped_if_rules);
+  EXPECT_TRUE(config.conditional_rules.empty());
+  process_proguard_rules(ProguardMap(), {foo, foo_serializer, bar_serializer},
+                         {}, config, false);
+  EXPECT_TRUE(root(foo));
+  EXPECT_TRUE(root(foo_serializer));
+  EXPECT_TRUE(root(bar_serializer));
+}
+
 // Make sure we can parse an empty string
 TEST_F(ProguardMatcherTest, exact_class) {
   auto ks = create_spec(create_class_spec({NameSpec("Foo", false)}));

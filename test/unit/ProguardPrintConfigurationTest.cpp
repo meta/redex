@@ -48,6 +48,24 @@ TEST(ProguardPrintConfigurationTest, class_kinds_round_trip) {
   EXPECT_EQ(round_trip("-keep !interface Foo"), "-keep !interface class Foo ");
 }
 
+TEST(ProguardPrintConfigurationTest, conditional_class_kinds) {
+  for (const auto* kind : {"class", "interface", "@interface", "enum"}) {
+    SCOPED_TRACE(kind);
+    std::string rule =
+        std::string("-if ") + kind + " Trigger\n-keep class Target";
+    std::istringstream input(rule);
+    keep_rules::ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    keep_rules::proguard_parser::parse(input, &config);
+    ASSERT_TRUE(config.ok);
+    ASSERT_EQ(config.conditional_rules.size(), 1);
+    auto text =
+        keep_rules::show_conditional(config.conditional_rules[0], false);
+    EXPECT_EQ(text,
+              std::string("-if ") + kind + " Trigger \n-keep class Target ");
+  }
+}
+
 TEST(ProguardPrintConfigurationTest, member_source_order) {
   std::istringstream input(
       "-keep class Trigger { int z; void middle(); int a; }");
@@ -73,6 +91,36 @@ TEST(ProguardPrintConfigurationTest, member_source_order) {
   auto text = keep_rules::show_keep(rule, false);
   EXPECT_LT(text.find("z;"), text.find("middle()"));
   EXPECT_LT(text.find("middle()"), text.find("a;"));
+}
+
+TEST(ProguardPrintConfigurationTest, conditional_member_order) {
+  std::istringstream input(R"(
+    -if class Trigger { int z; void middle(); int a; }
+    -keep class Target
+  )");
+  keep_rules::ProguardConfiguration config;
+  config.evaluate_if_rules = true;
+  keep_rules::proguard_parser::parse(input, &config, "ordered.pro");
+  ASSERT_TRUE(config.ok);
+  ASSERT_EQ(config.conditional_rules.size(), 1);
+  const auto& rule = config.conditional_rules[0];
+  const auto& fields = rule.if_spec.fieldSpecifications;
+  const auto& methods = rule.if_spec.methodSpecifications;
+  ASSERT_EQ(fields.size(), 2);
+  ASSERT_EQ(methods.size(), 1);
+  EXPECT_EQ(fields[0].name, "a");
+  EXPECT_EQ(fields[0].order, 2);
+  EXPECT_EQ(fields[1].order, 0);
+  EXPECT_EQ(methods[0].order, 1);
+  auto text = keep_rules::show_conditional(rule, false);
+  EXPECT_EQ(
+      text,
+      "-if class Trigger { I z; ()V middle(); I a; }\n-keep class Target ");
+  EXPECT_EQ(keep_rules::show_conditional(rule),
+            "'" + text + "' from ordered.pro:3");
+  std::ostringstream output;
+  keep_rules::show_configuration(output, {}, config);
+  EXPECT_NE(output.str().find("-if class Trigger"), std::string::npos);
 }
 
 TEST(ProguardPrintConfigurationTest, ordinary_member_order_is_unchanged) {

@@ -59,10 +59,25 @@ UnorderedSet<const DexType*> gather_classes_with_skipped_constructors(
 
 // The fields of `candidate_ifields`, one of the sets above, whose values after
 // construction may be inferred from the constructors and used wherever they are
-// read: final fields, and non-final fields of classes with one constructor. Of
-// the fields of a class with one constructor, it leaves out those that a method
-// the constructor calls on `this` may read, and all of them if the constructor
-// stores `this` into the heap.
+// read: final fields, and non-final fields of classes with one constructor. For
+// a class with one constructor, it leaves out any field that code called by the
+// constructor may read. It leaves out all of them when the constructor stores
+// the object under construction into the heap or when a call may give the
+// object to code Redex does not know, with the exceptions below. Such calls
+// include calls that do not resolve, calls whose inherited implementation is
+// unknown because a superclass or interface has no definition, calls to methods
+// without code or excluded from optimization, and invoke-custom and
+// invoke-polymorphic calls. In the methods that the constructor calls, values
+// are not tracked. It always checks a direct or static call to a method with
+// code, whatever types the call names. It judges every other call by its
+// declared types, so the check can miss the object when such a call passes it
+// as another type, such as inside an array. A checked call to a method excluded
+// from optimization rules out every field, unless the method is skipped as
+// described below. A reference that a called method returns is not taken to be
+// the object. A call of `Object`'s constructor reads no field: Redex relies on
+// it running no code (jvm_rules.md). A resolved method named in
+// `allowlist_method_names` is skipped whole, calls included, unless it is a
+// constructor Redex has no code for.
 EligibleIfields gather_safely_inferable_ifield_candidates(
     const Scope& scope,
     const UnorderedSet<const DexField*>& candidate_ifields,

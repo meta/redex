@@ -65,6 +65,9 @@ ConstructorAccesses::ConstructorAccesses(
     const UnorderedSet<const DexMethod*>& constructors_keeping_this) {
   // Only Object.<init> and analyzed constructors keep `this`, so a Throwable
   // has already escaped through Throwable.<init> when it can throw `this`.
+  // FinalInlineV2's search for early instance field reads (EarlyReadFinder in
+  // service/constant-propagation/IFieldAnalysisUtil.cpp) applies the same rule
+  // to the constructors Redex has no code for; keep the two in step.
   const auto callee_keeps_this = [&](const DexMethodRef* ctor) {
     const auto* def = ctor->as_def();
     return ctor == method::java_lang_Object_ctor() ||

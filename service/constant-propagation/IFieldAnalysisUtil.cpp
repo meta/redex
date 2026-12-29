@@ -37,10 +37,26 @@ class DispatchTargets {
     collect_inherited_candidates(cls);
   }
 
-  // Whether `type` is the class, one of its superclasses or an interface they
-  // implement, including those without a definition.
+  // Whether `type` may be the class, one of its superclasses or an interface
+  // they implement, including those without a definition. A superclass
+  // missing from the input hides the types above it: if Foo extends HashMap
+  // and AbstractMap is missing, the class definitions do not show that a Foo
+  // is an Object. Relies on L10 (specbreaker.md): no type missing from the
+  // input extends or implements a class or interface of the app, so every
+  // class or interface above such a superclass is `java.lang.Object` or is not
+  // part of the app. Below a missing superclass, the check therefore accepts
+  // `Object` and every class or interface that is not part of the app, without
+  // knowing which of them are above it.
   bool is_supertype(const DexType* type) const {
-    return m_supertypes.count(type) != 0u;
+    if (m_supertypes.count(type) != 0u) {
+      return true;
+    }
+    if (!m_extends_missing_class) {
+      return false;
+    }
+    return type == type::java_lang_Object() ||
+           (type::is_object(type) && !type::is_array(type) &&
+            type_class_internal(type) == nullptr);
   }
 
   // Calls `f` on each method other than `callee` that `insn`, which resolves to
@@ -132,6 +148,7 @@ class DispatchTargets {
       if (super_type != nullptr && cls == nullptr) {
         m_supertypes.insert(super_type);
         m_inherited_known = false;
+        m_extends_missing_class = true;
       }
     }
     while (!interfaces.empty()) {
@@ -197,6 +214,7 @@ class DispatchTargets {
   std::vector<const DexClass*> m_superclass_chain;
   std::vector<const DexMethod*> m_default_methods;
   bool m_inherited_known{true};
+  bool m_extends_missing_class{false};
   UnorderedSet<const DexType*> m_supertypes;
 };
 
@@ -331,46 +349,87 @@ class EarlyReadFinder {
         m_blocklist_ifields(blocklist_ifields) {}
 
   /**
-   * Visits the methods that an invoke instruction may call. Returns false if
-   * all ifields are excluded - no need to check further.
+   * Visits the methods that `insn` may call, and blocklists every field when
+   * the call may give the object to a method that Redex has no code for, with
+   * the exceptions below. `insn` has a method reference
+   * (`IRInstruction::has_method`); callers handle invoke-custom and
+   * invoke-polymorphic. A virtual or interface call may also run an override
+   * of the method that the reference resolves to. Set `receives_this` when
+   * the constructor's dataflow found that an operand may hold the object.
+   * False means that the operands were not tracked. Then a direct or static
+   * call of a method with code is still followed, and any other call only
+   * when its declared types show that it may receive the object, as the
+   * comments below say. Returns false once every field is blocklisted.
    */
-  bool visit_invoke(const IRInstruction* insn, const DexMethod* caller) {
+  bool visit_invoke(const IRInstruction* insn,
+                    const DexMethod* caller,
+                    bool receives_this) {
     auto* insn_method = insn->get_method();
     auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
-    if (insn->opcode() == OPCODE_INVOKE_DIRECT ||
-        insn->opcode() == OPCODE_INVOKE_STATIC) {
-      // For invoke on a direct/static method, if we can't resolve them or
-      // there is no code after resolved, those must be methods not
-      // not implemented by us, so they won't access our instance fields
-      // as well.
-      if ((callee == nullptr) || (callee->get_code() == nullptr)) {
-        return true;
-      }
-    } else {
-      bool no_current_type = true;
-      // No need to check on methods whose class/arguments are not
-      // superclass or interface of ifield_cls.
-      if (callee != nullptr &&
-          !m_dispatch_targets.is_supertype(callee->get_class())) {
-        for (const auto& type : *callee->get_proto()->get_args()) {
-          if (m_dispatch_targets.is_supertype(type)) {
-            no_current_type = false;
-          }
-        }
-      } else if (callee == nullptr &&
-                 !m_dispatch_targets.is_supertype(insn_method->get_class())) {
-        for (const auto& type : *insn_method->get_proto()->get_args()) {
-          if (m_dispatch_targets.is_supertype(type)) {
-            no_current_type = false;
-          }
-        }
-      } else {
-        no_current_type = false;
-      }
-      if (no_current_type) {
-        return true;
-      }
+    const bool direct_or_static = insn->opcode() == OPCODE_INVOKE_DIRECT ||
+                                  insn->opcode() == OPCODE_INVOKE_STATIC;
+    if (direct_or_static && callee != nullptr &&
+        callee->get_code() != nullptr) {
+      return visit_method(callee);
     }
+    // Every other call is checked only when it may receive the object: when
+    // the constructor's dataflow found that an operand may hold the object,
+    // or, where the operands were not tracked, when a parameter type or the
+    // class of the call's method is ifield_cls, a superclass or an interface
+    // of either. Below a superclass missing from the input, `Object` and every
+    // class or interface that is not part of the app count as such a
+    // superclass or interface (DispatchTargets::is_supertype).
+    //
+    // Whether a parameter type (not the receiver) of the named method may hold
+    // the object.
+    const auto* args = insn_method->get_proto()->get_args();
+    bool args_may_be_this =
+        std::any_of(args->begin(), args->end(), [&](const DexType* type) {
+          return m_dispatch_targets.is_supertype(type);
+        });
+    if (direct_or_static) {
+      bool may_receive_this =
+          receives_this || args_may_be_this ||
+          (insn->opcode() == OPCODE_INVOKE_DIRECT &&
+           m_dispatch_targets.is_supertype(insn_method->get_class()));
+      if (!may_receive_this) {
+        return true;
+      }
+      // Object's constructor runs no code (jvm_rules.md, "Object's
+      // constructor runs no code"), so it cannot read the object. Every other
+      // constructor Redex has no code for, of an external class or one that
+      // did not resolve, lets the object escape, as in IPCP's
+      // DefinitelyAssignedIFields (ConstructorAccesses); keep the two in step.
+      // This check comes before visit_method, which skips the methods that
+      // allowlist_method_names names, so that a constructor stays blocking
+      // when the option names `<init>`.
+      if (insn_method == method::java_lang_Object_ctor()) {
+        return true;
+      }
+      // Guards B01: an external superclass constructor may call an app
+      // override that reads a field before the subclass constructor stores it.
+      if (method::is_init(insn_method)) {
+        return blocklist_all();
+      }
+      // Any other method that Redex has no code for, an external or native
+      // method or one that did not resolve, may call the object's overrides
+      // or hand the object to other code. visit_method gives up on the class
+      // unless the callee resolves and allowlist_method_names names it.
+      return visit_method(callee);
+    }
+    // A call that the constructor's dataflow found may receive the object is
+    // always followed. In the methods the constructor calls, values are not
+    // tracked. There a call is followed only when ifield_cls, a superclass or
+    // an interface of either is one of its parameter types or the class of
+    // its method: the class of the method it resolves to, or the named
+    // method's class when it does not resolve.
+    const auto* resolved_cls =
+        callee != nullptr ? callee->get_class() : insn_method->get_class();
+    if (!receives_this && !args_may_be_this &&
+        !m_dispatch_targets.is_supertype(resolved_cls)) {
+      return true;
+    }
+    // A callee that did not resolve makes visit_method give up on the class.
     return visit_dispatch_targets(insn, callee);
   }
 
@@ -429,7 +488,7 @@ class EarlyReadFinder {
             }
           } else if (opcode::is_a_method_invoke(insn->opcode())) {
             // Recusive check every methods accessed from <init>.
-            if (!visit_invoke(insn, method)) {
+            if (!visit_invoke(insn, method, /* receives_this */ false)) {
               res = false;
               return cfg_adapter::LOOP_BREAK;
             }
@@ -464,15 +523,7 @@ class EarlyReadFinder {
         blocklist_all();
         return;
       }
-      auto* callee =
-          resolve_method(insn->get_method(), opcode_to_search(insn), ctor);
-      if ((insn->opcode() == OPCODE_INVOKE_STATIC ||
-           insn->opcode() == OPCODE_INVOKE_DIRECT) &&
-          (callee == nullptr || callee->get_code() == nullptr)) {
-        continue;
-      }
-      // A callee that did not resolve makes visit_method give up on the class.
-      if (!visit_dispatch_targets(insn, callee)) {
+      if (!visit_invoke(insn, ctor, /* receives_this */ true)) {
         return;
       }
     }
@@ -522,6 +573,9 @@ class EarlyReadFinder {
  *       if (x == 1) { ... }
  *     }
  *   }
+ * The same holds when bar() overrides a method that a superclass constructor
+ * calls, including an external constructor such as Throwable's, which calls
+ * fillInStackTrace().
  */
 InsertOnlyConcurrentSet<DexField*> get_ifields_read_in_callees(
     const Scope& scope,

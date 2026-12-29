@@ -67,8 +67,10 @@ class FinalInlinePassV2 : public Pass {
     bind("allowlist_methods_name_checking_ifields_read",
          {},
          m_config.allowlist_method_names,
-         "List of methods names that can be ignored when checking on instance "
-         "field read in methods invoked by <init>");
+         "Names of methods to skip, with the calls they make, when checking "
+         "which instance fields may be read by code that <init> calls. "
+         "Naming <init> never skips a constructor that Redex has no code "
+         "for.");
   }
 
   struct Stats {

@@ -25,6 +25,20 @@
 struct FinalInlineTest : public RedexTest {
  public:
   void SetUp() override {
+    // Every superclass chain ends at java.lang.Object, which resolves to a
+    // DexClass in an app build. Without it, Object is a superclass missing from
+    // the input, and a method that no class of a superclass chain declares has
+    // an unknown inherited implementation.
+    create_object_class();
+    // `Object()` resolves in an app build too, but create_object_class() does
+    // not declare it. Code that sees it unresolved, such as the static field
+    // analysis of class initializers, treats it as a call it cannot see.
+    auto* object_ctor_ref =
+        DexMethod::make_method("Ljava/lang/Object;.<init>:()V");
+    auto* object_ctor = dynamic_cast<DexMethod*>(object_ctor_ref);
+    object_ctor->set_access(ACC_PUBLIC | ACC_CONSTRUCTOR);
+    object_ctor->set_external();
+    type_class(type::java_lang_Object())->add_method(object_ctor);
     m_cc = std::make_unique<ClassCreator>(DexType::make_type("LFoo;"));
     m_cc->set_super(type::java_lang_Object());
   }
@@ -41,13 +55,36 @@ struct FinalInlineTest : public RedexTest {
     return field;
   }
 
-  void add_instance_field(const char* name) {
-    m_cc->add_field(DexField::make_field(name)->make_concrete(ACC_PRIVATE));
+  void add_instance_field(const char* name,
+                          DexAccessFlags access = ACC_PRIVATE) {
+    auto* ref = DexField::make_field(name);
+    auto* field = ref->make_concrete(access);
+    m_cc->add_field(field);
   }
 
-  static void run(const Scope& scope,
-                  const XStoreRefs* xstores,
-                  bool create_init_class_insns = false) {
+  // Adds `final int count` to Foo.
+  void add_count_field() {
+    add_instance_field("LFoo;.count:I", ACC_PUBLIC | ACC_FINAL);
+  }
+
+  // Adds `static int getCount(Foo foo) { return foo.count; }` to Foo.
+  DexMethod* add_count_reader() {
+    auto* reader = assembler::method_from_string(R"(
+      (method (public static) "LFoo;.getCount:(LFoo;)I"
+        ((load-param-object v0)
+         (iget v0 "LFoo;.count:I")
+         (move-result-pseudo v0)
+         (return v0)))
+    )");
+    m_cc->add_method(reader);
+    return reader;
+  }
+
+  static void run(
+      const Scope& scope,
+      const XStoreRefs* xstores,
+      bool create_init_class_insns = false,
+      const UnorderedSet<std::string>& allowlist_method_names = {}) {
     ConfigFiles conf = ConfigFiles(Json::nullValue);
     init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
         scope, create_init_class_insns);
@@ -66,7 +103,8 @@ struct FinalInlineTest : public RedexTest {
             method_handle_pins);
     auto eligible_ifields =
         constant_propagation::gather_safely_inferable_ifield_candidates(
-            scope, constructor_only_ifields, {}, *method_override_graph);
+            scope, constructor_only_ifields, allowlist_method_names,
+            *method_override_graph);
     FinalInlinePassV2::run_inline_ifields(
         scope, conf, min_sdk, init_classes_with_side_effects, xstores,
         eligible_ifields, constructor_only_ifields, state);
@@ -2678,6 +2716,172 @@ DexClass* create_base_calling_on_create() {
   return base_creator.create();
 }
 
+// Adds a method without code, as a library jar declares it, to `cc`.
+DexMethod* add_external_method(ClassCreator* cc,
+                               const char* descriptor,
+                               DexAccessFlags access,
+                               bool is_virtual) {
+  auto* ref = DexMethod::make_method(descriptor);
+  auto* method = dynamic_cast<DexMethod*>(ref);
+  method->set_access(access);
+  method->set_virtual(is_virtual);
+  method->set_external();
+  cc->add_method(method);
+  return method;
+}
+
+// Creates the external class
+//   class ExtBase { public ExtBase() {...} public void hook() {...} }
+// whose constructor may call hook().
+DexClass* create_external_base() {
+  auto* ext_type = DexType::make_type("LExtBase;");
+  ClassCreator ext_cc(ext_type);
+  ext_cc.set_super(type::java_lang_Object());
+  ext_cc.set_external();
+  add_external_method(&ext_cc, "LExtBase;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(&ext_cc, "LExtBase;.hook:()V", ACC_PUBLIC,
+                      /* is_virtual */ true);
+  return ext_cc.create();
+}
+
+// Creates Reader's
+//   public int read(Object value) { return ((Foo) value).count; }
+DexMethod* make_reader_read() {
+  auto* read = assembler::method_from_string(R"(
+    (method (public) "LReader;.read:(Ljava/lang/Object;)I"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (check-cast v1 "LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (return v1)))
+  )");
+  return read;
+}
+
+// Creates the external interface `ExtCallback { int read(Object value); }`,
+// the external class ExtHelper, whose
+// `static int runNow(Object value, ExtCallback callback)` may call
+// callback.read(value), and
+//   class Reader implements ExtCallback {
+//     public int read(Object value) { return ((Foo) value).count; }
+//   }
+// Returns Reader and Reader.read().
+std::pair<DexClass*, DexMethod*> create_external_callback_classes() {
+  auto* callback_type = DexType::make_type("LExtCallback;");
+  ClassCreator callback_cc(callback_type);
+  callback_cc.set_super(type::java_lang_Object());
+  callback_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  callback_cc.set_external();
+  add_external_method(&callback_cc, "LExtCallback;.read:(Ljava/lang/Object;)I",
+                      ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  auto* callback = callback_cc.create();
+
+  auto* helper_type = DexType::make_type("LExtHelper;");
+  ClassCreator helper_cc(helper_type);
+  helper_cc.set_super(type::java_lang_Object());
+  helper_cc.set_external();
+  add_external_method(&helper_cc,
+                      "LExtHelper;.runNow:(Ljava/lang/Object;LExtCallback;)I",
+                      ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  helper_cc.create();
+
+  auto* reader_type = DexType::make_type("LReader;");
+  ClassCreator reader_cc(reader_type);
+  reader_cc.set_super(type::java_lang_Object());
+  reader_cc.add_interface(callback->get_type());
+  auto* reader_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LReader;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )");
+  reader_cc.add_method(reader_ctor);
+  auto* read = make_reader_read();
+  reader_cc.add_method(read);
+  return {reader_cc.create(), read};
+}
+
+struct ReaderClasses {
+  DexClass* task;
+  DexClass* reader;
+  DexMethod* read;
+};
+
+// Creates the external classes
+//   abstract class ExtReader { public abstract int read(Object value); }
+//   class ExtTask { ExtTask(...) {...} }
+// whose constructor, declared by `task_ctor`, may call read(this) on the
+// readers it is given, and
+//   class Reader extends ExtReader {
+//     public int read(Object value) { return ((Foo) value).count; }
+//   }
+ReaderClasses create_reader_classes(const char* task_ctor) {
+  auto* ext_reader_type = DexType::make_type("LExtReader;");
+  ClassCreator ext_reader_cc(ext_reader_type);
+  ext_reader_cc.set_super(type::java_lang_Object());
+  ext_reader_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  ext_reader_cc.set_external();
+  add_external_method(&ext_reader_cc, "LExtReader;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(&ext_reader_cc, "LExtReader;.read:(Ljava/lang/Object;)I",
+                      ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  auto* ext_reader = ext_reader_cc.create();
+
+  auto* task_type = DexType::make_type("LExtTask;");
+  ClassCreator task_cc(task_type);
+  task_cc.set_super(type::java_lang_Object());
+  task_cc.set_external();
+  add_external_method(&task_cc, task_ctor, ACC_PUBLIC | ACC_CONSTRUCTOR,
+                      /* is_virtual */ false);
+  auto* task = task_cc.create();
+
+  auto* reader_type = DexType::make_type("LReader;");
+  ClassCreator reader_cc(reader_type);
+  reader_cc.set_super(ext_reader->get_type());
+  auto* reader_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LReader;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtReader;.<init>:()V")
+       (return-void)))
+  )");
+  reader_cc.add_method(reader_ctor);
+  auto* read = make_reader_read();
+  reader_cc.add_method(read);
+  auto* reader = reader_cc.create();
+  return {task, reader, read};
+}
+
+// Creates the external classes
+//   class Throwable {
+//     public Throwable() { fillInStackTrace(); }
+//     public Throwable fillInStackTrace() {...}
+//   }
+//   class Exception extends Throwable { public Exception() {...} }
+// and returns Exception.
+DexClass* create_exception_classes() {
+  ClassCreator throwable_cc(type::java_lang_Throwable());
+  throwable_cc.set_super(type::java_lang_Object());
+  throwable_cc.set_external();
+  add_external_method(&throwable_cc, "Ljava/lang/Throwable;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(
+      &throwable_cc,
+      "Ljava/lang/Throwable;.fillInStackTrace:()Ljava/lang/Throwable;",
+      ACC_PUBLIC, /* is_virtual */ true);
+  throwable_cc.create();
+
+  auto* exception_type = DexType::make_type("Ljava/lang/Exception;");
+  ClassCreator exception_cc(exception_type);
+  exception_cc.set_super(type::java_lang_Throwable());
+  exception_cc.set_external();
+  add_external_method(&exception_cc, "Ljava/lang/Exception;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  return exception_cc.create();
+}
+
 } // namespace
 
 TEST_F(FinalInlineTest, overrideCalledBySuperclassConstructorBlocksInference) {
@@ -3868,7 +4072,9 @@ TEST_F(FinalInlineTest, callOnSuperclassWithoutDefinitionBlocksInference) {
   //     void onInit() { Log.v(x); }
   //   }
   // LibBase.onInit() may dispatch to Foo.onInit(), which logs 0 while x is
-  // still unwritten.
+  // still unwritten. D() also passes the object to LibBase's constructor,
+  // which has no definition and may call onInit() itself, so no field of Foo
+  // is eligible.
   ClassCreator d_creator(DexType::make_type("LD;"));
   d_creator.set_super(DexType::make_type("LLibBase;"));
   d_creator.add_method(assembler::method_from_string(R"(
@@ -6466,4 +6672,1761 @@ TEST_F(FinalInlineTest, unresolvedConstructorCallSkipsEveryClass) {
   EXPECT_EQ(skipped.count(a->get_type()), 1u);
   EXPECT_EQ(skipped.count(b->get_type()), 1u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
+TEST_F(FinalInlineTest,
+       superclassConstructorCallbackWithoutReadAllowsInference) {
+  // Like overrideCalledBySuperclassConstructorBlocksInference, but
+  // Foo.onCreate() does not read count, so every read of count sees 7.
+  auto* base = create_base_calling_on_create();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* on_create = assembler::method_from_string(R"(
+    (method (public) "LFoo;.onCreate:()V"
+      ((load-param-object v0)
+       (const v1 1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(on_create);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, externalSuperclassConstructorCallbackBlocksInference) {
+  // class Foo extends ExtBase {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void hook() { observed = count; }
+  // }
+  // ExtBase is an external class whose constructor may call hook(), where count
+  // is still 0.
+  auto* ext = create_external_base();
+
+  m_cc->set_super(ext->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalSuperclassConstructorWithoutOverrideBlocksInference) {
+  // class Foo extends ExtBase {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  // }
+  // Foo overrides no method of ExtBase and passes no argument to its
+  // constructor. ExtBase(), an external constructor, still receives the object
+  // and may store it before count is set, so every read of count keeps its
+  // iget.
+  auto* ext = create_external_base();
+  m_cc->set_super(ext->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorReachedThroughAppSuperclassBlocksInference) {
+  // class AppBase extends ExtBase { AppBase() { super(); } }
+  // class Foo extends AppBase {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void hook() { observed = count; }
+  // }
+  // ExtBase's constructor may call hook(), where count is still 0. It runs
+  // from AppBase(), which receives the object only as a superclass instance.
+  auto* ext = create_external_base();
+  auto* app_base_type = DexType::make_type("LAppBase;");
+  ClassCreator app_base_cc(app_base_type);
+  app_base_cc.set_super(ext->get_type());
+  auto* appbase_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LAppBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (return-void)))
+  )");
+  app_base_cc.add_method(appbase_ctor);
+  auto* app_base = app_base_cc.create();
+
+  m_cc->set_super(app_base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAppBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({app_base, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
+}
+
+// Creates the external class
+//   public class ExtBase {
+//     public static volatile ExtBase last;
+//     public ExtBase() { last = this; }
+//   }
+// whose constructor stores the object it constructs where any code can get it
+// back.
+DexClass* create_publishing_base() {
+  auto* base_type = DexType::make_type("LExtBase;");
+  ClassCreator base_cc(base_type);
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.set_external();
+  auto* last_ref = DexField::make_field("LExtBase;.last:LExtBase;");
+  auto* last = dynamic_cast<DexField*>(last_ref);
+  last->set_access(ACC_PUBLIC | ACC_STATIC | ACC_VOLATILE);
+  last->set_external();
+  base_cc.add_field(last);
+  add_external_method(&base_cc, "LExtBase;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  return base_cc.create();
+}
+
+// Adds to Foo
+//   static int read() { return ((Foo) ExtBase.last).count; }
+// which reads the object that ExtBase's constructor stored.
+DexMethod* add_published_count_reader(ClassCreator* cc) {
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:()I"
+      ((sget-object "LExtBase;.last:LExtBase;")
+       (move-result-pseudo-object v0)
+       (check-cast v0 "LFoo;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  cc->add_method(read);
+  return read;
+}
+
+TEST_F(FinalInlineTest, callAfterPublishingExternalConstructorBlocksInference) {
+  // final class Foo extends ExtBase {
+  //   static int seen;
+  //   final int count;
+  //   Foo() { super(); seen = read(); count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // ExtBase() stores the object in ExtBase.last without calling any app code,
+  // and read(), which takes no argument, then reads count from there before
+  // it is set: seen must be 0.
+  auto* base = create_publishing_base();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* seen_ref = DexField::make_field("LFoo;.seen:I");
+  auto* seen_field = seen_ref->make_concrete(ACC_STATIC);
+  m_cc->add_field(seen_field);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (invoke-static () "LFoo;.read:()I")
+       (move-result v1)
+       (sput v1 "LFoo;.seen:I")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       callAfterPublishingExternalConstructorInAppSuperclassBlocksInference) {
+  // class Base extends ExtBase {
+  //   Base() { super(); new Poller().poll(); }
+  // }
+  // class Poller { void poll() { Foo.seen = Foo.read(); } }
+  // final class Foo extends Base {
+  //   static int seen;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // Poller.poll() runs inside Foo's call of Base(), after ExtBase() stored the
+  // object, and reads count before it is set. The call of poll() is not given
+  // the object, and Poller is unrelated to Foo: only ExtBase(), which lets the
+  // object escape, blocks the fold.
+  auto* ext_base = create_publishing_base();
+  auto* poller_type = DexType::make_type("LPoller;");
+  ClassCreator poller_cc(poller_type);
+  poller_cc.set_super(type::java_lang_Object());
+  auto* poller_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LPoller;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )");
+  poller_cc.add_method(poller_ctor);
+  auto* poller_poll = assembler::method_from_string(R"(
+    (method (public) "LPoller;.poll:()V"
+      ((load-param-object v0)
+       (invoke-static () "LFoo;.read:()I")
+       (move-result v1)
+       (sput v1 "LFoo;.seen:I")
+       (return-void)))
+  )");
+  poller_cc.add_method(poller_poll);
+  auto* poller = poller_cc.create();
+  auto* base_type = DexType::make_type("LBase;");
+  ClassCreator base_cc(base_type);
+  base_cc.set_super(ext_base->get_type());
+  auto* base_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (new-instance "LPoller;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LPoller;.<init>:()V")
+       (invoke-virtual (v1) "LPoller;.poll:()V")
+       (return-void)))
+  )");
+  base_cc.add_method(base_ctor);
+  auto* base = base_cc.create();
+
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* seen_ref = DexField::make_field("LFoo;.seen:I");
+  auto* seen_field = seen_ref->make_concrete(ACC_STATIC);
+  m_cc->add_field(seen_field);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, base, poller}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, throwAfterPublishingConstructorBlocksInference) {
+  // class AppBase extends ExtBase {
+  //   AppBase(IOException e) throws IOException {
+  //     super();
+  //     if (e != null) throw e;
+  //   }
+  // }
+  // final class Foo extends AppBase {
+  //   final int count;
+  //   Foo(IOException e) throws IOException { super(e); count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // When AppBase() throws, the caller that catches the exception may call
+  // read(), which reads count from the object that ExtBase() stored: 0. No
+  // call runs after ExtBase(), but the throw hands control to that caller
+  // before count is set.
+  auto* ext_base = create_publishing_base();
+  auto* app_base_type = DexType::make_type("LAppBase;");
+  ClassCreator base_cc(app_base_type);
+  base_cc.set_super(ext_base->get_type());
+  auto* base_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LAppBase;.<init>:(Ljava/io/IOException;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (if-eqz v1 :done)
+       (throw v1)
+       (:done)
+       (return-void)))
+  )");
+  base_cc.add_method(base_ctor);
+  auto* base = base_cc.create();
+
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Ljava/io/IOException;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LAppBase;.<init>:(Ljava/io/IOException;)V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, base}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, volatileReadAfterPublishingConstructorBlocksInference) {
+  // class Gate { volatile boolean ready; }
+  // final class Foo extends ExtBase {
+  //   final int count;
+  //   Foo(Gate gate) { super(); while (!gate.ready) {} count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // Another thread may call read() and then set gate.ready. The constructor
+  // stores 7 only after it reads true from gate.ready. That volatile write
+  // and read order the other thread's read of count before the store, with
+  // no data race, so the read must see 0.
+  auto* base = create_publishing_base();
+  auto* gate_type = DexType::make_type("LGate;");
+  ClassCreator gate_cc(gate_type);
+  gate_cc.set_super(type::java_lang_Object());
+  auto* ready_ref = DexField::make_field("LGate;.ready:Z");
+  auto* ready_field = ready_ref->make_concrete(ACC_PUBLIC | ACC_VOLATILE);
+  gate_cc.add_field(ready_field);
+  auto* gate = gate_cc.create();
+
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LGate;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (:loop)
+       (iget-boolean v1 "LGate;.ready:Z")
+       (move-result-pseudo v2)
+       (if-eqz v2 :loop)
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, gate}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, monitorAfterPublishingConstructorBlocksInference) {
+  // final class Foo extends ExtBase {
+  //   final int count;
+  //   Foo(Object lock) { super(); synchronized (lock) {} count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // Another thread that holds the lock may call read() before it releases
+  // the lock: its read of count happens before the store of 7 and must see 0.
+  auto* base = create_publishing_base();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (monitor-enter v1)
+       (monitor-exit v1)
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       staticFieldReadAfterPublishingConstructorBlocksInference) {
+  // class Holder { static final int LIMIT = compute(); ... }
+  // final class Foo extends ExtBase {
+  //   final int count;
+  //   Foo() { super(); int limit = Holder.LIMIT; count = 7; }
+  //   static int read() { return ((Foo) ExtBase.last).count; }
+  // }
+  // Reading Holder.LIMIT may run Holder's static initializer, which may call
+  // read() while count is still 0.
+  auto* base = create_publishing_base();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (sget "LHolder;.LIMIT:I")
+       (move-result-pseudo v1)
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* read = add_published_count_reader(m_cc.get());
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorInterfaceArgumentNotImplementedBlocksInference) {
+  // External classes:
+  //   public interface Marker {}
+  //   public interface Callback { void read(ExtHolder h); }
+  //   public class ExtHolder {
+  //     public ExtHolder(Marker m) { ((Callback) (Object) m).read(this); }
+  //   }
+  // App classes, Foo compiled against a version of Reader that also
+  // implemented Marker:
+  //   class Reader implements Callback {
+  //     static int seen;
+  //     public void read(ExtHolder h) { seen = ((Foo) h).count; }
+  //   }
+  //   final class Foo extends ExtHolder {
+  //     final int count;
+  //     Foo(Reader r) { super(r); count = 7; }
+  //   }
+  // The verifier accepts the Reader where a Marker is expected, so
+  // ExtHolder() may call Reader.read(), which reads count while it is 0, even
+  // though no class of the app implements Marker.
+  auto* marker_type = DexType::make_type("LMarker;");
+  ClassCreator marker_cc(marker_type);
+  marker_cc.set_super(type::java_lang_Object());
+  marker_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  marker_cc.set_external();
+  marker_cc.create();
+  auto* callback_type = DexType::make_type("LCallback;");
+  ClassCreator callback_cc(callback_type);
+  callback_cc.set_super(type::java_lang_Object());
+  callback_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  callback_cc.set_external();
+  add_external_method(&callback_cc, "LCallback;.read:(LExtHolder;)V",
+                      ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  callback_cc.create();
+  auto* holder_type = DexType::make_type("LExtHolder;");
+  ClassCreator holder_cc(holder_type);
+  holder_cc.set_super(type::java_lang_Object());
+  holder_cc.set_external();
+  add_external_method(&holder_cc, "LExtHolder;.<init>:(LMarker;)V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  auto* holder = holder_cc.create();
+
+  auto* reader_type = DexType::make_type("LReader;");
+  ClassCreator reader_cc(reader_type);
+  reader_cc.set_super(type::java_lang_Object());
+  reader_cc.add_interface(callback_type);
+  create_field_with_zero_value("LReader;.seen:I", &reader_cc);
+  auto* reader_read = assembler::method_from_string(R"(
+    (method (public) "LReader;.read:(LExtHolder;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (check-cast v1 "LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v2)
+       (sput v2 "LReader;.seen:I")
+       (return-void)))
+  )");
+  reader_cc.add_method(reader_read);
+  auto* reader = reader_cc.create();
+
+  m_cc->set_super(holder->get_type());
+  m_cc->set_access(ACC_PUBLIC | ACC_FINAL);
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LReader;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0 v1) "LExtHolder;.<init>:(LMarker;)V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader_read->get_code());
+
+  run({reader, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader_read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, missingSuperclassDefinitionBlocksInference) {
+  // class Foo extends MissingBase {  // MissingBase has no definition; its
+  //   static int observed;           // constructor may call hook()
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void hook() { observed = count; }  // count is 0
+  // }
+  auto* missing_base_type = DexType::make_type("LMissingBase;");
+  m_cc->set_super(missing_base_type);
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LMissingBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorBelowMissingSuperclassBlocksInference) {
+  // class Foo extends HashMap {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); describe(this); count = 7; }
+  //   static void describe(Object o) { o.toString(); }
+  //   public String toString() { observed = count; return null; }
+  // }
+  // HashMap's superclass AbstractMap is missing from the input, so the class
+  // definitions do not show that a Foo is an Object. The check then counts
+  // Object and every class or interface that is not part of the app as a
+  // possible supertype of Foo. So describe()'s call of Object.toString()
+  // counts as a possible call on the object; at run time it can run
+  // Foo.toString() while count is still 0. The call of HashMap() also blocks
+  // the fold: Redex has no body for it and cannot rule out a callback.
+  auto* hash_map_type = DexType::make_type("Ljava/util/HashMap;");
+  ClassCreator hash_map_cc(hash_map_type);
+  auto* abstract_map_type = DexType::make_type("Ljava/util/AbstractMap;");
+  hash_map_cc.set_super(abstract_map_type);
+  hash_map_cc.set_external();
+  add_external_method(&hash_map_cc, "Ljava/util/HashMap;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  auto* hash_map = hash_map_cc.create();
+
+  m_cc->set_super(hash_map->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/util/HashMap;.<init>:()V")
+       (invoke-static (v0) "LFoo;.describe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_describe = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.describe:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (invoke-virtual (v0) "Ljava/lang/Object;.toString:()Ljava/lang/String;")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_describe);
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(to_string->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(to_string->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       allowlistedAppConstructorBelowMissingSuperclassBlocksInference) {
+  // class Bar extends Missing { Bar() { super(); } }
+  // class Foo extends Bar {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); describe(this); count = 7; }
+  //   static void describe(Object o) { o.toString(); }
+  //   public String toString() { observed = count; return null; }
+  // }
+  // Like externalConstructorBelowMissingSuperclassBlocksInference, but the
+  // superclass missing from the input is above an app class, and the config
+  // allowlists `<init>`, so the check skips Bar() and the call of Missing's
+  // constructor in it. Counting Object as a possible supertype of Foo is what
+  // makes the check follow describe()'s call of Object.toString(), which runs
+  // Foo.toString() while count is still 0.
+  auto* missing_type = DexType::make_type("LMissing;");
+  ClassCreator bar_cc(DexType::make_type("LBar;"));
+  bar_cc.set_super(missing_type);
+  bar_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LBar;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LMissing;.<init>:()V")
+       (return-void)))
+  )"));
+  auto* bar = bar_cc.create();
+
+  m_cc->set_super(bar->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LBar;.<init>:()V")
+       (invoke-static (v0) "LFoo;.describe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.describe:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (invoke-virtual (v0) "Ljava/lang/Object;.toString:()Ljava/lang/String;")
+       (return-void)))
+  )"));
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(to_string->get_code());
+
+  run({bar, cls}, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"<init>"});
+
+  EXPECT_EQ(assembler::to_s_expr(to_string->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, externalCallbackFromConstructorBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { observed = ExtHelper.runNow(this, new Reader()); count = 7; }
+  // }
+  // class Reader implements ExtCallback {
+  //   public int read(Object value) { return ((Foo) value).count; }  // 0
+  // }
+  // ExtCallback and ExtHelper are external classes; runNow(value, callback)
+  // returns callback.read(value).
+  auto [reader, read] = create_external_callback_classes();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (invoke-static (v0 v1) "LExtHelper;.runNow:(Ljava/lang/Object;LExtCallback;)I")
+       (move-result v2)
+       (sput v2 "LFoo;.observed:I")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalCallReceivingObjectAsMissingInterfaceBlocksInference) {
+  // class Foo implements MissingRunnable {  // MissingRunnable has no
+  //   static int observed;                  // definition
+  //   final int count;
+  //   Foo() { ExtHelper.start(this); count = 7; }
+  //   public void run() { observed = count; }  // 0
+  // }
+  // ExtHelper is an external class; start(ExtRunnable runnable) may call
+  // runnable.run(). ExtRunnable is not a type the object is known to have,
+  // but the constructor passes the object to start().
+  auto* helper_type = DexType::make_type("LExtHelper;");
+  ClassCreator helper_cc(helper_type);
+  helper_cc.set_super(type::java_lang_Object());
+  helper_cc.set_external();
+  add_external_method(&helper_cc, "LExtHelper;.start:(LExtRunnable;)V",
+                      ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  helper_cc.create();
+
+  auto* missing_runnable_type = DexType::make_type("LMissingRunnable;");
+  m_cc->add_interface(missing_runnable_type);
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LExtHelper;.start:(LExtRunnable;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* run_method = assembler::method_from_string(R"(
+    (method (public) "LFoo;.run:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(run_method);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(run_method->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(run_method->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, nativeMethodReceivingObjectBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { nativeSetup(); count = 7; }
+  //   private native void nativeSetup();  // JNI may read count: 0
+  // }
+  add_count_field();
+  auto* native_setup_ref = DexMethod::make_method("LFoo;.nativeSetup:()V");
+  auto* native_setup_method = native_setup_ref->make_concrete(
+      ACC_PRIVATE | ACC_NATIVE, /* is_virtual */ false);
+  m_cc->add_method(native_setup_method);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-direct (v0) "LFoo;.nativeSetup:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, allowlistedExternalCallAllowsInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { ExtInjector.injectMe(this); count = 7; }
+  // }
+  // ExtInjector is an external class. The config allowlists injectMe, which
+  // tells Redex that the call reads no field of Foo, so Redex folds the read
+  // in getCount to 7.
+  auto* injector_type = DexType::make_type("LExtInjector;");
+  ClassCreator injector_cc(injector_type);
+  injector_cc.set_super(type::java_lang_Object());
+  injector_cc.set_external();
+  add_external_method(&injector_cc,
+                      "LExtInjector;.injectMe:(Ljava/lang/Object;)V",
+                      ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  injector_cc.create();
+
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LExtInjector;.injectMe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"injectMe"});
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, unresolvedAllowlistedCallBlocksInference) {
+  // Like allowlistedExternalCallAllowsInference, but MissingInjector has no
+  // definition, so the call does not resolve and the allowlist cannot apply.
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LMissingInjector;.injectMe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"injectMe"});
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, allowlistedExternalConstructorBlocksInference) {
+  // class Foo extends Exception {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public Throwable fillInStackTrace() { observed = count; return this; }
+  // }
+  // Like fillInStackTraceOverrideBlocksInference, but the config allowlists
+  // `<init>`. Exception() still lets the object escape: the config does not
+  // exempt a constructor Redex has no code for.
+  auto* exception = create_exception_classes();
+  m_cc->set_super(exception->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Exception;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* fill = assembler::method_from_string(R"(
+    (method (public) "LFoo;.fillInStackTrace:()Ljava/lang/Throwable;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-object v0)))
+  )");
+  m_cc->add_method(fill);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(fill->get_code());
+
+  run({cls}, /* xstores */ nullptr, /* create_init_class_insns */ false,
+      {"<init>"});
+
+  EXPECT_EQ(assembler::to_s_expr(fill->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, externalCallbackFromCalledMethodBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { init(this); count = 7; }
+  //   static void init(Foo foo) {
+  //     observed = ExtHelper.runNow(foo, new Reader());
+  //   }
+  // }
+  // class Reader implements ExtCallback {
+  //   public int read(Object value) { return ((Foo) value).count; }  // 0
+  // }
+  // Like externalCallbackFromConstructorBlocksInference, but the external call
+  // is in a method that the constructor calls, where its Object parameter
+  // may hold the object.
+  auto [reader, read] = create_external_callback_classes();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.init:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_init = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.init:(LFoo;)V"
+      ((load-param-object v0)
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (invoke-static (v0 v1) "LExtHelper;.runNow:(Ljava/lang/Object;LExtCallback;)I")
+       (move-result v2)
+       (sput v2 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_init);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, externalCallWithoutObjectInCalleeAllowsInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { init(this); count = 7; }
+  //   static void init(Foo foo) { ExtLog.v("init"); }
+  // }
+  // ExtLog is an external class. v(String) cannot receive the object, so every
+  // read of count sees 7.
+  auto* log_type = DexType::make_type("LExtLog;");
+  ClassCreator log_cc(log_type);
+  log_cc.set_super(type::java_lang_Object());
+  log_cc.set_external();
+  add_external_method(&log_cc, "LExtLog;.v:(Ljava/lang/String;)V",
+                      ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  log_cc.create();
+
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.init:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_init = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.init:(LFoo;)V"
+      ((load-param-object v0)
+       (const-string "init")
+       (move-result-pseudo-object v1)
+       (invoke-static (v1) "LExtLog;.v:(Ljava/lang/String;)V")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_init);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, savedObjectReadThroughInheritedMethodBlocksInference) {
+  // class Base {
+  //   static Foo saved;
+  //   static int observed;
+  //   void describe() { observed = saved.count; }  // runs inside Foo(): 0
+  // }
+  // class Other extends Base {}
+  // class Foo extends Base {
+  //   final int count;
+  //   Foo(Other other) { helper(this, other); count = 7; }
+  //   static void helper(Foo foo, Other other) {
+  //     Base.saved = foo;
+  //     other.describe();
+  //   }
+  // }
+  // other.describe() cannot run on the object, but it resolves to the
+  // inherited Base.describe(), which reads the object through Base.saved.
+  auto* base_type = DexType::make_type("LBase;");
+  ClassCreator base_cc(base_type);
+  base_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBase;.saved:LFoo;", &base_cc);
+  create_field_with_zero_value("LBase;.observed:I", &base_cc);
+  auto* base_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )");
+  base_cc.add_method(base_ctor);
+  auto* describe = assembler::method_from_string(R"(
+    (method (public) "LBase;.describe:()V"
+      ((load-param-object v0)
+       (sget-object "LBase;.saved:LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LBase;.observed:I")
+       (return-void)))
+  )");
+  base_cc.add_method(describe);
+  auto* base = base_cc.create();
+  auto* other_type = DexType::make_type("LOther;");
+  ClassCreator other_cc(other_type);
+  other_cc.set_super(base->get_type());
+  auto* other = other_cc.create();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LOther;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "LBase;.<init>:()V")
+       (invoke-static (v0 v1) "LFoo;.helper:(LFoo;LOther;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_helper = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.helper:(LFoo;LOther;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (sput-object v0 "LBase;.saved:LFoo;")
+       (invoke-virtual (v1) "LOther;.describe:()V")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_helper);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(describe->get_code());
+
+  run({base, other, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(describe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       calleeWithoutObjectParameterExcludedFromOptimizationBlocksInference) {
+  // class Foo {
+  //   static Foo saved;
+  //   static int observed;
+  //   final int count;
+  //   Foo() { save(this); count = 7; }
+  //   static void save(Foo foo) { saved = foo; peek(); }
+  //   static void peek() { observed = saved.count; }  // 0
+  // }
+  // peek() is excluded from optimization, so the code that runs may differ
+  // from the body Redex sees. It takes no parameter that can hold the
+  // object, but it may still read the object through saved.
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:LFoo;", m_cc.get());
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.save:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_save = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.save:(LFoo;)V"
+      ((load-param-object v0)
+       (sput-object v0 "LFoo;.saved:LFoo;")
+       (invoke-static () "LFoo;.peek:()V")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_save);
+  auto* peek = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.peek:()V"
+      ((sget-object "LFoo;.saved:LFoo;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v0)
+       (sput v0 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  peek->rstate.set_no_optimizations();
+  m_cc->add_method(peek);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, fillInStackTraceOverrideBlocksInference) {
+  // class Foo extends Exception {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public Throwable fillInStackTrace() { observed = count; return this; }
+  // }
+  // Throwable's constructor calls fillInStackTrace(), where count is still 0.
+  auto* exception = create_exception_classes();
+  m_cc->set_super(exception->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Exception;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* fill = assembler::method_from_string(R"(
+    (method (public) "LFoo;.fillInStackTrace:()Ljava/lang/Throwable;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-object v0)))
+  )");
+  m_cc->add_method(fill);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(fill->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(fill->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, subclassOverrideOfExternalMethodBlocksInference) {
+  // class Foo extends Exception {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  // }
+  // class Sub extends Foo {
+  //   static int observed;
+  //   public Throwable fillInStackTrace() { observed = count; return this; }
+  // }
+  // Building a Sub runs Foo(), whose superclass constructor calls
+  // Sub.fillInStackTrace(), where count is still 0.
+  auto* exception = create_exception_classes();
+  m_cc->set_super(exception->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Exception;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  auto* sub_type = DexType::make_type("LSub;");
+  ClassCreator sub_cc(sub_type);
+  sub_cc.set_super(cls->get_type());
+  create_field_with_zero_value("LSub;.observed:I", &sub_cc);
+  auto* sub_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LSub;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LFoo;.<init>:()V")
+       (return-void)))
+  )");
+  sub_cc.add_method(sub_ctor);
+  auto* fill = assembler::method_from_string(R"(
+    (method (public) "LSub;.fillInStackTrace:()Ljava/lang/Throwable;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LSub;.observed:I")
+       (return-object v0)))
+  )");
+  sub_cc.add_method(fill);
+  auto* sub = sub_cc.create();
+  const auto original = assembler::to_s_expr(fill->get_code());
+
+  run({cls, sub}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(fill->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, implementedAbstractExternalMethodBlocksInference) {
+  // class Foo extends ExtList {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public int size() { observed = count; return 0; }
+  // }
+  // ExtList is an external class with an abstract size(), which its constructor
+  // may call, like AbstractList's subclasses that call size(); count is
+  // still 0 there.
+  auto* list_type = DexType::make_type("LExtList;");
+  ClassCreator list_cc(list_type);
+  list_cc.set_super(type::java_lang_Object());
+  list_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  list_cc.set_external();
+  add_external_method(&list_cc, "LExtList;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(&list_cc, "LExtList;.size:()I", ACC_PUBLIC | ACC_ABSTRACT,
+                      /* is_virtual */ true);
+  auto* list = list_cc.create();
+
+  m_cc->set_super(list->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtList;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* size = assembler::method_from_string(R"(
+    (method (public) "LFoo;.size:()I"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return v1)))
+  )");
+  m_cc->add_method(size);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(size->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(size->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       interfaceMethodImplementedThroughExternalSuperclassBlocksInference) {
+  // interface ExtListener { void onEvent(); }
+  // abstract class ExtWidget implements ExtListener { ExtWidget() {...} }
+  // class Foo extends ExtWidget {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void onEvent() { observed = count; }
+  // }
+  // ExtListener and ExtWidget are external types. ExtWidget's constructor may
+  // register the object as a listener that other code notifies at once; count
+  // is still 0 then. Foo itself names no external interface.
+  auto* listener_type = DexType::make_type("LExtListener;");
+  ClassCreator listener_cc(listener_type);
+  listener_cc.set_super(type::java_lang_Object());
+  listener_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  listener_cc.set_external();
+  add_external_method(&listener_cc, "LExtListener;.onEvent:()V",
+                      ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  auto* listener = listener_cc.create();
+
+  auto* widget_type = DexType::make_type("LExtWidget;");
+  ClassCreator widget_cc(widget_type);
+  widget_cc.set_super(type::java_lang_Object());
+  widget_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  widget_cc.add_interface(listener->get_type());
+  widget_cc.set_external();
+  add_external_method(&widget_cc, "LExtWidget;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  auto* widget = widget_cc.create();
+
+  m_cc->set_super(widget->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtWidget;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* on_event = assembler::method_from_string(R"(
+    (method (public) "LFoo;.onEvent:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(on_event);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(on_event->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(on_event->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       missingInterfaceOfSubclassOfExternalClassBlocksInference) {
+  // class Foo extends ExtBase implements MissingListener {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void onEvent() { observed = count; }
+  // }
+  // MissingListener is an interface missing from the input. ExtBase's
+  // constructor may call onEvent() through it, where count is still 0, and the
+  // method override graph cannot link Foo.onEvent() to it.
+  auto* ext = create_external_base();
+  m_cc->set_super(ext->get_type());
+  auto* missing_listener_type = DexType::make_type("LMissingListener;");
+  m_cc->add_interface(missing_listener_type);
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* on_event = assembler::method_from_string(R"(
+    (method (public) "LFoo;.onEvent:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(on_event);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(on_event->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(on_event->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorReceivingObjectAsArgumentBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { new ExtRunner(this, new Reader()); count = 7; }
+  // }
+  // class Reader implements ExtCallback {
+  //   public int read(Object value) { return ((Foo) value).count; }  // 0
+  // }
+  // ExtRunner is an external class whose constructor
+  // `ExtRunner(Object value, ExtCallback callback)` calls
+  // callback.read(value). Foo overrides no external method, but the object
+  // reaches ExtRunner's constructor as an argument, not as its receiver, so
+  // that constructor can hand it to app code of another class.
+  auto [reader, read] = create_external_callback_classes();
+  auto* runner_type = DexType::make_type("LExtRunner;");
+  ClassCreator runner_cc(runner_type);
+  runner_cc.set_super(type::java_lang_Object());
+  runner_cc.set_external();
+  add_external_method(&runner_cc,
+                      "LExtRunner;.<init>:(Ljava/lang/Object;LExtCallback;)V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  runner_cc.create();
+
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (new-instance "LExtRunner;")
+       (move-result-pseudo-object v2)
+       (invoke-direct (v2 v0 v1) "LExtRunner;.<init>:(Ljava/lang/Object;LExtCallback;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(read->get_code());
+
+  run({cls, reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, externalConstructorStoringObjectBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() {
+  //     ExtBox box = new ExtBox(this);
+  //     ((Foo) box.get()).observe();
+  //     count = 7;
+  //   }
+  //   void observe() { observed = count; }  // 0
+  // }
+  // ExtBox is an external class like AtomicReference: its constructor
+  // `ExtBox(Object value)` stores value, and get() returns it. No class gives
+  // the constructor app code to run, but the object reaches it as an argument,
+  // not as its receiver, and the box hands the object back to Foo.observe().
+  auto* box_type = DexType::make_type("LExtBox;");
+  ClassCreator box_cc(box_type);
+  box_cc.set_super(type::java_lang_Object());
+  box_cc.set_external();
+  add_external_method(&box_cc, "LExtBox;.<init>:(Ljava/lang/Object;)V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(&box_cc, "LExtBox;.get:()Ljava/lang/Object;", ACC_PUBLIC,
+                      /* is_virtual */ true);
+  box_cc.create();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (new-instance "LExtBox;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1 v0) "LExtBox;.<init>:(Ljava/lang/Object;)V")
+       (invoke-virtual (v1) "LExtBox;.get:()Ljava/lang/Object;")
+       (move-result-object v2)
+       (check-cast v2 "LFoo;")
+       (move-result-pseudo-object v2)
+       (invoke-virtual (v2) "LFoo;.observe:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* observe = assembler::method_from_string(R"(
+    (method (public) "LFoo;.observe:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorArgumentOverridingExternalMethodBlocksInference) {
+  // class Foo extends ExtTask {
+  //   final int count;
+  //   Foo() { super(new Reader()); count = 7; }
+  // }
+  // class Reader extends ExtReader {
+  //   public int read(Object value) { return ((Foo) value).count; }  // 0
+  // }
+  // ExtReader and ExtTask are external classes: ExtReader declares an abstract
+  // `int read(Object value)`, and ExtTask's constructor `ExtTask(ExtReader
+  // reader)` calls reader.read(this). Foo overrides no external method, but
+  // the argument may be a Reader, whose read() implements an external method,
+  // so ExtTask's constructor can run app code that reads count before it is
+  // set.
+  auto classes = create_reader_classes("LExtTask;.<init>:(LExtReader;)V");
+
+  m_cc->set_super(classes.task->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (invoke-direct (v0 v1) "LExtTask;.<init>:(LExtReader;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(classes.read->get_code());
+
+  run({cls, classes.reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(classes.read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       arrayArgumentElementOverridingExternalMethodBlocksInference) {
+  // class Foo extends ExtTask {
+  //   final int count;
+  //   Foo() { super(new ExtReader[] {new Reader()}); count = 7; }
+  // }
+  // Like externalConstructorArgumentOverridingExternalMethodBlocksInference,
+  // but ExtTask's constructor `ExtTask(ExtReader[] readers)` calls read(this)
+  // on each element. Code of external classes can reach the elements of an
+  // array it is given, so the array may give it a Reader, whose read()
+  // implements an external method and reads count before it is set.
+  auto classes = create_reader_classes("LExtTask;.<init>:([LExtReader;)V");
+
+  m_cc->set_super(classes.task->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (const v2 1)
+       (new-array v2 "[LExtReader;")
+       (move-result-pseudo-object v3)
+       (const v2 0)
+       (aput-object v1 v3 v2)
+       (invoke-direct (v0 v3) "LExtTask;.<init>:([LExtReader;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(classes.read->get_code());
+
+  run({cls, classes.reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(classes.read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, arrayPassedAsSerializableArgumentBlocksInference) {
+  // class Foo extends ExtTask {
+  //   final int count;
+  //   Foo() { super(new ExtReader[] {new Reader()}); count = 7; }
+  // }
+  // Like arrayArgumentElementOverridingExternalMethodBlocksInference, but the
+  // constructor is `ExtTask(Serializable value)`. An array is a Serializable,
+  // so a Serializable argument may be an array, whose elements may be
+  // instances of any class, a Reader among them.
+  auto* serializable_type = DexType::make_type("Ljava/io/Serializable;");
+  ClassCreator serializable_cc(serializable_type);
+  serializable_cc.set_super(type::java_lang_Object());
+  serializable_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  serializable_cc.set_external();
+  serializable_cc.create();
+  auto classes =
+      create_reader_classes("LExtTask;.<init>:(Ljava/io/Serializable;)V");
+
+  m_cc->set_super(classes.task->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (new-instance "LReader;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LReader;.<init>:()V")
+       (const v2 1)
+       (new-array v2 "[LExtReader;")
+       (move-result-pseudo-object v3)
+       (const v2 0)
+       (aput-object v1 v3 v2)
+       (invoke-direct (v0 v3) "LExtTask;.<init>:(Ljava/io/Serializable;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(classes.read->get_code());
+
+  run({cls, classes.reader}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(classes.read->get_code()), original);
+}
+
+// Like FinalInlineTest, but java.lang.Object declares no constructor, so a
+// call of `Object()` does not resolve.
+struct FinalInlineWithoutObjectConstructorTest : public FinalInlineTest {
+  void SetUp() override {
+    create_object_class();
+    auto* foo_type = DexType::make_type("LFoo;");
+    m_cc = std::make_unique<ClassCreator>(foo_type);
+    m_cc->set_super(type::java_lang_Object());
+  }
+};
+
+TEST_F(FinalInlineWithoutObjectConstructorTest,
+       unresolvedObjectConstructorAllowsInference) {
+  // Like objectConstructorAllowsInferenceDespiteOverrides, but `Object()` does
+  // not resolve. The check recognizes it by its method reference, so every
+  // read of count still sees 7.
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, objectConstructorAllowsInferenceDespiteOverrides) {
+  // class Foo {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public String toString() { observed = count; return null; }
+  // }
+  // Foo overrides Object.toString(), but Object's constructor runs no code, so
+  // every read of count sees 7.
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
 }

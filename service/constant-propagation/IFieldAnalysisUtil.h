@@ -67,25 +67,27 @@ UnorderedSet<const DexType*> gather_classes_with_skipped_constructors(
 // include calls that do not resolve, calls whose inherited implementation is
 // unknown because a superclass or interface has no definition, calls to methods
 // without code or excluded from optimization, and invoke-custom and
-// invoke-polymorphic calls. In methods called by the constructor, Redex
-// does not track values. It always checks direct and static calls to methods
-// with code. It checks any other call when a parameter type at the call site
-// could hold the object, directly or inside an array. It also checks a direct,
-// virtual, interface or super call when the object may be an instance of the
-// class that declares the resolved method or, if the call does not resolve,
-// of the class it names. A checked call to a method excluded from optimization
-// rules out every field, unless the method is skipped as described below. The
-// object may be an instance of its class, a superclass, a known subclass, or an
-// interface that the class definitions show one of these implements. If one
-// of those superclasses is missing from the input, it may also be an instance
-// of `Object` or of any class or interface that is not part of the app. A type
+// invoke-polymorphic calls. In the constructor, a call that may receive the
+// object may also return it, or an array that holds it, unless the return type
+// rules that out. Such a result counts as the object, but a value loaded from a
+// returned array does not. In methods called by the constructor, Redex does not
+// track values. It always checks direct and static calls to methods with code.
+// It checks any other call when a parameter type at the call site could hold
+// the object, directly or inside an array. It also checks a direct, virtual,
+// interface or super call when the object may be an instance of the class that
+// declares the resolved method or, if the call does not resolve, of the class
+// it names. A checked call to a method excluded from optimization rules out
+// every field, unless the method is skipped as described below. The object may
+// be an instance of its class, a superclass, a known subclass, or an interface
+// that the class definitions show one of these implements. If one of those
+// superclasses is missing from the input, it may also be an instance of
+// `Object` or of any class or interface that is not part of the app. A type
 // could hold the object if the object may be an instance of it, if it is
 // missing from the input, or if it is an interface (the verifier accepts any
-// reference where an interface is expected). A reference that a called method
-// returns is not taken to be the object. A call of `Object`'s constructor
-// reads no field: Redex relies on it running no code (jvm_rules.md). A
-// resolved method named in `allowlist_method_names` is skipped whole, calls
-// included, unless it is a constructor Redex has no code for.
+// reference where an interface is expected). A call of `Object`'s constructor
+// reads no field: Redex relies on it running no code (jvm_rules.md). A resolved
+// method named in `allowlist_method_names` is skipped whole, calls included,
+// unless it is a constructor Redex has no code for.
 EligibleIfields gather_safely_inferable_ifield_candidates(
     const Scope& scope,
     const UnorderedSet<const DexField*>& candidate_ifields,

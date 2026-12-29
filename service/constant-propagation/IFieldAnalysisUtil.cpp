@@ -369,20 +369,32 @@ bool may_have_this_type(const ThisTypes& this_types, const DexType* type) {
 }
 
 /**
- * Fixpoint analysis to track register that may hold "this" object, so that we
- * can use this info to find methods that are invoked on "this" object.
+ * Tracks the registers that may hold "this", the object under construction,
+ * or an array that holds it. collect_invokes_on_this() returns the calls that
+ * may receive such a value, or std::nullopt when the method may store such a
+ * value in a field or an array.
  * TODO(suree404): Switch to use existed LocalPointerAnalysis.
  */
 class ThisObjectAnalysis final
     : public sparta::MonotonicFixpointIterator<cfg::GraphInterface,
                                                ThisEnvironment> {
  public:
+  /**
+   * The parameter in this_param_reg holds "this", and this_types holds the
+   * types that "this" may have (DispatchTargets::this_types()). A method call
+   * that may receive "this", or an array that holds it, may return "this" or
+   * such an array, unless its return type rules that out (see
+   * may_have_this_type). A value loaded from such an array is not taken to be
+   * "this".
+   */
   explicit ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
                               const DexMethod* method,
-                              size_t this_param_reg)
+                              size_t this_param_reg,
+                              const ThisTypes& this_types)
       : MonotonicFixpointIterator(*cfg, cfg->num_blocks()),
         m_method(method),
-        m_this_param_reg(this_param_reg) {}
+        m_this_param_reg(this_param_reg),
+        m_this_types(this_types) {}
   void analyze_node(const NodeId& node, ThisEnvironment* env) const override {
     for (auto& mie : InstructionIterable(*node)) {
       analyze_instruction(mie.insn, env);
@@ -463,18 +475,31 @@ class ThisObjectAnalysis final
       env->set(RESULT_REGISTER, env->get(insn->src(0)));
       break;
     }
-    case IOPCODE_MOVE_RESULT_PSEUDO_OBJECT: {
+    case IOPCODE_MOVE_RESULT_PSEUDO_OBJECT:
+    case OPCODE_MOVE_RESULT_OBJECT: {
       env->set(insn->dest(), env->get(RESULT_REGISTER));
       break;
     }
     default: {
+      if (opcode::is_a_method_invoke(insn->opcode()) &&
+          may_have_this_type(m_this_types,
+                             insn->get_method()->get_proto()->get_rtype()) &&
+          std::any_of(insn->srcs().begin(), insn->srcs().end(), [&](auto src) {
+            auto this_info = env->get(src).get_constant();
+            return !this_info || *this_info;
+          })) {
+        env->set(RESULT_REGISTER, ThisDomain::top());
+        break;
+      }
       default_case();
       break;
     }
     }
   }
+
   const DexMethod* m_method;
   size_t m_this_param_reg;
+  const ThisTypes& m_this_types;
 };
 } // namespace check_this
 
@@ -653,7 +678,7 @@ class EarlyReadFinder {
   void visit_constructor(const DexMethod* ctor) {
     const auto& cfg = ctor->get_code()->cfg();
     check_this::ThisObjectAnalysis fixpoint(
-        &cfg, ctor, cfg.get_first_param_instruction()->dest());
+        &cfg, ctor, cfg.get_first_param_instruction()->dest(), m_this_types);
     fixpoint.run(check_this::ThisEnvironment());
     // Only check on methods called with this object as arguments. They
     // include the superclass constructor and any constructor that gets

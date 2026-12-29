@@ -39,7 +39,8 @@ struct ThisTypes {
  * of a given class, which `this` is in that class's constructor, the call can
  * also run the implementation the class inherits, or an override declared in
  * the class, in one of its subclasses, or as a default method of an interface
- * that one of them implements.
+ * that one of them implements. When the receiver may be another object, the
+ * call can run any override of the method it resolves to.
  */
 class DispatchTargets {
  public:
@@ -61,15 +62,23 @@ class DispatchTargets {
   // not (see check_this::may_be_instance_of).
   const ThisTypes& this_types() const { return m_this_types; }
 
-  // Calls `f` on each method other than `callee` that `insn`, which resolves to
-  // `callee`, may run on an instance of the class.
+  // Whether `insn` may run a method other than the one it resolves to.
+  static bool dispatches(const IRInstruction* insn) {
+    auto op = insn->opcode();
+    return op == OPCODE_INVOKE_VIRTUAL || op == OPCODE_INVOKE_INTERFACE;
+  }
+
+  // Calls `f` on each method other than `callee` that `insn` may run; `insn`
+  // resolves to `callee`. These are the methods that can run on an instance
+  // of the class. When `any_receiver` is set, the receiver may be another
+  // object, so they also include every non-abstract override of `callee`.
+  // `f` gets nullptr when the class's inherited implementation is unknown.
   template <typename F>
   void for_each_other_target(const IRInstruction* insn,
                              const DexMethod* callee,
+                             bool any_receiver,
                              const F& f) const {
-    auto op = insn->opcode();
-    if (callee == nullptr ||
-        (op != OPCODE_INVOKE_VIRTUAL && op != OPCODE_INVOKE_INTERFACE)) {
+    if (callee == nullptr || !dispatches(insn)) {
       return;
     }
     for_each_inherited_implementation(callee, [&](const DexMethod* method) {
@@ -77,6 +86,10 @@ class DispatchTargets {
         f(method);
       }
     });
+    if (any_receiver) {
+      for_each_other_target_on_any_receiver(callee, f);
+      return;
+    }
     // Abstract methods never run.
     method_override_graph::all_overriding_methods(
         m_graph,
@@ -112,6 +125,34 @@ class DispatchTargets {
         [&](const DexMethod* method) {
           if (!is_abstract(method) && m_graph.get_node(method).is_interface &&
               is_implemented_in_hierarchy(method->get_class())) {
+            f(method);
+          }
+          return true;
+        },
+        /* include_interfaces */ true);
+  }
+
+  // Calls `f` on each non-abstract override of `callee` in the override graph,
+  // any of which may run when the receiver may be another object. Relies on L10
+  // (specbreaker.md): no type missing from the input extends or implements a
+  // class or interface of the app, so a type missing from the input cannot
+  // override a method of the app. The override graph follows only the classes
+  // in the analysis's scope and their supertypes, so it can miss overrides in
+  // external classes and interfaces that are not among them. This check assumes
+  // that no such external class or interface overrides a method of the app. A
+  // proxy can implement an app interface at run time (B09). Walking the known
+  // overrides of that interface method does not follow the proxy's call to its
+  // handler. For a method that allowlist_method_names does not name,
+  // visit_method treats an abstract declaration as unknown and checks the body
+  // of an optimizable default method.
+  template <typename F>
+  void for_each_other_target_on_any_receiver(const DexMethod* callee,
+                                             const F& f) const {
+    method_override_graph::all_overriding_methods(
+        m_graph,
+        callee,
+        [&](const DexMethod* method) {
+          if (!is_abstract(method)) {
             f(method);
           }
           return true;
@@ -533,7 +574,11 @@ class EarlyReadFinder {
       return true;
     }
     // A callee that did not resolve makes visit_method give up on the class.
-    return visit_dispatch_targets(insn, callee);
+    // When a parameter type of the call may hold the object, the object may
+    // arrive as an argument, as in `w.observe(this)`. The receiver may then be
+    // another object, so any override may run.
+    return visit_dispatch_targets(insn, callee,
+                                  /* any_receiver */ args_may_be_this);
   }
 
   /**
@@ -635,14 +680,27 @@ class EarlyReadFinder {
  private:
   /**
    * Visits the callee of the invoke instruction, and the other methods that
-   * it may dispatch to on an instance of ifield_cls. Returns false if all
-   * ifields are excluded - no need to check further.
+   * it may dispatch to on an instance of ifield_cls or, when any_receiver is
+   * set, on any receiver. Returns false if all ifields are excluded - no need
+   * to check further.
    */
   bool visit_dispatch_targets(const IRInstruction* insn,
-                              const DexMethod* callee) {
+                              const DexMethod* callee,
+                              bool any_receiver) {
     bool keep_going = visit_method(callee);
+    // Visit the other targets once for each callee and value of any_receiver,
+    // because they depend on nothing else. The callee is marked before the
+    // walk starts, which also ends recursion: a recursive call that finds it
+    // marked returns at once. This walk still visits the remaining targets
+    // unless every field is already excluded.
+    auto& dispatched =
+        any_receiver ? m_dispatched_on_any_receiver : m_dispatched_on_this;
+    if (!DispatchTargets::dispatches(insn) ||
+        !dispatched.insert(callee).second) {
+      return keep_going;
+    }
     m_dispatch_targets.for_each_other_target(
-        insn, callee, [&](const DexMethod* target) {
+        insn, callee, any_receiver, [&](const DexMethod* target) {
           keep_going = keep_going && visit_method(target);
         });
     return keep_going;
@@ -663,6 +721,11 @@ class EarlyReadFinder {
   // DispatchTargets::this_types()).
   const ThisTypes& m_this_types;
   UnorderedSet<const DexMethod*> m_visited;
+  // The callees whose other targets visit_dispatch_targets has started to
+  // visit for a call on an instance of ifield_cls or of a subclass.
+  UnorderedSet<const DexMethod*> m_dispatched_on_this;
+  // The same, for a call whose receiver may be another object.
+  UnorderedSet<const DexMethod*> m_dispatched_on_any_receiver;
 };
 
 /**
@@ -714,8 +777,8 @@ InsertOnlyConcurrentSet<DexField*> get_ifields_read_in_callees(
   });
   walk::parallel::classes(
       relevant_classes,
-      [&return_ifields, &override_graph, &hierarchy, &allowlist_method_names](
-          DexClass* cls) {
+      [&return_ifields, &override_graph, &hierarchy,
+       &allowlist_method_names](DexClass* cls) {
         auto* ctor = cls->get_ctors().front();
         auto* code = ctor->get_code();
         always_assert(code != nullptr);

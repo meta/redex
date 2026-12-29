@@ -7816,6 +7816,141 @@ TEST_F(FinalInlineTest, savedObjectReadThroughInheritedMethodBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(describe->get_code()), original);
 }
 
+TEST_F(FinalInlineTest, overrideInOtherClassReceivingObjectBlocksInference) {
+  // class Helper { void take(Foo foo) {} }
+  // class Helper2 extends Helper {
+  //   void take(Foo foo) { Foo.observed = foo.count; }  // runs inside Foo(): 0
+  // }
+  // class Foo {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { Helper h = new Helper2(); h.take(this); count = 7; }
+  // }
+  // h.take(this) runs Helper2.take() on h. Helper2 is not one of the types
+  // the Foo may have; the Foo arrives as the argument.
+  ClassCreator helper_cc(DexType::make_type("LHelper;"));
+  helper_cc.set_super(type::java_lang_Object());
+  helper_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LHelper;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )"));
+  helper_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LHelper;.take:(LFoo;)V"
+      ((load-param-object v0) (load-param-object v1) (return-void)))
+  )"));
+  auto* helper = helper_cc.create();
+  ClassCreator helper2_cc(DexType::make_type("LHelper2;"));
+  helper2_cc.set_super(helper->get_type());
+  helper2_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LHelper2;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LHelper;.<init>:()V")
+       (return-void)))
+  )"));
+  auto* take = assembler::method_from_string(R"(
+    (method (public) "LHelper2;.take:(LFoo;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v2)
+       (sput v2 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  helper2_cc.add_method(take);
+  auto* helper2 = helper2_cc.create();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (new-instance "LHelper2;")
+       (move-result-pseudo-object v1)
+       (invoke-direct (v1) "LHelper2;.<init>:()V")
+       (invoke-virtual (v1 v0) "LHelper;.take:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(take->get_code());
+
+  run({helper, helper2, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(take->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, overrideOnParameterReceivingObjectBlocksInference) {
+  // class Worker { void observe(Object o) {} }
+  // class ReadingWorker extends Worker {
+  //   void observe(Object o) { Foo.observed = ((Foo) o).count; }
+  // }
+  // class Foo {
+  //   static int observed;
+  //   final int count;
+  //   Foo(Worker w) { w.observe(this); count = 7; }
+  // }
+  // `new Foo(new ReadingWorker())` observes the Foo while its count is still
+  // 0. The receiver w is a parameter, so any override of Worker.observe() may
+  // run.
+  ClassCreator worker_cc(DexType::make_type("LWorker;"));
+  worker_cc.set_super(type::java_lang_Object());
+  worker_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LWorker;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (return-void)))
+  )"));
+  worker_cc.add_method(assembler::method_from_string(R"(
+    (method (public) "LWorker;.observe:(Ljava/lang/Object;)V"
+      ((load-param-object v0) (load-param-object v1) (return-void)))
+  )"));
+  auto* worker = worker_cc.create();
+  ClassCreator reading_cc(DexType::make_type("LReadingWorker;"));
+  reading_cc.set_super(worker->get_type());
+  reading_cc.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LReadingWorker;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LWorker;.<init>:()V")
+       (return-void)))
+  )"));
+  auto* observe = assembler::method_from_string(R"(
+    (method (public) "LReadingWorker;.observe:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (check-cast v1 "LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v2)
+       (sput v2 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  reading_cc.add_method(observe);
+  auto* reading = reading_cc.create();
+
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LWorker;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-virtual (v1 v0) "LWorker;.observe:(Ljava/lang/Object;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run({worker, reading, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
 TEST_F(FinalInlineTest,
        calleeWithoutObjectParameterExcludedFromOptimizationBlocksInference) {
   // class Foo {

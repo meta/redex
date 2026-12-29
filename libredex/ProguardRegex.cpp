@@ -7,6 +7,10 @@
 
 #include "ProguardRegex.h"
 
+#include <algorithm>
+#include <boost/regex.hpp> // NOLINT(facebook-unused-include-check)
+
+#include "DexUtil.h"
 #include "ProguardMap.h"
 
 namespace keep_rules {
@@ -135,6 +139,91 @@ std::string form_type_regex(const std::string& proguard_regex) {
     r += ch;
   }
   return r;
+}
+
+std::string external_type_name(std::string_view descriptor) {
+  auto arrays = descriptor.find_first_not_of('[');
+  auto component = descriptor.substr(arrays);
+  auto result = component == "%" || component == "***" || component == "..."
+                    ? std::string(component)
+                    : java_names::internal_to_external(component);
+  for (size_t i = 0; i < arrays; ++i) {
+    result += "[]";
+  }
+  return result;
+}
+
+struct CapturingRegex::Impl {
+  boost::regex regex;
+  std::vector<bool> type_captures;
+  bool type_pattern;
+};
+
+CapturingRegex::CapturingRegex(const std::string& pattern, bool type_pattern)
+    : m_impl(std::make_unique<Impl>()) {
+  m_impl->type_pattern = type_pattern;
+  const auto& input = type_pattern && pattern == "L*;" ? L_STAR_REGEX : pattern;
+  std::string regex = input.empty() ? ".*" : "";
+  auto capture = [&](const std::string& body, bool type) {
+    regex += '(' + body + ')';
+    m_impl->type_captures.push_back(type);
+  };
+  for (size_t i = 0; i < input.size(); ++i) {
+    char ch = input[i];
+    if (type_pattern && input.compare(i, 3, "...") == 0) {
+      regex += "(?:\\[*?(?:[BSIJZFDC]|L[^\\[;]*;))*?";
+      i += 2;
+    } else if (type_pattern && input.compare(i, 3, "***") == 0) {
+      capture("\\[*?(?:[BSIJZFDCV]|L[^\\[;]*;)", true);
+      i += 2;
+    } else if (type_pattern && ch == '%') {
+      capture("[BSIJZFDC]", true);
+    } else if (ch == '*') {
+      bool double_star = i + 1 < input.size() && input[i + 1] == '*';
+      capture(type_pattern ? (double_star ? "[^;\\[]*?" : "[^/;\\[]*?") : ".*?",
+              false);
+      if (double_star) {
+        ++i;
+      }
+    } else if (ch == '?') {
+      capture(type_pattern ? "[^/;\\[]" : ".", false);
+    } else {
+      if (std::string_view(".[]{}()^$|+\\").find(ch) !=
+          std::string_view::npos) {
+        regex += '\\';
+      }
+      regex += ch;
+    }
+  }
+  m_impl->regex.assign(regex);
+}
+
+CapturingRegex::~CapturingRegex() = default;
+CapturingRegex::CapturingRegex(CapturingRegex&&) noexcept = default;
+CapturingRegex& CapturingRegex::operator=(CapturingRegex&&) noexcept = default;
+
+size_t CapturingRegex::capture_count() const {
+  return m_impl->type_captures.size();
+}
+
+std::optional<std::vector<std::string>> CapturingRegex::match(
+    const std::string& value) const {
+  boost::smatch match;
+  if (!boost::regex_match(value, match, m_impl->regex)) {
+    return std::nullopt;
+  }
+  std::vector<std::string> captures;
+  captures.reserve(m_impl->type_captures.size());
+  for (size_t i = 0; i < m_impl->type_captures.size(); ++i) {
+    auto capture = match[static_cast<int>(i + 1)].str();
+    if (m_impl->type_captures[i]) {
+      capture = external_type_name(capture);
+    } else if (m_impl->type_pattern) {
+      std::replace(capture.begin(), capture.end(), '/', '.');
+    }
+    captures.push_back(std::move(capture));
+  }
+  return captures;
 }
 
 // Return true if `proguard_regex` has any characters in it that would require

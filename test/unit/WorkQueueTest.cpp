@@ -7,6 +7,7 @@
 
 #include "WorkQueue.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -244,4 +245,196 @@ TEST(WorkQueueTest, mapLeavesUntouchedSlotsEmpty) {
     ASSERT_NE(boxes[i], nullptr);
     EXPECT_EQ(*boxes[i], i);
   }
+}
+
+namespace {
+
+// Counts its instances and the calls made on each instance. It can be neither
+// copied nor moved, so every call is made on an instance that it counted.
+struct CountingPlus {
+  inline static std::atomic<size_t> constructions{0};
+  // The instance destroyed last, and how many calls were made on it.
+  inline static std::atomic<const CountingPlus*> last_destroyed{nullptr};
+  inline static std::atomic<size_t> last_destroyed_calls{0};
+  mutable std::atomic<size_t> calls{0};
+  CountingPlus() { constructions.fetch_add(1); }
+  CountingPlus(const CountingPlus&) = delete;
+  CountingPlus(CountingPlus&&) = delete;
+  CountingPlus& operator=(const CountingPlus&) = delete;
+  CountingPlus& operator=(CountingPlus&&) = delete;
+  ~CountingPlus() {
+    last_destroyed.store(this);
+    last_destroyed_calls.store(calls.load());
+  }
+  void operator()(const int& addend, int* accumulator) const {
+    calls.fetch_add(1);
+    *accumulator += addend;
+  }
+};
+
+// Counts its copies, which is how `workqueue_reduce` makes the workers'
+// accumulators.
+struct CopyCounted {
+  inline static std::atomic<size_t> copies{0};
+  size_t value{0};
+  CopyCounted() = default;
+  CopyCounted(const CopyCounted& other) : value(other.value) {
+    copies.fetch_add(1);
+  }
+  CopyCounted(CopyCounted&&) noexcept = default;
+  CopyCounted& operator=(const CopyCounted&) = default;
+  CopyCounted& operator=(CopyCounted&&) noexcept = default;
+  ~CopyCounted() = default;
+};
+
+// Records how many `CopyCounted` copies exist when it is constructed.
+struct CopyRecordingPlus {
+  inline static std::atomic<size_t> copies_at_construction{0};
+  CopyRecordingPlus() {
+    copies_at_construction.store(CopyCounted::copies.load());
+  }
+  void operator()(const CopyCounted& addend, CopyCounted* accumulator) const {
+    accumulator->value += addend.value;
+  }
+};
+
+} // namespace
+
+// Every item is folded in exactly once, whatever the number of threads.
+TEST(WorkQueueTest, reduceVisitsEveryItemOnce) {
+  struct append {
+    void operator()(const std::vector<int>& addend,
+                    std::vector<int>* accumulator) const {
+      accumulator->insert(accumulator->end(), addend.begin(), addend.end());
+    }
+  };
+  std::vector<int> items(NUM_INTS);
+  for (unsigned int idx = 0; idx < NUM_INTS; ++idx) {
+    items[idx] = static_cast<int>(idx);
+  }
+  for (size_t num_threads : {1, 2, 3, 8}) {
+    auto visited = workqueue_reduce<int, std::vector<int>, append>(
+        [](int item, std::vector<int>& acc) { acc.push_back(item); },
+        items,
+        num_threads);
+    std::sort(visited.begin(), visited.end());
+    EXPECT_EQ(items, visited) << num_threads << " threads";
+  }
+}
+
+// `init` is folded in exactly once, whatever the number of threads, also with
+// no items.
+TEST(WorkQueueTest, reduceFoldsInitOnce) {
+  std::vector<int> items(NUM_INTS, 1);
+  for (size_t num_threads : {1, 2, 3, 8}) {
+    auto sum = workqueue_reduce<int, int>(
+        [](int item, int& acc) { acc += item; }, items, num_threads,
+        /* init */ 7);
+    EXPECT_EQ(static_cast<int>(NUM_INTS) + 7, sum) << num_threads << " threads";
+  }
+  auto empty = workqueue_reduce<int, int>(
+      [](int item, int& acc) { acc += item; }, std::vector<int>(),
+      /* num_threads */ 4, /* init */ 7);
+  EXPECT_EQ(7, empty);
+}
+
+// A custom `Reduce` folds the workers' accumulators; here it keeps the largest
+// item. With `init` 1, adding the workers' maxima instead would give at least
+// 1,000.
+TEST(WorkQueueTest, reduceWithCustomReduce) {
+  struct max_assign {
+    void operator()(const int& addend, int* accumulator) const {
+      *accumulator = std::max(*accumulator, addend);
+    }
+  };
+  std::vector<int> items(NUM_INTS);
+  for (unsigned int idx = 0; idx < NUM_INTS; ++idx) {
+    items[idx] = static_cast<int>((idx * 7919) % NUM_INTS);
+  }
+  auto largest = workqueue_reduce<int, int, max_assign>(
+      [](int item, int& acc) { acc = std::max(acc, item); }, items,
+      /* num_threads */ 3, /* init */ 1);
+  EXPECT_EQ(static_cast<int>(NUM_INTS) - 1, largest);
+}
+
+// `workqueue_reduce_with_reducer` gives `fn` the one instance that also folds
+// the workers' accumulators: every call, from `fn` and from the fold, is made
+// on that instance.
+TEST(WorkQueueTest, reduceWithReducerGivesFnTheReduceThatFolds) {
+  CountingPlus::constructions.store(0);
+  CountingPlus::last_destroyed.store(nullptr);
+  CountingPlus::last_destroyed_calls.store(0);
+  std::atomic<const CountingPlus*> seen_by_fn{nullptr};
+  std::atomic<bool> fn_saw_one_instance{true};
+  std::vector<int> items(NUM_INTS, 1);
+  auto sum = workqueue_reduce_with_reducer<int, int, CountingPlus>(
+      [&](int item, int& acc, CountingPlus& reduce) {
+        const CountingPlus* expected = nullptr;
+        bool first = seen_by_fn.compare_exchange_strong(expected, &reduce);
+        if (!first && expected != &reduce) {
+          fn_saw_one_instance.store(false);
+        }
+        reduce(item, &acc);
+      },
+      items, /* num_threads */ 3, /* init */ 7);
+  EXPECT_EQ(static_cast<int>(NUM_INTS) + 7, sum);
+  EXPECT_EQ(CountingPlus::constructions.load(), 1u);
+  EXPECT_TRUE(fn_saw_one_instance.load());
+  EXPECT_EQ(CountingPlus::last_destroyed.load(), seen_by_fn.load());
+  // One call per item, then one per worker's accumulator.
+  EXPECT_EQ(CountingPlus::last_destroyed_calls.load(), NUM_INTS + 3);
+}
+
+// Every worker's accumulator, a copy of `Accumulator()`, exists before the
+// `Reduce` is constructed, in both variants.
+TEST(WorkQueueTest, reduceMakesTheAccumulatorsBeforeTheReduce) {
+  std::vector<int> items(NUM_INTS, 1);
+  for (size_t num_threads : {1, 3}) {
+    CopyCounted::copies.store(0);
+    CopyRecordingPlus::copies_at_construction.store(0);
+    auto updated = workqueue_reduce<int, CopyCounted, CopyRecordingPlus>(
+        [](int item, CopyCounted& acc) { acc.value += item; }, items,
+        num_threads);
+    EXPECT_EQ(updated.value, NUM_INTS);
+    EXPECT_EQ(CopyRecordingPlus::copies_at_construction.load(), num_threads)
+        << num_threads << " threads, workqueue_reduce";
+
+    CopyCounted::copies.store(0);
+    CopyRecordingPlus::copies_at_construction.store(0);
+    auto reduced =
+        workqueue_reduce_with_reducer<int, CopyCounted, CopyRecordingPlus>(
+            [](int item, CopyCounted& acc, CopyRecordingPlus& reduce) {
+              CopyCounted contribution;
+              contribution.value = item;
+              reduce(contribution, &acc);
+            },
+            items, num_threads);
+    EXPECT_EQ(reduced.value, NUM_INTS);
+    EXPECT_EQ(CopyRecordingPlus::copies_at_construction.load(), num_threads)
+        << num_threads << " threads, workqueue_reduce_with_reducer";
+  }
+}
+
+// `workqueue_reduce` constructs its `Reduce` only for the fold: no `fn` call
+// sees an instance of it.
+TEST(WorkQueueTest, reduceConstructsItsReduceAfterTheWork) {
+  struct counted_plus {
+    static std::atomic<size_t>& constructions() {
+      static std::atomic<size_t> count{0};
+      return count;
+    }
+    counted_plus() { constructions().fetch_add(1); }
+    void operator()(const size_t& addend, size_t* accumulator) const {
+      *accumulator += addend;
+    }
+  };
+  counted_plus::constructions().store(0);
+  std::vector<int> items(NUM_INTS, 1);
+  auto seen = workqueue_reduce<int, size_t, counted_plus>(
+      [](int /* item */, size_t& acc) {
+        acc += counted_plus::constructions().load();
+      },
+      items, /* num_threads */ 3);
+  EXPECT_EQ(seen, 0u);
+  EXPECT_EQ(counted_plus::constructions().load(), 1u);
 }

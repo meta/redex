@@ -69,4 +69,21 @@ class CompiledCondition {
   std::unique_ptr<Impl> m_impl;
 };
 
+class CompiledKeepTemplate {
+ public:
+  CompiledKeepTemplate(const KeepSpec& spec, size_t capture_count);
+  ~CompiledKeepTemplate();
+  std::unique_ptr<KeepSpec> conservative() const;
+  bool class_only_substitution() const;
+  bool constant() const;
+  bool targets_matched_classes(size_t capture) const;
+  const std::string& error() const;
+  const std::vector<bool>& used_captures() const;
+  std::unique_ptr<KeepSpec> resolve(const Captures& captures) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> m_impl;
+};
+
 } // namespace keep_rules::conditional

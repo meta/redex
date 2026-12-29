@@ -44,6 +44,24 @@ class ConstructorAccessesTest : public RedexTest {
     return m_code.get();
   }
 
+  // Builds the constructor `Mode(String name, int ordinal) { super(name,
+  // ordinal); a = 1; }` of `LMode;`, as javac compiles an enum's constructor,
+  // with `super_ctor` as the superclass constructor.
+  IRCode* enum_ctor_code(const std::string& super_ctor) {
+    m_code = assembler::ircode_from_string(R"(
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) ")" + super_ctor +
+                                           R"(")
+       (const v3 1)
+       (iput v3 v0 "LMode;.a:I")
+       (return-void))
+    )");
+    m_code->build_cfg();
+    return m_code.get();
+  }
+
   // The `n`th instruction with opcode `op`.
   const IRInstruction* nth(IROpcode op, size_t n = 0) {
     for (const auto& mie : cfg::InstructionIterable(m_code->cfg())) {
@@ -208,6 +226,48 @@ TEST_F(ConstructorAccessesTest, ConstructorKeepingItsReceiverIsNoEscape) {
   EXPECT_FALSE(accesses.is_escape(super_call));
   EXPECT_TRUE(accesses.keeps_this());
   EXPECT_FALSE(access(accesses, nth(OPCODE_IPUT)).after_escape);
+}
+
+TEST_F(ConstructorAccessesTest, EnumConstructorIsNoEscape) {
+  // enum Mode { A; int a; Mode() { a = 1; } }, whose constructor javac
+  // starts with super(name, ordinal). Enum(String, int) only stores the name
+  // and the ordinal, so `this` does not escape through it.
+  ClassCreator enum_creator(type::java_lang_Enum());
+  enum_creator.set_super(type::java_lang_Object());
+  enum_creator.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  enum_creator.set_external();
+  enum_creator.create();
+  ClassCreator mode_creator(DexType::make_type("LMode;"));
+  mode_creator.set_super(type::java_lang_Enum());
+  mode_creator.add_field(
+      DexField::make_field("LMode;.a:I")->make_concrete(ACC_PUBLIC));
+  auto* mode = mode_creator.create();
+  enum_ctor_code("Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V");
+  ptrs::ConstructorAccesses accesses(m_code->cfg(), mode, {});
+  EXPECT_FALSE(accesses.is_escape(nth(OPCODE_INVOKE_DIRECT)));
+  EXPECT_TRUE(accesses.keeps_this());
+  EXPECT_FALSE(access(accesses, nth(OPCODE_IPUT)).after_escape);
+}
+
+TEST_F(ConstructorAccessesTest,
+       ExternalConstructorWithEnumConstructorSignatureIsAnEscape) {
+  // Like EnumConstructorIsNoEscape, but the superclass constructor with the
+  // same parameters belongs to ExtNamed, which Redex has no code for, so
+  // `this` escapes through it.
+  ClassCreator named_creator(DexType::make_type("LExtNamed;"));
+  named_creator.set_super(type::java_lang_Object());
+  named_creator.set_external();
+  named_creator.create();
+  ClassCreator mode_creator(DexType::make_type("LMode;"));
+  mode_creator.set_super(DexType::make_type("LExtNamed;"));
+  mode_creator.add_field(
+      DexField::make_field("LMode;.a:I")->make_concrete(ACC_PUBLIC));
+  auto* mode = mode_creator.create();
+  enum_ctor_code("LExtNamed;.<init>:(Ljava/lang/String;I)V");
+  ptrs::ConstructorAccesses accesses(m_code->cfg(), mode, {});
+  EXPECT_TRUE(accesses.is_escape(nth(OPCODE_INVOKE_DIRECT)));
+  EXPECT_FALSE(accesses.keeps_this());
+  EXPECT_TRUE(access(accesses, nth(OPCODE_IPUT)).after_escape);
 }
 
 TEST_F(ConstructorAccessesTest, ConstructorsKeepingThis) {

@@ -464,6 +464,28 @@ WELL_KNOWN_METHODS
 #undef FOR_EACH
 #undef DECLARE_METHOD
 
+/**
+ * Whether Redex may treat `ctor` as initializing only the fields its
+ * own class declares, without exposing the object to other code.
+ * This holds for two Android platform constructors. `Object()` is empty.
+ * `Enum(String, int)` calls `Object()` and stores its arguments into
+ * `name` and `ordinal`. Neither reads an instance field or runs app
+ * code on the object.
+ *
+ * The guarantee concerns the object under construction, not the
+ * arguments stored in it. Neither a `String` nor an `int` can refer to
+ * an instance of an app class.
+ *
+ * "Platform facts" in jvm_rules.md cites the Java Language Specification
+ * for `Object()` and Android's libcore source from API 21 through API 37
+ * and on the main branch for `Enum(String, int)`.
+ *
+ * The answer depends only on the method reference, so it also holds for a
+ * call that does not resolve, as when `java.lang.Enum` is missing from the
+ * input.
+ */
+bool is_platform_ctor_only_initializing_own_fields(const DexMethodRef* ctor);
+
 DexMethod* kotlin_jvm_internal_Intrinsics_checkParameterIsNotNull();
 
 DexMethod* kotlin_jvm_internal_Intrinsics_checkNotNullParameter();

@@ -8567,6 +8567,311 @@ TEST_F(FinalInlineTest, arrayPassedAsSerializableArgumentBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(classes.read->get_code()), original);
 }
 
+TEST_F(FinalInlineTest, enumConstructorAllowsInferenceDespiteOverrides) {
+  // enum Foo {
+  //   A;
+  //   static int observed;
+  //   final int count;
+  //   Foo() { count = 7; }  // javac calls super(name, ordinal) first
+  //   public String toString() { observed = count; return null; }
+  // }
+  // Enum(String, int) is a constructor of an external class, but it only
+  // stores the name and the ordinal, so every read of count sees 7.
+  create_enum();
+  m_cc->set_super(type::java_lang_Enum());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest,
+       externalConstructorWithEnumConstructorSignatureBlocksInference) {
+  // class Foo extends ExtNamed {
+  //   static int observed;
+  //   final int count;
+  //   Foo(String name, int index) { super(name, index); count = 7; }
+  //   public void hook() { observed = count; }
+  // }
+  // ExtNamed(String, int), an external constructor, may call hook() while
+  // count is still 0. Only the constructor of java.lang.Enum is known to do
+  // nothing with the object but store its own fields; another class's
+  // constructor with the same parameters is not.
+  auto* ext_type = DexType::make_type("LExtNamed;");
+  ClassCreator ext_cc(ext_type);
+  ext_cc.set_super(type::java_lang_Object());
+  ext_cc.set_external();
+  add_external_method(&ext_cc, "LExtNamed;.<init>:(Ljava/lang/String;I)V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  add_external_method(&ext_cc, "LExtNamed;.hook:()V", ACC_PUBLIC,
+                      /* is_virtual */ true);
+  auto* ext = ext_cc.create();
+  m_cc->set_super(ext->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "LExtNamed;.<init>:(Ljava/lang/String;I)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, enumConstructorOfMissingEnumClassBlocksInference) {
+  // enum Foo {
+  //   A;
+  //   static int observed;
+  //   final int count;
+  //   Foo() { Probe.record(this); count = 7; }
+  //   public String toString() { observed = count; return null; }
+  // }
+  // class Probe { static void record(Object x) { x.toString(); } }
+  // Like enumConstructorAllowsInferenceDespiteOverrides, but java.lang.Enum is
+  // missing from the input, so the class definitions do not show that a Foo
+  // is an Object. The check trusts the call of Enum's constructor by its
+  // method reference, although it does not resolve. Because a superclass of
+  // Foo is missing, the check counts Object as a possible supertype of Foo,
+  // so it follows x.toString() in record(), which reads count while it is
+  // still 0, and keeps every read of count.
+  m_cc->set_super(type::java_lang_Enum());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (invoke-static (v0) "LProbe;.record:(Ljava/lang/Object;)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* to_string = assembler::method_from_string(R"(
+    (method (public) "LFoo;.toString:()Ljava/lang/String;"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (const v1 0)
+       (return-object v1)))
+  )");
+  m_cc->add_method(to_string);
+  auto* cls = m_cc->create();
+  ClassCreator probe_cc(DexType::make_type("LProbe;"));
+  probe_cc.set_super(type::java_lang_Object());
+  probe_cc.add_method(assembler::method_from_string(R"(
+    (method (public static) "LProbe;.record:(Ljava/lang/Object;)V"
+      ((load-param-object v0)
+       (invoke-virtual (v0) "Ljava/lang/Object;.toString:()Ljava/lang/String;")
+       (return-void)))
+  )"));
+  auto* probe = probe_cc.create();
+  const auto original = assembler::to_s_expr(to_string->get_code());
+
+  run({cls, probe}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(to_string->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, unresolvedEnumConstructorAllowsInference) {
+  // Like enumConstructorAllowsInferenceDespiteOverrides, but the definition of
+  // java.lang.Enum declares no constructor, so the call of Enum(String, int)
+  // does not resolve. The check recognizes the constructor by its method
+  // reference, so every read of count still sees 7.
+  ClassCreator enum_cc(type::java_lang_Enum());
+  enum_cc.set_super(type::java_lang_Object());
+  enum_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  enum_cc.set_external();
+  enum_cc.create();
+  m_cc->set_super(type::java_lang_Enum());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, enumConstructorOfMissingEnumClassAllowsInference) {
+  // Like unresolvedEnumConstructorAllowsInference, but java.lang.Enum is
+  // missing from the input. The check recognizes Enum's constructor by its
+  // method reference alone, so with no other call on the object every read of
+  // count still sees 7.
+  m_cc->set_super(type::java_lang_Enum());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (private constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, enumConstantWithBodyAllowsInference) {
+  // enum Foo {
+  //   A {
+  //     final int extra;
+  //     { extra = 1; }
+  //     int extra() { return extra; }
+  //   };
+  //   final int count;
+  //   Foo() { count = 7; }
+  //   int extra() { return 0; }
+  // }
+  // javac compiles A's body to a class Foo$1 extends Foo, whose constructor
+  // calls Foo(String, int), which calls Enum(String, int), and then sets
+  // extra. None of them runs code that reads extra or count, so every read of
+  // extra sees 1, which the check finds only by following Foo$1() into Foo()
+  // and Enum().
+  create_enum();
+  m_cc->set_super(type::java_lang_Enum());
+  m_cc->set_access(ACC_PUBLIC | ACC_ABSTRACT | ACC_ENUM);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (constructor) "LFoo;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "Ljava/lang/Enum;.<init>:(Ljava/lang/String;I)V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public) "LFoo;.extra:()I"
+      ((load-param-object v0)
+       (const v1 0)
+       (return v1)))
+  )"));
+  auto* cls = m_cc->create();
+  ClassCreator body_cc(DexType::make_type("LFoo$1;"));
+  body_cc.set_super(cls->get_type());
+  body_cc.set_access(ACC_FINAL | ACC_ENUM);
+  body_cc.add_field(DexField::make_field("LFoo$1;.extra:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  body_cc.add_method(assembler::method_from_string(R"(
+    (method (constructor) "LFoo$1;.<init>:(Ljava/lang/String;I)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param v2)
+       (invoke-direct (v0 v1 v2) "LFoo;.<init>:(Ljava/lang/String;I)V")
+       (const v3 1)
+       (iput v3 v0 "LFoo$1;.extra:I")
+       (return-void)))
+  )"));
+  auto* extra = assembler::method_from_string(R"(
+    (method (public) "LFoo$1;.extra:()I"
+      ((load-param-object v0)
+       (iget v0 "LFoo$1;.extra:I")
+       (move-result-pseudo v1)
+       (return v1)))
+  )");
+  body_cc.add_method(extra);
+  auto* body = body_cc.create();
+
+  run({cls, body}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v1 1)
+      (return v1)
+    )
+  )");
+  EXPECT_CODE_EQ(extra->get_code(), expected.get());
+}
+
 // Like FinalInlineTest, but java.lang.Object declares no constructor, so a
 // call of `Object()` does not resolve.
 struct FinalInlineWithoutObjectConstructorTest : public FinalInlineTest {

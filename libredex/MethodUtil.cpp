@@ -822,6 +822,10 @@ SignaturePins gather_signature_pins(const Scope& scope) {
 WELL_KNOWN_METHODS
 #undef FOR_EACH
 
+bool is_platform_ctor_only_initializing_own_fields(const DexMethodRef* ctor) {
+  return ctor == java_lang_Object_ctor() || ctor == java_lang_Enum_ctor();
+}
+
 DexMethod* kotlin_jvm_internal_Intrinsics_checkParameterIsNotNull() {
   return dynamic_cast<DexMethod*>(DexMethod::get_method(
       "Lkotlin/jvm/internal/Intrinsics;.checkParameterIsNotNull:(Ljava/lang/"

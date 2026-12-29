@@ -603,12 +603,13 @@ class EarlyReadFinder {
       if (!may_receive_this) {
         return true;
       }
-      // Object's constructor runs no code (jvm_rules.md, "Object's
-      // constructor runs no code"), so it cannot read the object. IPCP's
-      // DefinitelyAssignedIFields (ConstructorAccesses) also exempts it and
-      // lets the object escape at every other constructor Redex has no code
-      // for; keep the two in step.
-      if (insn_method == method::java_lang_Object_ctor()) {
+      // Object() is empty, and Enum(String, int) only sets the fields `name`
+      // and `ordinal` (jvm_rules.md, "Platform facts"), so neither reads a
+      // field of the object or hands it to other code. IPCP's
+      // DefinitelyAssignedIFields (ConstructorAccesses) uses the same
+      // predicate and lets the object escape at every other constructor
+      // Redex has no code for; keep the two in step.
+      if (method::is_platform_ctor_only_initializing_own_fields(insn_method)) {
         return true;
       }
       // Here the callee is code Redex cannot see: an external or native

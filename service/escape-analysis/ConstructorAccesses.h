@@ -49,7 +49,8 @@ struct DelegatingCall {
  * identity.
  *
  * Every call that receives `this` lets it escape, except a call of a
- * constructor that keeps its receiver: Object's constructor, and those in
+ * constructor that keeps its receiver: the platform constructors of Object and
+ * Enum (`method::is_platform_ctor_only_initializing_own_fields`), and those in
  * `constructors_keeping_this`.
  *
  * The code of a constructor excluded from optimization may differ at runtime,
@@ -117,8 +118,9 @@ ConstructorAccessesMap analyze_constructors(
 /*
  * The constructors in `scope` that keep their receiver (see
  * `ConstructorAccesses::keeps_this`), given which of the constructors they
- * call keep it. Constructors outside `scope`, except Object's, and those
- * excluded from optimization do not.
+ * call keep it. Constructors outside `scope`, except the platform constructors
+ * of Object and Enum (`method::is_platform_ctor_only_initializing_own_fields`),
+ * and those excluded from optimization do not.
  *
  * The whole-scope escape summaries of `analyze_scope` do not say which fields
  * a method accesses through a parameter, so they cannot answer this.

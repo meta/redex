@@ -576,15 +576,13 @@ class EarlyReadFinder {
     auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
     const bool direct_or_static = insn->opcode() == OPCODE_INVOKE_DIRECT ||
                                   insn->opcode() == OPCODE_INVOKE_STATIC;
+    // A direct or static call to a method that has code is followed whatever
+    // types it names. When that method is excluded from optimization,
+    // visit_method gives up on the class.
     if (direct_or_static && callee != nullptr &&
         callee->get_code() != nullptr) {
       return visit_method(callee);
     }
-    // Every other call is followed when the constructor's dataflow found that
-    // an operand may hold the object. Otherwise it is followed only when a
-    // parameter type may hold the object, or when the object may be an
-    // instance of the class of the call's method.
-    //
     // Whether a parameter type (not the receiver) of the named method may hold
     // the object. may_have_this_type accepts every interface and every type
     // missing from the input, so the superinterfaces of a missing interface
@@ -594,15 +592,39 @@ class EarlyReadFinder {
         std::any_of(args->begin(), args->end(), [&](const DexType* type) {
           return check_this::may_have_this_type(m_this_types, type);
         });
+    // In the constructor, the check never skips a call because of its types:
+    // there the dataflow decides whether the call may receive the object under
+    // construction. In a method entered from the constructor, the check tracks
+    // which operands may hold the object only to find stores and throws (see
+    // keeps_this_out_of_heap), not to tell whether a call receives the object.
+    // There, the call's types decide whether to skip that call. A call is
+    // skipped when no parameter type of the named method may hold the object,
+    // alone or in an array (see may_have_this_type), and its receiver, if it
+    // has one, cannot be the object (see may_be_receiver).
+    // The receiver is judged by the class of the method the call resolves to,
+    // or by the class the call names when it does not resolve. For a direct
+    // call, both are the class it names, because a direct call resolves only
+    // in that class.
+    //
+    // A skipped call can get the object only from a field or an array, or by
+    // catching it, so only after some code stored or threw it. When the
+    // constructor (visit_constructor) or a followed method
+    // (keeps_this_out_of_heap) may do that, every field of the class is
+    // already ineligible for inference. A read in the skipped call cannot
+    // change which fields of this class are eligible. A superclass missing
+    // from the input can hide some of the object's supertypes from
+    // m_this_types. So when a superclass is missing, may_be_receiver also
+    // accepts `Object` and every class or interface that is not part of the
+    // app (see may_be_instance_of).
+    const auto* resolved_cls =
+        callee != nullptr ? callee->get_class() : insn_method->get_class();
+    const bool receiver_may_be_this =
+        insn->invoke_has_receiver() &&
+        check_this::may_be_receiver(m_dispatch_targets, resolved_cls);
+    if (!receives_this && !args_may_be_this && !receiver_may_be_this) {
+      return true;
+    }
     if (direct_or_static) {
-      bool may_receive_this =
-          receives_this || args_may_be_this ||
-          (insn->opcode() == OPCODE_INVOKE_DIRECT &&
-           check_this::may_be_receiver(m_dispatch_targets,
-                                       insn_method->get_class()));
-      if (!may_receive_this) {
-        return true;
-      }
       // Object() is empty, and Enum(String, int) only sets the fields `name`
       // and `ordinal` (jvm_rules.md, "Platform facts"), so neither reads a
       // field of the object or hands it to other code. IPCP's
@@ -620,26 +642,6 @@ class EarlyReadFinder {
       // an app override that reads a field before the subclass constructor
       // stores it.
       return visit_method(callee);
-    }
-    // A call that the constructor's dataflow found may receive the object is
-    // always followed. In the methods this check follows from the constructor,
-    // operands are tracked only to find stores and throws (see
-    // keeps_this_out_of_heap), so the call's types decide whether it is
-    // followed. Direct and static calls were handled above. A virtual,
-    // interface or super call is skipped unless the object may be its
-    // receiver (see may_be_receiver) or a parameter type of the named method
-    // may hold the object, alone or in an array (see may_have_this_type). The
-    // receiver is judged by the class of the method the call resolves to, or
-    // by the class the call names when it does not resolve. A skipped call can
-    // get the object only from a field or an array, or by catching it, so only
-    // after some code stored or threw it. When the constructor
-    // (visit_constructor) or a followed method (keeps_this_out_of_heap) may do
-    // that, every field of the class is already ineligible.
-    const auto* resolved_cls =
-        callee != nullptr ? callee->get_class() : insn_method->get_class();
-    if (!receives_this && !args_may_be_this &&
-        !check_this::may_be_receiver(m_dispatch_targets, resolved_cls)) {
-      return true;
     }
     // A callee that did not resolve makes visit_method give up on the class.
     // When a parameter type of the call may hold the object, the object may

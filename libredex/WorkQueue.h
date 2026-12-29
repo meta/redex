@@ -237,10 +237,10 @@ void workqueue_run_for(
  * slot. Anything else `fill` updates must be safe to update from several
  * threads at once.
  *
- * `num_threads` must be positive; it is lowered to `n` when there are fewer
- * items than threads. If `fill` throws, the indices not yet started are
- * dropped, the calls already running finish, and the first exception is
- * rethrown; the slots are destroyed.
+ * `num_threads` must be positive. For nonempty input the helper uses at most
+ * `n` workers; for empty input it calls no `fill`. After a `fill` throws, some
+ * other fills may still start. Once all workers finish, one of the exceptions
+ * is rethrown and the slots are destroyed.
  */
 template <class T, typename Fn>
 std::vector<T> workqueue_map(

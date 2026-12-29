@@ -9626,6 +9626,182 @@ TEST_F(FinalInlineTest, objectPassedAsOtherInterfaceStoredBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
 }
 
+TEST_F(FinalInlineTest, missingInterfaceDefinitionBlocksInference) {
+  // class Foo implements MissingChild {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { start(this); count = 7; }
+  //   static void start(ExtRunnable r) { r.run(); }
+  //   public void run() { observed = count; }
+  // }
+  // MissingChild is missing from the input and extends the external
+  // interface ExtRunnable, so nothing in the input says that a Foo is an
+  // ExtRunnable. Foo() calls start(this) before it sets count, so run()
+  // must see 0.
+  ClassCreator runnable_cc(DexType::make_type("LExtRunnable;"));
+  runnable_cc.set_super(type::java_lang_Object());
+  runnable_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  runnable_cc.set_external();
+  auto* ext_run =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LExtRunnable;.run:()V"));
+  ext_run->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  ext_run->set_virtual(true);
+  ext_run->set_external();
+  runnable_cc.add_method(ext_run);
+  runnable_cc.create();
+
+  m_cc->add_interface(DexType::make_type("LMissingChild;"));
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.start:(LExtRunnable;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.start:(LExtRunnable;)V"
+      ((load-param-object v0)
+       (invoke-interface (v0) "LExtRunnable;.run:()V")
+       (return-void)))
+  )"));
+  auto* run_method = assembler::method_from_string(R"(
+    (method (public) "LFoo;.run:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(run_method);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(run_method->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(run_method->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       missingInterfaceReachedThroughStaticHelpersBlocksInference) {
+  // class Foo implements MissingChild {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { first(this); count = 7; }
+  //   static void first(Foo f) { second(f); }
+  //   static void second(ExtRunnable r) { r.run(); }
+  //   public void run() { observed = count; }
+  // }
+  // As in missingInterfaceDefinitionBlocksInference, MissingChild is missing
+  // from the input, so at runtime it may extend the external interface
+  // ExtRunnable. Here the object reaches r.run() through two static helpers,
+  // and second() declares its parameter as ExtRunnable, a type that nothing in
+  // the input says a Foo has. Foo() calls first(this) before it sets count, so
+  // if r.run() runs Foo.run(), that read must see 0.
+  ClassCreator runnable_cc(DexType::make_type("LExtRunnable;"));
+  runnable_cc.set_super(type::java_lang_Object());
+  runnable_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  runnable_cc.set_external();
+  auto* ext_run =
+      dynamic_cast<DexMethod*>(DexMethod::make_method("LExtRunnable;.run:()V"));
+  ext_run->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  ext_run->set_virtual(true);
+  ext_run->set_external();
+  runnable_cc.add_method(ext_run);
+  runnable_cc.create();
+
+  m_cc->add_interface(DexType::make_type("LMissingChild;"));
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.first:(LFoo;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.first:(LFoo;)V"
+      ((load-param-object v0)
+       (invoke-static (v0) "LFoo;.second:(LExtRunnable;)V")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.second:(LExtRunnable;)V"
+      ((load-param-object v0)
+       (invoke-interface (v0) "LExtRunnable;.run:()V")
+       (return-void)))
+  )"));
+  auto* run_method = assembler::method_from_string(R"(
+    (method (public) "LFoo;.run:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(run_method);
+  auto* cls = m_cc->create();
+  ASSERT_EQ(type_class(DexType::get_type("LMissingChild;")), nullptr);
+  const auto original = assembler::to_s_expr(run_method->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(run_method->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       missingSuperinterfaceOfMissingInterfaceBlocksInference) {
+  // class Foo implements MissingChild {
+  //   static int observed;
+  //   final int count;
+  //   Foo() { start(this); count = 7; }
+  //   static void start(MissingParent p) { p.run(); }
+  //   public void run() { observed = count; }
+  // }
+  // MissingChild extends MissingParent, and both are missing from the input,
+  // so nothing in the input says that a Foo is a MissingParent. Foo() calls
+  // start(this) before it sets count, so run() must see 0.
+  m_cc->add_interface(DexType::make_type("LMissingChild;"));
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.start:(LMissingParent;)V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.start:(LMissingParent;)V"
+      ((load-param-object v0)
+       (invoke-interface (v0) "LMissingParent;.run:()V")
+       (return-void)))
+  )"));
+  auto* run_method = assembler::method_from_string(R"(
+    (method (public) "LFoo;.run:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(run_method);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(run_method->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(run_method->get_code()), original);
+}
+
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {
   // Java-like code where Foo's superclass is missing from the input, so the
   // input does not show that a Foo is an Object:

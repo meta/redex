@@ -64,6 +64,13 @@ class DispatchTargets {
   // not (see check_this::may_be_instance_of).
   const ThisTypes& this_types() const { return m_this_types; }
 
+  // Whether the class, a superclass or a subclass implements an interface
+  // missing from the input. this_types() may then lack some types that `this`
+  // may have: the superinterfaces of that interface.
+  bool implements_missing_interface() const {
+    return m_implements_missing_interface;
+  }
+
   // Whether `insn` may run a method other than the one it resolves to.
   static bool dispatches(const IRInstruction* insn) {
     auto op = insn->opcode();
@@ -205,6 +212,7 @@ class DispatchTargets {
         });
     if (missing_interface) {
       m_inherited_known = false;
+      m_implements_missing_interface = true;
     }
   }
 
@@ -227,7 +235,11 @@ class DispatchTargets {
         interfaces.push_back(intf);
       }
     }
-    add_interfaces(std::move(interfaces), [](const DexClass*) {});
+    const bool missing_interface =
+        add_interfaces(std::move(interfaces), [](const DexClass*) {});
+    if (missing_interface) {
+      m_implements_missing_interface = true;
+    }
   }
 
   // Adds the interfaces in `pending` and their superinterfaces to
@@ -297,6 +309,7 @@ class DispatchTargets {
   std::vector<const DexClass*> m_superclass_chain;
   std::vector<const DexMethod*> m_default_methods;
   bool m_inherited_known{true};
+  bool m_implements_missing_interface{false};
   ThisTypes m_this_types;
 };
 
@@ -318,10 +331,8 @@ using ThisEnvironment =
  * this_types has every possible subclass.
  *
  * this_types lacks two kinds of types the object may still have. One is the
- * superinterfaces of an interface missing from the input. In the methods the
- * constructor calls, a call of a method of such an interface is skipped
- * although it may run on the object, whether or not the call resolves,
- * unless a parameter type of the call may hold the object.
+ * superinterfaces of an interface missing from the input, which
+ * may_be_receiver accounts for.
  *
  * The other is the classes above a superclass missing from the input, and the
  * interfaces of the missing superclass and of those classes: if Foo extends
@@ -368,6 +379,29 @@ bool may_have_this_type(const ThisTypes& this_types, const DexType* type) {
   }
   const auto* cls = type_class(element);
   return cls == nullptr || is_interface(cls);
+}
+
+/**
+ * Whether "this", the object under construction, may be an instance of the
+ * type, so that a call whose receiver has that type may run on the object.
+ * It accepts each type that may_be_instance_of accepts. When the object may
+ * implement an interface missing from the input, it may also be an instance
+ * of that interface's superinterfaces, which this_types may lack. Relies on
+ * L10 (specbreaker.md): a type missing from the input is not a subtype of any
+ * interface of the app, so a missing interface extends only other missing
+ * types and external interfaces. The object may then be an instance of any
+ * missing type or of any external interface.
+ */
+bool may_be_receiver(const DispatchTargets& dispatch_targets,
+                     const DexType* type) {
+  if (may_be_instance_of(dispatch_targets.this_types(), type)) {
+    return true;
+  }
+  if (!dispatch_targets.implements_missing_interface()) {
+    return false;
+  }
+  const auto* cls = type_class(type);
+  return cls == nullptr || (is_interface(cls) && cls->is_external());
 }
 
 /**
@@ -554,17 +588,20 @@ class EarlyReadFinder {
     // instance of the class of the call's method.
     //
     // Whether a parameter type (not the receiver) of the named method may hold
-    // the object.
+    // the object. may_have_this_type accepts every interface and every type
+    // missing from the input, so the superinterfaces of a missing interface
+    // need no entry in m_this_types.
     const auto* args = insn_method->get_proto()->get_args();
     bool args_may_be_this =
         std::any_of(args->begin(), args->end(), [&](const DexType* type) {
           return check_this::may_have_this_type(m_this_types, type);
         });
     if (direct_or_static) {
-      bool may_receive_this = receives_this || args_may_be_this ||
-                              (insn->opcode() == OPCODE_INVOKE_DIRECT &&
-                               check_this::may_be_instance_of(
-                                   m_this_types, insn_method->get_class()));
+      bool may_receive_this =
+          receives_this || args_may_be_this ||
+          (insn->opcode() == OPCODE_INVOKE_DIRECT &&
+           check_this::may_be_receiver(m_dispatch_targets,
+                                       insn_method->get_class()));
       if (!may_receive_this) {
         return true;
       }
@@ -592,20 +629,24 @@ class EarlyReadFinder {
     }
     // A call that the constructor's dataflow found may receive the object is
     // always followed. In the methods this check follows from the constructor,
-    // operands do not decide which calls to follow: a call is skipped unless
-    // the object may be an instance of the class of its resolved method (or of
-    // the named method, when it does not resolve), or one of its parameter
-    // types may hold the object, alone or in an array (see
-    // may_have_this_type). A skipped call can get the object only from a field
-    // or an array, or by catching it, so only after some code stored or threw
-    // it. When the constructor (visit_constructor) or a followed method
-    // (keeps_this_out_of_heap) may do that, every field of the class is
-    // already ineligible. A method that allowlist_method_names names is not
-    // followed, so a store or throw in it is not seen.
+    // operands are tracked only to find stores and throws (see
+    // keeps_this_out_of_heap), so the call's types decide whether it is
+    // followed. Direct and static calls were handled above. A virtual,
+    // interface or super call is skipped unless the object may be its
+    // receiver (see may_be_receiver) or a parameter type of the named method
+    // may hold the object, alone or in an array (see may_have_this_type). The
+    // receiver is judged by the class of the method the call resolves to, or
+    // by the class the call names when it does not resolve. A skipped call can
+    // get the object only from a field or an array, or by catching it, so only
+    // after some code stored or threw it. When the constructor
+    // (visit_constructor) or a followed method (keeps_this_out_of_heap) may do
+    // that, every field of the class is already ineligible. A method that
+    // allowlist_method_names names is not followed, so a store or throw in it
+    // is not seen.
     const auto* resolved_cls =
         callee != nullptr ? callee->get_class() : insn_method->get_class();
     if (!receives_this && !args_may_be_this &&
-        !check_this::may_be_instance_of(m_this_types, resolved_cls)) {
+        !check_this::may_be_receiver(m_dispatch_targets, resolved_cls)) {
       return true;
     }
     // A callee that did not resolve makes visit_method give up on the class.

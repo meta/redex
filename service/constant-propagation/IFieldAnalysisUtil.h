@@ -83,13 +83,17 @@ UnorderedSet<const DexType*> gather_classes_with_skipped_constructors(
 // known subclass, or an interface that the class definitions show one of these
 // implements. If one of those superclasses is missing from the input, it may
 // also be an instance of `Object` or of any class or interface that is not part
-// of the app. A type could hold the object if the object may be an instance of
-// it, if it is missing from the input, or if it is an interface (the verifier
-// accepts any reference where an interface is expected). A call of `Object`'s
-// constructor reads no field and neither stores nor throws the object: Redex
-// relies on it running no code (jvm_rules.md). A resolved method named in
-// `allowlist_method_names` is skipped whole, calls included, unless it is a
-// constructor Redex has no code for.
+// of the app. If the object's class, a superclass or a known subclass
+// implements an interface missing from the input, the object may also be the
+// receiver of a call on a type that is missing from the input or is an external
+// interface. That type is the class that declares the resolved method, or else
+// the class the call names. A type could hold the object if the object may be
+// an instance of it, if it is missing from the input, or if it is an interface
+// (the verifier accepts any reference where an interface is expected). A call
+// of `Object`'s constructor reads no field and neither stores nor throws the
+// object: Redex relies on it running no code (jvm_rules.md). A resolved method
+// named in `allowlist_method_names` is skipped whole, calls included, unless it
+// is a constructor Redex has no code for.
 EligibleIfields gather_safely_inferable_ifield_candidates(
     const Scope& scope,
     const UnorderedSet<const DexField*>& candidate_ifields,

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -35,8 +36,6 @@
 using namespace keep_rules;
 
 namespace {
-
-using RegexMap = UnorderedMap<std::string, boost::regex>;
 
 using MatchingStringsCache =
     ConcurrentMap<std::string, InsertOnlyConcurrentMap<const DexString*, bool>>;
@@ -337,6 +336,191 @@ struct ResolvedEffectEqual {
   }
 };
 
+// From a fully qualified descriptor for a field, extract just the
+// name of the field which occurs between the ;. and : characters.
+const char* extract_field_name_cstr(const std::string& qualified_fieldname) {
+  auto p = qualified_fieldname.find(";.");
+  if (p == std::string::npos) {
+    return qualified_fieldname.c_str();
+  }
+  return qualified_fieldname.c_str() + p + 2;
+}
+
+const char* extract_method_name_and_type_cstr(
+    const DexString& qualified_fieldname) {
+  auto p = qualified_fieldname.str().find(";.");
+  return qualified_fieldname.c_str() + p + 2;
+}
+
+std::string build_member_regex(const MemberSpecification& member_spec) {
+  string_builders::StaticStringBuilder<3> ss;
+  ss << proguard_parser::form_member_regex(member_spec.name);
+  ss << "\\:";
+  ss << proguard_parser::form_type_regex(member_spec.descriptor);
+  return ss.str();
+}
+
+/*
+ * Precompiled regular expressions for one field or method specification.
+ * Immutable after construction and safe to read from multiple threads.
+ */
+struct CompiledMemberSpec {
+  const MemberSpecification* spec;
+  boost::regex name_and_desc_regex;
+  // Empty when `spec->annotationType` is empty or contains no wildcard
+  // metacharacters (in which case exact string comparison is used).
+  std::optional<boost::regex> annotation_regex;
+  // Optional exact descriptor allowlist for conditional `-if` member-type
+  // bindings; non-owning, outlives the matcher.
+  const UnorderedSet<std::string>* bound_descriptors{nullptr};
+
+  explicit CompiledMemberSpec(
+      const MemberSpecification& member_spec,
+      const UnorderedSet<std::string>* bound_descriptors = nullptr)
+      : spec(&member_spec),
+        name_and_desc_regex(build_member_regex(member_spec)),
+        bound_descriptors(bound_descriptors) {
+    if (!member_spec.annotationType.empty() &&
+        proguard_parser::has_special_char(member_spec.annotationType)) {
+      annotation_regex.emplace(
+          proguard_parser::form_type_regex(member_spec.annotationType));
+    }
+  }
+
+  template <class DexMember>
+  bool has_annotation(const DexMember* member) const {
+    const auto* annos = member->get_anno_set();
+    if (annos == nullptr) {
+      return false;
+    }
+    if (!annotation_regex) {
+      for (const auto& anno : annos->get_annotations()) {
+        if (get_deobfuscated_name(anno->type())->str() ==
+            spec->annotationType) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (const auto& anno : annos->get_annotations()) {
+      if (boost::regex_match(get_deobfuscated_name(anno->type())->c_str(),
+                             *annotation_regex)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool matches_field(const DexField* field) const {
+    if (bound_descriptors != nullptr) {
+      const auto& signature = field->get_deobfuscated_name();
+      auto colon = signature.find(':');
+      if (colon == std::string::npos ||
+          bound_descriptors->count(signature.substr(colon + 1)) == 0u) {
+        return false;
+      }
+    }
+    // Check for annotation guards.
+    if (!spec->annotationType.empty() && !has_annotation(field)) {
+      return false;
+    }
+    // Check for access match.
+    if (!access_matches(spec->requiredSetAccessFlags,
+                        spec->requiredUnsetAccessFlags,
+                        field->get_access())) {
+      return false;
+    }
+    // Match field name against regex.
+    const auto* dequalified_name_cstr =
+        extract_field_name_cstr(field->get_deobfuscated_name());
+    return boost::regex_match(dequalified_name_cstr, name_and_desc_regex);
+  }
+
+  bool matches_method(const DexMethod* method) const {
+    if (bound_descriptors != nullptr) {
+      auto signature = method->get_deobfuscated_name().str();
+      auto colon = signature.find(':');
+      if (colon == std::string_view::npos ||
+          bound_descriptors->count(std::string(signature.substr(colon + 1))) ==
+              0u) {
+        return false;
+      }
+    }
+    // Check to see if the method match is guarded by an annotation match.
+    if (!spec->annotationType.empty() && !has_annotation(method)) {
+      return false;
+    }
+    if (!access_matches(spec->requiredSetAccessFlags,
+                        spec->requiredUnsetAccessFlags,
+                        method->get_access())) {
+      return false;
+    }
+    const auto* dequalified_name_cstr =
+        extract_method_name_and_type_cstr(method->get_deobfuscated_name());
+    return boost::regex_match(dequalified_name_cstr, name_and_desc_regex);
+  }
+};
+
+/*
+ * Precompiled field and method specifications for a single keep rule.
+ * Immutable after construction and safe to read from multiple threads.
+ */
+struct CompiledMemberSpecs {
+  std::vector<CompiledMemberSpec> fields;
+  std::vector<CompiledMemberSpec> methods;
+
+  explicit CompiledMemberSpecs(
+      const ClassSpecification& class_spec,
+      const conditional::BoundMemberTypes* bound_types = nullptr) {
+    fields.reserve(class_spec.fieldSpecifications.size());
+    for (size_t i = 0; i < class_spec.fieldSpecifications.size(); ++i) {
+      const UnorderedSet<std::string>* bound =
+          (bound_types != nullptr && !bound_types->method &&
+           i == bound_types->index)
+              ? &bound_types->descriptors
+              : nullptr;
+      fields.emplace_back(class_spec.fieldSpecifications[i], bound);
+    }
+    methods.reserve(class_spec.methodSpecifications.size());
+    for (size_t i = 0; i < class_spec.methodSpecifications.size(); ++i) {
+      const UnorderedSet<std::string>* bound =
+          (bound_types != nullptr && bound_types->method &&
+           i == bound_types->index)
+              ? &bound_types->descriptors
+              : nullptr;
+      methods.emplace_back(class_spec.methodSpecifications[i], bound);
+    }
+  }
+
+  bool empty() const { return fields.empty() && methods.empty(); }
+
+  bool all_field_keeps_match(const DexClass* cls) const {
+    return std::all_of(fields.begin(), fields.end(),
+                       [&](const CompiledMemberSpec& compiled) {
+                         auto match = [&](const DexField* field) {
+                           return compiled.matches_field(field);
+                         };
+                         return std::any_of(cls->get_ifields().begin(),
+                                            cls->get_ifields().end(), match) ||
+                                std::any_of(cls->get_sfields().begin(),
+                                            cls->get_sfields().end(), match);
+                       });
+  }
+
+  bool all_method_keeps_match(const DexClass* cls) const {
+    return std::all_of(methods.begin(), methods.end(),
+                       [&](const CompiledMemberSpec& compiled) {
+                         auto match = [&](const DexMethod* method) {
+                           return compiled.matches_method(method);
+                         };
+                         return std::any_of(cls->get_vmethods().begin(),
+                                            cls->get_vmethods().end(), match) ||
+                                std::any_of(cls->get_dmethods().begin(),
+                                            cls->get_dmethods().end(), match);
+                       });
+  }
+};
+
 /*
  * This class contains the logic for matching against a single keep rule.
  */
@@ -344,7 +528,6 @@ class KeepRuleMatcher {
  public:
   KeepRuleMatcher(RuleType rule_type,
                   const KeepSpec& keep_rule,
-                  RegexMap& regex_map,
                   ClassLocks& class_locks,
                   const KeepSpec* origin = nullptr,
                   const conditional::BoundMemberTypes* bound_types = nullptr)
@@ -352,7 +535,6 @@ class KeepRuleMatcher {
         m_keep_rule(keep_rule),
         m_origin((origin != nullptr) ? origin : &keep_rule),
         m_bound_types(bound_types),
-        m_regex_map(regex_map),
         m_class_locks(class_locks) {}
 
   ~KeepRuleMatcher() {
@@ -363,22 +545,6 @@ class KeepRuleMatcher {
   void keep_processor(DexClass*);
 
   void mark_class_and_members_for_keep(DexClass* cls);
-
-  bool any_method_matches(const DexClass* cls,
-                          const MemberSpecification& method_keep,
-                          const boost::regex& method_regex);
-
-  // Check that each method keep matches at least one method in :cls.
-  bool all_method_keeps_match(
-      const std::vector<MemberSpecification>& method_keeps,
-      const DexClass* cls);
-
-  bool any_field_matches(const DexClass* cls,
-                         const MemberSpecification& field_keep);
-
-  // Check that each field keep matches at least one field in :cls.
-  bool all_field_keeps_match(
-      const std::vector<MemberSpecification>& field_keeps, const DexClass* cls);
 
   void process_whyareyoukeeping(DexClass* cls);
 
@@ -398,39 +564,24 @@ class KeepRuleMatcher {
 
   template <class Container>
   void keep_fields(const Container& fields,
-                   const MemberSpecification& fieldSpecification,
-                   const boost::regex& fieldname_regex);
+                   const CompiledMemberSpec& field_matcher);
 
   template <class Container>
-  void keep_methods(const MemberSpecification& methodSpecification,
-                    const Container& methods,
-                    const boost::regex& method_regex);
-
-  bool field_level_match(const MemberSpecification& fieldSpecification,
-                         const DexField* field,
-                         const boost::regex& fieldname_regex);
-
-  bool method_level_match(const MemberSpecification& methodSpecification,
-                          const DexMethod* method,
-                          const boost::regex& method_regex);
-
-  template <class DexMember>
-  bool has_annotation(const DexMember* member,
-                      const std::string& annotation) const;
-
-  const boost::regex& register_matcher(const std::string& regex) const {
-    auto it = m_regex_map.find(regex);
-    if (it == m_regex_map.end()) {
-      it = m_regex_map.emplace(regex, boost::regex{regex}).first;
-    }
-    return it->second;
-  }
+  void keep_methods(const CompiledMemberSpec& method_matcher,
+                    const Container& methods);
 
   bool is_unused() const {
     return m_class_matches == 0 && m_member_matches == 0;
   }
 
  private:
+  const CompiledMemberSpecs& compiled_members() {
+    if (!m_compiled_members) {
+      m_compiled_members.emplace(m_keep_rule.class_spec, m_bound_types);
+    }
+    return *m_compiled_members;
+  }
+
   void maybe_warn(const std::string& warning) {
     std::unique_lock<std::mutex> lock{m_warn_mutex};
     if (m_already_warned.count(warning) > 0) {
@@ -446,7 +597,7 @@ class KeepRuleMatcher {
   const KeepSpec& m_keep_rule;
   const KeepSpec* m_origin;
   const conditional::BoundMemberTypes* m_bound_types;
-  RegexMap& m_regex_map;
+  std::optional<CompiledMemberSpecs> m_compiled_members;
   ClassLocks& m_class_locks;
   // The classes that `includedescriptorclasses` names in the descriptors of
   // the members this rule kept, which `keep_descriptor_classes` keeps once the
@@ -596,86 +747,11 @@ void apply_keep_modifiers(const KeepSpec& k, DexMember* member) {
   }
 }
 
-template <class DexMember>
-bool KeepRuleMatcher::has_annotation(const DexMember* member,
-                                     const std::string& annotation) const {
-  auto annos = member->get_anno_set();
-  if (annos == nullptr) {
-    return false;
-  }
-  if (!proguard_parser::has_special_char(annotation)) {
-    for (const auto& anno : annos->get_annotations()) {
-      if (get_deobfuscated_name(anno->type())->str() == annotation) {
-        return true;
-      }
-    }
-  } else {
-    auto annotation_regex = proguard_parser::form_type_regex(annotation);
-    const boost::regex& annotation_matcher = register_matcher(annotation_regex);
-    for (const auto& anno : annos->get_annotations()) {
-      if (boost::regex_match(get_deobfuscated_name(anno->type())->c_str(),
-                             annotation_matcher)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// From a fully qualified descriptor for a field, extract just the
-// name of the field which occurs between the ;. and : characters.
-const char* extract_field_name_cstr(const std::string& qualified_fieldname) {
-  auto p = qualified_fieldname.find(";.");
-  if (p == std::string::npos) {
-    return qualified_fieldname.c_str();
-  }
-  return qualified_fieldname.c_str() + p + 2;
-}
-
-const char* extract_method_name_and_type_cstr(
-    const DexString& qualified_fieldname) {
-  auto p = qualified_fieldname.str().find(";.");
-  return qualified_fieldname.c_str() + p + 2;
-}
-
-bool KeepRuleMatcher::field_level_match(
-    const MemberSpecification& fieldSpecification,
-    const DexField* field,
-    const boost::regex& fieldname_regex) {
-  if ((m_bound_types != nullptr) && !m_bound_types->method &&
-      &fieldSpecification == &m_keep_rule.class_spec.fieldSpecifications.at(
-                                 m_bound_types->index)) {
-    const auto& signature = field->get_deobfuscated_name();
-    auto colon = signature.find(':');
-    if (colon == std::string::npos ||
-        (m_bound_types->descriptors.count(signature.substr(colon + 1)) == 0u)) {
-      return false;
-    }
-  }
-  // Check for annotation guards.
-  if (!(fieldSpecification.annotationType.empty())) {
-    if (!has_annotation(field, fieldSpecification.annotationType)) {
-      return false;
-    }
-  }
-  // Check for access match.
-  if (!access_matches(fieldSpecification.requiredSetAccessFlags,
-                      fieldSpecification.requiredUnsetAccessFlags,
-                      field->get_access())) {
-    return false;
-  }
-  // Match field name against regex.
-  const auto* dequalified_name_cstr =
-      extract_field_name_cstr(field->get_deobfuscated_name());
-  return boost::regex_match(dequalified_name_cstr, fieldname_regex);
-}
-
 template <class Container>
 void KeepRuleMatcher::keep_fields(const Container& fields,
-                                  const MemberSpecification& fieldSpecification,
-                                  const boost::regex& fieldname_regex) {
+                                  const CompiledMemberSpec& field_matcher) {
   for (DexField* field : fields) {
-    if (!field_level_match(fieldSpecification, field, fieldname_regex)) {
+    if (!field_matcher.matches_field(field)) {
       continue;
     }
     if (rule_type_is_keep(m_rule_type)) {
@@ -683,68 +759,24 @@ void KeepRuleMatcher::keep_fields(const Container& fields,
     }
     if (m_rule_type == RuleType::ASSUME_NO_SIDE_EFFECTS ||
         m_rule_type == RuleType::ASSUME_VALUES) {
-      apply_assume_field_return_value(fieldSpecification, field);
+      apply_assume_field_return_value(*field_matcher.spec, field);
     }
     apply_rule(field);
   }
 }
 
-std::string field_regex(const MemberSpecification& field_spec) {
-  string_builders::StaticStringBuilder<3> ss;
-  ss << proguard_parser::form_member_regex(field_spec.name);
-  ss << "\\:";
-  ss << proguard_parser::form_type_regex(field_spec.descriptor);
-  return ss.str();
-}
-
 void KeepRuleMatcher::apply_field_keeps(const DexClass* cls) {
-  for (const auto& field_spec : m_keep_rule.class_spec.fieldSpecifications) {
-    auto fieldname_regex = field_regex(field_spec);
-    const boost::regex& matcher = register_matcher(fieldname_regex);
-    keep_fields(cls->get_ifields(), field_spec, matcher);
-    keep_fields(cls->get_sfields(), field_spec, matcher);
+  for (const auto& field_matcher : compiled_members().fields) {
+    keep_fields(cls->get_ifields(), field_matcher);
+    keep_fields(cls->get_sfields(), field_matcher);
   }
-}
-
-bool KeepRuleMatcher::method_level_match(
-    const MemberSpecification& methodSpecification,
-    const DexMethod* method,
-    const boost::regex& method_regex) {
-  if ((m_bound_types != nullptr) && m_bound_types->method &&
-      &methodSpecification == &m_keep_rule.class_spec.methodSpecifications.at(
-                                  m_bound_types->index)) {
-    auto signature = method->get_deobfuscated_name().str();
-    auto colon = signature.find(':');
-    if (colon == std::string_view::npos ||
-        (m_bound_types->descriptors.count(
-             std::string(signature.substr(colon + 1))) == 0u)) {
-      return false;
-    }
-  }
-
-  // Check to see if the method match is guarded by an annotation match.
-  if (!(methodSpecification.annotationType.empty())) {
-    if (!has_annotation(method, methodSpecification.annotationType)) {
-      return false;
-    }
-  }
-  if (!access_matches(methodSpecification.requiredSetAccessFlags,
-                      methodSpecification.requiredUnsetAccessFlags,
-                      method->get_access())) {
-    return false;
-  }
-  const auto* dequalified_name_cstr =
-      extract_method_name_and_type_cstr(method->get_deobfuscated_name());
-  return boost::regex_match(dequalified_name_cstr, method_regex);
 }
 
 template <class Container>
-void KeepRuleMatcher::keep_methods(
-    const MemberSpecification& methodSpecification,
-    const Container& methods,
-    const boost::regex& method_regex) {
+void KeepRuleMatcher::keep_methods(const CompiledMemberSpec& method_matcher,
+                                   const Container& methods) {
   for (DexMethod* method : methods) {
-    if (method_level_match(methodSpecification, method, method_regex)) {
+    if (method_matcher.matches_method(method)) {
       bool could_delete = can_delete(method);
       switch (m_rule_type) {
       case RuleType::KEEP:
@@ -754,7 +786,7 @@ void KeepRuleMatcher::keep_methods(
       }
       case RuleType::ASSUME_NO_SIDE_EFFECTS:
       case RuleType::ASSUME_VALUES:
-        apply_assume_method_return_value(methodSpecification, method);
+        apply_assume_method_return_value(*method_matcher.spec, method);
         break;
       case RuleType::WHY_ARE_YOU_KEEPING:
         break;
@@ -770,23 +802,10 @@ void KeepRuleMatcher::keep_methods(
   }
 }
 
-std::string method_regex(const MemberSpecification& method_spec) {
-  auto qualified_method_regex =
-      proguard_parser::form_member_regex(method_spec.name);
-  qualified_method_regex += "\\:";
-  qualified_method_regex +=
-      proguard_parser::form_type_regex(method_spec.descriptor);
-  return qualified_method_regex;
-}
-
 void KeepRuleMatcher::apply_method_keeps(const DexClass* cls) {
-  const auto& methodSpecifications =
-      m_keep_rule.class_spec.methodSpecifications;
-  for (const auto& method_spec : methodSpecifications) {
-    auto qualified_method_regex = method_regex(method_spec);
-    const boost::regex& method_regex = register_matcher(qualified_method_regex);
-    keep_methods(method_spec, cls->get_vmethods(), method_regex);
-    keep_methods(method_spec, cls->get_dmethods(), method_regex);
+  for (const auto& method_matcher : compiled_members().methods) {
+    keep_methods(method_matcher, cls->get_vmethods());
+    keep_methods(method_matcher, cls->get_dmethods());
   }
 }
 
@@ -799,54 +818,6 @@ bool classname_contains_wildcard(const std::string& classname) {
   return false;
 }
 
-bool KeepRuleMatcher::any_method_matches(const DexClass* cls,
-                                         const MemberSpecification& method_keep,
-                                         const boost::regex& method_regex) {
-  auto match = [&](const DexMethod* method) {
-    return method_level_match(method_keep, method, method_regex);
-  };
-  return std::any_of(cls->get_vmethods().begin(), cls->get_vmethods().end(),
-                     match) ||
-         std::any_of(cls->get_dmethods().begin(), cls->get_dmethods().end(),
-                     match);
-}
-
-// Check that each method keep matches at least one method in :cls.
-bool KeepRuleMatcher::all_method_keeps_match(
-    const std::vector<MemberSpecification>& method_keeps, const DexClass* cls) {
-  return std::all_of(method_keeps.begin(),
-                     method_keeps.end(),
-                     [&](const MemberSpecification& method_keep) {
-                       auto qualified_method_regex = method_regex(method_keep);
-                       const boost::regex& matcher =
-                           register_matcher(qualified_method_regex);
-                       return any_method_matches(cls, method_keep, matcher);
-                     });
-}
-
-bool KeepRuleMatcher::any_field_matches(const DexClass* cls,
-                                        const MemberSpecification& field_keep) {
-  auto fieldtype_regex = field_regex(field_keep);
-  const boost::regex& matcher = register_matcher(fieldtype_regex);
-  auto match = [&](const DexField* field) {
-    return field_level_match(field_keep, field, matcher);
-  };
-  return std::any_of(cls->get_ifields().begin(), cls->get_ifields().end(),
-                     match) ||
-         std::any_of(cls->get_sfields().begin(), cls->get_sfields().end(),
-                     match);
-}
-
-// Check that each field keep matches at least one field in :cls.
-bool KeepRuleMatcher::all_field_keeps_match(
-    const std::vector<MemberSpecification>& field_keeps, const DexClass* cls) {
-  return std::all_of(field_keeps.begin(),
-                     field_keeps.end(),
-                     [&](const MemberSpecification& field_keep) {
-                       return any_field_matches(cls, field_keep);
-                     });
-}
-
 bool KeepRuleMatcher::process_mark_conditionally(const DexClass* cls) {
   const auto& class_spec = m_keep_rule.class_spec;
   if (class_spec.fieldSpecifications.empty() &&
@@ -855,8 +826,9 @@ bool KeepRuleMatcher::process_mark_conditionally(const DexClass* cls) {
               << class_spec.class_names_str()
               << " has no field or member specifications.\n";
   }
-  return all_field_keeps_match(class_spec.fieldSpecifications, cls) &&
-         all_method_keeps_match(class_spec.methodSpecifications, cls);
+  const auto& members = compiled_members();
+  return members.all_field_keeps_match(cls) &&
+         members.all_method_keeps_match(cls);
 }
 
 // Once a match has been made against a class i.e. the class name
@@ -1096,9 +1068,8 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
 
   // We only parallelize if keep_rule needs to be applied to all classes.
   auto wq = workqueue_foreach<const KeepSpec*>([&](const KeepSpec* keep_rule) {
-    RegexMap regex_map;
     ClassMatcher class_match(*keep_rule, &m_matching_strings_cache);
-    KeepRuleMatcher rule_matcher(rule_type, *keep_rule, regex_map, class_locks);
+    KeepRuleMatcher rule_matcher(rule_type, *keep_rule, class_locks);
 
     for (const auto& cls : m_classes) {
       process_single_keep(class_match, rule_matcher, cls);
@@ -1112,7 +1083,6 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
     classify_rules(rule_matcher, rule_type, keep_rule);
   });
 
-  RegexMap regex_map;
   for (auto it = keep_rules_begin; it != keep_rules_end; ++it) {
     const auto& keep_rule = *(*it);
     ClassMatcher class_match(keep_rule, &m_matching_strings_cache);
@@ -1127,8 +1097,7 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
       for (const auto& className : keep_rule.class_spec.classNames) {
         if (!classname_contains_wildcard(className.name)) {
           DexClass* cls = find_single_class(className.name);
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map,
-                                       class_locks);
+          KeepRuleMatcher rule_matcher(rule_type, keep_rule, class_locks);
           process_single_keep(class_match, rule_matcher, cls);
           classify_rules(rule_matcher, rule_type, &keep_rule);
         } else {
@@ -1145,8 +1114,7 @@ void ProguardMatcher::process_keep(KeepSpecSet::iterator keep_rules_begin,
           !classname_contains_wildcard(extendsClassName)) {
         DexClass* super = find_single_class(extendsClassName);
         if (super != nullptr) {
-          KeepRuleMatcher rule_matcher(rule_type, keep_rule, regex_map,
-                                       class_locks);
+          KeepRuleMatcher rule_matcher(rule_type, keep_rule, class_locks);
           auto children = get_all_children(m_hierarchy, super->get_type());
           process_single_keep(class_match, rule_matcher, super);
           for (auto const* type : children) {
@@ -1177,7 +1145,6 @@ void ProguardMatcher::apply_effects(
   ClassLocks class_locks;
   constexpr size_t CHUNK = 4096;
   auto scan = [&](size_t chunk) {
-    RegexMap regex_map;
     std::vector<std::unique_ptr<ClassMatcher>> class_matchers(effects.size());
     std::vector<std::unique_ptr<KeepRuleMatcher>> rule_matchers(effects.size());
     auto apply = [&](DexClass* cls, size_t group) {
@@ -1185,8 +1152,7 @@ void ProguardMatcher::apply_effects(
         class_matchers[group] = std::make_unique<ClassMatcher>(
             *effects[group], &m_matching_strings_cache);
         rule_matchers[group] = std::make_unique<KeepRuleMatcher>(
-            RuleType::KEEP, *effects[group], regex_map, class_locks, origin,
-            bound_types);
+            RuleType::KEEP, *effects[group], class_locks, origin, bound_types);
       }
       if (class_matchers[group]->match(cls)) {
         rule_matchers[group]->keep_processor(cls);

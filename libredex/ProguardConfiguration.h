@@ -160,13 +160,10 @@ size_t hash_resolved_keep_effect(const KeepSpec& spec);
  * matching, including the keep flavor (mark_classes, mark_conditionally) and
  * assumed return values, and the order of assumption rules matters.
  *
- * The insertion order of keep rules reflects their order in the input .pro
- * files. At present, the effects of keep rule application on the
- * ReferencedState are order-sensitive, hence the need for this.
- *
- * XXX: We may have bugs with parallelization due to this order-sensitivity...
- * we should probably fix / spec out more precisely the subset of features of
- * the PG keep rules that we wish to support.
+ * The insertion order reflects the order in the input .pro files. Keep-rule
+ * modifier resolution in ProguardMatcher is order-independent, while
+ * assumption rules (-assumenosideeffects / -assumevalues) still resolve in
+ * insertion order.
  */
 class KeepSpecSet {
  public:

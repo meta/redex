@@ -1823,3 +1823,248 @@ TEST_F(ProguardMatcherTest, resolve_assume_values_value_null) {
   detail::resolve_field_matches(bool_field, bool_cleared);
   EXPECT_EQ(g_redex->get_field_value(bool_field), nullptr);
 }
+
+// Descriptor classes keep the modifiers of the rule that carries
+// `includedescriptorclasses`, regardless of rule order.
+TEST_F(ProguardMatcherTest,
+       includedescriptorclasses_modifiers_independent_of_rule_order) {
+  auto run_pair = [&](const std::string& pkg,
+                      const std::string& rule1,
+                      const std::string& rule2,
+                      bool expect_can_delete,
+                      bool expect_can_rename) {
+    for (bool reverse : {false, true}) {
+      std::string sub = pkg + (reverse ? "Rev" : "Fwd");
+      std::string sub_dot = sub;
+      std::replace(sub_dot.begin(), sub_dot.end(), '/', '.');
+      std::string peer_desc = "L" + sub + "/Peer;";
+      std::string holder_desc = "L" + sub + "/Holder;";
+      auto* peer = create_class(peer_desc);
+      ClassCreator hc{DexType::make_type(holder_desc)};
+      hc.set_super(type::java_lang_Object());
+      hc.add_method(
+          DexMethod::make_method(holder_desc + ".bind:(" + peer_desc + ")V")
+              ->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true));
+      auto* holder = hc.create();
+
+      std::string rules_text =
+          reverse ? (rule2 + "\n" + rule1) : (rule1 + "\n" + rule2);
+      // Substitute package placeholder.
+      size_t pos = 0;
+      while ((pos = rules_text.find("PKG", pos)) != std::string::npos) {
+        rules_text.replace(pos, 3, sub_dot);
+        pos += sub_dot.size();
+      }
+
+      auto pg_config =
+          process_and_get_proguard_config({{peer, holder}}, rules_text);
+      ASSERT_TRUE(pg_config->ok);
+
+      EXPECT_EQ(can_delete(peer), expect_can_delete) << sub;
+      EXPECT_EQ(can_rename(peer), expect_can_rename) << sub;
+    }
+  };
+
+  // -keepnames + -keepclassmembers,includedescriptorclasses -> root,
+  // unrenamable.
+  run_pair("com/order/a/",
+           "-keepnames class PKG.Peer",
+           "-keepclassmembers,includedescriptorclasses class PKG.Holder { void "
+           "bind(PKG.Peer); }",
+           /* expect_can_delete */ false,
+           /* expect_can_rename */ false);
+
+  // -keep,allowobfuscation +
+  // -keepclasseswithmembernames,includedescriptorclasses
+  // -> root (from -keep) and unrenamable (from -keepclasseswithmembernames).
+  run_pair("com/order/b/",
+           "-keep,allowobfuscation class PKG.Peer",
+           "-keepclasseswithmembernames,includedescriptorclasses class "
+           "PKG.Holder { native <methods>; }",
+           /* expect_can_delete */ false,
+           /* expect_can_rename */ false);
+
+  // -keepnames + -keepclasseswithmembernames,includedescriptorclasses
+  // -> both allow shrinking, neither allows obfuscation.
+  run_pair("com/order/c/",
+           "-keepnames class PKG.Peer",
+           "-keepclasseswithmembernames,includedescriptorclasses class "
+           "PKG.Holder { native <methods>; }",
+           /* expect_can_delete */ true,
+           /* expect_can_rename */ false);
+}
+
+// A rule without `includedescriptorclasses` that matches the same member must
+// not propagate its modifiers onto that member's descriptor classes.
+TEST_F(ProguardMatcherTest,
+       includedescriptorclasses_not_leaked_to_other_rules_on_same_member) {
+  auto* peer = create_class("Lcom/leak/Peer;");
+  ClassCreator hc{DexType::make_type("Lcom/leak/Holder;")};
+  hc.set_super(type::java_lang_Object());
+  auto* method =
+      DexMethod::make_method("Lcom/leak/Holder;.use:(Lcom/leak/Peer;)V")
+          ->make_concrete(ACC_PUBLIC, /* is_virtual */ true);
+  hc.add_method(method);
+  auto* holder = hc.create();
+
+  auto pg_config = process_and_get_proguard_config({{peer, holder}}, R"(
+    -keepclasseswithmembernames,includedescriptorclasses class com.leak.Holder {
+      void use(com.leak.Peer);
+    }
+    -keep class com.leak.Holder {
+      void use(com.leak.Peer);
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  EXPECT_FALSE(can_delete(method));
+  EXPECT_TRUE(can_delete(peer));
+  EXPECT_FALSE(can_rename(peer));
+}
+
+// Wildcard `-keepnames` and `-keepclassmembers,includedescriptorclasses` run in
+// parallel; every descriptor class must deterministically become a root.
+TEST_F(ProguardMatcherTest,
+       parallel_wildcard_keepnames_and_includedescriptorclasses_deterministic) {
+  constexpr size_t kCount = 32;
+  Scope scope;
+  std::vector<DexClass*> peers;
+  for (size_t i = 0; i < kCount; ++i) {
+    std::string peer_desc = "Lcom/wild/Peer" + std::to_string(i) + ";";
+    std::string iface_desc = "Lcom/wild/Api" + std::to_string(i) + ";";
+    auto* peer = create_class(peer_desc);
+    peers.push_back(peer);
+    scope.push_back(peer);
+
+    ClassCreator ic{DexType::make_type(iface_desc)};
+    ic.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+    ic.set_super(type::java_lang_Object());
+    ic.add_method(DexMethod::make_method(iface_desc + ".make:()" + peer_desc)
+                      ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                      /* is_virtual */ true));
+    scope.push_back(ic.create());
+  }
+
+  auto pg_config = process_and_get_proguard_config({scope}, R"(
+    -keepnames class com.wild.**
+    -keepnames interface com.wild.**
+    -keepclassmembers,includedescriptorclasses interface com.wild.** { *; }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  for (const auto* peer : peers) {
+    EXPECT_FALSE(can_delete(peer)) << show(peer);
+    EXPECT_FALSE(can_rename(peer)) << show(peer);
+  }
+}
+
+// Parallel wildcard `-assumenosideeffects` and `-assumevalues` rules resolve
+// deterministically in configuration order.
+TEST_F(ProguardMatcherTest,
+       parallel_wildcard_assume_values_resolve_in_config_order) {
+  constexpr size_t kCount = 32;
+  Scope scope;
+  std::vector<DexMethod*> methods;
+  for (size_t i = 0; i < kCount; ++i) {
+    std::string cls_desc = "Lcom/flags/Flag" + std::to_string(i) + ";";
+    ClassCreator cc{DexType::make_type(cls_desc)};
+    cc.set_super(type::java_lang_Object());
+    auto* m = DexMethod::make_method(cls_desc + ".enabled:()Z")
+                  ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                  /* is_virtual */ false);
+    cc.add_method(m);
+    scope.push_back(cc.create());
+    methods.push_back(m);
+  }
+
+  auto pg_config = process_and_get_proguard_config({scope}, R"(
+    -assumenosideeffects class com.flags.* {
+      public static boolean enabled() return true;
+    }
+    -assumevalues class com.flags.* {
+      public static boolean enabled();
+    }
+  )");
+  ASSERT_TRUE(pg_config->ok);
+
+  for (auto* m : methods) {
+    EXPECT_TRUE(m->rstate.assumenosideeffects());
+    EXPECT_EQ(g_redex->get_return_value(m), nullptr);
+  }
+}
+
+// Descriptor classes rooted solely by a blanket native rule are recorded in
+// `blanket_native_root_classes`; those also rooted by a regular keep rule are
+// not.
+TEST_F(ProguardMatcherTest,
+       blanket_native_includedescriptorclasses_records_descriptor_roots) {
+  auto* only_native_peer = create_class("Lcom/bn/OnlyNativePeer;");
+  auto* regular_peer = create_class("Lcom/bn/RegularPeer;");
+  ClassCreator hc{DexType::make_type("Lcom/bn/Holder;")};
+  hc.set_super(type::java_lang_Object());
+  hc.add_method(
+      DexMethod::make_method(
+          "Lcom/bn/Holder;.bind:(Lcom/bn/OnlyNativePeer;Lcom/bn/RegularPeer;)V")
+          ->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true));
+  auto* holder = hc.create();
+
+  ProguardConfiguration pg_config;
+  std::istringstream rules(R"(
+    -keep class com.bn.RegularPeer
+    -keep,includedescriptorclasses class ** { native <methods>; }
+  )");
+  proguard_parser::parse(rules, &pg_config);
+  ASSERT_TRUE(pg_config.ok);
+  ASSERT_EQ(proguard_parser::identify_blanket_native_rules(&pg_config), 1u);
+  ASSERT_TRUE(pg_config.keep_rules_native_begin.has_value());
+
+  Scope scope{only_native_peer, regular_peer, holder};
+  ProguardMap pg_map;
+  apply_deobfuscated_names({scope}, pg_map);
+  process_proguard_rules(pg_map, scope, /* external_classes */ {}, pg_config,
+                         /* keep_all_annotation_classes */ false);
+
+  EXPECT_TRUE(root(only_native_peer));
+  EXPECT_TRUE(root(regular_peer));
+  EXPECT_EQ(g_redex->blanket_native_root_classes.count(only_native_peer), 1u);
+  EXPECT_EQ(g_redex->blanket_native_root_classes.count(regular_peer), 0u);
+}
+
+// Conditional `-if` rules with `includedescriptorclasses` resolve at the same
+// single point as unconditional keep rules, so rule order does not affect
+// whether descriptor classes become roots or remain renamable.
+TEST_F(ProguardMatcherTest,
+       conditional_includedescriptorclasses_combines_order_independently) {
+  for (bool reverse : {false, true}) {
+    std::string suffix = reverse ? "Rev" : "Fwd";
+    std::string peer_desc = "Lcom/condorder/Peer" + suffix + ";";
+    std::string holder_desc = "Lcom/condorder/Holder" + suffix + ";";
+    auto* peer = create_class(peer_desc);
+    ClassCreator hc{DexType::make_type(holder_desc)};
+    hc.set_super(type::java_lang_Object());
+    hc.add_method(
+        DexMethod::make_method(holder_desc + ".bind:(" + peer_desc + ")V")
+            ->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true));
+    auto* holder = hc.create();
+
+    std::string r1 = "-keepnames class com.condorder.Peer" + suffix;
+    std::string r2 = "-if class com.condorder.Holder" + suffix +
+                     " -keepclassmembers,includedescriptorclasses class "
+                     "com.condorder.Holder" +
+                     suffix + " { native <methods>; }";
+    ProguardConfiguration config;
+    config.evaluate_if_rules = true;
+    std::istringstream input(reverse ? (r2 + "\n" + r1) : (r1 + "\n" + r2));
+    ASSERT_EQ(0u, proguard_parser::parse(input, &config).parse_errors);
+    ASSERT_TRUE(config.ok);
+
+    Scope scope{peer, holder};
+    ProguardMap pg_map;
+    apply_deobfuscated_names({scope}, pg_map);
+    process_proguard_rules(pg_map, scope, /* external_classes */ {}, config,
+                           /* keep_all_annotation_classes */ false);
+
+    EXPECT_FALSE(can_delete(peer)) << suffix;
+    EXPECT_FALSE(can_rename(peer)) << suffix;
+  }
+}

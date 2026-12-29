@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "ConstantPropagationAnalysis.h"
 #include "ConstantPropagationWholeProgramState.h"
 #include "ConstructorAccesses.h"
 #include "MethodUtil.h"
@@ -66,7 +67,8 @@ using ObservedFrom = std::vector<const IRInstruction*>;
 // non-final fields of classes with at most one constructor. For a class with
 // exactly one constructor, check the instructions that `observed_from` lists
 // for the field. If the field keeps its end value from every listed
-// instruction onward, that value may replace reads outside the constructor.
+// instruction onward (see keeps_final_value_from), that value may replace
+// reads outside the constructor.
 struct InferableIfields {
   EligibleIfields fields;
   // The fields in `fields` that the analysis counts as possibly read by other
@@ -137,5 +139,47 @@ EligibleIfields gather_safely_inferable_ifield_candidates(
     const UnorderedSet<const DexField*>& candidate_ifields,
     const UnorderedSet<std::string>& allowlist_method_names,
     const method_override_graph::Graph& method_override_graph);
+
+// Whether `final_value`, the value of `field` at the end of construction,
+// covers every value that `intra_cp` allows for `field` wherever other code
+// may read it, that is, whether `final_value` allows each of those values.
+// The checked points are every point of the class's only constructor that may
+// run at or after an instruction of `observed_from` (see
+// InferableIfields::observed_from). `intra_cp` has analyzed that constructor,
+// whose CFG is `cfg`. With a constant `final_value`, each checked point must
+// hold that constant or be unreachable.
+//
+// `field` must be one of the fields of gather_constructor_only_ifields: only
+// its class's constructor stores it, and only on `this`, so code that reads it
+// sees its value at one of those points or at a normal return, whose value
+// `final_value` covers by definition. If the object escapes, other code may
+// read the field after the constructor throws. At a throwing instruction in the
+// checked region, `final_value` must cover the field value just before the
+// instruction. This holds even if the path is absent from the exit state or
+// `intra_cp` proves the instruction always throws. A read on another thread
+// that races with the constructor may, under the Java memory model, return the
+// field's default or a value that a later store in the constructor replaced.
+// Relies on L17 (specbreaker.md): for a field that only its class's single
+// constructor sets, a racing read does not see a store overwritten before the
+// first point where another thread could get the object or code outside the
+// constructor could read the field. If neither can happen before the
+// constructor returns normally, that point is the normal return. A store at or
+// after that point can write an overwritten value again, so a racing read may
+// still see that value. Apart from the long and double case below, a racing
+// read therefore sees a value that the field holds at a normal return or at a
+// checked point. At a point that no store reaches, that value is the field's
+// default. When this check passes, `final_value` covers all those values. A
+// racing read of a non-volatile long or double field can also take the high 32
+// bits from one of those values and the low 32 bits from another (JLS 17.7).
+// WholeProgramState::get_field_value includes those mixed values in its answer
+// without changing the values recorded for the field (see
+// SignedConstantDomain::close_under_word_tearing). The check is meant only for
+// fields of classes with one constructor, the fields for which L17 states this
+// assumption.
+bool keeps_final_value_from(const cfg::ControlFlowGraph& cfg,
+                            const intraprocedural::FixpointIterator& intra_cp,
+                            const DexField* field,
+                            const ObservedFrom& observed_from,
+                            const ConstantValue& final_value);
 
 } // namespace constant_propagation

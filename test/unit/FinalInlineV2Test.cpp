@@ -245,6 +245,48 @@ struct FinalInlineTest : public RedexTest {
     return observed_from;
   }
 
+  // Returns keeps_final_value_from for Foo.count, treating each call of
+  // Registry.observe() in Foo's only constructor as an observation. A constant
+  // propagation of the constructor with ConstructorFieldAnalyzer and
+  // PrimitiveAnalyzer gives the field's values; the final value is the one at
+  // the end of construction.
+  bool count_keeps_final_value_from_observe(const std::string& ctor_code) {
+    add_count_field();
+    auto* ctor = assembler::method_from_string(
+        R"((method (public constructor) "LFoo;.<init>:()V" )" + ctor_code +
+        ")");
+    m_cc->add_method(ctor);
+    auto* cls = m_cc->create();
+    auto* count = cls->get_ifields().front();
+    ctor->get_code()->build_cfg();
+    auto& cfg = ctor->get_code()->cfg();
+    cfg.calculate_exit_block();
+    const auto class_fields =
+        constant_propagation::ClassConstructorFields::create(cls, {}, {count});
+    ConstantEnvironment env;
+    env.set(count, SignedConstantDomain(0));
+    class_fields.initialize_fields(ctor, {count}, &env);
+    constant_propagation::intraprocedural::FixpointIterator intra_cp(
+        cfg,
+        InstructionAnalyzerCombiner<
+            constant_propagation::ConstructorFieldAnalyzer,
+            constant_propagation::PrimitiveAnalyzer>(
+            &class_fields.constructors.at(ctor), nullptr));
+    intra_cp.run(env);
+    constant_propagation::ObservedFrom observed_from;
+    for (const auto& mie : cfg::InstructionIterable(cfg)) {
+      if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+          show(mie.insn->get_method()) == "LRegistry;.observe:()V") {
+        observed_from.push_back(mie.insn);
+      }
+    }
+    always_assert(!observed_from.empty());
+    const auto final_value =
+        intra_cp.get_exit_state_at(cfg.exit_block()).get(count);
+    return constant_propagation::keeps_final_value_from(
+        cfg, intra_cp, count, observed_from, final_value);
+  }
+
   std::unique_ptr<ClassCreator> m_cc;
 };
 
@@ -448,6 +490,133 @@ TEST_F(FinalInlineTest, externalCallObservesEveryField) {
   const std::set<const IRInstruction*> from_call(calls.begin(), calls.end());
   EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")], from_call);
   EXPECT_EQ(observed_from[DexField::get_field("LFoo;.other:I")], from_call);
+}
+
+TEST_F(FinalInlineTest, valueStoredBeforeObservationIsKeptFromIt) {
+  // Foo() { count = 7; Registry.observe(); }
+  EXPECT_TRUE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (invoke-static () "LRegistry;.observe:()V")
+     (return-void))
+  )"));
+}
+
+TEST_F(FinalInlineTest, valueStoredAfterObservationIsNotKeptFromIt) {
+  // Foo() { Registry.observe(); count = 7; }
+  // count is still 0 at the observe() call, which the helper treats as an
+  // observation.
+  EXPECT_FALSE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (invoke-static () "LRegistry;.observe:()V")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (return-void))
+  )"));
+}
+
+TEST_F(FinalInlineTest, storeOfSameValueAfterObservationKeepsIt) {
+  // Foo() { count = 7; Registry.observe(); count = 7; }
+  EXPECT_TRUE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (invoke-static () "LRegistry;.observe:()V")
+     (iput v1 v0 "LFoo;.count:I")
+     (return-void))
+  )"));
+}
+
+TEST_F(FinalInlineTest, laterStoreInObservationBlockIsNotKept) {
+  // Foo() { count = 7; Registry.observe(); count = 3; count = 7; }
+  // The helper treats observe() as the point where other code may first get
+  // the object. count holds 7 there and at the end, but a thread that gets the
+  // object there may read 3.
+  EXPECT_FALSE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (invoke-static () "LRegistry;.observe:()V")
+     (const v2 3)
+     (iput v2 v0 "LFoo;.count:I")
+     (iput v1 v0 "LFoo;.count:I")
+     (return-void))
+  )"));
+}
+
+TEST_F(FinalInlineTest, storeReachedThroughLoopBackEdgeIsNotKept) {
+  // Foo() {
+  //   boolean more = Registry.more;
+  //   do { count = 3; count = 7; if (!more) break; Registry.observe(); }
+  //   while (true);
+  // }
+  // The back edge runs `count = 3` again after observe(), in a block that
+  // comes before the one that holds observe().
+  EXPECT_FALSE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (sget "LRegistry;.more:Z")
+     (move-result-pseudo v3)
+     (:loop)
+     (const v1 3)
+     (iput v1 v0 "LFoo;.count:I")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (if-eqz v3 :end)
+     (invoke-static () "LRegistry;.observe:()V")
+     (goto :loop)
+     (:end)
+     (return-void))
+  )"));
+}
+
+TEST_F(FinalInlineTest, storeInHandlerOfObservationIsNotKept) {
+  // Foo() {
+  //   count = 7;
+  //   try { Registry.observe(); } catch (Throwable e) { count = 3; count = 7; }
+  // }
+  EXPECT_FALSE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (const v1 7)
+     (iput v1 v0 "LFoo;.count:I")
+     (.try_start a)
+     (invoke-static () "LRegistry;.observe:()V")
+     (.try_end a)
+     (:after)
+     (return-void)
+     (.catch (a))
+     (const v2 3)
+     (iput v2 v0 "LFoo;.count:I")
+     (iput v1 v0 "LFoo;.count:I")
+     (goto :after))
+  )"));
+}
+
+TEST_F(FinalInlineTest, observationOnBranchAfterStoreKeepsValue) {
+  // Foo() {
+  //   if (Registry.early) { count = 7; Registry.observe(); }
+  //   else { count = 7; }
+  // }
+  EXPECT_TRUE(count_keeps_final_value_from_observe(R"(
+    ((load-param-object v0)
+     (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+     (sget "LRegistry;.early:Z")
+     (move-result-pseudo v3)
+     (const v1 7)
+     (if-eqz v3 :late)
+     (iput v1 v0 "LFoo;.count:I")
+     (invoke-static () "LRegistry;.observe:()V")
+     (return-void)
+     (:late)
+     (iput v1 v0 "LFoo;.count:I")
+     (return-void))
+  )"));
 }
 
 // FinalInlineV2 skips a class whose single constructor takes its own type, so

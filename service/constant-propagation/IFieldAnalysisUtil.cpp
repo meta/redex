@@ -8,6 +8,7 @@
 #include "IFieldAnalysisUtil.h"
 
 #include <algorithm>
+#include <queue>
 
 #include "ClassHierarchy.h"
 #include "Debug.h"
@@ -890,7 +891,8 @@ class EarlyReadFinder {
 
 /**
  * Finds, for each ifield like x below, the constructor instructions at or
- * after which other code may read it.
+ * after which other code may read it; keeps_final_value_from checks whether
+ * the field's final value covers every value such a read can see.
  *   class Foo {
  *     final int x;
  *     Foo() {
@@ -1158,6 +1160,73 @@ EligibleIfields gather_safely_inferable_ifield_candidates(
     inferable.fields.erase(field);
   }
   return std::move(inferable.fields);
+}
+
+bool keeps_final_value_from(const cfg::ControlFlowGraph& cfg,
+                            const intraprocedural::FixpointIterator& intra_cp,
+                            const DexField* field,
+                            const ObservedFrom& observed_from,
+                            const ConstantValue& final_value) {
+  // Blocks in after_observation may run after an observation, so they are
+  // checked from their entry. A loop can put a block that holds an
+  // observation there too. Any other block that holds an observation is
+  // checked from its first one, kept in first_observation. Other blocks are
+  // not checked.
+  UnorderedSet<cfg::Block*> after_observation;
+  UnorderedMap<cfg::Block*, const IRInstruction*> first_observation;
+  std::queue<cfg::Block*> work_queue;
+  const auto enter = [&](cfg::Block* block) {
+    if (after_observation.insert(block).second) {
+      work_queue.push(block);
+    }
+  };
+  UnorderedSet<const IRInstruction*> observations(observed_from.begin(),
+                                                  observed_from.end());
+  // In bytecode, the class's only constructor may call itself on this
+  // object. Such a call needs no special case here: find_early_observations
+  // records it for every field that code may read during the nested run.
+  for (auto* block : cfg.blocks()) {
+    for (const auto& mie : InstructionIterable(block)) {
+      if (observations.contains(mie.insn)) {
+        first_observation.emplace(block, mie.insn);
+        for (auto* edge : block->succs()) {
+          enter(edge->target());
+        }
+      }
+    }
+  }
+  while (!work_queue.empty()) {
+    auto* block = work_queue.front();
+    work_queue.pop();
+    for (auto* edge : block->succs()) {
+      enter(edge->target());
+    }
+  }
+  for (auto* block : cfg.blocks()) {
+    const IRInstruction* first = nullptr;
+    if (!after_observation.contains(block)) {
+      auto it = first_observation.find(block);
+      if (it == first_observation.end()) {
+        continue;
+      }
+      first = it->second;
+    }
+    auto env = intra_cp.get_entry_state_at(block);
+    auto last_insn = block->get_last_insn();
+    bool checking = first == nullptr;
+    for (const auto& mie : InstructionIterable(block)) {
+      checking = checking || mie.insn == first;
+      // A caller takes every read of the field to return a value that
+      // final_value allows, so each checked point may hold only such values.
+      // They need not be equal: a nonzero final_value allows a point with 7.
+      if (checking &&
+          !env.get_field_environment().get(field).leq(final_value)) {
+        return false;
+      }
+      intra_cp.analyze_instruction(mie.insn, &env, mie.insn == last_insn->insn);
+    }
+  }
+  return true;
 }
 
 } // namespace constant_propagation

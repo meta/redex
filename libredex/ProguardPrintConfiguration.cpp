@@ -11,31 +11,18 @@
 #include <sstream>
 
 std::string keep_rules::show_keep_style(const keep_rules::KeepSpec& keep_rule) {
-  if (keep_rule.mark_classes && !keep_rule.mark_conditionally &&
-      !keep_rule.allowshrinking) {
-    return "-keep";
+  if (keep_rule.mark_classes && keep_rule.mark_conditionally) {
+    return "-invalidkeep";
   }
-  if (!keep_rule.mark_classes && !keep_rule.mark_conditionally &&
-      !keep_rule.allowshrinking) {
-    return "-keepclassmembers";
+  if (keep_rule.mark_classes) {
+    return keep_rule.allowshrinking ? "-keepnames" : "-keep";
   }
-  if (!keep_rule.mark_classes && keep_rule.mark_conditionally &&
-      !keep_rule.allowshrinking) {
-    return "-keepclasseswithmembers";
+  if (keep_rule.mark_conditionally) {
+    return keep_rule.allowshrinking ? "-keepclasseswithmembernames"
+                                    : "-keepclasseswithmembers";
   }
-  if (keep_rule.mark_classes && !keep_rule.mark_conditionally &&
-      keep_rule.allowshrinking) {
-    return "-keepnames";
-  }
-  if (!keep_rule.mark_classes && !keep_rule.mark_conditionally &&
-      keep_rule.allowshrinking) {
-    return "-keepclassmembernames";
-  }
-  if (!keep_rule.mark_classes && keep_rule.mark_conditionally &&
-      keep_rule.allowshrinking) {
-    return "-keepclasseswithmembernames";
-  }
-  return "-invalidkeep";
+  return keep_rule.allowshrinking ? "-keepclassmembernames"
+                                  : "-keepclassmembers";
 }
 
 namespace {

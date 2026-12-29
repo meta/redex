@@ -5,10 +5,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <cstring>
+#include "ProguardRegex.h"
 
 #include "ProguardMap.h"
-#include "ProguardRegex.h"
 
 namespace keep_rules {
 namespace proguard_parser {

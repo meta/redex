@@ -11,8 +11,11 @@
 #include <atomic>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sched.h>
@@ -182,4 +185,63 @@ TEST(WorkQueueTest, checkDynamicallyAddingTasks) {
 
   // 10 + 9 + ... + 1 + 0 = 55
   EXPECT_EQ(55, result);
+}
+
+// Each slot gets the value computed for its index, whatever the number of
+// threads, including more threads than items and no items at all.
+TEST(WorkQueueTest, mapKeepsIndexOrder) {
+  for (size_t num_threads : {1, 2, 3, 8}) {
+    for (size_t n : {0, 1, 5, 1000}) {
+      auto squares = workqueue_map<size_t>(
+          n, [](size_t i, size_t& slot) { slot = i * i; }, num_threads);
+      ASSERT_EQ(squares.size(), n);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(squares[i], i * i) << num_threads << " threads";
+      }
+    }
+  }
+}
+
+// `fill` sees each index exactly once, also with more threads than items.
+TEST(WorkQueueTest, mapFillsEachIndexOnce) {
+  for (size_t num_threads : {1, 3, 8}) {
+    for (size_t n : {1, 2, 1000}) {
+      auto visits = std::make_unique<std::atomic<size_t>[]>(n);
+      workqueue_map<size_t>(
+          n,
+          [&visits](size_t i, size_t& /* slot */) {
+            visits[i].fetch_add(1, std::memory_order_relaxed);
+          },
+          num_threads);
+      for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(visits[i].load(), 1u) << i << " with " << num_threads;
+      }
+    }
+  }
+}
+
+// A slot that `fill` leaves alone stays value-initialized, and a slot can
+// hold a type that can only be moved.
+TEST(WorkQueueTest, mapLeavesUntouchedSlotsEmpty) {
+  auto texts = workqueue_map<std::string>(
+      NUM_INTS,
+      [](size_t i, std::string& slot) {
+        if (i % 2 == 0) {
+          slot = std::to_string(i);
+        }
+      },
+      /* num_threads */ 4);
+  for (size_t i = 0; i < NUM_INTS; ++i) {
+    EXPECT_EQ(texts[i], i % 2 == 0 ? std::to_string(i) : "");
+  }
+  auto boxes = workqueue_map<std::unique_ptr<size_t>>(
+      NUM_INTS,
+      [](size_t i, std::unique_ptr<size_t>& slot) {
+        slot = std::make_unique<size_t>(i);
+      },
+      /* num_threads */ 4);
+  for (size_t i = 0; i < NUM_INTS; ++i) {
+    ASSERT_NE(boxes[i], nullptr);
+    EXPECT_EQ(*boxes[i], i);
+  }
 }

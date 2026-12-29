@@ -13,6 +13,7 @@
 #include "ConstantPropagationWholeProgramState.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
+#include "IFieldAnalysisUtil.h"
 #include "InitClassesWithSideEffects.h"
 #include "InitDeps.h"
 #include "MethodUtil.h"
@@ -96,6 +97,16 @@ class FinalInlinePassV2 : public Pass {
       const method::MethodHandlePins& method_handle_pins,
       const Config& config = Config(),
       std::optional<DexStoresVector*> stores = std::nullopt);
+  // Replaces reads of the fields in `inferable_ifields.fields`, outside their
+  // class's constructors, with their known values at the end of the class's
+  // only constructor. For a field in `observed_from`, that value is used only
+  // if it covers every value the field may hold at and after each instruction
+  // listed for it (see keeps_final_value_from). A field missing from
+  // `observed_from` gets no such check. For a class with one constructor, every
+  // field that other code may read during construction must be listed there or
+  // left out of `fields`. The reads of the fields of a class with several
+  // constructors stay. The reads of a class's fields stay when constant
+  // propagation finds no path to an exit of its constructor.
   static Stats run_inline_ifields(
       const Scope&,
       const ConfigFiles& conf,
@@ -103,7 +114,7 @@ class FinalInlinePassV2 : public Pass {
       const init_classes::InitClassesWithSideEffects&
           init_classes_with_side_effects,
       const XStoreRefs*,
-      const constant_propagation::EligibleIfields& eligible_ifields,
+      const constant_propagation::InferableIfields& inferable_ifields,
       const UnorderedSet<const DexField*>& constructor_only_ifields,
       const constant_propagation::NullCheckMethods& null_check_methods,
       const Config& config = Config(),
@@ -133,5 +144,33 @@ constant_propagation::WholeProgramState analyze_and_simplify_clinits(
     const method::MethodHandlePins& method_handle_pins,
     const init_deps::ClinitOrder& clinit_order,
     size_t* deleted_methods);
+
+// Simplifies the constructors it analyzes in `scope` and returns what it
+// infers about the fields in `inferable_ifields.fields` at the end of
+// construction. It skips external classes, classes with more than one
+// constructor and classes whose constructors may be skipped by a constructor
+// call in `scope` (see gather_classes_with_skipped_constructors). It also skips
+// a class if its only constructor has no code, is excluded from optimization or
+// takes an argument of the class's own type. The fields of skipped classes read
+// as Top (unknown). A field also reads as Top when its class is in
+// `blocklist_types`, when it is `transient`, `volatile` or kept, or when
+// keeps_final_value_from rejects its value at the end of construction. The
+// values at the end of construction are those at the end of the constructor's
+// CFG exit block. A block ending in a return or an uncaught throw can be a CFG
+// exit. For a loop with no outgoing edge, the CFG picks one block as an exit
+// even though the constructor may run forever. If there are several exits, the
+// CFG joins them in a single block. If constant propagation finds no reachable
+// state at the end of the exit block, the class gets no field values, so
+// get_field_value answers Top for its fields.
+constant_propagation::WholeProgramState analyze_and_simplify_inits(
+    const Scope& scope,
+    const init_classes::InitClassesWithSideEffects&
+        init_classes_with_side_effects,
+    const XStoreRefs* xstores,
+    const UnorderedSet<const DexType*>& blocklist_types,
+    const constant_propagation::InferableIfields& inferable_ifields,
+    const UnorderedSet<const DexField*>& constructor_only_ifields,
+    const constant_propagation::NullCheckMethods& null_check_methods,
+    size_t& possible_cycles);
 
 } // namespace final_inline

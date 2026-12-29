@@ -359,10 +359,11 @@ cp::WholeProgramState analyze_and_simplify_inits(
         init_classes_with_side_effects,
     const XStoreRefs* xstores,
     const UnorderedSet<const DexType*>& blocklist_types,
-    const cp::EligibleIfields& eligible_ifields,
+    const cp::InferableIfields& inferable_ifields,
     const UnorderedSet<const DexField*>& constructor_only_ifields,
     const cp::NullCheckMethods& null_check_methods,
     size_t& possible_cycles) {
+  const auto& eligible_ifields = inferable_ifields.fields;
   const UnorderedSet<DexMethodRef*> pure_methods = get_pure_methods();
   UnorderedSet<const DexField*> eligible_fields;
   insert_unordered_iterable(eligible_fields, eligible_ifields);
@@ -425,6 +426,17 @@ cp::WholeProgramState analyze_and_simplify_inits(
               &null_check_methods));
       intra_cp.run(env);
       env = intra_cp.get_exit_state_at(cfg.exit_block());
+      for (auto* field : cls->get_ifields()) {
+        auto it = inferable_ifields.observed_from.find(field);
+        if (it != inferable_ifields.observed_from.end() &&
+            !cp::keeps_final_value_from(cfg, intra_cp, field, it->second,
+                                        env.get(field))) {
+          // Other code may read the field while it holds a value that its
+          // final value does not cover, so the class's result marks the field
+          // unknown.
+          env.set(field, ConstantValue::top());
+        }
+      }
 
       // Remove redundant iputs in inits
       cp::Transform::Config transform_config;
@@ -439,6 +451,17 @@ cp::WholeProgramState analyze_and_simplify_inits(
       LocalDce(&init_classes_with_side_effects, pure_methods)
           .dce(cfg, /* normalize_new_instances */ true, is_static(ctor),
                ctor->get_class());
+    }
+    // When constant propagation finds no path to an exit of the constructor,
+    // the exit state is Bottom, as when every path calls a method on null and
+    // nothing catches the exception. No object finishes construction. Yet code
+    // may read the fields of one that escaped before the exception, and
+    // env.set() above does not change a Bottom state. So record nothing:
+    // WholeProgramState::get_field_value then answers Top for every field of
+    // the class. Recording the Bottom state would bind the fields to Bottom, a
+    // claim that they never hold a value.
+    if (env.is_bottom()) {
+      return std::nullopt;
     }
     return env.get_field_environment();
   };
@@ -587,7 +610,7 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
     const init_classes::InitClassesWithSideEffects&
         init_classes_with_side_effects,
     const XStoreRefs* xstores,
-    const cp::EligibleIfields& eligible_ifields,
+    const cp::InferableIfields& inferable_ifields,
     const UnorderedSet<const DexField*>& constructor_only_ifields,
     const cp::NullCheckMethods& null_check_methods,
     const Config& config,
@@ -595,7 +618,7 @@ FinalInlinePassV2::Stats FinalInlinePassV2::run_inline_ifields(
   size_t possible_cycles = 0;
   auto wps = final_inline::analyze_and_simplify_inits(
       scope, init_classes_with_side_effects, xstores, config.blocklist_types,
-      eligible_ifields, constructor_only_ifields, null_check_methods,
+      inferable_ifields, constructor_only_ifields, null_check_methods,
       possible_cycles);
   auto ret = inline_final_gets(stores, scope, conf, min_sdk,
                                init_classes_with_side_effects, xstores, wps,
@@ -631,14 +654,18 @@ void FinalInlinePassV2::run_pass(DexStoresVector& stores,
     const auto constructor_only_ifields = cp::gather_constructor_only_ifields(
         scope, local_pointers::analyze_constructors(scope, {}),
         method_handle_pins);
-    cp::EligibleIfields eligible_ifields =
+    // gather_safely_inferable_ifield_candidates leaves out every field that
+    // gather_inferable_ifields would list in observed_from, so there are no
+    // observations to pass.
+    cp::InferableIfields inferable_ifields{
         cp::gather_safely_inferable_ifield_candidates(
             scope, constructor_only_ifields, m_config.allowlist_method_names,
-            *method_override_graph);
-    ifield_stats =
-        run_inline_ifields(scope, conf, min_sdk, init_classes_with_side_effects,
-                           &xstores, eligible_ifields, constructor_only_ifields,
-                           null_check_methods, m_config, &stores);
+            *method_override_graph),
+        /* observed_from */ {}};
+    ifield_stats = run_inline_ifields(
+        scope, conf, min_sdk, init_classes_with_side_effects, &xstores,
+        inferable_ifields, constructor_only_ifields, null_check_methods,
+        m_config, &stores);
     always_assert(ifield_stats.init_classes == 0);
   }
   mgr.incr_metric("num_static_finals_inlined", sfield_stats.inlined_count);

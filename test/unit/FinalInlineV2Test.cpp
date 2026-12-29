@@ -81,6 +81,26 @@ struct FinalInlineTest : public RedexTest {
     return reader;
   }
 
+  // Adds to Foo the constructor
+  //   Foo() {
+  //     count = 2;
+  //     Registry.saved = this;
+  //     ((String) null).length();  // always throws
+  //   }
+  void add_constructor_that_always_throws() {
+    m_cc->add_method(assembler::method_from_string(R"(
+      (method (public constructor) "LFoo;.<init>:()V"
+        ((load-param-object v0)
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (const v1 2)
+         (iput v1 v0 "LFoo;.count:I")
+         (sput-object v0 "LRegistry;.saved:LFoo;")
+         (const v2 0)
+         (invoke-virtual (v2) "Ljava/lang/String;.length:()I")
+         (return-void)))
+    )"));
+  }
+
   // Creates `Registry`:
   //   class Registry {
   //     static Foo saved;
@@ -113,6 +133,21 @@ struct FinalInlineTest : public RedexTest {
     return observe;
   }
 
+  // The code of Registry.observe() once its read of count is replaced by
+  // `value`.
+  static std::unique_ptr<IRCode> make_inlined_observe_code(int value) {
+    return assembler::ircode_from_string(R"(
+      (
+        (sget-object "LRegistry;.saved:LFoo;")
+        (move-result-pseudo-object v0)
+        (const v1 )" + std::to_string(value) +
+                                         R"()
+        (sput v1 "LRegistry;.seen:I")
+        (return-void)
+      )
+    )");
+  }
+
   static void run(
       const Scope& scope,
       const XStoreRefs* xstores,
@@ -134,13 +169,12 @@ struct FinalInlineTest : public RedexTest {
         constant_propagation::gather_constructor_only_ifields(
             scope, local_pointers::analyze_constructors(scope, {}),
             method_handle_pins);
-    auto eligible_ifields =
-        constant_propagation::gather_safely_inferable_ifield_candidates(
-            scope, constructor_only_ifields, allowlist_method_names,
-            *method_override_graph);
+    auto inferable_ifields = constant_propagation::gather_inferable_ifields(
+        scope, constructor_only_ifields, allowlist_method_names,
+        *method_override_graph);
     FinalInlinePassV2::run_inline_ifields(
         scope, conf, min_sdk, init_classes_with_side_effects, xstores,
-        eligible_ifields, constructor_only_ifields, state);
+        inferable_ifields, constructor_only_ifields, state);
     walk::code(scope, [&](DexMethod*, IRCode& code) { code.clear_cfg(); });
   }
 
@@ -10673,6 +10707,536 @@ TEST_F(FinalInlineTest, staticCallThatCannotReceiveObjectKeepsFieldEligible) {
           {}, *method_override_graph::build_graph(scope));
   EXPECT_EQ(eligible.count(count), 1u);
   walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
+TEST_F(FinalInlineTest, readAfterEscapeOfStoredFieldAllowsInference) {
+  // class Foo {
+  //   final int count;
+  //   private int other;  // non-final, never stored
+  //   Foo() {
+  //     count = 7;
+  //     Registry.saved = this;
+  //     Registry.observe();  // reads Registry.saved.count, already 7
+  //   }
+  // }
+  // Nothing stores `count` after `this` escapes, so observe() reads 7. Nothing
+  // stores `other`, so getOther() reads 0.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  add_instance_field("LFoo;.other:I");
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (return-void)))
+  )"));
+  auto* other_reader = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.getOther:(LFoo;)I"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.other:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  m_cc->add_method(other_reader);
+  classes.push_back(m_cc->create());
+
+  run(classes, /* xstores */ nullptr);
+
+  auto expected = make_inlined_observe_code(7);
+  EXPECT_CODE_EQ(observe->get_code(), expected.get());
+  auto other_expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 0)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(other_reader->get_code(), other_expected.get());
+}
+
+TEST_F(FinalInlineTest, callReadingFieldAfterItsStoreAllowsInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { count = 7; getCount(this); }
+  //   static int getCount(Foo foo) { return foo.count; }  // sees 7
+  // }
+  std::vector<DexClass*> classes;
+  add_count_field();
+  auto* reader = add_count_reader();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+
+  run(classes, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, storeOfSameValueAfterEscapeAllowsInference) {
+  // Java-like code: javac would not let the constructor store the final
+  // field `count` twice; dex allows it:
+  // class Foo {
+  //   final int count;
+  //   Foo() {
+  //     count = 7;
+  //     Registry.saved = this;
+  //     Registry.observe();
+  //     count = 7;
+  //   }
+  // }
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+
+  run(classes, /* xstores */ nullptr);
+
+  auto expected = make_inlined_observe_code(7);
+  EXPECT_CODE_EQ(observe->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, escapeBeforeAlwaysThrowingCodeBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo(boolean a) {
+  //     if (a) {
+  //       count = 2;
+  //       Registry.saved = this;
+  //       Registry.observe();     // reads 2
+  //       ((String) null).length();  // always throws
+  //     } else {
+  //       count = 1;
+  //     }
+  //   }
+  // }
+  // No store follows the escape, and the CFG lets it reach the return, but
+  // constant propagation proves that the call on null throws, so the value
+  // at the end of construction is 1.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Z)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (if-eqz v1 :else)
+       (const v2 2)
+       (iput v2 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v3 0)
+       (invoke-virtual (v3) "Ljava/lang/String;.length:()I")
+       (return-void)
+       (:else)
+       (const v2 1)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, storeInHandlerAfterEscapeBlocksInference) {
+  // Java-like code: javac would not let the constructor store the final
+  // field `count` more than once; dex allows it:
+  // class Foo {
+  //   final int count;
+  //   Foo() {
+  //     count = 7;
+  //     try {
+  //       Registry.saved = this;
+  //       Registry.observe();
+  //     } catch (Throwable t) {
+  //       count = 8;
+  //       Registry.observe();  // reads 8
+  //       ((String) null).length();  // always throws
+  //     }
+  //   }
+  // }
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (.try_start a)
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (.try_end a)
+       (return-void)
+       (.catch (a))
+       (move-exception v2)
+       (const v1 8)
+       (iput v1 v0 "LFoo;.count:I")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v3 0)
+       (invoke-virtual (v3) "Ljava/lang/String;.length:()I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, escapeInLoopBeforeStoreBlocksInference) {
+  // Java-like code: javac would not let the constructor store the final
+  // field `count` more than once; dex allows it:
+  // class Foo {
+  //   final int count;
+  //   Foo(int n) {
+  //     do { Registry.saved = this; Registry.observe(); count = 7; }
+  //     while (--n > 0);  // the first observe() reads 0
+  //   }
+  // }
+  // On the first iteration, `count` is still 0 where `this` escapes, not its
+  // final value 7.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(I)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (:loop)
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (add-int/lit v1 v1 -1)
+       (if-gtz v1 :loop)
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       escapeInNestedRunOfSelfCallingConstructorBlocksInference) {
+  // A constructor may call itself on `this`, which javac never emits:
+  //   Foo(int n) {
+  //     if (n == 0) {
+  //       super();
+  //       count = 7;
+  //       Registry.saved = this;
+  //     } else {
+  //       this(n - 1);       // the nested run saves `this`
+  //       count = 8;
+  //       Registry.observe();  // reads 8
+  //       count = 7;
+  //     }
+  //   }
+  // The delegating call is itself an observation: the constructor it runs
+  // saves `this`. The store of 8 follows it.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(I)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (if-nez v1 :nested)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (return-void)
+       (:nested)
+       (add-int/lit v3 v1 -1)
+       (invoke-direct (v0 v3) "LFoo;.<init>:(I)V")
+       (const v2 8)
+       (iput v2 v0 "LFoo;.count:I")
+       (invoke-static () "LRegistry;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, sameCallBeforeStoreInOtherBranchBlocksInference) {
+  // class Foo {
+  //   final int count;
+  //   Foo(boolean a) {
+  //     if (a) {
+  //       count = 7;
+  //       getCount(this);
+  //     } else {
+  //       getCount(this);  // reads 0
+  //       count = 7;
+  //     }
+  //   }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  add_count_field();
+  auto* reader = add_count_reader();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Z)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (if-eqz v1 :else)
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (return-void)
+       (:else)
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )"));
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, callReadingOneFieldAllowsInferenceOfAnother) {
+  // class Foo {
+  //   final int count;
+  //   private int other;  // non-final
+  //   Foo() { count = 7; getCount(this); other = 3; }
+  //   static int getCount(Foo foo) { return foo.count; }  // sees 7
+  //   static int getOther(Foo foo) { return foo.other; }
+  // }
+  // getCount() reads only count, so the call is no observation of other.
+  add_count_field();
+  add_instance_field("LFoo;.other:I");
+  auto* reader = add_count_reader();
+  auto* other_reader = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.getOther:(LFoo;)I"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.other:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  m_cc->add_method(other_reader);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (invoke-static (v0) "LFoo;.getCount:(LFoo;)I")
+       (const v1 3)
+       (iput v1 v0 "LFoo;.other:I")
+       (return-void)))
+  )"));
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+  auto other_expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 3)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(other_reader->get_code(), other_expected.get());
+}
+
+TEST_F(FinalInlineTest,
+       escapeAtEndOfLoopBodyBeforeNextIterationsStoreBlocksInference) {
+  // Java-like code: javac would not let the constructor store the final
+  // field `count` more than once; dex allows it:
+  // class Foo {
+  //   final int count;
+  //   Foo(int n) {
+  //     count = 7;
+  //     do {
+  //       count = 8;
+  //       Registry.observe();  // from the second iteration on, reads 8
+  //       count = 7;
+  //       Registry.saved = this;
+  //     } while (--n > 0);
+  //   }
+  // }
+  // count holds its final value 7 where `this` escapes, but if the loop
+  // repeats, the next iteration stores 8 after that point. On the first
+  // iteration, observe() reads Registry.saved before this constructor
+  // stores into it.
+  std::vector<DexClass*> classes;
+  auto* observe = create_registry(&classes);
+  add_count_field();
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(I)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (:loop)
+       (const v3 8)
+       (iput v3 v0 "LFoo;.count:I")
+       (invoke-static () "LRegistry;.observe:()V")
+       (iput v2 v0 "LFoo;.count:I")
+       (sput-object v0 "LRegistry;.saved:LFoo;")
+       (add-int/lit v1 v1 -1)
+       (if-gtz v1 :loop)
+       (return-void)))
+  )"));
+  classes.push_back(m_cc->create());
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       escapeInConstructorThatAlwaysThrowsObservesStoredValue) {
+  // class Foo {
+  //   final int count;
+  //   Foo() {
+  //     count = 2;
+  //     Registry.saved = this;
+  //     ((String) null).length();  // always throws
+  //   }
+  // }
+  // class Bar {
+  //   final int seen;
+  //   Bar() { seen = Registry.saved.count; }  // reads 2
+  // }
+  // Constant propagation finds no way out of Foo's constructor, but the saved
+  // object is readable with `count` at 2.
+  std::vector<DexClass*> classes;
+  create_registry(&classes);
+  add_count_field();
+  add_constructor_that_always_throws();
+  classes.push_back(m_cc->create());
+  ClassCreator bar_cc(DexType::make_type("LBar;"));
+  bar_cc.set_super(type::java_lang_Object());
+  bar_cc.add_field(DexField::make_field("LBar;.seen:I")
+                       ->make_concrete(ACC_PUBLIC | ACC_FINAL));
+  auto* bar_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LBar;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (sget-object "LRegistry;.saved:LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (iput v1 v0 "LBar;.seen:I")
+       (return-void)))
+  )");
+  bar_cc.add_method(bar_ctor);
+  auto* bar_reader = assembler::method_from_string(R"(
+    (method (public static) "LBar;.getSeen:(LBar;)I"
+      ((load-param-object v0)
+       (iget v0 "LBar;.seen:I")
+       (move-result-pseudo v0)
+       (return v0)))
+  )");
+  bar_cc.add_method(bar_reader);
+  classes.push_back(bar_cc.create());
+  const auto original_ctor = assembler::to_s_expr(bar_ctor->get_code());
+  const auto original_reader = assembler::to_s_expr(bar_reader->get_code());
+
+  run(classes, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(bar_ctor->get_code()), original_ctor);
+  EXPECT_EQ(assembler::to_s_expr(bar_reader->get_code()), original_reader);
+}
+
+TEST_F(FinalInlineTest,
+       escapeInConstructorThatAlwaysThrowsRecordsNoFieldValues) {
+  // Foo stores 2 in `count` and saves `this` in Registry.saved before its
+  // constructor throws, so other code can still read `count` as 2. In
+  // escapeInConstructorThatAlwaysThrowsObservesStoredValue, Bar reads `count`
+  // through Registry.saved, and that test checks that the read stays. It
+  // passes whether `count` is Top (unknown) or Bottom (no possible value),
+  // because neither supplies a constant. So this test asks get_field_value
+  // directly. It must return Top: Bottom would claim that no read of `count`
+  // sees any value.
+  std::vector<DexClass*> classes;
+  create_registry(&classes);
+  add_count_field();
+  add_constructor_that_always_throws();
+  classes.push_back(m_cc->create());
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      classes, /* create_init_class_insns */ false);
+  auto method_override_graph = method_override_graph::build_graph(classes);
+  const auto method_handle_pins = method::gather_method_handle_pins(classes);
+  const auto constructor_only_ifields =
+      constant_propagation::gather_constructor_only_ifields(
+          classes, local_pointers::analyze_constructors(classes, {}),
+          method_handle_pins);
+  size_t possible_cycles = 0;
+  const auto wps = final_inline::analyze_and_simplify_inits(
+      classes, init_classes_with_side_effects, /* xstores */ nullptr,
+      /* blocklist_types */ {},
+      constant_propagation::gather_inferable_ifields(
+          classes, constructor_only_ifields, {}, *method_override_graph),
+      constructor_only_ifields, constant_propagation::NullCheckMethods(),
+      possible_cycles);
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+
+  EXPECT_TRUE(
+      wps.get_field_value(DexField::get_field("LFoo;.count:I")->as_def())
+          .is_top());
 }
 
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {

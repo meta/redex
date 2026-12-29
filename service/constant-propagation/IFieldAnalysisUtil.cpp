@@ -16,6 +16,8 @@
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "Resolver.h"
+#include "Show.h"
+#include "TypeUtil.h"
 #include "Walkers.h"
 
 namespace {
@@ -372,7 +374,7 @@ bool may_have_this_type(const ThisTypes& this_types, const DexType* type) {
  * Tracks the registers that may hold "this", the object under construction,
  * or an array that holds it. collect_invokes_on_this() returns the calls that
  * may receive such a value, or std::nullopt when the method may store such a
- * value in a field or an array.
+ * value in a field or an array, or throw it.
  * TODO(suree404): Switch to use existed LocalPointerAnalysis.
  */
 class ThisObjectAnalysis final
@@ -380,20 +382,23 @@ class ThisObjectAnalysis final
                                                ThisEnvironment> {
  public:
   /**
-   * The parameter in this_param_reg holds "this", and this_types holds the
-   * types that "this" may have (DispatchTargets::this_types()). A method call
-   * that may receive "this", or an array that holds it, may return "this" or
-   * such an array, unless its return type rules that out (see
+   * The parameters in this_param_regs may hold "this", and this_types holds
+   * the types that "this" may have (DispatchTargets::this_types()). A method
+   * call that may receive "this", or an array that holds it, may return "this"
+   * or such an array, unless its return type rules that out (see
    * may_have_this_type). A value loaded from such an array is not taken to be
-   * "this".
+   * "this". "this" gets into an array only through a store, and a store that
+   * visit_constructor or keeps_this_out_of_heap sees makes every field
+   * ineligible; only a store in a method that allowlist_method_names names is
+   * not seen.
    */
   explicit ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
                               const DexMethod* method,
-                              size_t this_param_reg,
+                              UnorderedSet<reg_t> this_param_regs,
                               const ThisTypes& this_types)
       : MonotonicFixpointIterator(*cfg, cfg->num_blocks()),
         m_method(method),
-        m_this_param_reg(this_param_reg),
+        m_this_param_regs(std::move(this_param_regs)),
         m_this_types(this_types) {}
   void analyze_node(const NodeId& node, ThisEnvironment* env) const override {
     for (auto& mie : InstructionIterable(*node)) {
@@ -435,7 +440,7 @@ class ThisObjectAnalysis final
           if (!this_info || *this_info) {
             return std::nullopt;
           }
-        } else if (op == OPCODE_FILLED_NEW_ARRAY) {
+        } else if (op == OPCODE_FILLED_NEW_ARRAY || op == OPCODE_THROW) {
           for (auto src : insn->srcs()) {
             auto this_info = env.get(src).get_constant();
             if (!this_info || *this_info) {
@@ -464,7 +469,7 @@ class ThisObjectAnalysis final
       break;
     }
     case IOPCODE_LOAD_PARAM_OBJECT: {
-      if (insn->dest() == m_this_param_reg) {
+      if (m_this_param_regs.contains(insn->dest())) {
         env->set(insn->dest(), ThisDomain(true));
       } else {
         env->set(insn->dest(), ThisDomain(false));
@@ -498,7 +503,7 @@ class ThisObjectAnalysis final
   }
 
   const DexMethod* m_method;
-  size_t m_this_param_reg;
+  const UnorderedSet<reg_t> m_this_param_regs;
   const ThisTypes& m_this_types;
 };
 } // namespace check_this
@@ -586,12 +591,17 @@ class EarlyReadFinder {
       return visit_method(callee);
     }
     // A call that the constructor's dataflow found may receive the object is
-    // always followed. In the methods that this check follows from the
-    // constructor, values are not tracked. There a call is followed only when
-    // a parameter type may hold the object, alone or in an array (see
-    // may_have_this_type), or when the object may be an instance of the class
-    // of its method: the class of the method it resolves to, or the named
-    // method's class when it does not resolve.
+    // always followed. In the methods this check follows from the constructor,
+    // operands do not decide which calls to follow: a call is skipped unless
+    // the object may be an instance of the class of its resolved method (or of
+    // the named method, when it does not resolve), or one of its parameter
+    // types may hold the object, alone or in an array (see
+    // may_have_this_type). A skipped call can get the object only from a field
+    // or an array, or by catching it, so only after some code stored or threw
+    // it. When the constructor (visit_constructor) or a followed method
+    // (keeps_this_out_of_heap) may do that, every field of the class is
+    // already ineligible. A method that allowlist_method_names names is not
+    // followed, so a store or throw in it is not seen.
     const auto* resolved_cls =
         callee != nullptr ? callee->get_class() : insn_method->get_class();
     if (!receives_this && !args_may_be_this &&
@@ -630,6 +640,9 @@ class EarlyReadFinder {
     // Redex sees, so it is as unknown as a method without code.
     if (method == nullptr || !method::is_optimizable(method)) {
       // We can't track down further, don't process any ifields from ifield_cls.
+      return blocklist_all();
+    }
+    if (!keeps_this_out_of_heap(method)) {
       return blocklist_all();
     }
     bool res = true;
@@ -678,7 +691,7 @@ class EarlyReadFinder {
   void visit_constructor(const DexMethod* ctor) {
     const auto& cfg = ctor->get_code()->cfg();
     check_this::ThisObjectAnalysis fixpoint(
-        &cfg, ctor, cfg.get_first_param_instruction()->dest(), m_this_types);
+        &cfg, ctor, {cfg.get_first_param_instruction()->dest()}, m_this_types);
     fixpoint.run(check_this::ThisEnvironment());
     // Only check on methods called with this object as arguments. They
     // include the superclass constructor and any constructor that gets
@@ -686,7 +699,7 @@ class EarlyReadFinder {
     // fields.
     auto invokes = fixpoint.collect_invokes_on_this();
     if (!invokes) {
-      // This object escaped to heap, blocklist all.
+      // The object may have been stored to the heap or thrown: blocklist all.
       blocklist_all();
       return;
     }
@@ -729,6 +742,42 @@ class EarlyReadFinder {
           keep_going = keep_going && visit_method(target);
         });
     return keep_going;
+  }
+
+  /**
+   * Whether the method keeps the object away from code this check does not
+   * follow: it stores neither the object nor an array that may hold it in a
+   * field or an array, and does not throw the object. Such code could load a
+   * stored object, and a handler could catch a thrown one. Any parameter
+   * whose type may hold the object, alone or in an array, is taken to hold
+   * it, and so is a value ThisObjectAnalysis tracks from one (a copy, a cast
+   * or a call result).
+   */
+  bool keeps_this_out_of_heap(const DexMethod* method) {
+    redex_assert(method->get_code() != nullptr);
+    const auto& cfg = method->get_code()->cfg();
+    UnorderedSet<reg_t> this_param_regs;
+    const auto* args = method->get_proto()->get_args();
+    auto arg_it = args->begin();
+    bool is_receiver = !is_static(method);
+    for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
+      always_assert_log(is_receiver || arg_it != args->end(),
+                        "%s has more parameter loads than parameters",
+                        SHOW(method));
+      const auto* param_type = is_receiver ? method->get_class() : *arg_it++;
+      is_receiver = false;
+      if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT &&
+          check_this::may_have_this_type(m_this_types, param_type)) {
+        this_param_regs.insert(mie.insn->dest());
+      }
+    }
+    if (this_param_regs.empty()) {
+      return true;
+    }
+    check_this::ThisObjectAnalysis fixpoint(
+        &cfg, method, std::move(this_param_regs), m_this_types);
+    fixpoint.run(check_this::ThisEnvironment());
+    return fixpoint.collect_invokes_on_this().has_value();
   }
 
   bool blocklist_all() {

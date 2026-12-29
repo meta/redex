@@ -1507,3 +1507,319 @@ TEST_F(CompiledConditionalTest,
     EXPECT_FALSE(can_delete(kept));
   }
 }
+
+TEST_F(ProguardMatcherTest, resolve_class_matches_order_independent_modifiers) {
+  auto keep_names = create_spec(create_class_spec({NameSpec("A", false)}));
+  keep_names->allowshrinking = true;
+  keep_names->allowobfuscation = false;
+
+  auto keep_obf = create_spec(create_class_spec({NameSpec("A", false)}));
+  keep_obf->allowshrinking = false;
+  keep_obf->allowobfuscation = true;
+
+  auto desc_root = create_spec(create_class_spec({NameSpec("Holder", false)}));
+  desc_root->allowshrinking = false;
+  desc_root->allowobfuscation = false;
+  desc_root->includedescriptorclasses = true;
+
+  // Combining -keepnames (direct) with a non-allowshrinking descriptor match
+  // must yield a root and unrenamable class in either order.
+  for (bool desc_first : {false, true}) {
+    auto* cls =
+        create_class(desc_first ? "Lcom/test/Order1;" : "Lcom/test/Order2;");
+    detail::ClassMatchSet matches;
+    detail::KeepMatch direct{keep_names.get(), false,
+                             detail::KeepMatchSource::Direct};
+    detail::KeepMatch desc{desc_root.get(), false,
+                           detail::KeepMatchSource::Descriptor};
+    matches.keeps = desc_first ? std::vector<detail::KeepMatch>{desc, direct}
+                               : std::vector<detail::KeepMatch>{direct, desc};
+    detail::resolve_class_matches(cls, matches);
+
+    EXPECT_TRUE(root(cls));
+    EXPECT_FALSE(can_delete(cls));
+    EXPECT_FALSE(can_rename(cls));
+  }
+
+  // Combining -keep,allowobfuscation with -keepnames (allowshrinking only)
+  // keeps the more restrictive flag on each axis in either order.
+  for (bool obf_first : {false, true}) {
+    auto* cls =
+        create_class(obf_first ? "Lcom/test/Join1;" : "Lcom/test/Join2;");
+    detail::ClassMatchSet matches;
+    detail::KeepMatch m1{keep_obf.get(), false,
+                         detail::KeepMatchSource::Direct};
+    detail::KeepMatch m2{keep_names.get(), false,
+                         detail::KeepMatchSource::Direct};
+    matches.keeps = obf_first ? std::vector<detail::KeepMatch>{m1, m2}
+                              : std::vector<detail::KeepMatch>{m2, m1};
+    detail::resolve_class_matches(cls, matches);
+
+    EXPECT_FALSE(can_delete(cls));
+    EXPECT_FALSE(can_rename(cls));
+  }
+}
+
+TEST_F(ProguardMatcherTest, resolve_class_matches_preserves_prior_state) {
+  auto keep_all_allow = create_spec(create_class_spec({NameSpec("P", false)}));
+  keep_all_allow->allowshrinking = true;
+  keep_all_allow->allowobfuscation = true;
+
+  // Pre-existing set_root() cannot be weakened by allowshrinking/obfuscation.
+  auto* pre_root = create_class("Lcom/test/PreRoot;");
+  pre_root->rstate.set_root();
+  detail::ClassMatchSet matches;
+  matches.keeps.push_back(
+      {keep_all_allow.get(), false, detail::KeepMatchSource::Direct});
+  detail::resolve_class_matches(pre_root, matches);
+  EXPECT_FALSE(can_delete(pre_root));
+  EXPECT_FALSE(can_rename(pre_root));
+
+  // Pre-existing set_keepnames() stays deletable under allowshrinking, but
+  // remains unrenamable even when a matching rule sets allowobfuscation.
+  auto* pre_keepnames = create_class("Lcom/test/PreKeepNames;");
+  pre_keepnames->rstate.set_keepnames();
+  detail::resolve_class_matches(pre_keepnames, matches);
+  EXPECT_TRUE(can_delete(pre_keepnames));
+  EXPECT_FALSE(can_rename(pre_keepnames));
+}
+
+TEST_F(ProguardMatcherTest, resolve_class_matches_blanket_native_roots) {
+  auto native_root = create_spec(create_class_spec({NameSpec("**", false)}));
+  native_root->allowshrinking = false;
+
+  auto regular_root = create_spec(create_class_spec({NameSpec("R", false)}));
+  regular_root->allowshrinking = false;
+
+  auto regular_names = create_spec(create_class_spec({NameSpec("R", false)}));
+  regular_names->allowshrinking = true;
+
+  // Rooted solely by a blanket native rule (even alongside regular -keepnames).
+  auto* only_native = create_class("Lcom/test/OnlyNative;");
+  detail::ClassMatchSet m1;
+  m1.keeps = {
+      {regular_names.get(), false, detail::KeepMatchSource::Direct},
+      {native_root.get(), true, detail::KeepMatchSource::Descriptor},
+  };
+  detail::resolve_class_matches(only_native, m1);
+  EXPECT_TRUE(root(only_native));
+  EXPECT_EQ(g_redex->blanket_native_root_classes.count(only_native), 1u);
+
+  // Also rooted by a regular keep rule: must NOT count as blanket-native-only.
+  auto* also_regular = create_class("Lcom/test/AlsoRegular;");
+  detail::ClassMatchSet m2;
+  m2.keeps = {
+      {native_root.get(), true, detail::KeepMatchSource::Direct},
+      {regular_root.get(), false, detail::KeepMatchSource::Direct},
+  };
+  detail::resolve_class_matches(also_regular, m2);
+  EXPECT_TRUE(root(also_regular));
+  EXPECT_EQ(g_redex->blanket_native_root_classes.count(also_regular), 0u);
+}
+
+TEST_F(ProguardMatcherTest,
+       resolve_class_matches_annotation_and_whyareyoukeeping) {
+  auto keep_names = create_spec(create_class_spec({NameSpec("A", false)}));
+  keep_names->allowshrinking = true;
+
+  // Annotation with no keep rules becomes a root via keep_annotation.
+  auto* bare_anno = create_class("Lcom/test/BareAnno;");
+  detail::ClassMatchSet m1;
+  m1.whyareyoukeeping = true;
+  m1.keep_annotation = true;
+  detail::resolve_class_matches(bare_anno, m1);
+  EXPECT_TRUE(bare_anno->rstate.report_whyareyoukeeping());
+  EXPECT_FALSE(can_delete(bare_anno));
+  EXPECT_FALSE(can_rename(bare_anno));
+
+  // Annotation matched by -keepnames keeps its explicit allowshrinking.
+  auto* named_anno = create_class("Lcom/test/NamedAnno;");
+  detail::ClassMatchSet m2;
+  m2.keeps = {{keep_names.get(), false, detail::KeepMatchSource::Direct}};
+  m2.keep_annotation = true;
+  detail::resolve_class_matches(named_anno, m2);
+  EXPECT_TRUE(can_delete(named_anno));
+  EXPECT_FALSE(can_rename(named_anno));
+}
+
+TEST_F(ProguardMatcherTest, resolve_method_matches_init_and_assume_values) {
+  ClassCreator cc{DexType::make_type("Lcom/test/Methods;")};
+  cc.set_super(type::java_lang_Object());
+  auto* ctor = DexMethod::make_method("Lcom/test/Methods;.<init>:()V")
+                   ->make_concrete(ACC_PUBLIC | ACC_CONSTRUCTOR,
+                                   /* is_virtual */ false);
+  auto* flag = DexMethod::make_method("Lcom/test/Methods;.flag:()Z")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                   /* is_virtual */ false);
+  auto* cleared = DexMethod::make_method("Lcom/test/Methods;.cleared:()Z")
+                      ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                                      /* is_virtual */ false);
+  cc.add_method(ctor);
+  cc.add_method(flag);
+  cc.add_method(cleared);
+  cc.create();
+
+  // `<init>` never receives allowobfuscation.
+  auto keep_obf = create_spec(create_class_spec({NameSpec("Methods", false)}));
+  keep_obf->allowobfuscation = true;
+  detail::MemberMatchSet ctor_matches;
+  ctor_matches.keeps = {
+      {keep_obf.get(), false, detail::KeepMatchSource::Direct}};
+  detail::resolve_method_matches(ctor, ctor_matches);
+  EXPECT_FALSE(can_rename(ctor));
+  EXPECT_FALSE(can_delete(ctor));
+
+  // Assume values resolve in ascending configuration order regardless of
+  // input vector order: ValueNone clears an earlier ValueBool, and a later
+  // ValueBool sets the value again.
+  AssumeReturnValue val_true;
+  val_true.value_type = AssumeReturnValue::ValueBool;
+  val_true.value.v = 1;
+  AssumeReturnValue val_false;
+  val_false.value_type = AssumeReturnValue::ValueBool;
+  val_false.value.v = 0;
+  AssumeReturnValue val_none;
+  val_none.value_type = AssumeReturnValue::ValueNone;
+
+  detail::MemberMatchSet flag_matches;
+  flag_matches.assume_no_side_effects = true;
+  // Provided out of order: order 2 (false), order 0 (true), order 1 (none).
+  flag_matches.assume_values = {{2, val_false}, {0, val_true}, {1, val_none}};
+  detail::resolve_method_matches(flag, flag_matches);
+  EXPECT_TRUE(flag->rstate.assumenosideeffects());
+  auto* rv = g_redex->get_return_value(flag);
+  ASSERT_NE(rv, nullptr);
+  EXPECT_EQ(rv->value_type, AssumeReturnValue::ValueBool);
+  EXPECT_EQ(rv->value.v, 0);
+
+  // ValueBool followed by ValueNone leaves no return value.
+  detail::MemberMatchSet cleared_matches;
+  cleared_matches.assume_values = {{1, val_none}, {0, val_true}};
+  detail::resolve_method_matches(cleared, cleared_matches);
+  EXPECT_EQ(g_redex->get_return_value(cleared), nullptr);
+}
+
+TEST_F(ProguardMatcherTest, resolve_field_matches_keep_and_assume_values) {
+  ClassCreator cc{DexType::make_type("Lcom/test/Fields;")};
+  cc.set_super(type::java_lang_Object());
+  auto* field = DexField::make_field("Lcom/test/Fields;.f:Z")
+                    ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  cc.add_field(field);
+  cc.create();
+
+  auto keep_obf = create_spec(create_class_spec({NameSpec("Fields", false)}));
+  keep_obf->allowshrinking = true;
+  keep_obf->allowobfuscation = true;
+  keep_obf->includedescriptorclasses = true;
+
+  AssumeReturnValue val_true;
+  val_true.value_type = AssumeReturnValue::ValueBool;
+  val_true.value.v = 1;
+
+  detail::MemberMatchSet matches;
+  matches.keeps = {{keep_obf.get(), false, detail::KeepMatchSource::Direct}};
+  matches.assume_values = {{0, val_true}};
+  detail::resolve_field_matches(field, matches);
+
+  EXPECT_TRUE(can_delete(field));
+  EXPECT_TRUE(can_rename(field));
+  EXPECT_TRUE(impl::KeepState::includedescriptorclasses(field));
+  auto* fv = g_redex->get_field_value(field);
+  ASSERT_NE(fv, nullptr);
+  EXPECT_EQ(fv->value_type, AssumeReturnValue::ValueBool);
+  EXPECT_EQ(fv->value.v, 1);
+}
+
+TEST_F(ProguardMatcherTest, resolve_class_matches_records_origin_keep_reason) {
+  keep_reason::Reason::set_record_keep_reasons(true);
+  auto origin = create_spec(create_class_spec({NameSpec("Origin", false)}));
+  auto effect = create_spec(create_class_spec({NameSpec("Effect", false)}));
+  auto* cls = create_class("Lcom/test/OriginTarget;");
+
+  detail::ClassMatchSet matches;
+  matches.keeps = {
+      {effect.get(), false, detail::KeepMatchSource::Direct, origin.get()}};
+  detail::resolve_class_matches(cls, matches);
+
+  bool saw_origin = false;
+  bool saw_effect = false;
+  for (const auto* reason : UnorderedIterable(cls->rstate.keep_reasons())) {
+    if (reason->type == keep_reason::KEEP_RULE) {
+      saw_origin |= (reason->keep_rule == origin.get());
+      saw_effect |= (reason->keep_rule == effect.get());
+    }
+  }
+  keep_reason::Reason::set_record_keep_reasons(false);
+  EXPECT_TRUE(saw_origin);
+  EXPECT_FALSE(saw_effect);
+}
+
+TEST_F(ProguardMatcherTest, resolve_assume_values_value_null) {
+  ClassCreator cc{DexType::make_type("Lcom/test/NullAssume;")};
+  cc.set_super(type::java_lang_Object());
+  auto* obj_field =
+      DexField::make_field("Lcom/test/NullAssume;.obj:Ljava/lang/Object;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  auto* cleared_field =
+      DexField::make_field("Lcom/test/NullAssume;.cleared:Ljava/lang/Object;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  auto* bool_field = DexField::make_field("Lcom/test/NullAssume;.flag:Z")
+                         ->make_concrete(ACC_PUBLIC | ACC_STATIC);
+  auto* obj_method =
+      DexMethod::make_method("Lcom/test/NullAssume;.get:()Ljava/lang/Object;")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  auto* int_method =
+      DexMethod::make_method("Lcom/test/NullAssume;.count:()I")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  auto* void_method =
+      DexMethod::make_method("Lcom/test/NullAssume;.noop:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC, /* is_virtual */ false);
+  cc.add_field(obj_field);
+  cc.add_field(cleared_field);
+  cc.add_field(bool_field);
+  cc.add_method(obj_method);
+  cc.add_method(int_method);
+  cc.add_method(void_method);
+  cc.create();
+
+  AssumeReturnValue val_null;
+  val_null.value_type = AssumeReturnValue::ValueNull;
+  AssumeReturnValue val_true;
+  val_true.value_type = AssumeReturnValue::ValueBool;
+  val_true.value.v = 1;
+  AssumeReturnValue val_none;
+
+  // Reference-typed field and method record ValueNull.
+  detail::MemberMatchSet obj_matches;
+  obj_matches.assume_values = {{1, val_null}};
+  detail::resolve_field_matches(obj_field, obj_matches);
+  detail::resolve_method_matches(obj_method, obj_matches);
+
+  auto* fv = g_redex->get_field_value(obj_field);
+  ASSERT_NE(fv, nullptr);
+  EXPECT_EQ(fv->value_type, AssumeReturnValue::ValueNull);
+  auto* mv = g_redex->get_return_value(obj_method);
+  ASSERT_NE(mv, nullptr);
+  EXPECT_EQ(mv->value_type, AssumeReturnValue::ValueNull);
+
+  // ValueNone with higher config order clears an earlier ValueNull regardless
+  // of input vector order.
+  detail::MemberMatchSet cleared_matches;
+  cleared_matches.assume_values = {{5, val_none}, {1, val_null}};
+  detail::resolve_field_matches(cleared_field, cleared_matches);
+  EXPECT_EQ(g_redex->get_field_value(cleared_field), nullptr);
+
+  // Primitive / void members ignore ValueNull, and a later ValueNull on a
+  // primitive clears an earlier ValueBool.
+  detail::MemberMatchSet prim_matches;
+  prim_matches.assume_values = {{1, val_null}};
+  detail::resolve_method_matches(int_method, prim_matches);
+  detail::resolve_method_matches(void_method, prim_matches);
+  EXPECT_EQ(g_redex->get_return_value(int_method), nullptr);
+  EXPECT_EQ(g_redex->get_return_value(void_method), nullptr);
+
+  detail::MemberMatchSet bool_cleared;
+  bool_cleared.assume_values = {{2, val_null}, {1, val_true}};
+  detail::resolve_field_matches(bool_field, bool_cleared);
+  EXPECT_EQ(g_redex->get_field_value(bool_field), nullptr);
+}

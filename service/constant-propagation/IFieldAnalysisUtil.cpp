@@ -271,7 +271,7 @@ class DispatchTargets {
   // the method declared by the nearest class of its superclass chain, or else
   // a default method of an interface it implements. When a superclass or an
   // interface has no definition, that implementation is unknown, and `f` gets
-  // nullptr, which callers treat as a method that may read every field.
+  // nullptr, which callers treat as unknown code.
   //
   // This does not use resolve_method: its search for default methods asserts
   // that every interface in the hierarchy is defined, and input apps can
@@ -404,10 +404,111 @@ bool may_be_receiver(const DispatchTargets& dispatch_targets,
 }
 
 /**
- * Tracks the registers that may hold "this", the object under construction,
- * or an array that holds it. collect_invokes_on_this() returns the calls that
- * may receive such a value, or std::nullopt when the method may store such a
- * value in a field or an array, or throw it.
+ * The registers of the method's parameters that may hold "this": those whose
+ * types may hold it (see may_have_this_type). The method must have code.
+ */
+UnorderedSet<reg_t> get_this_param_regs(const DexMethod* method,
+                                        const ThisTypes& this_types) {
+  redex_assert(method->get_code() != nullptr);
+  const auto& cfg = method->get_code()->cfg();
+  UnorderedSet<reg_t> this_param_regs;
+  const auto* args = method->get_proto()->get_args();
+  auto arg_it = args->begin();
+  bool is_receiver = !is_static(method);
+  for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
+    always_assert_log(is_receiver || arg_it != args->end(),
+                      "%s has more parameter loads than parameters",
+                      SHOW(method));
+    const auto* param_type = is_receiver ? method->get_class() : *arg_it++;
+    is_receiver = false;
+    if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT &&
+        may_have_this_type(this_types, param_type)) {
+      this_param_regs.insert(mie.insn->dest());
+    }
+  }
+  return this_param_regs;
+}
+
+/**
+ * Remembers, per method, whether it may return a value from one of its
+ * parameters that may hold "this" (see get_this_param_regs). The answer does
+ * not depend on which operand carries "this" at a call, so one answer serves
+ * every call site.
+ *
+ * A value that the method loads from a field or an array does not count as
+ * "this". "this" gets into the heap only through an escape that EarlyReadFinder
+ * sees (visit_constructor, keeps_this_out_of_heap), or through code it cannot
+ * see that receives "this", other than the constructors of Object and Enum,
+ * which run no code of the app on it. From either point on, EarlyReadFinder
+ * already counts every field as read (observe_all).
+ *
+ * Unknown code may return "this": a call that does not resolve, an unknown
+ * inherited implementation (both nullptr), a method without code, and one
+ * excluded from optimization (it may run code other than its body).
+ *
+ * Guards B01 (behaviors_that_matter.md): for a call other than invoke-custom or
+ * invoke-polymorphic that may receive "this" and whose return type may hold it,
+ * the result stops counting as possibly "this" only when every method the call
+ * may run is app code with a summary of false. Otherwise the result counts as
+ * possibly "this", so a read of a field before the constructor stores it is
+ * still found.
+ *
+ * A cycle of calls that never returns a parameter does not return "this": if
+ * a() returns b()'s result and b() returns a()'s result or null, neither
+ * returns "this". Every summary starts at false, and a summary that needs
+ * itself, directly or through other unfinished summaries, is solved by rounds
+ * (see solve). A summary turns true only when a path of returns from a
+ * parameter, or from unknown code, needs it, so the answers do not depend on
+ * the order in which the methods are reached. The override graph leaves that
+ * order open (its children are unordered).
+ */
+class ReturnSummaries {
+ public:
+  explicit ReturnSummaries(const DispatchTargets& dispatch_targets)
+      : m_dispatch_targets(dispatch_targets),
+        m_this_types(dispatch_targets.this_types()) {}
+
+  bool may_return_this(const IRInstruction* insn, const DexMethod* caller);
+
+ private:
+  // Whether `method` may return "this": true for unknown code, the solved
+  // summary if there is one, else the summary that summarize or solve
+  // computes.
+  bool returns_this(const DexMethod* method);
+
+  // Runs rounds of summarize from `method` until a round reads no unfinished
+  // summary or changes none, then keeps the summaries of that last round as
+  // solved.
+  bool solve(const DexMethod* method);
+
+  // Summarizes the method at most once per round. Asked again in the same
+  // round, it gives the method's latest summary, false until computed. A
+  // callee with a solved summary gives that; any other callee is summarized
+  // in the same round.
+  bool summarize(const DexMethod* method);
+
+  const DispatchTargets& m_dispatch_targets;
+  const ThisTypes& m_this_types;
+  // The solved summaries.
+  UnorderedMap<const DexMethod*, bool> m_returns_this;
+  // Latest summary of each method the rounds have reached; false until
+  // computed.
+  UnorderedMap<const DexMethod*, bool> m_latest;
+  // Methods the current round has summarized or is summarizing.
+  UnorderedSet<const DexMethod*> m_summarized;
+  // Methods the current round is summarizing.
+  UnorderedSet<const DexMethod*> m_computing;
+  // Whether the round read the summary of a method in m_computing.
+  bool m_read_unfinished{false};
+  // Whether the round changed a summary.
+  bool m_changed{false};
+};
+
+/**
+ * Tracks the registers that may hold the object under construction ("this"),
+ * starting from the parameters in this_param_regs. Collects the calls,
+ * escapes and returns through which "this" may leave those registers (see
+ * Uses).
  * TODO(suree404): Switch to use existed LocalPointerAnalysis.
  */
 class ThisObjectAnalysis final
@@ -415,23 +516,18 @@ class ThisObjectAnalysis final
                                                ThisEnvironment> {
  public:
   /**
-   * The parameters in this_param_regs may hold "this", and this_types holds
-   * the types that "this" may have (DispatchTargets::this_types()). A method
-   * call that may receive "this", or an array that holds it, may return "this"
-   * or such an array, unless its return type rules that out (see
-   * may_have_this_type). A value loaded from such an array is not taken to be
-   * "this". "this" gets into an array only through a store that
-   * visit_constructor or keeps_this_out_of_heap sees, and every field counts
-   * as read from such a store on.
+   * The parameters in this_param_regs may hold "this". return_summaries
+   * tells whether a call that may receive "this" may also return it, or an
+   * array that holds it.
    */
   explicit ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
                               const DexMethod* method,
                               UnorderedSet<reg_t> this_param_regs,
-                              const ThisTypes& this_types)
+                              ReturnSummaries& return_summaries)
       : MonotonicFixpointIterator(*cfg, cfg->num_blocks()),
         m_method(method),
         m_this_param_regs(std::move(this_param_regs)),
-        m_this_types(this_types) {}
+        m_return_summaries(return_summaries) {}
   void analyze_node(const NodeId& node, ThisEnvironment* env) const override {
     for (auto& mie : InstructionIterable(*node)) {
       analyze_instruction(mie.insn, env);
@@ -450,6 +546,8 @@ class ThisObjectAnalysis final
     // Instructions that may store "this" into a field or array, or throw it,
     // so that code this check does not follow may get the object.
     std::vector<const IRInstruction*> escapes;
+    // Returns of a value that may be "this".
+    std::vector<const IRInstruction*> returns;
   };
 
   Uses collect_uses() const {
@@ -476,6 +574,10 @@ class ThisObjectAnalysis final
           if (std::any_of(srcs.begin(), srcs.end(),
                           [&](reg_t src) { return may_hold_this(env, src); })) {
             uses.escapes.push_back(insn);
+          }
+        } else if (op == OPCODE_RETURN_OBJECT) {
+          if (may_hold_this(env, insn->src(0))) {
+            uses.returns.push_back(insn);
           }
         }
         analyze_instruction(insn, &env);
@@ -521,13 +623,18 @@ class ThisObjectAnalysis final
       break;
     }
     default: {
+      // The result of an invoke-custom or invoke-polymorphic is not tracked:
+      // EarlyReadFinder counts such a call that may receive "this" as a read
+      // of every field, so its result needs no tracking.
       if (opcode::is_a_method_invoke(insn->opcode()) &&
-          may_have_this_type(m_this_types,
-                             insn->get_method()->get_proto()->get_rtype()) &&
           std::any_of(insn->srcs().begin(), insn->srcs().end(),
                       [&](reg_t src) { return may_hold_this(*env, src); })) {
-        env->set(RESULT_REGISTER, ThisDomain::top());
-        break;
+        const bool may_return_this =
+            m_return_summaries.may_return_this(insn, m_method);
+        if (may_return_this) {
+          env->set(RESULT_REGISTER, ThisDomain::top());
+          break;
+        }
       }
       default_case();
       break;
@@ -537,8 +644,97 @@ class ThisObjectAnalysis final
 
   const DexMethod* m_method;
   const UnorderedSet<reg_t> m_this_param_regs;
-  const ThisTypes& m_this_types;
+  ReturnSummaries& m_return_summaries;
 };
+
+bool ReturnSummaries::may_return_this(const IRInstruction* insn,
+                                      const DexMethod* caller) {
+  if (!may_have_this_type(m_this_types,
+                          insn->get_method()->get_proto()->get_rtype())) {
+    return false;
+  }
+  const auto* callee = resolve_invoke_method(insn, caller);
+  bool res = returns_this(callee);
+  // "this" may be an argument rather than the receiver, so the receiver
+  // may be any object.
+  m_dispatch_targets.for_each_other_target(
+      insn, callee, /* any_receiver */ true, [&](const DexMethod* target) {
+        if (res) {
+          return;
+        }
+        const bool target_returns_this = returns_this(target);
+        res = target_returns_this;
+      });
+  return res;
+}
+
+bool ReturnSummaries::returns_this(const DexMethod* method) {
+  // Unknown code may return "this" (see ReturnSummaries). So does an abstract
+  // method: is_optimizable requires code, so this does not look at the
+  // abstract method's overrides, and only methods with code reach summarize.
+  if (method == nullptr || !method::is_optimizable(method)) {
+    return true;
+  }
+  auto it = m_returns_this.find(method);
+  if (it != m_returns_this.end()) {
+    return it->second;
+  }
+  // A method reached while a summary is being computed joins that round.
+  return m_computing.empty() ? solve(method) : summarize(method);
+}
+
+bool ReturnSummaries::solve(const DexMethod* method) {
+  // Each round summarizes every method it reaches once. A method still being
+  // summarized gives the summary an earlier round computed for it, false at
+  // first. Summaries only turn from false to true, so the rounds end: at a
+  // round that read no unfinished summary, or that changed none. Only the
+  // methods that this last round summarized are solved. An earlier round may
+  // have reached others, but may_return_this asks for no further summary once
+  // a target of the call may return "this", so a summary that turns true can
+  // keep later rounds from a method. The latest summary of such a method may be
+  // out of date.
+  do {
+    m_summarized.clear();
+    m_read_unfinished = false;
+    m_changed = false;
+    summarize(method);
+  } while (m_read_unfinished && m_changed);
+  for (const auto* summarized : UnorderedIterable(m_summarized)) {
+    m_returns_this.emplace(summarized, m_latest.at(summarized));
+  }
+  m_latest.clear();
+  m_summarized.clear();
+  return m_returns_this.at(method);
+}
+
+bool ReturnSummaries::summarize(const DexMethod* method) {
+  const bool first_visit = m_summarized.insert(method).second;
+  if (!first_visit) {
+    if (m_computing.contains(method)) {
+      m_read_unfinished = true;
+    }
+    auto it = m_latest.find(method);
+    return it != m_latest.end() && it->second;
+  }
+  auto this_param_regs = get_this_param_regs(method, m_this_types);
+  bool res = false;
+  if (!this_param_regs.empty()) {
+    m_computing.insert(method);
+    // This recurses once per method of a call chain that passes "this" on,
+    // as EarlyReadFinder::visit_method already does for the calls it follows.
+    ThisObjectAnalysis fixpoint(&method->get_code()->cfg(), method,
+                                std::move(this_param_regs), *this);
+    fixpoint.run(ThisEnvironment());
+    res = !fixpoint.collect_uses().returns.empty();
+    m_computing.erase(method);
+  }
+  auto& latest = m_latest[method];
+  if (latest != res) {
+    latest = res;
+    m_changed = true;
+  }
+  return res;
+}
 } // namespace check_this
 
 // For each instance field of a class, the instructions of its only
@@ -563,7 +759,8 @@ class EarlyReadFinder {
       : m_dispatch_targets(dispatch_targets),
         m_allowlist_method_names(allowlist_method_names),
         m_ifield_cls(ifield_cls),
-        m_this_types(dispatch_targets.this_types()) {}
+        m_this_types(dispatch_targets.this_types()),
+        m_return_summaries(dispatch_targets) {}
 
   /**
    * Visits the methods that `insn` may call, and counts every field as read
@@ -736,7 +933,8 @@ class EarlyReadFinder {
   void visit_constructor(const DexMethod* ctor) {
     const auto& cfg = ctor->get_code()->cfg();
     check_this::ThisObjectAnalysis fixpoint(
-        &cfg, ctor, {cfg.get_first_param_instruction()->dest()}, m_this_types);
+        &cfg, ctor, {cfg.get_first_param_instruction()->dest()},
+        m_return_summaries);
     fixpoint.run(check_this::ThisEnvironment());
     auto uses = fixpoint.collect_uses();
     // A store of this object into a field or array, or a throw of it, lets
@@ -799,41 +997,32 @@ class EarlyReadFinder {
    * field or an array, and does not throw the object. Such code could load a
    * stored object, and a handler could catch a thrown one. Any parameter
    * whose type may hold the object, alone or in an array, is taken to hold
-   * it, and so is a value ThisObjectAnalysis tracks from one (a copy, a cast
-   * or a call result).
+   * it, and so is a value ThisObjectAnalysis tracks from one: a copy, a cast,
+   * or the result of a call that m_return_summaries says may return it.
    * record() clears the visited methods after each constructor instruction
    * it records, so the check may ask about a method many times; the answer is
    * cached per method. Caching is safe: the answer depends only on the
-   * method, the class definitions Redex sees (external classes included) and
-   * m_this_types. The finder changes none of them: DispatchTargets fills
-   * m_this_types in its constructor and hands it out only by const reference.
+   * method, the class definitions Redex sees (external classes included),
+   * m_this_types and the summaries in m_return_summaries. The finder changes
+   * neither the class definitions nor m_this_types: DispatchTargets fills
+   * m_this_types in its constructor and hands it out only by const
+   * reference. m_return_summaries only gains summaries. Computing one never
+   * calls back into the finder, so the finder reads only finished summaries,
+   * which ReturnSummaries keeps and never recomputes.
    */
   bool keeps_this_out_of_heap(const DexMethod* method) {
     auto it = m_keeps_this_out_of_heap.find(method);
     if (it != m_keeps_this_out_of_heap.end()) {
       return it->second;
     }
-    redex_assert(method->get_code() != nullptr);
-    const auto& cfg = method->get_code()->cfg();
-    UnorderedSet<reg_t> this_param_regs;
-    const auto* args = method->get_proto()->get_args();
-    auto arg_it = args->begin();
-    bool is_receiver = !is_static(method);
-    for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
-      always_assert_log(is_receiver || arg_it != args->end(),
-                        "%s has more parameter loads than parameters",
-                        SHOW(method));
-      const auto* param_type = is_receiver ? method->get_class() : *arg_it++;
-      is_receiver = false;
-      if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT &&
-          check_this::may_have_this_type(m_this_types, param_type)) {
-        this_param_regs.insert(mie.insn->dest());
-      }
-    }
+    auto this_param_regs =
+        check_this::get_this_param_regs(method, m_this_types);
     bool res = true;
     if (!this_param_regs.empty()) {
-      check_this::ThisObjectAnalysis fixpoint(
-          &cfg, method, std::move(this_param_regs), m_this_types);
+      check_this::ThisObjectAnalysis fixpoint(&method->get_code()->cfg(),
+                                              method,
+                                              std::move(this_param_regs),
+                                              m_return_summaries);
       fixpoint.run(check_this::ThisEnvironment());
       res = fixpoint.collect_uses().escapes.empty();
     }
@@ -872,6 +1061,8 @@ class EarlyReadFinder {
   // The types that the object under construction may be an instance of (see
   // DispatchTargets::this_types()).
   const ThisTypes& m_this_types;
+  // Per class: every summary depends on m_this_types.
+  check_this::ReturnSummaries m_return_summaries;
   // For each method, keeps_this_out_of_heap's answer. Like the rest of the
   // finder, only one thread uses it: find_early_observations builds a finder
   // per class.

@@ -134,8 +134,8 @@ TEST_F(PreVerify, InlineFinalInstanceField) {
   ASSERT_NE(nullptr, method->get_dex_code());
   auto field_names = get_fields_name_accessed(method);
   EXPECT_THAT(field_names,
-              ::testing::UnorderedElementsAre(
-                  "m_a", "m_b", "m_final_accessed", "m_non_final_accessed"));
+              ::testing::UnorderedElementsAre("m_a", "m_b", "m_final_accessed",
+                                              "m_non_final_accessed"));
 
   cls = find_class_named(classes, "Lredex/ReadEscape;");
   method = find_vmethod_named(*cls, "add_two");
@@ -274,8 +274,8 @@ TEST_F(PostVerify, InlineFinalInstanceField) {
   ASSERT_NE(nullptr, method->get_dex_code());
   auto field_names = get_fields_name_accessed(method);
   EXPECT_THAT(field_names,
-              ::testing::UnorderedElementsAre(
-                  "m_a", "m_b", "m_final_accessed", "m_non_final_accessed"));
+              ::testing::UnorderedElementsAre("m_a", "m_b", "m_final_accessed",
+                                              "m_non_final_accessed"));
 
   cls = find_class_named(classes, "Lredex/ReadEscape;");
   method = find_vmethod_named(*cls, "add_two");
@@ -440,4 +440,66 @@ TEST_F(PostVerify, InlineFinalInstanceFieldReadsAfterEscape) {
   EXPECT_THAT(
       fields_accessed_by(classes, "Lredex/CapturedBeforeStore$1;", "get"),
       ::testing::Contains("count"));
+}
+
+// Whether `method` stores the result of a call of `callee` into the static
+// field `field` at once, as d8 compiles `last = getName();`:
+//   invoke-virtual {p0}, getName; move-result-object v0; sput-object v0, last
+// `callee` and `field` are full names, as show() prints them.
+bool stores_call_result(DexMethod* method,
+                        const std::string& callee,
+                        const std::string& field) {
+  const auto& insns = method->get_dex_code()->get_instructions();
+  for (size_t i = 0; i + 2 < insns.size(); ++i) {
+    const auto* call = insns[i];
+    const auto* move = insns[i + 1];
+    const auto* store = insns[i + 2];
+    if (dex_opcode::is_invoke(call->opcode()) && call->has_method() &&
+        show(dynamic_cast<const DexOpcodeMethod*>(call)->get_method()) ==
+            callee &&
+        move->opcode() == DOPCODE_MOVE_RESULT_OBJECT &&
+        store->opcode() == DOPCODE_SPUT_OBJECT &&
+        store->src(0) == move->dest() &&
+        show(dynamic_cast<const DexOpcodeField*>(store)->get_field()) ==
+            field) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The getter of each class whose constructor stores the result of a call
+// that gets this object reads count before Redex runs.
+TEST_F(PreVerify, InlineFinalInstanceFieldStoredCallResults) {
+  for (const auto* cls : {"Lredex/StoresGetterResult;", "Lredex/StoresSelf;",
+                          "Lredex/NotReturnedThroughRecursion;"}) {
+    EXPECT_THAT(fields_accessed_by(classes, cls, "count"),
+                ::testing::Contains("count"))
+        << cls;
+  }
+  // The result of getName() reaches the store to `last` unchanged.
+  auto* stores_getter = find_class_named(classes, "Lredex/StoresGetterResult;");
+  ASSERT_NE(nullptr, stores_getter);
+  auto* stores_getter_ctor = find_dmethod_named(*stores_getter, "<init>");
+  ASSERT_NE(nullptr, stores_getter_ctor);
+  ASSERT_NE(nullptr, stores_getter_ctor->get_dex_code());
+  EXPECT_TRUE(stores_call_result(
+      stores_getter_ctor,
+      "Lredex/StoresGetterResult;.getName:()Ljava/lang/Object;",
+      "Lredex/StoresGetterResult;.last:Ljava/lang/Object;"));
+}
+
+// getName() and the recursive a() and b() never return this object, so
+// storing their results lets no code read count early, and the getters read
+// 7. self() returns this object before count is set, so StoresSelf's reads
+// stay.
+TEST_F(PostVerify, InlineFinalInstanceFieldStoredCallResults) {
+  EXPECT_THAT(
+      fields_accessed_by(classes, "Lredex/StoresGetterResult;", "count"),
+      ::testing::Not(::testing::Contains("count")));
+  EXPECT_THAT(fields_accessed_by(classes, "Lredex/NotReturnedThroughRecursion;",
+                                 "count"),
+              ::testing::Not(::testing::Contains("count")));
+  EXPECT_THAT(fields_accessed_by(classes, "Lredex/StoresSelf;", "count"),
+              ::testing::Contains("count"));
 }

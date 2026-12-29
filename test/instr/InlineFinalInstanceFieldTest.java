@@ -233,6 +233,48 @@ class OverwrittenBeforeEscape {
   public int count() { return count; }
 }
 
+class StoresGetterResult {
+  static Object last;
+  final Object name;
+  final int count;
+  public StoresGetterResult(Object name) {
+    this.name = name;
+    // getName() returns the name, never this object.
+    last = getName();
+    count = 7;
+  }
+  public Object getName() { return name; }
+  public int count() { return count; }
+}
+
+class StoresSelf {
+  static StoresSelf last;
+  static int early;
+  final int count;
+  public StoresSelf() {
+    last = self();
+    // Reads count through `last` while it is still 0.
+    early = read(last);
+    count = 7;
+  }
+  public StoresSelf self() { return this; }
+  static int read(StoresSelf s) { return s.count; }
+  public int count() { return count; }
+}
+
+class NotReturnedThroughRecursion {
+  static Object last;
+  final int count;
+  public NotReturnedThroughRecursion() {
+    // a and b return each other's result or null, never this object.
+    last = a(this, 3);
+    count = 7;
+  }
+  static Object a(Object x, int n) { return b(x, n); }
+  static Object b(Object x, int n) { return n > 0 ? a(x, n - 1) : null; }
+  public int count() { return count; }
+}
+
 public class InlineFinalInstanceFieldTest {
   @Test
   public void testEncodableFinal() {
@@ -361,5 +403,27 @@ public class InlineFinalInstanceFieldTest {
   @Test
   public void testOverwrittenBeforeEscape() {
     assertThat(new OverwrittenBeforeEscape().count()).isEqualTo(7);
+  }
+
+  @Test
+  public void testStoresGetterResult() {
+    StoresGetterResult a = new StoresGetterResult("name");
+    assertThat(StoresGetterResult.last).isEqualTo("name");
+    assertThat(a.count()).isEqualTo(7);
+  }
+
+  @Test
+  public void testStoresSelf() {
+    StoresSelf a = new StoresSelf();
+    assertThat(StoresSelf.early).isEqualTo(0);
+    assertThat(a.count()).isEqualTo(7);
+    assertThat(StoresSelf.read(a)).isEqualTo(7);
+  }
+
+  @Test
+  public void testNotReturnedThroughRecursion() {
+    NotReturnedThroughRecursion a = new NotReturnedThroughRecursion();
+    assertThat(NotReturnedThroughRecursion.last).isNull();
+    assertThat(a.count()).isEqualTo(7);
   }
 }

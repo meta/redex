@@ -911,6 +911,7 @@ void ConfigFiles::build_halfnosis_block_list() {
     std::string halfnosis_block_list_filename;
     this->m_json.get("halfnosis_block_list", "", halfnosis_block_list_filename);
     if (!halfnosis_block_list_filename.empty()) {
+      std::vector<std::string> stable_rows;
       std::ifstream input(halfnosis_block_list_filename);
       if (!input) {
         fprintf(stderr,
@@ -924,21 +925,44 @@ void ConfigFiles::build_halfnosis_block_list() {
                                 [](auto c) { return c > ' '; })
                        .base(),
                    line.end());
+        // A complete stable name uses exact lookup. Everything else is a
+        // literal prefix, including comment-looking text and the empty string.
+        if (is_stable_name_row(line)) {
+          stable_rows.push_back(stable_name_descriptor(line));
+          continue;
+        }
         m_halfnosis_block_list.prefixes.push_back(line);
+      }
+      if (!stable_rows.empty()) {
+        // When twins share the exact match, block them all rather than guess
+        // which one the entry means: blocking only keeps a class in place.
+        auto resolutions =
+            resolve_stable_names("halfnosis_block_list", stable_rows,
+                                 stable_class_key::ResolveMode::EXACT_ONLY);
+        for (const auto& [_, res] : resolutions) {
+          m_halfnosis_block_list.classes.insert(res.classes.begin(),
+                                                res.classes.end());
+        }
       }
     }
   }
 }
 
 bool HalfnosisBlockList::is_blocked(const DexClass* cls) const {
-  // Entries are source names: match the deobfuscated name, which survives
+  if (classes.contains(cls)) {
+    return true;
+  }
+  // Name entries are source names: match the deobfuscated name, which survives
   // renames, or the current name when there is none.
   if (is_blocked_by_prefix(show_deobfuscated(cls))) {
     return true;
   }
-  // Read merges at lookup time, so merges made after the list was read count.
+  // A class that absorbed a class blocked by either kind of entry is blocked
+  // too. Read merges at lookup time, so merges made after the list was read
+  // count.
   for (const auto* member : stable_class_key::merged_members(cls->get_type())) {
-    if (is_blocked_by_prefix(show_deobfuscated(member))) {
+    if (classes.contains(member) ||
+        is_blocked_by_prefix(show_deobfuscated(member))) {
       return true;
     }
   }
@@ -952,6 +976,20 @@ bool HalfnosisBlockList::is_blocked(const std::string& internal_name) const {
   const auto* named = type == nullptr ? nullptr : type_class(type);
   if (named != nullptr) {
     return is_blocked(named);
+  }
+  // This descriptor did not resolve to a class definition. It may still be
+  // the source descriptor of a blocked input class or its recorded survivor,
+  // for example when deobfuscated-name links are disabled. Check those
+  // descriptors before trying the ordinary dotted prefixes.
+  auto has_source_name = [&internal_name](const DexClass* cls) {
+    return cls != nullptr && show_deobfuscated(cls) == internal_name;
+  };
+  if (unordered_any_of(classes, [&](const DexClass* cls) {
+        const auto* merger = stable_class_key::merger_of(cls);
+        return has_source_name(cls) ||
+               (merger != nullptr && has_source_name(type_class(merger)));
+      })) {
+    return true;
   }
   return is_blocked_by_prefix(internal_name);
 }
@@ -1463,10 +1501,13 @@ bool ConfigFiles::lists_contain_stable_names(const Scope& scope) {
     return true;
   }
   std::string dead_class_list;
+  std::string halfnosis_block_list;
   m_json.get("dead_class_list", "", dead_class_list);
+  m_json.get("halfnosis_block_list", "", halfnosis_block_list);
   if (file_contains_stable_name(m_coldstart_class_filename) ||
       file_contains_stable_name(m_class_frequency_filename) ||
-      file_contains_stable_name(dead_class_list)) {
+      file_contains_stable_name(dead_class_list) ||
+      file_contains_stable_name(halfnosis_block_list)) {
     return true;
   }
   // Scan the class lists' strings as JSON decodes them, as their reader sees

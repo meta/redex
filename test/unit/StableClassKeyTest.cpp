@@ -236,6 +236,24 @@ TEST_F(StableClassKeyTest, ordinal_prefix) {
   EXPECT_EQ(ordinal_prefix("Lcom/x/Feed#abc2;"), std::nullopt);
 }
 
+// kotlinc names a nested lambda after its outer lambda's method, so adding a
+// lambda before the outer one changes the inner lambda's name too.
+TEST_F(StableClassKeyTest, nested_lambda_names_lose_every_number) {
+  EXPECT_EQ(normalize_member_name("onCreate$lambda$2$lambda$1"),
+            "onCreate$lambda$#$lambda$#");
+  EXPECT_EQ(normalize_member_name("onCreate$lambda$3$lambda$1"),
+            normalize_member_name("onCreate$lambda$2$lambda$1"));
+  EXPECT_EQ(normalize_member_name("observeStartup$lambda$8$lambda$7$lambda$6"),
+            "observeStartup$lambda$#$lambda$#$lambda$#");
+  EXPECT_EQ(normalize_member_name("onCreate$lambda-2$lambda-1"),
+            "onCreate$lambda-#$lambda-#");
+  EXPECT_EQ(
+      normalize_member_name("Nav$lambda$22$lambda$3$NavKt__Nav", "NavKt__Nav"),
+      "Nav$lambda$#$lambda$#");
+  // Digits of a method's own name are not a lambda number.
+  EXPECT_EQ(normalize_member_name("bind2$lambda$1"), "bind2$lambda$#");
+}
+
 TEST_F(StableClassKeyTest, normalize_member_name) {
   EXPECT_EQ(normalize_member_name("lambda$bind$3"), "lambda$bind$#");
   // D8's suffix names the member's own class, `/` spelled `-`.

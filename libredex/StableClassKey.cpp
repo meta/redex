@@ -114,6 +114,25 @@ std::string_view without_owner_suffix(std::string_view name,
   return numbered_member_head(stripped) ? stripped : name;
 }
 
+// Returns the normalized name of a numbered member, given `head`, its name up
+// to its last ordinal (`numbered_member_head`). That ordinal becomes `#`. A
+// kotlinc lambda nested in another is named after the outer lambda's method
+// (`f$lambda$2$lambda$1`). The outer ordinal counts lambdas too, so it also
+// becomes `#`, at any depth: `f$lambda$#$lambda$#`.
+std::string normalized_numbered_member(std::string_view head) {
+  for (std::string_view nested : {"$lambda$", "$lambda-"}) {
+    if (!head.ends_with(nested)) {
+      continue;
+    }
+    auto outer = head.substr(0, head.size() - nested.size());
+    if (auto outer_head = numbered_member_head(outer)) {
+      return normalized_numbered_member(*outer_head) + std::string(nested) +
+             "#";
+    }
+  }
+  return std::string(head) + "#";
+}
+
 constexpr std::string_view R8_LAMBDA = "$r8$lambda$";
 
 // Single-`$` suffixes that kotlinc and javac write for other reasons than a
@@ -382,7 +401,7 @@ std::string normalize_member_name(std::string_view name,
                                   std::string_view owner,
                                   const MethodKindOf& kind_of) {
   if (auto head = numbered_member_head(without_owner_suffix(name, owner))) {
-    return std::string(*head) + "#";
+    return normalized_numbered_member(*head);
   }
   if (name.starts_with(R8_LAMBDA)) {
     return std::string(R8_LAMBDA) + "#";

@@ -35,6 +35,18 @@ DexMethod* resolve_invoke_method_if_unambiguous(
     const IRInstruction* insn,
     const DexMethod* caller);
 
+// The methods that a call may run. `with_code` lists the methods with code
+// that resolving the call and looking up its overrides finds, including
+// methods marked no_optimizations; it is empty when the call does not resolve.
+// `any_unknown` says that the call may run code the analysis cannot see:
+// - an external or native method;
+// - a method in `with_code` marked no_optimizations: the app may load a
+//   different definition of its class at run time;
+// - an implementation created at run time;
+// - an unknown target, when the call does not resolve.
+// When `any_unknown` holds, the summary of the call uses no summary of the
+// methods in `with_code`: it lets every object argument escape and says
+// nothing about where a returned object comes from.
 struct Callees {
   std::vector<DexMethod*> with_code;
   bool any_unknown{false};

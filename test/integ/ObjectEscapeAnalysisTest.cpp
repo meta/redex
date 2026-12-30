@@ -24,6 +24,7 @@
 #include "IRList.h"
 #include "IROpcode.h"
 #include "MethodUtil.h"
+#include "NoOptimizationsMatcher.h"
 #include "ObjectEscapeAnalysis.h"
 #include "ObjectEscapeAnalysisImpl.h"
 #include "RedexTest.h"
@@ -1090,3 +1091,73 @@ TEST_F(ObjectEscapeAnalysisTest, FactoredDependenciesMatchExpandedCallers) {
                 UnorderedSet<DexMethod*>(methods.begin(), methods.end()))),
             show_in_walk_order(all_callers));
 }
+
+// The code that runs for a method marked no_optimizations may differ from its
+// code in the input: the app may load a different definition of its class at
+// run time. So the pass must not use that code when it optimizes a caller:
+//
+//   interface Sink { void consume(Object o); }
+//   class SinkImpl implements Sink {    // marked no_optimizations
+//     public void consume(Object o) {}  // a replacement may save o
+//   }
+//   static int passToSink(Sink s) {
+//     Payload p = new Payload();
+//     s.consume(p);
+//     return p.x;
+//   }
+//
+// Each test runs twice. Without keep rules, only the no_optimizations mark
+// can protect the call. With a -keepnames rule for Sink, the pass also assumes
+// that a class created at run time may implement Sink.
+class ObjectEscapeAnalysisNoOptimizationsTest
+    : public ObjectEscapeAnalysisTest,
+      public ::testing::WithParamInterface<std::string> {
+ public:
+  void mark_no_optimizations_and_run(const std::string& class_prefix) {
+    auto pg_config =
+        process_and_get_proguard_config(stores[0].get_dexen(), GetParam());
+    ASSERT_TRUE(pg_config->ok) << GetParam();
+    auto scope = build_class_scope(stores);
+    keep_rules::process_no_optimizations_rules(
+        /* no_optimizations_annos */ {}, {class_prefix}, scope);
+    run();
+  }
+};
+
+TEST_P(ObjectEscapeAnalysisNoOptimizationsTest, interfaceCallKeepsAllocation) {
+  mark_no_optimizations_and_run(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$SinkImpl;");
+  auto actual = get_s_expr(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.passToSink:"
+      "(Lcom/facebook/redextest/ObjectEscapeAnalysisTest$Sink;)I");
+  EXPECT_NE(actual.str().find("new-instance"), std::string::npos);
+  EXPECT_NE(actual.str().find(";.consume:"), std::string::npos);
+}
+
+TEST_P(ObjectEscapeAnalysisNoOptimizationsTest, staticCallKeepsAllocation) {
+  mark_no_optimizations_and_run(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$Recorder;");
+  auto actual = get_s_expr(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.passToRecorder:()I");
+  EXPECT_NE(actual.str().find("new-instance"), std::string::npos);
+  EXPECT_NE(actual.str().find(";.record:"), std::string::npos);
+}
+
+TEST_P(ObjectEscapeAnalysisNoOptimizationsTest, returnedAllocationIsKept) {
+  mark_no_optimizations_and_run(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest$Maker;");
+  auto actual = get_s_expr(
+      "Lcom/facebook/redextest/ObjectEscapeAnalysisTest;.takeFromMaker:()I");
+  EXPECT_NE(actual.str().find(";.make:"), std::string::npos);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ObjectEscapeAnalysisNoOptimizationsTests,
+    ObjectEscapeAnalysisNoOptimizationsTest,
+    ::testing::Values("",
+                      "-keepnames interface "
+                      "com.facebook.redextest.ObjectEscapeAnalysisTest$Sink "
+                      "{ *; }"),
+    [](const auto& info) {
+      return info.param.empty() ? "no_keep_rule" : "keepnames_interface";
+    });

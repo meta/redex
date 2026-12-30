@@ -742,7 +742,7 @@ rename_classes_v2_test_SOURCES = RenameClassesV2Test.cpp
 
 renamer_test_SOURCES = RenamerTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 
-resolver_test_SOURCES = ResolverTest.cpp
+resolver_test_SOURCES = ResolverTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 resolve_proguard_value_test_SOURCES = ResolveProguardAssumeValuesTest.cpp ScopeHelper.cpp
 
 resource_inlining_test_SOURCES = ResourceInliningTest.cpp ScopeHelper.cpp

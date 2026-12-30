@@ -75,7 +75,8 @@ void for_each_insn(DexMethod* m, Fn fn) {
 size_t count_invokes_of(DexMethod* host, DexMethod* callee) {
   size_t n = 0;
   for_each_insn(host, [&](IRInstruction* insn) {
-    if (opcode::is_an_invoke(insn->opcode()) && insn->get_method() == callee) {
+    if (opcode::is_a_method_invoke(insn->opcode()) &&
+        insn->get_method() == callee) {
       ++n;
     }
   });
@@ -96,8 +97,8 @@ bool invoke_is_followed_by_move_result(DexMethod* host, DexMethod* callee) {
       prev_was_invoke = false;
       return;
     }
-    prev_was_invoke =
-        opcode::is_an_invoke(insn->opcode()) && insn->get_method() == callee;
+    prev_was_invoke = opcode::is_a_method_invoke(insn->opcode()) &&
+                      insn->get_method() == callee;
   });
   if (prev_was_invoke) {
     ok = false;

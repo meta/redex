@@ -148,7 +148,7 @@ class ClassMergingInstanceOfTest : public ClassMergingTest {
     }
     std::vector<DexMethodRef*> callees;
     for (const auto& mie : cfg::InstructionIterable(code->cfg())) {
-      if (opcode::is_an_invoke(mie.insn->opcode())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode())) {
         callees.push_back(mie.insn->get_method());
       }
     }

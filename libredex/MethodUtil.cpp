@@ -145,7 +145,7 @@ class ClInitSideEffectsAnalysis {
     cfg_adapter::iterate_with_iterator(
         method->get_code(), [&](const IRList::iterator& it) {
           auto* insn = it->insn;
-          if (opcode::is_an_invoke(insn->opcode())) {
+          if (opcode::is_a_method_invoke(insn->opcode())) {
             if (invoke_may_have_side_effects(effective_caller, insn)) {
               non_trivial = true;
               return cfg_adapter::LOOP_BREAK;
@@ -549,7 +549,7 @@ SignaturePins gather_signature_pins(const Scope& scope) {
   };
   walk::parallel::opcodes(scope, [&](DexMethod* caller, IRInstruction* insn) {
     if (!caller->rstate.no_optimizations() ||
-        !opcode::is_an_invoke(insn->opcode())) {
+        !opcode::is_a_method_invoke(insn->opcode())) {
       return;
     }
     if (auto* named = insn->get_method()->as_def()) {

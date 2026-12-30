@@ -61,7 +61,7 @@ class MethodDevirtualizerNoOptimizationsTest : public RedexTest {
     auto* method = DexMethod::get_method(descriptor)->as_def();
     for (const auto& mie :
          cfg::InstructionIterable(method->get_code()->cfg())) {
-      if (opcode::is_an_invoke(mie.insn->opcode())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode())) {
         EXPECT_EQ(invoke, nullptr);
         invoke = mie.insn;
       }

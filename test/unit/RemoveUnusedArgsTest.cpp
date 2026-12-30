@@ -298,7 +298,7 @@ void run_remove_unused_args(const std::vector<DexClass*>& classes) {
 IRInstruction* only_invoke(const DexMethod* method) {
   IRInstruction* invoke = nullptr;
   for (const auto& mie : InstructionIterable(*method->get_code())) {
-    if (opcode::is_an_invoke(mie.insn->opcode())) {
+    if (opcode::is_a_method_invoke(mie.insn->opcode())) {
       EXPECT_EQ(invoke, nullptr);
       invoke = mie.insn;
     }

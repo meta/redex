@@ -279,7 +279,7 @@ cfg::Block* launchpadOf(const mt::SplitResult& res, DexMethod* split) {
   size_t invokes = 0;
   for (auto* b : code->cfg().blocks()) {
     for (const auto& mie : ir_list::InstructionIterable(b)) {
-      if (opcode::is_an_invoke(mie.insn->opcode()) &&
+      if (opcode::is_a_method_invoke(mie.insn->opcode()) &&
           mie.insn->get_method() == split) {
         ++invokes;
         if (found == nullptr) {
@@ -1050,7 +1050,7 @@ UnorderedSet<const DexMethodRef*> invokedFromEntry(DexMethod* m) {
     auto* b = work.back();
     work.pop_back();
     for (const auto& mie : InstructionIterable(b)) {
-      if (opcode::is_an_invoke(mie.insn->opcode())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode())) {
         out.insert(mie.insn->get_method());
       }
     }

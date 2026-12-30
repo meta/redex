@@ -28,7 +28,7 @@ DexMethod* get_method_def(const std::string& name) {
 // The one invoke in `method`'s code.
 IRInstruction* find_invoke(DexMethod* method) {
   for (const auto& mie : InstructionIterable(method->get_code())) {
-    if (opcode::is_an_invoke(mie.insn->opcode())) {
+    if (opcode::is_a_method_invoke(mie.insn->opcode())) {
       return mie.insn;
     }
   }

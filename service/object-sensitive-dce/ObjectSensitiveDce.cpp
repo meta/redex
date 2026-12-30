@@ -76,7 +76,7 @@ class CallGraphStrategy final : public call_graph::MultipleCalleeStrategy {
     always_assert(code->cfg_built());
     for (auto& mie : InstructionIterable(code->cfg())) {
       auto* insn = mie.insn;
-      if (!opcode::is_an_invoke(insn->opcode())) {
+      if (!opcode::is_a_method_invoke(insn->opcode())) {
         continue;
       }
       auto* callee = resolve_invoke_method_deprecated(insn, method);

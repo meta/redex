@@ -1873,7 +1873,7 @@ TEST_F(MethodSplitterRegionNoLiveOutTest, NoLiveOut_TryCatchMethodRegion) {
       host_throw_edges += e->type() == cfg::EDGE_THROW ? 1 : 0;
     }
     for (const auto& mie : InstructionIterable(b)) {
-      host_calls_to_split += opcode::is_an_invoke(mie.insn->opcode()) &&
+      host_calls_to_split += opcode::is_a_method_invoke(mie.insn->opcode()) &&
                                      mie.insn->get_method() == split
                                  ? 1
                                  : 0;

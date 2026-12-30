@@ -245,7 +245,7 @@ struct Rearranger {
     std::optional<IRList::iterator> which_it{};
     for (const auto& obj_use : UnorderedIterable(it->second)) {
       if (obj_use.src_index == 0 &&
-          opcode::is_an_invoke(obj_use.insn->opcode()) &&
+          opcode::is_a_method_invoke(obj_use.insn->opcode()) &&
           method::is_constructor(obj_use.insn->get_method())) {
         redex_assert(!which_reg);
         which_reg = obj_use.insn->src(0);

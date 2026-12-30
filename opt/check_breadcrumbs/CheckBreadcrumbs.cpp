@@ -96,7 +96,7 @@ using MethodInsns =
 
 const DexType* get_type_from_insn(const IRInstruction* insn) {
   auto op = insn->opcode();
-  if (opcode::is_an_invoke(op)) {
+  if (opcode::is_a_method_invoke(op)) {
     return insn->get_method()->get_class();
   }
   if (opcode::is_an_ifield_op(op) || opcode::is_an_sfield_op(op)) {

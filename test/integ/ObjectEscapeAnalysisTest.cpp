@@ -85,7 +85,7 @@ class ObjectEscapeAnalysisTest : public RedexIntegrationTest {
     auto* code = method->as_def()->get_code();
     always_assert(code);
     for (auto& mie : InstructionIterable(code)) {
-      if (opcode::is_an_invoke(mie.insn->opcode())) {
+      if (opcode::is_a_method_invoke(mie.insn->opcode())) {
         return true;
       }
     }
@@ -1035,7 +1035,7 @@ TEST_F(ObjectEscapeAnalysisTest, FactoredDependenciesMatchExpandedCallers) {
   for (auto* caller : methods) {
     for (const auto& mie :
          cfg::InstructionIterable(caller->get_code()->cfg())) {
-      if (!opcode::is_an_invoke(mie.insn->opcode())) {
+      if (!opcode::is_a_method_invoke(mie.insn->opcode())) {
         continue;
       }
       const auto* callees = resolve_invoke_callees(

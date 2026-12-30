@@ -22,6 +22,7 @@
 #include "DuplicateClasses.h"
 #include "KeepReason.h"
 #include "ProguardConfiguration.h"
+#include "RedexException.h"
 #include "Sanitizers.h"
 #include "Show.h"
 #include "Timer.h"
@@ -966,7 +967,7 @@ RedexContext::get_position_pattern_switch_manager() {
 
 // Return false on unique classes
 // Return true on benign duplicate classes
-// Throw RedexException on problematic duplicate classes
+// Throw DuplicateClassesException on problematic duplicate classes
 bool RedexContext::class_already_loaded(DexClass* cls) {
   const DexType* type = cls->get_type();
   auto* prev_cls = type->m_self.load(std::memory_order_acquire);
@@ -989,8 +990,7 @@ bool RedexContext::class_already_loaded(DexClass* cls) {
             cur_loc.c_str());
 
       if (!m_allow_class_duplicates) {
-        throw RedexException(
-            RedexError::DUPLICATE_CLASSES,
+        throw redex::DuplicateClassesException(
             "Found duplicate class in two different files.",
             {{"class", class_name}, {"dex1", prev_loc}, {"dex2", cur_loc}});
       }

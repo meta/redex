@@ -78,6 +78,7 @@
 #include "ProguardReporting.h"
 #include "ReachableClasses.h"
 #include "RedexContext.h"
+#include "RedexException.h"
 #include "RedexProperties.h"
 #include "RedexPropertiesManager.h"
 #include "RedexPropertyCheckerRegistry.h"
@@ -2127,7 +2128,7 @@ int main(int argc, char* argv[]) {
   double cpu_time_s;
 
   CrashFile crash_file;
-  {
+  try {
     Timer redex_all_main_timer("redex-all main()");
 
     g_redex = new RedexContext();
@@ -2341,6 +2342,10 @@ int main(int argc, char* argv[]) {
 
     Timer::scope("Freeing global memory", [&] { delete g_redex; });
     cpu_time_s = ((double)std::clock()) / CLOCKS_PER_SEC;
+  } catch (const redex::NoStackTraceException& error) {
+    std::cerr << error.what() << '\n';
+    crash_file.set_ok();
+    return EXIT_FAILURE;
   }
   // now that all the timers are done running, we can collect the data
   stats["output_stats"]["time_stats"] = get_times(cpu_time_s);

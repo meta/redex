@@ -49,6 +49,13 @@ class RedexException : public std::exception {
 
 namespace redex {
 
+// An expected failure that redex-all reports without a crash backtrace.
+// Other RedexExceptions must still take the normal crash path.
+class NoStackTraceException : public RedexException {
+ public:
+  using RedexException::RedexException;
+};
+
 class InvalidDexException : public RedexException {
  public:
   explicit InvalidDexException(
@@ -89,12 +96,13 @@ class InvalidJavaException : public RedexException {
       : RedexException(RedexError::INVALID_JAVA, message, extra_info) {}
 };
 
-class DuplicateClassesException : public RedexException {
+class DuplicateClassesException : public NoStackTraceException {
  public:
   explicit DuplicateClassesException(
       const std::string& message,
       const std::map<std::string, std::string>& extra_info = {})
-      : RedexException(RedexError::DUPLICATE_CLASSES, message, extra_info) {}
+      : NoStackTraceException(
+            RedexError::DUPLICATE_CLASSES, message, extra_info) {}
 };
 
 } // namespace redex

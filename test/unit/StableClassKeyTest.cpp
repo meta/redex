@@ -7,16 +7,48 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "Creators.h"
+#include "DexAnnotation.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 #include "StableClassKey.h"
+#include "TypeUtil.h"
 
 using namespace stable_class_key;
 
 namespace {
+
+// Methods are IR assembler strings.
+struct ClassSpec {
+  std::string name;
+  std::string super{"Ljava/lang/Object;"};
+  std::vector<std::string> interfaces;
+  // Field descriptor and access.
+  std::vector<std::pair<std::string, DexAccessFlags>> fields;
+  std::vector<std::string> methods;
+  DexAccessFlags access{ACC_PUBLIC | ACC_FINAL};
+  // `EnclosingMethod` value.
+  std::optional<std::string> enclosing_method;
+  // `InnerClass` name; an empty string stands for null (anonymous).
+  std::optional<std::string> inner_class;
+  // `EnclosingClass` value.
+  std::optional<std::string> enclosing_class;
+  // A Kotlin `@Metadata` with this `mv`, the metadata version as kotlinc
+  // writes it: an `int[]`.
+  std::optional<std::vector<int>> metadata_mv;
+};
+
+std::unique_ptr<DexEncodedValue> int_value(int v) {
+  auto value = DexEncodedValue::zero_for_type(type::_int());
+  value->value(v);
+  return value;
+}
 
 // A name with a different value in each field.
 StableName sample_name() {
@@ -32,7 +64,143 @@ StableName sample_name() {
   return name;
 }
 
-class StableClassKeyTest : public RedexTest {};
+DexClass* make_class(const ClassSpec& spec) {
+  auto* type = DexType::make_type(spec.name);
+  ClassCreator cc(type);
+  auto* super = DexType::make_type(spec.super);
+  cc.set_super(super);
+  cc.set_access(spec.access);
+  for (const auto& i : spec.interfaces) {
+    auto* interface = DexType::make_type(i);
+    cc.add_interface(interface);
+  }
+  for (const auto& [f, access] : spec.fields) {
+    auto* ref = DexField::make_field(f);
+    auto* field = ref->make_concrete(access);
+    cc.add_field(field);
+  }
+  for (const auto& m : spec.methods) {
+    auto* method = assembler::method_from_string(m);
+    cc.add_method(method);
+  }
+  auto* cls = cc.create();
+  auto set = std::make_unique<DexAnnotationSet>();
+  if (spec.enclosing_method) {
+    auto anno = std::make_unique<DexAnnotation>(
+        type::dalvik_annotation_EnclosingMethod(), DAV_SYSTEM);
+    auto* enclosing = DexMethod::make_method(*spec.enclosing_method);
+    anno->add_element("value",
+                      std::make_unique<DexEncodedValueMethod>(enclosing));
+    set->add_annotation(std::move(anno));
+  }
+  if (spec.enclosing_class) {
+    auto anno = std::make_unique<DexAnnotation>(
+        type::dalvik_annotation_EnclosingClass(), DAV_SYSTEM);
+    anno->add_element("value",
+                      std::make_unique<DexEncodedValueType>(
+                          DexType::make_type(*spec.enclosing_class)));
+    set->add_annotation(std::move(anno));
+  }
+  if (spec.inner_class) {
+    auto anno = std::make_unique<DexAnnotation>(
+        type::dalvik_annotation_InnerClass(), DAV_SYSTEM);
+    anno->add_element("accessFlags", int_value(0));
+    if (spec.inner_class->empty()) {
+      anno->add_element("name",
+                        std::make_unique<DexEncodedValueBit>(DEVT_NULL, false));
+    } else {
+      const auto* inner_name = DexString::make_string(*spec.inner_class);
+      anno->add_element("name",
+                        std::make_unique<DexEncodedValueString>(inner_name));
+    }
+    set->add_annotation(std::move(anno));
+  }
+  if (spec.metadata_mv) {
+    auto* metadata = DexType::make_type("Lkotlin/Metadata;");
+    auto anno = std::make_unique<DexAnnotation>(metadata, DAV_RUNTIME);
+    auto* versions = new DexEncodedValueArray::Storage();
+    for (int v : *spec.metadata_mv) {
+      versions->push_back(int_value(v));
+    }
+    anno->add_element("mv", std::make_unique<DexEncodedValueArray>(versions));
+    set->add_annotation(std::move(anno));
+  }
+  if (set->size() > 0) {
+    EXPECT_TRUE(cls->attach_annotation_set(std::move(set)));
+  }
+  return cls;
+}
+
+// A javac-style anonymous `Runnable` whose `run()` calls `Log.d(str)`; its
+// enclosing method is `Outer.start()` unless given.
+ClassSpec runnable(const std::string& name,
+                   const std::string& str = "done",
+                   const std::string& site = "start") {
+  ClassSpec spec;
+  spec.name = name;
+  spec.interfaces = {"Ljava/lang/Runnable;"};
+  spec.fields = {{name + ".this$0:LOuter;", ACC_FINAL | ACC_SYNTHETIC}};
+  spec.methods = {R"((method (public constructor) ")" + name +
+                      R"(.<init>:(LOuter;)V"
+        ((load-param-object v0) (load-param-object v1)
+         (iput-object v1 v0 ")" +
+                      name + R"(.this$0:LOuter;")
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (return-void))))",
+                  R"((method (public) ")" + name + R"(.run:()V"
+        ((load-param-object v0)
+         (.pos:dbg_0 ")" +
+                      name + R"(.run:()V" "Outer.java" 12)
+         (const-string ")" +
+                      str + R"(")
+         (move-result-pseudo-object v1)
+         (invoke-static (v1) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))"};
+  spec.enclosing_method = "LOuter;." + site + ":()V";
+  spec.inner_class = "";
+  return spec;
+}
+
+// A D8 lambda class whose `run()` calls the static method `target`
+// (`LHost;.lambda$f$0`).
+ClassSpec d8_lambda(const std::string& name, const std::string& target) {
+  ClassSpec s;
+  s.name = name;
+  s.access = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
+  s.interfaces = {"Ljava/lang/Runnable;"};
+  s.methods = {R"((method (public) ")" + name + R"(.run:()V"
+        ((load-param-object v0) (invoke-static () ")" +
+               target + R"(:()V") (return-void))))"};
+  return s;
+}
+
+class StableClassKeyTest : public RedexTest {
+ protected:
+  // Stable names of `specs`, all in one scope, in order.
+  std::vector<StableName> names(const std::vector<ClassSpec>& specs) {
+    Scope scope;
+    for (const auto& s : specs) {
+      scope.push_back(make_class(s));
+    }
+    return names_of(scope, specs.size());
+  }
+
+  std::vector<StableName> names_of(const Scope& scope, size_t count) {
+    Renderer renderer(scope);
+    std::vector<StableName> out;
+    for (size_t i = 0; i < count; ++i) {
+      auto name = compute(renderer, scope[i]);
+      EXPECT_TRUE(name) << show(scope[i]);
+      out.push_back(name.value_or(StableName{}));
+    }
+    return out;
+  }
+
+  std::string rendering(const ClassSpec& spec) {
+    Scope scope{make_class(spec)};
+    return Renderer(scope).render(scope[0]).text;
+  }
+};
 
 } // namespace
 
@@ -157,7 +325,7 @@ TEST_F(StableClassKeyTest, normalize_member_name) {
 }
 
 TEST_F(StableClassKeyTest, parse_rejects_an_empty_prefix_and_other_kinds) {
-  auto text = sample_name().descriptor();
+  auto text = names({runnable("Lcom/x/Feed$1;")})[0].descriptor();
   ASSERT_TRUE(StableName::parse_descriptor(text));
   auto suffix = text.substr(text.find('#'));
   EXPECT_FALSE(StableName::parse_descriptor("L" + suffix));
@@ -194,7 +362,7 @@ TEST_F(StableClassKeyTest, prefixes_the_writer_takes_round_trip) {
 }
 
 TEST_F(StableClassKeyTest, form_and_round_trip) {
-  auto n = sample_name();
+  auto n = names({runnable("Lcom/x/Feed$1;")})[0];
   auto s = n.str();
   EXPECT_EQ(s.rfind("com/x/Feed#", 0), 0u) << s;
   EXPECT_EQ(s.size(), std::string("com/x/Feed#").size() + SUFFIX_WIDTH);
@@ -246,4 +414,803 @@ TEST_F(StableClassKeyTest, similarity_is_the_fraction_of_equal_slots) {
     slot ^= 1;
   }
   EXPECT_EQ(n.similarity(none), 0.0);
+}
+
+TEST_F(StableClassKeyTest, no_name_without_ordinal) {
+  Scope scope{make_class(runnable("LOuter$Inner;"))};
+  EXPECT_EQ(compute(Renderer(scope), scope[0]), std::nullopt);
+}
+
+// javac numbers anonymous classes by position: a class inserted before
+// `Outer$1` makes it `Outer$2`. The dex name changes; the stable name stays.
+TEST_F(StableClassKeyTest, renumbering_keeps_the_name) {
+  auto n = names({runnable("LOuter$1;"), runnable("LOuter$2;")});
+  EXPECT_EQ(n[0], n[1]);
+}
+
+// javac numbers a nested anonymous class after its parent: `Outer$1$1`, created
+// in `Outer$1.run()`, has the field `this$1:LOuter$1;` and the
+// `EnclosingMethod` `Outer$1.run`. A class inserted before the parent makes it
+// `Outer$2` and the child `Outer$2$1`; the child's stable name stays.
+TEST_F(StableClassKeyTest,
+       nested_anonymous_class_keeps_its_name_when_its_parent_renumbers) {
+  // The anonymous `Runnable` `child` in `parent.run()`, which runs `parent`.
+  auto nested = [](const std::string& parent, const std::string& child) {
+    auto field = child + ".this$1:" + parent;
+    ClassSpec s;
+    s.name = child;
+    s.interfaces = {"Ljava/lang/Runnable;"};
+    s.fields = {{field, ACC_FINAL | ACC_SYNTHETIC}};
+    s.methods = {R"((method (public constructor) ")" + child + ".<init>:(" +
+                     parent +
+                     R"()V"
+        ((load-param-object v0) (load-param-object v1)
+         (iput-object v1 v0 ")" +
+                     field + R"(")
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (return-void))))",
+                 R"((method (public) ")" + child + R"(.run:()V"
+        ((load-param-object v0)
+         (iget-object v0 ")" +
+                     field + R"(")
+         (move-result-pseudo-object v1)
+         (invoke-virtual (v1) ")" +
+                     parent + R"(.run:()V")
+         (return-void))))"};
+    s.enclosing_method = parent + ".run:()V";
+    s.inner_class = "";
+    return s;
+  };
+  ClassSpec outer;
+  outer.name = "LOuter;";
+  outer.methods = {R"((method (public) "LOuter;.start:()V"
+        ((load-param-object v0) (return-void))))"};
+  auto* outer_class = make_class(outer);
+  auto child_name = [&](const std::string& parent, const std::string& child) {
+    auto* parent_class = make_class(runnable(parent));
+    Scope scope{make_class(nested(parent, child)), parent_class, outer_class};
+    return names_of(scope, 1)[0];
+  };
+  auto first = child_name("LOuter$1;", "LOuter$1$1;");
+  auto renumbered = child_name("LOuter$2;", "LOuter$2$1;");
+  EXPECT_EQ(first.prefix, "Outer");
+  EXPECT_EQ(first, renumbered);
+}
+
+// Positions, debug entries and source blocks are left out: code that moved to
+// other lines keeps its name.
+TEST_F(StableClassKeyTest, positions_and_debug_entries_do_not_matter) {
+  auto moved = runnable("LOuter$2;");
+  auto& run = moved.methods[1];
+  const std::string line = R"("Outer.java" 12))";
+  auto at = run.find(line);
+  ASSERT_NE(at, std::string::npos);
+  run.replace(at, line.size(),
+              R"("Outer.java" 40) (.dbg DBG_SET_PROLOGUE_END))"
+              R"( (.src_block "LOuter$2;.run:()V" 0 (1.0 1.0)))"
+              R"( (.pos:dbg_1 "LOuter$2;.run:()V" "Outer.java" 41))");
+  auto n = names({runnable("LOuter$1;"), moved});
+  EXPECT_EQ(n[0], n[1]);
+}
+
+// Branch, switch and catch targets are ordinals over the rendered
+// instructions: a position between instructions changes no ordinal, a target
+// that moves changes the body.
+TEST_F(StableClassKeyTest, targets_are_ordinals_over_rendered_instructions) {
+  auto with_code = [](const std::string& name, const std::string& code) {
+    ClassSpec s;
+    s.name = name;
+    s.interfaces = {"Ljava/lang/Runnable;"};
+    s.methods = {R"((method (public) ")" + name + R"(.run:()V" ()" + code +
+                 "))"};
+    return s;
+  };
+  auto pos = [](const std::string& name) {
+    return R"((.pos:dbg_0 ")" + name + R"(.run:()V" "Outer.java" 7))";
+  };
+  const std::string head =
+      R"((load-param-object v0) (sget "LOuter;.flag:I") (move-result-pseudo v1))";
+  const std::string a = R"((invoke-static () "Lcom/a/Log;.a:()V"))";
+  const std::string b = R"((invoke-static () "Lcom/a/Log;.b:()V"))";
+  auto branch = [&](const std::string& name, bool moved, bool with_pos) {
+    return with_code(name,
+                     head + " (if-eqz v1 :skip) " + (moved ? "(:skip) " : "") +
+                         a + " " + (with_pos ? pos(name) : "") +
+                         (moved ? "" : " (:skip) ") + b + " (return-void)");
+  };
+  auto br = names({branch("LOuter$1;", false, false),
+                   branch("LOuter$2;", false, true),
+                   branch("LOuter$3;", true, false)});
+  EXPECT_EQ(br[0], br[1]);
+  EXPECT_NE(br[0].body, br[2].body);
+  // `move-result-pseudo` merges into `sget` and takes no ordinal: the target
+  // is the fourth rendered instruction, `b`, at ordinal 3.
+  EXPECT_NE(
+      rendering(branch("LOuter$10;", false, false)).find("IF_EQZ v1 @3\n"),
+      std::string::npos);
+
+  auto switching = [&](const std::string& name, bool swapped, bool with_pos) {
+    return with_code(name, head + " (switch v1 (:x :y)) (return-void) (:x " +
+                               (swapped ? "1" : "0") + ") " +
+                               (with_pos ? pos(name) : "") + a +
+                               " (return-void) (:y " + (swapped ? "0" : "1") +
+                               ") " + b + " (return-void)");
+  };
+  auto sw = names({switching("LOuter$4;", false, false),
+                   switching("LOuter$5;", false, true),
+                   switching("LOuter$6;", true, false)});
+  EXPECT_EQ(sw[0], sw[1]);
+  EXPECT_NE(sw[0].body, sw[2].body);
+  EXPECT_NE(rendering(switching("LOuter$11;", false, false))
+                .find("SWITCH v1 [0:3,1:5,]\n"),
+            std::string::npos);
+
+  auto guarded = [&](const std::string& name, bool wider, bool with_pos) {
+    return with_code(name, head + " (.try_start t) " + a + " " +
+                               (wider ? "" : "(.try_end t) ") +
+                               (with_pos ? pos(name) : "") + b + " " +
+                               (wider ? "(.try_end t) " : "") +
+                               "(return-void) (.catch (t)) (move-exception v2) "
+                               "(throw v2)");
+  };
+  auto tr = names({guarded("LOuter$7;", false, false),
+                   guarded("LOuter$8;", false, true),
+                   guarded("LOuter$9;", true, false)});
+  EXPECT_EQ(tr[0], tr[1]);
+  EXPECT_NE(tr[0].body, tr[2].body);
+  EXPECT_NE(
+      rendering(guarded("LOuter$12;", false, false)).find("try 1 2 [*:4,]\n"),
+      std::string::npos);
+
+  // The same instructions, with the two regions' handlers swapped: only the
+  // catch targets differ.
+  auto two_handlers = [&](const std::string& name, bool swapped) {
+    auto first = swapped ? std::string("u") : std::string("t");
+    auto second = swapped ? std::string("t") : std::string("u");
+    return with_code(name, head + " (.try_start " + first + ") " + a +
+                               " (.try_end " + first + ") (.try_start " +
+                               second + ") " + b + " (.try_end " + second +
+                               ") (return-void) (.catch (t)) (move-exception "
+                               "v2) (throw v2) (.catch (u)) (move-exception "
+                               "v2) (throw v2)");
+  };
+  auto hd = names(
+      {two_handlers("LOuter$13;", false), two_handlers("LOuter$14;", true)});
+  EXPECT_NE(hd[0].body, hd[1].body);
+}
+
+// Two lambda bodies renumbered: the class stores its methods by raw name, so
+// they come in the other order; the rendering sorts them by their text.
+TEST_F(StableClassKeyTest, renumbered_members_render_in_one_order) {
+  auto with_bodies = [](const std::string& name, const std::string& first,
+                        const std::string& second, int line) {
+    auto body = [&](const std::string& method, const std::string& str) {
+      return R"((method (private static) ")" + name + "." + method +
+             R"(:()V" ((.pos:dbg_0 ")" + name + "." + method +
+             R"(:()V" "Outer.java" )" + std::to_string(line) +
+             R"() (const-string ")" + str +
+             R"(") (move-result-pseudo-object v0) (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V") (return-void))))";
+    };
+    ClassSpec s;
+    s.name = name;
+    s.methods = {body("lambda$run$0", first), body("lambda$run$1", second)};
+    return s;
+  };
+  auto n = names({with_bodies("LOuter$1;", "a", "b", 10),
+                  with_bodies("LOuter$2;", "b", "a", 20)});
+  EXPECT_EQ(n[0], n[1]);
+}
+
+TEST_F(StableClassKeyTest, body_edit_changes_body_host_sketch_not_site) {
+  auto n = names({runnable("LOuter$1;", "done"), runnable("LOuter$2;", "x")});
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_NE(n[0].host, n[1].host);
+  EXPECT_NE(n[0].sketch, n[1].sketch);
+  EXPECT_EQ(n[0].site, n[1].site);
+  EXPECT_EQ(n[0].kind, n[1].kind);
+  // Only the string changed, so the sketches stay similar though body and host
+  // differ.
+  EXPECT_GE(n[0].similarity(n[1]), 0.5);
+}
+
+TEST_F(StableClassKeyTest, enclosing_rename_changes_body_and_site_not_host) {
+  auto n = names({runnable("LOuter$1;", "done", "start"),
+                  runnable("LOuter$2;", "done", "begin")});
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_NE(n[0].site, n[1].site);
+  EXPECT_EQ(n[0].host, n[1].host);
+  EXPECT_EQ(n[0].sketch, n[1].sketch);
+}
+
+TEST_F(StableClassKeyTest, package_move_of_a_referenced_class) {
+  auto moved = runnable("LOuter$2;");
+  for (auto& m : moved.methods) {
+    auto pos = m.find("Lcom/a/Log;");
+    if (pos != std::string::npos) {
+      m.replace(pos, 11, "Lcom/b/Log;");
+    }
+  }
+  auto n = names({runnable("LOuter$1;"), moved});
+  EXPECT_EQ(n[0], n[1]);
+}
+
+TEST_F(StableClassKeyTest, kotlin_metadata_is_not_part_of_the_name) {
+  auto a = runnable("LOuter$1;");
+  a.metadata_mv = {1, 9, 0};
+  auto b = runnable("LOuter$2;");
+  b.metadata_mv = {2, 1, 0};
+  auto n = names({a, b});
+  EXPECT_EQ(n[0], n[1]);
+}
+
+TEST_F(StableClassKeyTest, kinds) {
+  auto anonymous = runnable("LOuter$1;");
+  auto local = runnable("LOuter$1Local;");
+  local.inner_class = "Local";
+  auto d8 = runnable("LOuter$$ExternalSyntheticLambda0;");
+  d8.inner_class.reset();
+  d8.enclosing_method.reset();
+  d8.access = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
+  auto synthetic = runnable("LOuter$2;");
+  synthetic.inner_class.reset();
+  synthetic.access = ACC_FINAL | ACC_SYNTHETIC;
+  auto kotlin = runnable("LOuter$start$1;");
+  kotlin.super = "Lkotlin/jvm/internal/Lambda;";
+  kotlin.interfaces = {"Lkotlin/jvm/functions/Function0;"};
+  auto suspend = runnable("LOuter$start$2;");
+  suspend.super = "Lkotlin/coroutines/jvm/internal/SuspendLambda;";
+  auto continuation = runnable("LOuter$start$3;");
+  continuation.super = "Lkotlin/coroutines/jvm/internal/ContinuationImpl;";
+  auto function = runnable("LOuter$start$4;");
+  function.interfaces = {"Lkotlin/jvm/functions/FunctionN;"};
+  auto suspend_function = runnable("LOuter$start$5;");
+  suspend_function.interfaces = {"Lkotlin/jvm/functions/SuspendFunction1;"};
+  auto n = names({anonymous, local, d8, synthetic, kotlin, suspend,
+                  continuation, function, suspend_function});
+  EXPECT_EQ(n[0].kind, Kind::ANONYMOUS);
+  EXPECT_EQ(n[1].kind, Kind::OTHER);
+  EXPECT_EQ(n[2].kind, Kind::D8_LAMBDA);
+  EXPECT_EQ(n[2].prefix, "Outer$");
+  EXPECT_EQ(n[3].kind, Kind::D8_LAMBDA);
+  EXPECT_EQ(n[4].kind, Kind::KOTLIN);
+  EXPECT_EQ(n[4].prefix, "Outer$start");
+  EXPECT_EQ(n[5].kind, Kind::KOTLIN);
+  EXPECT_EQ(n[6].kind, Kind::KOTLIN);
+  EXPECT_EQ(n[7].kind, Kind::KOTLIN);
+  EXPECT_EQ(n[8].kind, Kind::KOTLIN);
+}
+
+// The prefix comes from the name the input spells (the deobfuscated name),
+// not from an obfuscated one.
+TEST_F(StableClassKeyTest, prefix_of_the_deobfuscated_name) {
+  auto* cls = make_class(runnable("Lcom/x/a;"));
+  cls->set_deobfuscated_name("Lcom/x/Feed$1;");
+  EXPECT_EQ(class_prefix(cls), "com/x/Feed");
+  Scope scope{cls};
+  auto name = compute(Renderer(scope), cls);
+  ASSERT_TRUE(name);
+  EXPECT_EQ(name->prefix, "com/x/Feed");
+}
+
+// Rendering numbers targets over the linear code: CFG code is refused.
+TEST_F(StableClassKeyTest, cfg_code_is_refused) {
+  Scope scope{make_class(runnable("LOuter$1;"))};
+  for (auto* m : scope[0]->get_all_methods()) {
+    m->get_code()->build_cfg();
+  }
+  EXPECT_ANY_THROW(Renderer{scope});
+  for (auto* m : scope[0]->get_all_methods()) {
+    m->get_code()->clear_cfg();
+  }
+}
+
+// A class without a behavioral method keeps its constructors, its field
+// declarations and its own fields' names; `static-values` records whether some
+// static value is nonzero.
+TEST_F(StableClassKeyTest, class_without_behavior_keeps_its_plumbing) {
+  ClassSpec plumbing;
+  plumbing.name = "LOuter$1;";
+  plumbing.fields = {{"LOuter$1;.value:I", ACC_PUBLIC | ACC_FINAL},
+                     {"LOuter$1;.LIMIT:I", ACC_PUBLIC | ACC_STATIC}};
+  plumbing.methods = {R"((method (public constructor) "LOuter$1;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LOuter$1;.value:I")
+       (return-void))))"};
+  auto* cls = make_class(plumbing);
+  Scope scope{cls};
+  auto text = Renderer(scope).render(cls).text;
+  EXPECT_NE(text.find("method 65537 <init> ():void\n"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("field 17 value :int\n"), std::string::npos) << text;
+  EXPECT_NE(text.find("IPUT v1 p0 f::SELF.value::int\n"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("static-values 0\n"), std::string::npos) << text;
+  cls->get_sfields()[0]->set_value(int_value(3));
+  text = Renderer(scope).render(cls).text;
+  EXPECT_NE(text.find("static-values 1\n"), std::string::npos) << text;
+
+  // With a behavioral method, an access to an own field still carries its
+  // name and type.
+  auto behavioral = runnable("LOuter$2;");
+  behavioral.fields.emplace_back("LOuter$2;.value:I", ACC_PUBLIC | ACC_FINAL);
+  behavioral.methods.emplace_back(R"((method (public) "LOuter$2;.get:()I"
+      ((load-param-object v0)
+       (iget v0 "LOuter$2;.value:I")
+       (move-result-pseudo v1)
+       (return v1))))");
+  auto behavioral_text = rendering(behavioral);
+  EXPECT_NE(behavioral_text.find("f::SELF.value::int"), std::string::npos)
+      << behavioral_text;
+}
+
+// `EnclosingClass` is origin: it changes the body, not the host.
+TEST_F(StableClassKeyTest, enclosing_class_is_origin) {
+  auto enclosed = [](const std::string& name, const std::string& outer) {
+    auto s = runnable(name);
+    s.enclosing_method.reset();
+    s.enclosing_class = outer;
+    return s;
+  };
+  auto inner = enclosed("LOuter$1;", "LOuter;");
+  auto other = enclosed("LOuter$2;", "LOther;");
+  auto text = rendering(enclosed("LOuter$3;", "LOuter;"));
+  EXPECT_NE(text.find("origin EnclosingClass {value=t:Outer;}\n"),
+            std::string::npos)
+      << text;
+  auto n = names({inner, other});
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_EQ(n[0].host, n[1].host);
+}
+
+TEST_F(StableClassKeyTest, compute_all_names_only_numbered_classes) {
+  Scope scope{make_class(runnable("LOuter$1;")),
+              make_class(runnable("LOuter$Inner;"))};
+  auto all = compute_all(scope);
+  EXPECT_EQ(all.size(), 1u);
+  ASSERT_NE(all.find(scope[0]), all.end());
+  EXPECT_EQ(all.at(scope[0]), *compute(Renderer(scope), scope[0]));
+}
+
+// Method boundaries, the string length prefix and origin lines keep this
+// fixture's rendering unambiguous.
+TEST_F(StableClassKeyTest, rendering_separates_members) {
+  auto text = rendering(runnable("LOuter$1;"));
+  EXPECT_NE(text.find("method 1 run ():void\n"), std::string::npos) << text;
+  // A string by its length, so that no string reads as other rendered items.
+  EXPECT_NE(text.find("CONST_STRING s:4:done >v1"), std::string::npos) << text;
+  EXPECT_NE(text.find("origin EnclosingMethod EM:Outer.start\n"),
+            std::string::npos)
+      << text;
+  // A behavioral method exists: no constructor, no field declarations.
+  EXPECT_EQ(text.find("<init>"), std::string::npos) << text;
+  EXPECT_EQ(text.find("field "), std::string::npos) << text;
+}
+
+// A method's parameter types stay apart, and a primitive never reads as a
+// class with a one-letter name.
+TEST_F(StableClassKeyTest, prototypes_keep_their_types_apart) {
+  auto with_signature = [](const std::string& name, const std::string& proto,
+                           const std::string& loads) {
+    auto s = runnable(name);
+    s.methods.push_back(R"((method (public) ")" + name + ".use:" + proto +
+                        R"(" ((load-param-object v0) )" + loads +
+                        " (return-void)))");
+    return s;
+  };
+  const std::string two = "(load-param-object v1) (load-param-object v2)";
+  auto n = names(
+      {with_signature("LOuter$1;", "(LAB;LC;)V", two),
+       with_signature("LOuter$2;", "(LA;LBC;)V", two),
+       with_signature("LOuter$3;", "(I)V", "(load-param v1)"),
+       with_signature("LOuter$4;", "(LI;)V", "(load-param-object v1)"),
+       // kotlinc can name a class `int`.
+       with_signature("LOuter$5;", "(Lp/int;)V", "(load-param-object v1)")});
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_NE(n[2].body, n[3].body);
+  EXPECT_NE(n[2].body, n[4].body);
+}
+
+// The class's own type renders as `:SELF`; a real class `p.SELF` renders
+// differently, so two local classes `Local`, one returning its own class and
+// one `p.SELF.class`, get two names.
+TEST_F(StableClassKeyTest, own_type_and_a_class_named_self_render_apart) {
+  auto returning_class = [](const std::string& name,
+                            const std::string& literal) {
+    auto s = runnable(name);
+    s.methods.push_back(R"((method (public) ")" + name +
+                        R"(.type:()Ljava/lang/Class;" ((load-param-object v0)
+         (const-class ")" +
+                        literal +
+                        R"(") (move-result-pseudo-object v1)
+         (return-object v1))))");
+    s.inner_class = "Local";
+    return s;
+  };
+  auto n = names({returning_class("Lp/Host$1Local;", "Lp/Host$1Local;"),
+                  returning_class("Lp/Host$2Local;", "Lp/SELF;")});
+  EXPECT_EQ(n[0].prefix, n[1].prefix);
+  EXPECT_NE(n[0], n[1]);
+}
+
+// `invoke-polymorphic` renders its method and its call site's prototype.
+TEST_F(StableClassKeyTest, invoke_polymorphic_renders_target_and_prototype) {
+  auto calling = [](const std::string& name, const std::string& method,
+                    const std::string& proto) {
+    auto s = runnable(name);
+    s.methods.push_back(
+        R"((method (public) ")" + name +
+        R"(.call:(Ljava/lang/invoke/MethodHandle;)V" ((load-param-object v0) (load-param-object v1) (invoke-polymorphic (v1) "Ljava/lang/invoke/MethodHandle;.)" +
+        method + R"(:([Ljava/lang/Object;)Ljava/lang/Object;" ")" + proto +
+        R"(") (return-void))))");
+    return s;
+  };
+  auto n = names({calling("LOuter$1;", "invoke", "()V"),
+                  calling("LOuter$2;", "invokeExact", "()V"),
+                  calling("LOuter$3;", "invoke", "()I")});
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_NE(n[0].body, n[2].body);
+}
+
+// An array of the class's own type is `[:SELF`, apart from a sibling's array.
+TEST_F(StableClassKeyTest, arrays_render_their_element_type) {
+  auto returning = [](const std::string& name, const std::string& type) {
+    auto s = runnable(name);
+    s.methods.push_back(
+        R"((method (public) ")" + name + ".all:()" + type +
+        R"(" ((load-param-object v0) (const v1 0) (return-object v1))))");
+    return s;
+  };
+  auto text = rendering(returning("LOuter$5;", "[LOuter$5;"));
+  EXPECT_NE(text.find("()[:SELF"), std::string::npos) << text;
+  auto n = names({returning("LOuter$1;", "[LOuter$1;"),
+                  returning("LOuter$2;", "[LOuter$1;")});
+  EXPECT_NE(n[0].body, n[1].body);
+}
+
+// A class `name` (deobfuscated to `deobfuscated`) with static `()V` methods,
+// given as dex-name and deobfuscated-name pairs (empty: no map entry).
+DexClass* mapped_class(
+    const std::string& name,
+    const std::string& deobfuscated,
+    const std::vector<std::pair<std::string, std::string>>& methods) {
+  ClassSpec s;
+  s.name = name;
+  for (const auto& [m, _] : methods) {
+    s.methods.push_back(R"((method (public static) ")" + name + "." + m +
+                        R"(:()V" ((return-void))))");
+  }
+  auto* cls = make_class(s);
+  cls->set_deobfuscated_name(deobfuscated);
+  for (const auto& [m, mapped] : methods) {
+    if (!mapped.empty()) {
+      DexMethod::get_method(name + "." + m + ":()V")
+          ->as_def()
+          ->set_deobfuscated_name(deobfuscated + "." + mapped + ":()V");
+    }
+  }
+  return cls;
+}
+
+// D8's `lambda$f$N$<owner>` names the owner as it was spelled when D8 ran:
+// the obfuscated name (`a`) when D8 ran after obfuscation, the source name
+// (`p-Host`) when the map names the method. Either way, renumbering keeps the
+// name of the lambda class that calls it. Each build is a host class and a
+// lambda class, all named alike by the map.
+TEST_F(StableClassKeyTest, d8_owner_suffix_of_an_obfuscated_owner) {
+  Scope scope;
+  auto build = [&](const std::string& host, const std::string& method,
+                   const std::string& mapped) {
+    scope.push_back(mapped_class(host, "Lp/Host;", {{method, mapped}}));
+    auto* lambda =
+        make_class(d8_lambda("L" + host.substr(1, host.size() - 2) + "Lambda;",
+                             host + "." + method));
+    lambda->set_deobfuscated_name("Lp/Host$$ExternalSyntheticLambda0;");
+    scope.insert(scope.begin(), lambda);
+  };
+  // After obfuscation: the map does not name the method.
+  build("La;", "lambda$f$0$a", "");
+  build("Lb;", "lambda$f$1$b", "");
+  // Before obfuscation: the map names it.
+  build("Lc;", "c", "lambda$f$0$p-Host");
+  build("Ld;", "d", "lambda$f$1$p-Host");
+  auto n = names_of(scope, 4);
+  EXPECT_EQ(n[0], n[1]);
+  EXPECT_EQ(n[0], n[2]);
+  EXPECT_EQ(n[0], n[3]);
+}
+
+// Strip an owner suffix only if what is left is numbered: D8 before obfuscation
+// names the lambda body of `p/Host$a` (`a` in the dex) `lambda$f$N$p-Host$a`,
+// so `$p-Host$a` comes off, not just `$a`. Renumbering keeps the name.
+TEST_F(StableClassKeyTest, d8_owner_suffix_of_an_inner_class_named_alike) {
+  Scope scope;
+  for (const auto* n : {"0", "1"}) {
+    auto host = std::string("L") + (n[0] == '0' ? "a" : "b") + ";";
+    scope.push_back(
+        mapped_class(host, "Lp/Host$a;",
+                     {{"c", std::string("lambda$f$") + n + "$p-Host$a"}}));
+    auto* lambda = make_class(d8_lambda(
+        "L" + host.substr(1, host.size() - 2) + "Lambda;", host + ".c"));
+    lambda->set_deobfuscated_name("Lp/Host$a$$ExternalSyntheticLambda0;");
+    scope.insert(scope.begin(), lambda);
+  }
+  auto n = names_of(scope, 2);
+  EXPECT_EQ(n[0], n[1]);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(text.find("m:Host$a.lambda$f$#\n"), std::string::npos) << text;
+}
+
+// The longer owner spelling wins when both leave a numbered name: for
+// `p/Host$1$a`, `a` in the dex, `lambda$f$N$p-Host$1$a` without just `$a`
+// would read as numbered by the `1` of `Host$1`.
+TEST_F(StableClassKeyTest, d8_owner_suffix_longest_spelling) {
+  Scope scope;
+  for (const auto* n : {"0", "1"}) {
+    auto host = std::string("L") + (n[0] == '0' ? "a" : "b") + ";";
+    scope.push_back(
+        mapped_class(host, "Lp/Host$1$a;",
+                     {{"c", std::string("lambda$f$") + n + "$p-Host$1$a"}}));
+    auto* lambda = make_class(d8_lambda(
+        "L" + host.substr(1, host.size() - 2) + "Lambda;", host + ".c"));
+    lambda->set_deobfuscated_name("Lp/Host$1$a$$ExternalSyntheticLambda0;");
+    scope.insert(scope.begin(), lambda);
+  }
+  auto n = names_of(scope, 2);
+  EXPECT_EQ(n[0], n[1]);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(text.find(".lambda$f$#\n"), std::string::npos) << text;
+}
+
+// A parameter's register renders by the parameter it holds. In a three-register
+// frame `return v2` returns `y` of `apply(x, y)`; in a four-register frame the
+// same text returns `x`, so the names must differ. Returning `y` in four- and
+// five-register frames must render the same.
+TEST_F(StableClassKeyTest, parameters_render_by_position) {
+  auto callback = [](const std::string& name, int frame, int returned) {
+    auto spec = runnable(name);
+    auto self = std::to_string(frame - 3);
+    auto x = std::to_string(frame - 2);
+    auto y = std::to_string(frame - 1);
+    spec.methods.push_back(R"((method (public) ")" + name +
+                           R"(.apply:(II)I" ((load-param-object v)" + self +
+                           ") (load-param v" + x + ") (load-param v" + y +
+                           R"() (const v0 7)
+         (invoke-static (v0) "Lcom/a/Log;.i:(I)V")
+         (return v)" + std::to_string(returned) +
+                           ")))");
+    return spec;
+  };
+  auto n = names({callback("LOuter$1;", 3, 2), callback("LOuter$2;", 4, 2),
+                  callback("LOuter$3;", 4, 3), callback("LOuter$4;", 5, 4)});
+  EXPECT_NE(n[0], n[1]);
+  EXPECT_NE(n[1], n[2]);
+  EXPECT_EQ(n[2].body, n[3].body);
+}
+
+// A conditional branch over a jump that nothing else targets reads as the
+// inverted branch to the jump's target: D8 writes that pair for a branch out
+// of 16-bit range. A jump another branch targets stays.
+TEST_F(StableClassKeyTest, branch_over_jump_reads_as_inverted_branch) {
+  auto method = [](const std::string& name, const std::string& branch) {
+    auto spec = runnable(name);
+    spec.methods.push_back(R"((method (public) ")" + name +
+                           R"(.check:(I)I" ((load-param-object v0)
+         (load-param v1) )" +
+                           branch +
+                           R"( (const v2 1) (return v2)
+         (:far) (const v2 2) (return v2))))");
+    return spec;
+  };
+  auto n = names(
+      {method("LOuter$1;", "(if-eqz v1 :far)"),
+       method("LOuter$2;", "(if-nez v1 :near) (goto :far) (:near)"),
+       method(
+           "LOuter$3;",
+           "(if-nez v1 :near) (:back) (goto :far) (:near) (if-ltz v1 :back)"),
+       method("LOuter$4;", "(if-nez v1 :far)")});
+  EXPECT_EQ(n[0], n[1]);
+  EXPECT_NE(n[0], n[2]);
+  EXPECT_NE(n[0], n[3]);
+  // The jump the backward branch targets stays a jump.
+  auto targeted = rendering(method(
+      "LOuter$5;",
+      "(if-nez v1 :near) (:back) (goto :far) (:near) (if-ltz v1 :back)"));
+  EXPECT_NE(targeted.find("IF_NEZ p1 @2"), std::string::npos) << targeted;
+  EXPECT_NE(targeted.find("GOTO @5"), std::string::npos) << targeted;
+  EXPECT_NE(targeted.find("IF_LTZ p1 @1"), std::string::npos) << targeted;
+}
+
+// A `$default` helper belongs to the declaration whose prototype it forwards:
+// in module `core`, `internal fun f(i: Int = 0)` compiles to the instance
+// method `f$core(I)`, and a local `fun core(s: String = "")` inside `f()`
+// compiles to the static `f$core(String)`. A call of the local function's
+// helper keeps its module-like suffix, whatever the module's name; a call of
+// the member's helper reads alike under either module name.
+TEST_F(StableClassKeyTest, default_helper_by_its_declaration) {
+  int n = 0;
+  // Renders a class that calls the `$default` helper of `Host<n>.f$<module>`:
+  // the member's when `member` is true, else the local function's; each call
+  // gets a fresh scope.
+  auto rendered = [&n](const std::string& module, bool member) {
+    ++n;
+    auto host = "LHost" + std::to_string(n) + ";";
+    auto f = host + ".f$" + module;
+    ClassSpec spec;
+    spec.name = host;
+    spec.methods.push_back(R"((method (public) ")" + f +
+                           R"(:(I)V" ((load-param-object v0) (load-param v1)
+         (return-void))))");
+    spec.methods.push_back(R"((method (public static) ")" + f +
+                           R"(:(Ljava/lang/String;)V" ((load-param-object v0)
+         (return-void))))");
+    auto member_helper = f + "$default:(" + host + "IILjava/lang/Object;)V";
+    auto local_helper = f + "$default:(Ljava/lang/String;ILjava/lang/Object;)V";
+    for (const auto& helper : {member_helper, local_helper}) {
+      spec.methods.push_back(R"((method (public static) ")" + helper +
+                             R"(" ((return-void))))");
+    }
+    auto caller = runnable("LOuter$" + std::to_string(n) + ";");
+    caller.methods.push_back(R"((method (public) ")" + caller.name +
+                             R"(.run:()V" ((load-param-object v0)
+         (invoke-static () ")" +
+                             (member ? member_helper : local_helper) +
+                             R"(") (return-void))))");
+    Scope scope{make_class(caller), make_class(spec)};
+    return Renderer(scope).render(scope[0]).text;
+  };
+  for (const std::string module : {"core", "ui_core"}) {
+    auto local = rendered(module, false);
+    EXPECT_NE(local.find("f$" + module + "$default"), std::string::npos)
+        << local;
+    auto member = rendered(module, true);
+    EXPECT_NE(member.find("f$MOD$default"), std::string::npos) << member;
+  }
+}
+
+// kotlinc names a lambda of a multifile class part `f$lambda$N$<part>`,
+// `<part>` the class's simple name: the lambda's number does not affect the
+// stable name.
+TEST_F(StableClassKeyTest, kotlin_file_part_lambda_suffix) {
+  auto calling = [](const std::string& name, const std::string& callee) {
+    auto spec = runnable(name);
+    spec.methods.push_back(R"((method (public) ")" + name +
+                           R"(.run:()V" ((load-param-object v0)
+         (invoke-static () ")" +
+                           callee + R"(")
+         (return-void))))");
+    return spec;
+  };
+  auto n = names(
+      {calling("LOuter$1;", "Lp/NavKt__NavKt;.Nav$lambda$22$NavKt__NavKt:()V"),
+       calling("LOuter$2;", "Lp/NavKt__NavKt;.Nav$lambda$23$NavKt__NavKt:()V"),
+       calling("LOuter$3;", "Lp/NavKt__NavKt;.Nav$lambda$22$Other:()V"),
+       calling("LOuter$4;", "Lp/NavKt__NavKt;.Nav$lambda$23$Other:()V")});
+  EXPECT_EQ(n[0], n[1]);
+  EXPECT_NE(n[2], n[3]);
+}
+
+// kotlinc names an `internal` instance member `<name>$<module>`, and a local
+// function lifted out of `f` the static `f$<local>`: calls to the two lifted
+// functions stay apart, while the module suffix of an instance method does not
+// reach the name.
+TEST_F(StableClassKeyTest, module_suffix_only_of_instance_methods) {
+  auto calling = [](const std::string& name,
+                    const std::string& callee,
+                    const std::string& invoke) {
+    auto spec = runnable(name);
+    spec.methods.push_back(R"((method (public) ")" + name +
+                           R"(.run:()V" ((load-param-object v0)
+         ()" + invoke + R"( (v0) ")" +
+                           callee + R"(")
+         (return-void))))");
+    return spec;
+  };
+  auto n =
+      names({calling("LOuter$1;", "LOuter;.fling_Q1$toOffset:(LOuter$1;)V",
+                     "invoke-static"),
+             calling("LOuter$2;", "LOuter;.fling_Q1$toVelocity:(LOuter$2;)V",
+                     "invoke-static"),
+             calling("LOuter$3;", "LOuter$3;.getItems$feed_release:()V",
+                     "invoke-virtual"),
+             calling("LOuter$4;", "LOuter$4;.getItems$feed_debug:()V",
+                     "invoke-virtual")});
+  EXPECT_NE(n[0], n[1]);
+  EXPECT_EQ(n[2], n[3]);
+}
+
+// In an input obfuscated before Redex, member names are the map's: a callback
+// calling `Hooks.open()` keeps its name when the obfuscated names of `open`
+// and `close` swap between builds, and differs from one calling `close()`.
+TEST_F(StableClassKeyTest, members_by_their_deobfuscated_names) {
+  Scope scope;
+  auto callback = [&](const std::string& name, const std::string& target) {
+    auto* cls = make_class(d8_lambda(name, target));
+    cls->set_deobfuscated_name("Lp/Feed$$ExternalSyntheticLambda0;");
+    scope.push_back(cls);
+  };
+  callback("Lb1/c;", "Lb1/a;.a");
+  callback("Lb2/c;", "Lb2/a;.b");
+  callback("Lb1/d;", "Lb1/a;.b");
+  scope.push_back(
+      mapped_class("Lb1/a;", "Lp/Hooks;", {{"a", "open"}, {"b", "close"}}));
+  scope.push_back(
+      mapped_class("Lb2/a;", "Lp/Hooks;", {{"a", "close"}, {"b", "open"}}));
+  auto n = names_of(scope, 3);
+  EXPECT_EQ(n[0], n[1]);
+  EXPECT_NE(n[0], n[2]);
+}
+
+// The reference names `Child`, but `Base` declares `a`, which the map calls
+// `open`: the call renders as `Child.open`.
+TEST_F(StableClassKeyTest, inherited_member_by_its_deobfuscated_name) {
+  ClassSpec child;
+  child.name = "Lb3/k;";
+  child.super = "Lb3/a;";
+  auto* base = mapped_class("Lb3/a;", "Lp/Base;", {{"a", "open"}});
+  auto* sub = make_class(child);
+  sub->set_deobfuscated_name("Lp/Child;");
+  auto* cls = make_class(d8_lambda("Lb3/c;", "Lb3/k;.a"));
+  cls->set_deobfuscated_name("Lp/Feed$$ExternalSyntheticLambda0;");
+  Scope scope{cls, base, sub};
+  auto text = Renderer(scope).render(cls).text;
+  EXPECT_NE(text.find("m:Child.open\n"), std::string::npos) << text;
+}
+
+// `EnclosingMethod` names a declaration: if `Host` does not declare `a`, the
+// reference keeps `a`; it does not take `open` from `Base.a`.
+TEST_F(StableClassKeyTest, enclosing_method_is_a_declaration) {
+  ClassSpec host;
+  host.name = "Lb4/h;";
+  host.super = "Lb4/b;";
+  auto* base = mapped_class("Lb4/b;", "Lp/Base;", {{"a", "open"}});
+  auto* hosting = make_class(host);
+  hosting->set_deobfuscated_name("Lp/Host;");
+  auto spec = runnable("Lb4/x;");
+  spec.enclosing_method = "Lb4/h;.a:()V";
+  auto* inner = make_class(spec);
+  inner->set_deobfuscated_name("Lp/Host$1;");
+  Scope scope{inner, base, hosting};
+  EXPECT_EQ(Renderer(scope).render(inner).enclosing_name, "a");
+}
+
+// An access to a field of the class itself names the field: D8 lambdas
+// returning `f$0 - f$1` and `f$1 - f$0` of their captures are two names.
+TEST_F(StableClassKeyTest, own_fields_are_named) {
+  auto subtracting = [](const std::string& name, const std::string& first,
+                        const std::string& second) {
+    ClassSpec s;
+    s.name = name;
+    s.access = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
+    s.interfaces = {"Ljava/util/function/IntSupplier;"};
+    s.fields = {{name + ".f$0:I", ACC_PRIVATE | ACC_FINAL},
+                {name + ".f$1:I", ACC_PRIVATE | ACC_FINAL}};
+    s.methods = {R"((method (public) ")" + name + R"(.getAsInt:()I"
+        ((load-param-object v0)
+         (iget v0 ")" +
+                 name + "." + first + R"(:I")
+         (move-result-pseudo v1)
+         (iget v0 ")" +
+                 name + "." + second + R"(:I")
+         (move-result-pseudo v2)
+         (sub-int v3 v1 v2)
+         (return v3))))"};
+    return s;
+  };
+  auto n =
+      names({subtracting("Lp/Host$$ExternalSyntheticLambda0;", "f$0", "f$1"),
+             subtracting("Lp/Host$$ExternalSyntheticLambda1;", "f$1", "f$0")});
+  EXPECT_EQ(n[0].prefix, n[1].prefix);
+  EXPECT_NE(n[0], n[1]);
+}
+
+// A change to this expected name means list rows written under the old
+// rendering rules may no longer match (StableClassKey.h).
+TEST_F(StableClassKeyTest, golden) {
+  auto n = names({runnable("Lcom/x/Feed$1;")})[0];
+  EXPECT_EQ(
+      n.str(),
+      "com/x/Feed#nyfsfgau4ndprabsswbg7nv7ag3czcfnq6abrstsqt33qjc2klti6rnz6h"
+      "pygi3jdmxzoquk3gxwtbqxnhvzk6");
 }

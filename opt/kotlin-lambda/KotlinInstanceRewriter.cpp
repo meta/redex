@@ -11,6 +11,7 @@
 #include "ControlFlow.h"
 #include "Debug.h"
 #include "KotlinLambdaAnalyzer.h"
+#include "MethodUtil.h"
 #include "PassManager.h"
 #include "RedexContext.h"
 #include "Show.h"
@@ -54,6 +55,11 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::collect_instance_usage(
     auto* instance = has_instance_field(cls, m_instance);
     if (instance == nullptr) {
       lambda_without_instance_count++;
+      return;
+    }
+    // The rewrite deletes the store into INSTANCE from <clinit>.
+    if (const auto* clinit = cls->get_clinit();
+        clinit != nullptr && !method::is_optimizable(clinit)) {
       return;
     }
     if (concurrent_instance_map.count(instance) != 0u) {
@@ -112,6 +118,11 @@ KotlinInstanceRewriter::Stats KotlinInstanceRewriter::remove_escaping_instance(
                 continue;
               }
 
+              // The rewrite changes the code of every reader.
+              if (!method::is_optimizable(method)) {
+                remove_list.insert(field);
+                continue;
+              }
               concurrent_instance_map.update(
                   field,
                   [&](DexFieldRef*,

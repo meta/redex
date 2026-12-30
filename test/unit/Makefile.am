@@ -119,6 +119,7 @@ check_PROGRAMS = \
     ir_typechecker_test \
     jar_loader_test \
     java_parser_util_test \
+    kotlin_instance_rewriter_test \
     kotlin_lambda_analyzer_test \
     kotlin_lambda_dedup_pass_test \
     literals_test \
@@ -489,6 +490,8 @@ jar_loader_test_SOURCES = JarLoaderTest.cpp
 
 java_parser_util_test_SOURCES = JavaParserUtilTest.cpp
 java_parser_util_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+kotlin_instance_rewriter_test_SOURCES = KotlinInstanceRewriterTest.cpp
 
 kotlin_lambda_analyzer_test_SOURCES = KotlinLambdaAnalyzerTest.cpp
 kotlin_lambda_analyzer_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

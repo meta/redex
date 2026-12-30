@@ -1119,6 +1119,9 @@ SharedState::SharedState(
   // before such a call even if that initializer changes it, relying on L02
   // (see "Static initializer timing and order" in
   // website/docs/fb/redex_team_internal/redex_introduction/decided_non_bugs.md).
+  // Relies on L12 for `Class.forName(String)`: loading the class through the
+  // caller's class loader, even one the app defines, runs no code that the app
+  // can observe. L02, above, covers a static initializer that the call runs.
   //
   // The list of methods is not exhaustive; it was derived by observing the most
   // common barriers encountered in real-life code, and then studying their spec

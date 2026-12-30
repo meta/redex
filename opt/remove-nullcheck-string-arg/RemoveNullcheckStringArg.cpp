@@ -333,6 +333,7 @@ RemoveNullcheckStringArg::Stats RemoveNullcheckStringArg::change_in_cfg(
             always_assert(p.insn == insn);
           }
           // If we have single use which is null check, remove null check.
+          // Relies on L34: a null argument no longer throws here.
           m.remove(cfg.find_insn(insn));
           continue;
         }

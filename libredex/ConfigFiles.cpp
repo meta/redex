@@ -1376,6 +1376,21 @@ bool ConfigFiles::lists_contain_stable_names(const Scope& scope) {
   if (json_file_contains_stable_name(class_lists)) {
     return true;
   }
+  if (!m_preprocessed_baseline_profile_directory.empty()) {
+    // Scan every preprocessed profile a reader loads. The manual profile needs
+    // its own check: it is loaded too, but it is not one of
+    // `get_baseline_profile_configs()`.
+    if (file_contains_stable_name(
+            get_preprocessed_baseline_profile_file("manual"))) {
+      return true;
+    }
+    if (unordered_any_of(get_baseline_profile_configs(), [this](const auto& p) {
+          return file_contains_stable_name(
+              get_preprocessed_baseline_profile_file(p.first));
+        })) {
+      return true;
+    }
+  }
   // Lists a pass reads from annotations: scan every string in a class's or
   // method's annotations, whatever the annotation type.
   std::vector<const DexString*> strings;

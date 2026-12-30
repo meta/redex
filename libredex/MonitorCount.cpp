@@ -24,15 +24,6 @@ bool has_catch_all(const cfg::ControlFlowGraph& cfg, const cfg::Block* block) {
   }) == nullptr);
 }
 
-bool has_try(const cfg::ControlFlowGraph& cfg) {
-  for (auto* block : cfg.blocks()) {
-    if (has_catch(cfg, block)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool has_try_without_catch_all(const cfg::ControlFlowGraph& cfg) {
   for (auto* block : cfg.blocks()) {
     if (has_catch(cfg, block) && !has_catch_all(cfg, block)) {
@@ -82,6 +73,15 @@ static bool contains_invoke_insn(
 } // namespace
 
 namespace monitor_count {
+
+bool has_monitor_instruction(const cfg::ControlFlowGraph& cfg) {
+  for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
+    if (opcode::is_a_monitor(mie.insn->opcode())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 std::vector<cfg::Block*> Analyzer::get_monitor_mismatches() {
   std::vector<cfg::Block*> blocks;
@@ -194,25 +194,21 @@ void Analyzer::analyze_instruction(const IRInstruction* insn,
 bool cannot_inline_sketchy_code(const cfg::ControlFlowGraph& caller_cfg,
                                 const cfg::ControlFlowGraph& callee_cfg,
                                 const IRInstruction* invoke_insn) {
-  // All failure conditions depend on that we have some try regions.
-  if (!has_try(callee_cfg) || !has_try(caller_cfg)) {
-    return false;
-  }
-
   // If callee has try regions without catch-alls, we must not inline that at a
   // sketchy call-site.
-  if (has_try_without_catch_all(callee_cfg)) {
+  if (has_try_without_catch_all(callee_cfg) &&
+      has_monitor_instruction(caller_cfg)) {
     auto caller_sketchy_insns = Analyzer(caller_cfg).get_sketchy_instructions();
     if (contains_invoke_insn(caller_sketchy_insns, invoke_insn)) {
       return true;
     }
   }
 
-  // The caller has try regions. Let's make sure we won't inline a sketchy
-  // method into a try region.
-  auto is_callee_sketchy =
-      !Analyzer(callee_cfg).get_sketchy_instructions().empty();
-  return is_callee_sketchy && is_invoke_insn_in_try(caller_cfg, invoke_insn);
+  // Don't inline a callee with sketchy instructions into a try region of the
+  // caller.
+  return has_monitor_instruction(callee_cfg) &&
+         is_invoke_insn_in_try(caller_cfg, invoke_insn) &&
+         !Analyzer(callee_cfg).get_sketchy_instructions().empty();
 }
 
 } // namespace monitor_count

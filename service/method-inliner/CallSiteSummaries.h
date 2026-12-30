@@ -141,6 +141,16 @@ class CallSiteSummarizer {
    * For all (reachable) invoke instructions in a given method, collect
    * information about their arguments, i.e. whether particular arguments
    * are constants.
+   *
+   * When `caller` is marked `no_optimizations`, the code that runs for it
+   * need not be the bytecode Redex sees. So this function runs no constant
+   * propagation there, and trusts neither the values `caller` passes nor
+   * which of its blocks look unreachable. Every invoke in `caller` of a
+   * method in `callees` gets a summary with top (unknown) arguments, even in
+   * a block that looks unreachable. For a non-void callee, the summary also
+   * assumes that the result is used. Leaving such invokes out would be
+   * wrong: the callee's other call sites would then look like all of its
+   * call sites.
    */
   InvokeCallSiteSummariesAndDeadBlocks get_invoke_call_site_summaries(
       DexMethod* caller,

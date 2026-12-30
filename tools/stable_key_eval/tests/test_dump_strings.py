@@ -291,3 +291,60 @@ class DumpStringsTest(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
         self.assertIn("2 names, 1 differ", proc.stdout)
         self.assertIn(r"\xed\xa0\x81\xed\xb0\x80Host$1", proc.stdout)
+
+    def test_resolve_matches_the_reference_resolver(self) -> None:
+        rows = self.tmp / "rows"
+        names = [name for name, _, _ in self.dump().values()]
+        # A row with one body-digest character changed.
+        i = names[0].index("#") + 1
+        edited = names[0][:i] + ("c" if names[0][i] == "b" else "b") + names[0][i + 1 :]
+        malformed = names[0][:-2] + ";"
+        rows.write_text("".join(r + "\n" for r in names + [edited, malformed]))
+        for exact in ([], ["--exact"]):
+            self.dump(f"--resolve={rows}", *exact)
+            resolved = (self.tmp / "rows.resolved").read_text().splitlines()
+            self.assertEqual(
+                resolved[0], "mode\texact_only" if exact else "mode\tall_steps"
+            )
+            self.assertEqual(len(resolved), 1 + len(names) + 2)
+            # The original row claims the changed row's class exactly, so the
+            # changed row is `dup`; with `--exact` it is `unmatched`.
+            self.assertIn(f"{edited}\t{'unmatched' if exact else 'dup'}\t", resolved)
+            proc = run(
+                os.environ["COMPARE_RESOLVERS"],
+                str(self.tmp / "names.tsv"),
+                str(rows),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_resolve_with_two_classes_one_name(self) -> None:
+        # The map gives `Feed$2` the name `Feed$1`: two classes, one name.
+        mapping = self.tmp / "mapping.txt"
+        dotted = PACKAGE.replace("/", ".")
+        mapping.write_text(f"{dotted}.Feed$1 -> {dotted}.Feed$2:\n")
+        names = self.tmp / "names.tsv"
+        rows = self.tmp / "rows"
+        proc = run(
+            os.environ["DUMP_STRINGS"],
+            f"--proguard-map={mapping}",
+            str(names),
+            self.dex,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = names.read_text().splitlines()
+        self.assertEqual(
+            [line.split("\t")[0] for line in lines], [f"L{PACKAGE}/Feed$1;"] * 2
+        )
+        rows.write_text("".join(line.split("\t")[1] + "\n" for line in lines))
+        for exact in ([], ["--exact"]):
+            proc = run(
+                os.environ["DUMP_STRINGS"],
+                f"--proguard-map={mapping}",
+                f"--resolve={rows}",
+                *exact,
+                str(names),
+                self.dex,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = run(os.environ["COMPARE_RESOLVERS"], str(names), str(rows))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

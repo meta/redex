@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "DeterministicContainers.h"
@@ -251,9 +253,9 @@ struct StableName {
 
   // `prefix#` and the 86 characters.
   std::string str() const;
-  // `L` + `str()` + `;`, the form list readers compare after normalizing their
-  // rows (a betamap's `com/x/Feed#....class` and a dead-class row's
-  // `com.x.Feed#...` both become `Lcom/x/Feed#...;`).
+  // `L` + `str()` + `;`, the form of the key file and the form list readers
+  // compare after normalizing their rows (a betamap's `com/x/Feed#....class`
+  // and a dead-class row's `com.x.Feed#...` both become `Lcom/x/Feed#...;`).
   std::string descriptor() const;
 
   // Parses a name `descriptor()` writes, or returns nullopt. Rejects a missing
@@ -331,5 +333,30 @@ std::optional<StableName> compute(const Renderer& renderer,
 // Stable names of every class of `scope` whose name carries a compiler
 // ordinal. Requires linear code.
 UnorderedMap<const DexClass*, StableName> compute_all(const Scope& scope);
+
+/*
+ * The lines of `redex-stable-class-keys.txt` for the output `scope`, sorted by
+ * class: each output class whose deobfuscated name has a compiler ordinal, with
+ * the stable name `names` gives it (`Lcom/x/Feed#...;`), or `-` if `names` has
+ * none, as for a class Redex created (`Lcom/redex/Outlined$0$1$2;`). A
+ * deobfuscated name that several output classes share gets no line: a join by
+ * name cannot tell them apart. Names stay in the modified UTF-8 Redex holds;
+ * `write_key_file` converts them.
+ */
+std::vector<std::pair<std::string, std::string>> key_file_lines(
+    const Scope& scope, const UnorderedMap<const DexClass*, StableName>& names);
+
+/*
+ * Writes `lines` as `<class>\t<value>\n` in standard UTF-8, for Python and Hive
+ * readers, sorted by the class's UTF-8 bytes (lines of one class keep their
+ * order). Names held in modified UTF-8 are transcoded
+ * (`L\xed\xa0\x81\xed\xb0\x80$1;` becomes `L\xf0\x90\x90\x80$1;`,
+ * `mutf8_to_utf8`); ASCII, including every stable-name suffix, is unchanged. To
+ * join with a modified-UTF-8 file such as `redex-class-id-map.txt`, decode each
+ * file in its own encoding.
+ */
+void write_key_file(
+    std::ostream& out,
+    const std::vector<std::pair<std::string, std::string>>& lines);
 
 } // namespace stable_class_key

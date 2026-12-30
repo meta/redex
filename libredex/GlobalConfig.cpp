@@ -382,6 +382,15 @@ void GlobalConfig::bind_config() {
   bind("force_single_dex", false, bool_param);
   bind("emit_incoming_hashes", false, bool_param);
   bind("emit_outgoing_hashes", false, bool_param);
+  bind(
+      "emit_stable_class_keys", false, bool_param,
+      "When true, compute the stable name of every input class whose name "
+      "carries a compiler ordinal (`Feed$1`, `Feed$$ExternalSyntheticLambda0`) "
+      "and write one line per such output class, with its stable name or `-` "
+      "for a class Redex created, to `meta/redex-stable-class-keys.txt` "
+      "(UTF-8) beside the final output dexes; a name several output classes "
+      "share gets no line. With `preserve_input_dexes`, compute and write "
+      "nothing. Changes no output dex.");
   bind("enable_object_domain_null_check_elim", true, bool_param,
        "When true, enable null check elimination for object domains "
        "(NewObjectDomain, SingletonObjectDomain, ObjectWithImmutAttrDomain)");

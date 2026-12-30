@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1844,4 +1845,97 @@ TEST_F(StableClassKeyTest, golden) {
       n.str(),
       "com/x/Feed#nyfsfgau4ndprabsswbg7nv7ag3czcfnq6abrstsqt33qjc2klti6rnz6h"
       "pygi3jdmxzoquk3gxwtbqxnhvzk6");
+}
+
+// Sorted lines for numbered output classes: a renamed input class keeps its
+// line, a Redex-created class gets `-`, and a removed class or a name two
+// output classes share gets none, in either order.
+TEST_F(StableClassKeyTest, key_file_lines_name_numbered_output_classes) {
+  auto* a = make_class(runnable("LKeys$1;"));
+  auto* obfuscated = make_class(runnable("Lp/b;", "other"));
+  obfuscated->set_deobfuscated_name("LKeys$2;");
+  auto* plain = make_class(runnable("LKeys;"));
+  auto* shared1 = make_class(runnable("LKeys$3;", "third"));
+  auto* shared2 = make_class(runnable("Lp/a;", "fourth"));
+  shared2->set_deobfuscated_name("LKeys$3;");
+  auto* gone = make_class(runnable("LKeys$4;", "gone"));
+  Scope input{a, obfuscated, plain, shared1, shared2, gone};
+  auto names = compute_all(input);
+  ASSERT_EQ(names.size(), 5u);
+  const auto* renamed = DexString::make_string("LX/r;");
+  g_redex->set_type_name(a->get_type(), renamed);
+  auto* created = make_class(runnable("LKeys$9;"));
+  const std::vector<std::pair<std::string, std::string>> expected{
+      {"LKeys$1;", names.at(a).descriptor()},
+      {"LKeys$2;", names.at(obfuscated).descriptor()},
+      {"LKeys$9;", "-"}};
+  Scope output{created, obfuscated, plain, shared2, a, shared1};
+  EXPECT_EQ(key_file_lines(output, names), expected);
+  Scope reversed(output.rbegin(), output.rend());
+  EXPECT_EQ(key_file_lines(reversed, names), expected);
+}
+
+// In memory, the prefix and the line keep U+10400 as modified UTF-8's six bytes
+// (two 3-byte surrogates); `write_key_file` writes UTF-8's four.
+TEST_F(StableClassKeyTest, key_file_lines_keep_modified_utf8) {
+  const std::string deseret = "\xed\xa0\x81\xed\xb0\x80";
+  auto* cls = make_class(runnable("L" + deseret + "$1;"));
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_EQ(names.at(cls).prefix, deseret);
+  EXPECT_EQ(key_file_lines(scope, names),
+            (std::vector<std::pair<std::string, std::string>>{
+                {"L" + deseret + "$1;", names.at(cls).descriptor()}}));
+  EXPECT_EQ(StableName::parse_descriptor(names.at(cls).descriptor()),
+            names.at(cls));
+}
+
+// A ProGuard map can give the original name `p.Odd!$bind$1`, with a character
+// dex forbids (a Kotlin class `Odd!` in backticks); the stable name on its line
+// still parses back.
+TEST_F(StableClassKeyTest, key_file_line_of_a_name_dex_forbids_parses_back) {
+  auto* cls = make_class(runnable("Lv/a;"));
+  cls->set_deobfuscated_name("Lp/Odd!$bind$1;");
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  EXPECT_EQ(names.at(cls).prefix, "p/Odd!$bind");
+  auto lines = key_file_lines(scope, names);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_EQ(lines[0].first, "Lp/Odd!$bind$1;");
+  EXPECT_EQ(StableName::parse_descriptor(lines[0].second), names.at(cls));
+}
+
+// The key file is UTF-8, for the Python and Hive readers: a class named with
+// U+10400 is written with the letter's 4 UTF-8 bytes in both columns, not the
+// 6 bytes of modified UTF-8 Redex holds it in.
+TEST_F(StableClassKeyTest, key_file_is_utf8) {
+  const std::string mutf8 = "\xed\xa0\x81\xed\xb0\x80";
+  const std::string utf8 = "\xf0\x90\x90\x80";
+  auto* cls = make_class(runnable("L" + mutf8 + "$1;"));
+  Scope scope{cls};
+  auto names = compute_all(scope);
+  ASSERT_EQ(names.size(), 1u);
+  auto suffix = names.at(cls).str().substr(mutf8.size());
+  std::ostringstream out;
+  write_key_file(out, key_file_lines(scope, names));
+  EXPECT_EQ(out.str(), "L" + utf8 + "$1;\tL" + utf8 + suffix + ";\n");
+}
+
+// Lines are in the order of their UTF-8 bytes: U+FF21 (`EF BC A1` in both
+// encodings) comes before U+10400 (`F0 ...` in UTF-8), though modified UTF-8
+// (`ED ...`) orders them the other way.
+TEST_F(StableClassKeyTest, key_file_is_sorted_as_utf8) {
+  auto* bmp = make_class(runnable("L\xef\xbc\xa1$1;"));
+  auto* supplementary = make_class(runnable("L\xed\xa0\x81\xed\xb0\x80$1;"));
+  Scope scope{bmp, supplementary};
+  std::ostringstream out;
+  write_key_file(out, key_file_lines(scope, compute_all(scope)));
+  auto text = out.str();
+  auto first = text.find("L\xef\xbc\xa1$1;\t");
+  auto second = text.find("L\xf0\x90\x90\x80$1;\t");
+  ASSERT_NE(first, std::string::npos) << text;
+  ASSERT_NE(second, std::string::npos) << text;
+  EXPECT_LT(first, second) << text;
 }

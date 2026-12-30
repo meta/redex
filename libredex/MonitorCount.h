@@ -33,6 +33,10 @@ namespace monitor_count {
 
 using MonitorCountDomain = sparta::ConstantAbstractDomain<uint32_t>;
 
+// Whether `cfg` has a monitor-enter or a monitor-exit. Without one, it holds no
+// monitor anywhere, and an `Analyzer` finds nothing.
+bool has_monitor_instruction(const cfg::ControlFlowGraph& cfg);
+
 class Analyzer : public ir_analyzer::BaseIRAnalyzer<MonitorCountDomain> {
  private:
   const cfg::ControlFlowGraph& m_cfg;

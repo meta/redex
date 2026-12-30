@@ -126,3 +126,115 @@ TEST_F(MonitorCountTest, monitorMismatchesReturn) {
   auto blocks = Analyzer(code->cfg()).get_monitor_mismatches();
   ASSERT_EQ(blocks.size(), 1);
 }
+
+TEST_F(MonitorCountTest,
+       cannotInlineTypedTryWhereCallerHoldsMonitorWithoutTry) {
+  auto caller = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (monitor-enter v0)
+      (invoke-static () "LFoo;.callee:()V")
+      (monitor-exit v0)
+      (return-void)
+    )
+  )");
+  caller->build_cfg();
+  auto callee = assembler::ircode_from_string(R"(
+    (
+      (.try_start a)
+      (invoke-static () "LFoo;.f:()V")
+      (.try_end a)
+      (return-void)
+
+      (.catch (a) "Ljava/io/IOException;")
+      (return-void)
+    )
+  )");
+  callee->build_cfg();
+  const IRInstruction* invoke = nullptr;
+  for (const auto& mie : cfg::InstructionIterable(caller->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+      invoke = mie.insn;
+    }
+  }
+  ASSERT_NE(invoke, nullptr);
+  // After inlining, f() would be in a try region without a catch-all while
+  // the monitor is held, which the verifier rejects.
+  EXPECT_TRUE(cannot_inline_sketchy_code(caller->cfg(), callee->cfg(), invoke));
+}
+
+TEST_F(MonitorCountTest, cannotInlineMonitorWithoutTryIntoTypedTry) {
+  auto caller = assembler::ircode_from_string(R"(
+    (
+      (.try_start a)
+      (invoke-static () "LFoo;.callee:()V")
+      (.try_end a)
+      (return-void)
+
+      (.catch (a) "Ljava/io/IOException;")
+      (return-void)
+    )
+  )");
+  caller->build_cfg();
+  auto callee = assembler::ircode_from_string(R"(
+    (
+      (sget-object "LFoo;.lock:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (monitor-enter v0)
+      (invoke-static () "LFoo;.f:()V")
+      (monitor-exit v0)
+      (return-void)
+    )
+  )");
+  callee->build_cfg();
+  const IRInstruction* invoke = nullptr;
+  for (const auto& mie : cfg::InstructionIterable(caller->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC) {
+      invoke = mie.insn;
+    }
+  }
+  ASSERT_NE(invoke, nullptr);
+  // After inlining, f() would be in a try region without a catch-all while
+  // the monitor is held, which the verifier rejects.
+  EXPECT_TRUE(cannot_inline_sketchy_code(caller->cfg(), callee->cfg(), invoke));
+}
+
+TEST_F(MonitorCountTest, cannotInlineMonitorWithoutTryIntoCatchAllTry) {
+  auto caller = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v1)
+      (.try_start a)
+      (invoke-static () "LFoo;.callee:()V")
+      (.try_end a)
+      (return-void)
+
+      (.catch (a))
+      (move-exception v0)
+      (invoke-static (v1) "LFoo;.unlock:(Ljava/lang/Object;)V")
+      (throw v0)
+    )
+  )");
+  caller->build_cfg();
+  auto callee = assembler::ircode_from_string(R"(
+    (
+      (sget-object "LFoo;.lock:Ljava/lang/Object;")
+      (move-result-pseudo-object v0)
+      (monitor-enter v0)
+      (invoke-static () "LFoo;.outlined:()V")
+      (monitor-exit v0)
+      (return-void)
+    )
+  )");
+  callee->build_cfg();
+  const IRInstruction* invoke = nullptr;
+  for (const auto& mie : cfg::InstructionIterable(caller->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_STATIC &&
+        mie.insn->srcs_size() == 0) {
+      invoke = mie.insn;
+    }
+  }
+  ASSERT_NE(invoke, nullptr);
+  // After inlining, the caller's handler would be entered both with and
+  // without the callee's monitor, which the verifier rejects.
+  EXPECT_TRUE(cannot_inline_sketchy_code(caller->cfg(), callee->cfg(), invoke));
+}

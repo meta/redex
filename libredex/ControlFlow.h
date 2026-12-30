@@ -589,6 +589,11 @@ class ControlFlowGraph {
    * significant changes to this CFG that affect the exit
    * points of the method, you need to call this method again.
    * TODO: detect changes and recompute when necessary.
+   *
+   * No instruction takes a ghost edge: edge-aware analyzers
+   * (BaseEdgeAwareIRAnalyzer's analyze_edge) pass the state along it
+   * unchanged, without calling analyze_if(), analyze_switch(),
+   * analyze_throw() or analyze_no_throw().
    */
   void calculate_exit_block();
 

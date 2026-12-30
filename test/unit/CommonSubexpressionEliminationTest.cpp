@@ -17,6 +17,7 @@
 #include "InitClassesWithSideEffects.h"
 #include "Purity.h"
 #include "RedexTest.h"
+#include "Shrinker.h"
 #include "SourceBlocks.h"
 #include "Walkers.h"
 
@@ -2659,4 +2660,88 @@ TEST_F(CommonSubexpressionEliminationTest, invoke_polymorphic_is_barrier) {
   )";
   const auto* expected_str = code_str;
   test(Scope{type_class(type::java_lang_Object())}, code_str, expected_str, 0);
+}
+
+// In a method that also returns, a closed loop whose head is a switch gets a
+// ghost edge to the synthetic exit block once the exit block is calculated.
+// Constant propagation calculates it and leaves it in place, and the Shrinker
+// then runs CSE on the same CFG. The switch never takes the ghost edge, so no
+// case condition applies to it.
+namespace {
+
+// Runs the Shrinker's constant propagation and then its CSE on `method`, the
+// way passes that use the Shrinker do.
+cse_impl::Stats shrink_with_const_prop_and_cse(DexMethod* method) {
+  ClassCreator creator(method->get_class());
+  creator.set_super(type::java_lang_Object());
+  creator.add_method(method);
+  DexStore store("store");
+  store.add_classes({creator.create()});
+  DexStoresVector stores{store};
+  auto scope = build_class_scope(stores);
+  init_classes::InitClassesWithSideEffects init_classes_with_side_effects(
+      scope, /* create_init_class_insns */ false);
+  ConfigFiles conf(Json::nullValue);
+  shrinker::ShrinkerConfig shrinker_config;
+  shrinker_config.run_const_prop = true;
+  shrinker_config.run_cse = true;
+  shrinker_config.compute_pure_methods = false;
+  shrinker::Shrinker shrinker(stores, scope, init_classes_with_side_effects,
+                              conf, shrinker_config, /* min_sdk */ 0);
+  method->get_code()->build_cfg();
+  shrinker.shrink_method(method);
+  return shrinker.get_cse_stats();
+}
+
+} // namespace
+
+TEST_F(CommonSubexpressionEliminationTest, switch_loop_head_with_exit_block) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.test:(I)V"
+      (
+        (load-param v0)
+        (if-eqz v0 :ret)
+        (:loop)
+        (switch v0 (:a :b))
+        (invoke-static () "LFoo;.d:()V")
+        (goto :loop)
+        (:a 1)
+        (add-int v1 v0 v0)
+        (add-int v2 v0 v0)
+        (invoke-static (v1 v2) "LFoo;.a:(II)V")
+        (goto :loop)
+        (:b 2)
+        (invoke-static () "LFoo;.b:()V")
+        (goto :loop)
+        (:ret)
+        (return-void)
+      )
+    )
+  )");
+  EXPECT_EQ(shrink_with_const_prop_and_cse(method).instructions_eliminated, 1);
+}
+
+// A closed loop whose head is an if gets a ghost edge too. CSE knows that the
+// branch to :a is never taken; it removes that branch edge and keeps the ghost
+// edge.
+TEST_F(CommonSubexpressionEliminationTest, if_loop_head_with_exit_block) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.test:(II)V"
+      (
+        (load-param v0)
+        (load-param v1)
+        (if-eq v0 v1 :ret)
+        (:loop)
+        (if-eq v0 v1 :a)
+        (invoke-static () "LFoo;.b:()V")
+        (goto :loop)
+        (:a)
+        (invoke-static () "LFoo;.a:()V")
+        (goto :loop)
+        (:ret)
+        (return-void)
+      )
+    )
+  )");
+  EXPECT_EQ(shrink_with_const_prop_and_cse(method).branches_eliminated, 1);
 }

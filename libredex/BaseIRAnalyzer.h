@@ -59,6 +59,13 @@ class BaseEdgeAwareIRAnalyzer
 
   Domain analyze_edge(const cfg::GraphInterface::EdgeId& edge,
                       const Domain& exit_state_at_source) const override {
+    // A ghost edge leads to the synthetic block that `calculate_exit_block()`
+    // adds as the single exit. No instruction takes it, so no branch, switch,
+    // throw or no-throw outcome of the block's last instruction applies to it.
+    if (edge->type() == cfg::EDGE_GHOST) {
+      return exit_state_at_source;
+    }
+
     auto last_insn_it = edge->src()->get_last_insn();
     if (last_insn_it == edge->src()->end()) {
       return exit_state_at_source;

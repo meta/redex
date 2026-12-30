@@ -1538,9 +1538,9 @@ void redex_frontend(ConfigFiles& conf, /* input */
   }
   // From here on, Redex relies on the class hierarchy properties that the JVM
   // specification and ART guarantee.
-  auto class_hierarchy_errors = check_class_hierarchy(scope);
-  // The message argument is evaluated only when the assertion fails.
-  always_assert_type_log(!class_hierarchy_errors, RedexError::INVALID_DEX, "%s",
+  const auto class_hierarchy_errors = check_class_hierarchy(scope);
+  always_assert_type_log(!class_hierarchy_errors,
+                         RedexError::INVALID_INPUT_CLASS_HIERARCHY, "%s",
                          class_hierarchy_errors->c_str());
   // Remove an earlier run's key file even when this run writes none
   // (`--stop-pass`, `preserve_input_dexes`, option off), so no reader gets
@@ -2107,6 +2107,7 @@ int main(int argc, char* argv[]) {
            RedexError::UNSATISFIED_ANALYSIS_PASS,
            RedexError::UNKNOWN_CONFIGURED_PASS,
            RedexError::UNSUPPORTED_DEX_CONFIGURATION,
+           RedexError::INVALID_INPUT_CLASS_HIERARCHY,
        }) {
     redex_debug::set_exc_type_as_abort(type);
     redex_debug::disable_stack_trace_for_exc_type(type);

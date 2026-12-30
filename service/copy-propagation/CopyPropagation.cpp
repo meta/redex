@@ -51,9 +51,8 @@ using namespace sparta;
 // check-cast's destination register; where paths join only the aliases of
 // every incoming path hold. An instruction that throws produces no result, so
 // throw edges discard aliases for both slots of the temporary result register.
-// Outside catch blocks, a move between registers that are already aliased is
-// unnecessary and eliminated; wide moves are tracked only with
-// `wide_registers`.
+// A move between registers that are already aliased is unnecessary and
+// eliminated; wide moves are tracked only with `wide_registers`.
 //
 // It can also do the same thing with constant loads, if generally enabled by
 // the config, or if selectively enabled when deemed safe by our own
@@ -184,9 +183,7 @@ class AliasFixpointIterator final
             (dst.upper == src.upper || // Don't ask `aliases` about Value::none
              aliases.are_aliases(dst.upper, src.upper))) {
           // insn is a no-op. Delete it.
-          // TODO BUG T206169001: The `&& !block->is_catch()` is a workaround
-          // for this bug and shouldn't be needed.
-          if (mutation != nullptr && !block->is_catch()) {
+          if (mutation != nullptr) {
             ++moves_eliminated;
             auto cfg_it = block->to_cfg_instruction_iterator(it);
             if (opcode::is_a_move_result_pseudo(op)) {

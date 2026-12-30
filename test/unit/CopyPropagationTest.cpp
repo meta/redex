@@ -1247,6 +1247,159 @@ TEST_F(CopyPropagationTest, preserve_const_class_after_throw) {
   )");
 }
 
+TEST_F(CopyPropagationTest, preserve_static_final_read_in_first_catch_block) {
+  create_fields_class();
+
+  // The first `sget` can throw, and then it produces no value: the handler must
+  // read the field again, here in its first block.
+  const auto* code_str = R"(
+    (
+      (.try_start a)
+      (sget "LFields;.value:I")
+      (move-result-pseudo v0)
+      (:join)
+      (return v0)
+      (.try_end a)
+
+      (.catch (a))
+      (sget "LFields;.value:I")
+      (move-result-pseudo v0)
+      (goto :join)
+    )
+  )";
+  auto* method = assembler::method_from_string(
+      std::string("(method (public static) \"LFoo;.read:()I\" ") + code_str +
+      ")");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+TEST_F(CopyPropagationTest, preserve_wide_static_final_read_after_throw) {
+  create_fields_class();
+
+  // As above, with a wide result.
+  const auto* code_str = R"(
+    (
+      (.try_start a)
+      (sget-wide "LFields;.wide_value:J")
+      (move-result-pseudo-wide v0)
+      (:join)
+      (return-wide v0)
+      (.try_end a)
+
+      (.catch (a))
+      (sget-wide "LFields;.wide_value:J")
+      (move-result-pseudo-wide v0)
+      (goto :join)
+    )
+  )";
+  auto* method = assembler::method_from_string(
+      std::string("(method (public static) \"LFoo;.read:()J\" ") + code_str +
+      ")");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+TEST_F(CopyPropagationTest,
+       delete_static_final_read_in_catch_block_when_known) {
+  create_fields_class();
+
+  // `v1` holds `Fields.value` from an earlier read when the handler starts,
+  // so the handler's read is redundant and gets deleted.
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:()I"
+     (
+       (sget "LFields;.value:I")
+       (move-result-pseudo v1)
+       (.try_start a)
+       (sget "LFields;.value:I")
+       (move-result-pseudo v2)
+       (return v2)
+       (.try_end a)
+
+       (.catch (a))
+       (sget "LFields;.value:I")
+       (move-result-pseudo v1)
+       (return v1)
+     )
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+       (sget "LFields;.value:I")
+       (move-result-pseudo v1)
+       (.try_start a)
+       (sget "LFields;.value:I")
+       (move-result-pseudo v2)
+       (return v1)
+       (.try_end a)
+
+       (.catch (a))
+       (return v1)
+    )
+  )");
+  code->clear_cfg();
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+TEST_F(CopyPropagationTest, delete_repeated_move_in_catch_block) {
+  auto* method = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.bar:(I)I"
+     (
+       (load-param v0)
+       (.try_start a)
+       (invoke-static () "LFoo;.baz:()V")
+       (return v0)
+       (.try_end a)
+
+       (.catch (a))
+       (move-exception v1)
+       (move v2 v0)
+       (move v2 v0)
+       (return v2)
+     )
+    )
+  )");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+       (load-param v0)
+       (.try_start a)
+       (invoke-static () "LFoo;.baz:()V")
+       (return v0)
+       (.try_end a)
+
+       (.catch (a))
+       (move-exception v1)
+       (move v2 v0)
+       (return v0)
+    )
+  )");
+  code->clear_cfg();
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
 TEST_F(CopyPropagationTest, check_cast_throw_targets_regs) {
   // In this piece of code, instruction lowering will result in
   //   move-object v1, v0

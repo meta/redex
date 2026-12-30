@@ -54,6 +54,22 @@
 //      above example, "a f b d" won't be matched to "a b d" because of 'f'.
 //      The current peephole implementation allows such interleaving as the
 //      algorithm keeps track of data flow instead of pattern matching.
+//  (3) Each register that a matched instruction reads holds the value of the
+//      symbolic register (Register::A, ...) the pattern reads there, so a
+//      replacement may rely on that value. Several symbolic registers may map
+//      to one real register, so the matcher checks each real register an
+//      instruction reads (both halves of a wide one): if a matched
+//      instruction already wrote it, the last such write must have been for
+//      the same symbolic register. For example, CompileTime_StringCompare
+//      does not match
+//
+//        const-string "foo"              const-string String::A
+//        move-result-pseudo-object v0    move-result-pseudo-object A
+//        const-string "bar"              const-string String::B
+//        move-result-pseudo-object v0    move-result-pseudo-object B
+//        invoke-virtual {v0, v0} equals  invoke-virtual {A, B} equals
+//
+//      because the call compares "bar" with itself, not "foo" with "bar".
 //
 // This is essentially a string searching problem. We can ideally utilize
 // std::search. But a full-fledged searching even with an optimal algorithm
@@ -282,6 +298,9 @@ struct Matcher {
   UnorderedMap<Literal, int64_t, EnumClassHash> matched_literals;
   UnorderedMap<Type, const DexType*, EnumClassHash> matched_types;
   UnorderedMap<Field, DexFieldRef*, EnumClassHash> matched_fields;
+  // For each real register the matched instructions wrote, the symbolic
+  // register of the last write (assumption (3) at the top of this file).
+  UnorderedMap<reg_t, Register> written_regs;
 
   explicit Matcher(const Pattern& pattern) : pattern(pattern), match_index(0) {}
 
@@ -293,6 +312,7 @@ struct Matcher {
     matched_literals.clear();
     matched_types.clear();
     matched_fields.clear();
+    written_regs.clear();
   }
 
   // It updates the matching state for the given instruction. Returns true if
@@ -307,6 +327,13 @@ struct Matcher {
       // Newly observed. Remember it.
       matched_regs.emplace(pattern_reg, insn_reg);
       return true;
+    };
+
+    // Assumption (3): the last matched write of `insn_reg`, if any, was for
+    // `pattern_reg`.
+    auto holds_value_of = [&](Register pattern_reg, reg_t insn_reg) {
+      const auto it = written_regs.find(insn_reg);
+      return it == end(written_regs) || it->second == pattern_reg;
     };
 
     auto match_literal = [&](Literal lit_pattern, int64_t insn_literal_val) {
@@ -360,7 +387,12 @@ struct Matcher {
       }
 
       for (size_t i = 0; i < dex_pattern.srcs.size(); ++i) {
-        if (!match_reg(dex_pattern.srcs[i], insn->src(i))) {
+        const Register pattern_reg = dex_pattern.srcs[i];
+        const reg_t insn_reg = insn->src(i);
+        if (!match_reg(pattern_reg, insn_reg) ||
+            !holds_value_of(pattern_reg, insn_reg) ||
+            (insn->src_is_wide(i) &&
+             !holds_value_of(pattern_reg, insn_reg + 1))) {
           return false;
         }
       }
@@ -413,6 +445,13 @@ struct Matcher {
           pattern.match.size(),
           SHOW(insn));
     matched_instructions.push_back(insn);
+    if (insn->has_dest()) {
+      const Register pattern_dest = pattern.match[match_index].dests[0];
+      written_regs[insn->dest()] = pattern_dest;
+      if (insn->dest_is_wide()) {
+        written_regs[insn->dest() + 1] = pattern_dest;
+      }
+    }
     ++match_index;
 
     bool done = match_index == pattern.match.size();

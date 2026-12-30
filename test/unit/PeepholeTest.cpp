@@ -157,6 +157,46 @@ TEST_F(PeepholeStringBuilderTest, ReduceEmptyInitMoveResultOther) {
   ASSERT_TRUE(run_test(original_code, expected_code));
 }
 
+// When sb is a static field, d8 --debug keeps the builder in v0 and loads
+// both strings into v1 for
+//   return sb.append("foo").append("bar").toString();
+// The pattern starts at the load of "foo", so nothing it matches writes v0
+// before the first append reads it. The second append reads the first
+// append's result from v0 and "bar" from v1. Each append reads the values
+// the pattern expects, so the pass merges them into append("foobar").
+TEST_F(PeepholeStringBuilderTest, CoalesceAppendsReusingRegisters) {
+  const auto* original_code = R"(
+     (
+      (sget-object "LFoo;.sb:Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (const-string "foo")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (move-result-object v0)
+      (const-string "bar")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (move-result-object v0)
+      (return-void)
+     )
+    )";
+  const auto* expected_code = R"(
+     (
+      (sget-object "LFoo;.sb:Ljava/lang/StringBuilder;")
+      (move-result-pseudo-object v0)
+      (const-string "foobar")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v0 v1) "Ljava/lang/StringBuilder;.append:(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+      (const-string "foo")
+      (move-result-pseudo-object v1)
+      (const-string "bar")
+      (move-result-pseudo-object v1)
+      (return-void)
+     )
+    )";
+  ASSERT_TRUE(run_test(original_code, expected_code));
+}
+
 class PeepholeNPETest : public PeepholeTest {};
 
 TEST_F(PeepholeNPETest, ThrowNPEEmpty) {
@@ -301,4 +341,53 @@ TEST_F(PeepholeNoOptimizationsTest, RedundantCheckCast) {
   ASSERT_TRUE(run_test(original_code, expected_code));
   EXPECT_EQ(run_peephole_pass(original_code, /* no_optimizations */ true).str(),
             get_s_expr(original_code).str());
+}
+
+class PeepholeStringCompareTest : public PeepholeTest {};
+
+// With javac -g, d8 --debug keeps both assignments and loads both strings
+// into v0 for
+//   String s = "foo";
+//   s = "bar";
+//   return s.equals(s);
+// The call compares "bar" with itself and returns true. The pass must not
+// replace it with false, the result of "foo".equals("bar").
+TEST_F(PeepholeStringCompareTest, SameRegisterKeepsCall) {
+  const auto* original_code = R"(
+     (
+      (const-string "foo")
+      (move-result-pseudo-object v0)
+      (const-string "bar")
+      (move-result-pseudo-object v0)
+      (invoke-virtual (v0 v0) "Ljava/lang/String;.equals:(Ljava/lang/Object;)Z")
+      (move-result v1)
+      (return-void)
+     )
+    )";
+  ASSERT_TRUE(run_test(original_code, original_code));
+}
+
+TEST_F(PeepholeStringCompareTest, DifferentRegistersFold) {
+  const auto* original_code = R"(
+     (
+      (const-string "foo")
+      (move-result-pseudo-object v0)
+      (const-string "bar")
+      (move-result-pseudo-object v2)
+      (invoke-virtual (v0 v2) "Ljava/lang/String;.equals:(Ljava/lang/Object;)Z")
+      (move-result v1)
+      (return-void)
+     )
+    )";
+  const auto* expected_code = R"(
+     (
+      (const-string "foo")
+      (move-result-pseudo-object v0)
+      (const-string "bar")
+      (move-result-pseudo-object v2)
+      (const v1 0)
+      (return-void)
+     )
+    )";
+  ASSERT_TRUE(run_test(original_code, expected_code));
 }

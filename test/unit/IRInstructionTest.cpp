@@ -457,3 +457,11 @@ TEST_F(IRInstructionTest, CopyInstructionWithData) {
   delete insn;
   delete copy;
 }
+
+TEST_F(IRInstructionTest, DynamicInvokesAreExactlyPolymorphicAndCustom) {
+  for (auto op : all_opcodes) {
+    EXPECT_EQ(opcode::is_a_dynamic_invoke(op),
+              op == OPCODE_INVOKE_POLYMORPHIC || op == OPCODE_INVOKE_CUSTOM)
+        << SHOW(op);
+  }
+}

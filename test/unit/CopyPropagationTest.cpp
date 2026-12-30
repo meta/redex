@@ -1129,6 +1129,124 @@ TEST_F(CopyPropagationTest, lock_canonicalization) {
   EXPECT_CODE_EQ(code, expected_code.get());
 }
 
+namespace {
+
+void create_fields_class() {
+  create_object_class();
+  ClassCreator cc(DexType::make_type("LFields;"));
+  cc.set_super(type::java_lang_Object());
+  cc.add_field(DexField::make_field("LFields;.value:I")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL));
+  cc.add_field(DexField::make_field("LFields;.wide_value:J")
+                   ->make_concrete(ACC_PUBLIC | ACC_STATIC | ACC_FINAL));
+  cc.create();
+}
+
+// Runs copy propagation on a method whose body is `code_str` and expects it
+// to leave the code unchanged.
+void expect_unchanged(const std::string& method_signature,
+                      const char* code_str) {
+  auto* method = assembler::method_from_string(
+      "(method (public static) \"" + method_signature + "\" " + code_str + ")");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+} // namespace
+
+TEST_F(CopyPropagationTest, preserve_static_final_read_after_throw) {
+  create_fields_class();
+
+  const auto* code_str = R"(
+    (
+      (load-param v0)
+      (.try_start a)
+      (sget "LFields;.value:I")
+      (move-result-pseudo v1)
+      (return v1)
+      (.try_end a)
+
+      (.catch (a))
+      (move-exception v2)
+      (if-nez v0 :rethrow)
+      (sget "LFields;.value:I")
+      (move-result-pseudo v1)
+      (return v1)
+      (:rethrow)
+      (throw v2)
+    )
+  )";
+  auto* method = assembler::method_from_string(
+      std::string("(method (public static) \"LFoo;.read:(I)I\" ") + code_str +
+      ")");
+  auto* code = method->get_code();
+  code->build_cfg();
+  copy_propagation_impl::Config config;
+  CopyPropagation(config).run(code, method);
+
+  code->clear_cfg();
+  auto expected_code = assembler::ircode_from_string(code_str);
+  EXPECT_CODE_EQ(code, expected_code.get());
+}
+
+TEST_F(CopyPropagationTest, preserve_const_string_after_throw) {
+  create_object_class();
+
+  // A `const-string` that throws produces no value, so the handler must
+  // load the string again.
+  expect_unchanged("LFoo;.text:(I)Ljava/lang/String;", R"(
+    (
+      (load-param v0)
+      (.try_start a)
+      (const-string "value")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+      (.try_end a)
+
+      (.catch (a))
+      (move-exception v2)
+      (if-nez v0 :rethrow)
+      (const-string "value")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+      (:rethrow)
+      (throw v2)
+    )
+  )");
+}
+
+TEST_F(CopyPropagationTest, preserve_const_class_after_throw) {
+  create_object_class();
+
+  // A `const-class` that throws produces no value, so the handler must
+  // load the class again.
+  expect_unchanged("LFoo;.cls:(I)Ljava/lang/Class;", R"(
+    (
+      (load-param v0)
+      (.try_start a)
+      (const-class "LFoo;")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+      (.try_end a)
+
+      (.catch (a))
+      (move-exception v2)
+      (if-nez v0 :rethrow)
+      (const-class "LFoo;")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+      (:rethrow)
+      (throw v2)
+    )
+  )");
+}
+
 TEST_F(CopyPropagationTest, check_cast_throw_targets_regs) {
   // In this piece of code, instruction lowering will result in
   //   move-object v1, v0

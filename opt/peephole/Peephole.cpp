@@ -1008,6 +1008,8 @@ std::vector<Pattern> get_string_patterns() {
         move_result_pseudo_object(Register::B),
         move_object(Register::C, Register::A)}}, // maybe dead
 
+      // The same call without a move-result-object.
+      // Relies on L05: a null receiver no longer throws NullPointerException.
       {"Remove_AppendEmptyString_WithoutMoveResult",
        {const_string(String::empty),
         move_result_pseudo_object(Register::B),

@@ -562,6 +562,10 @@ FinalInlinePassV2::Stats inline_final_gets(
             replacement.insert(replacement.begin(), init_class_insn);
             init_classes++;
           }
+          // Relies on L05: replacing an iget removes it, so a null receiver
+          // no longer throws NullPointerException here. L05 allows this only
+          // for an iget that can complete normally; this code does not check
+          // for a receiver that is always null.
           mutation.replace(cfg_it, replacement);
           replacements++;
         }

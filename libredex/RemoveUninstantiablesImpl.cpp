@@ -117,6 +117,9 @@ void Stats::report(PassManager& mgr) const {
 #undef REPORT
 }
 
+// Relies on L05: an instance method call or instance field access that names a
+// class or interface without instances becomes a throw of NullPointerException,
+// even where the input would throw a linkage error such as NoSuchMethodError.
 Stats replace_uninstantiable_refs(
     const UnorderedSet<const DexType*>& scoped_uninstantiable_types,
     cfg::ControlFlowGraph& cfg) {

@@ -20,6 +20,7 @@
 #include "PassManager.h"
 #include "Resolver.h"
 #include "Show.h"
+#include "StableClassKey.h"
 #include "Trace.h"
 #include "TypeReference.h"
 #include "TypeStringRewriter.h"
@@ -1025,6 +1026,7 @@ void VerticalMergingPass::merge_classes(const Scope& scope,
       update_implements(mergeable, merger);
     }
     update_map[mergeable->get_type()] = merger->get_type();
+    stable_class_key::record_merge(merger->get_type(), mergeable);
     // Combine mergeable classes annotation and reference state with those
     // of merger classes.
     merger->combine_annotations_with(mergeable);

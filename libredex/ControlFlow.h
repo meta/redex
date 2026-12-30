@@ -638,9 +638,10 @@ class ControlFlowGraph {
    * successors, or one block of a closed loop (an infinite loop), which can
    * end in any instruction. So a block ending in an if-* or a switch can get
    * an EDGE_GHOST edge to the ghost block besides its branch and goto edges.
-   * Edge-aware analyzers (BaseEdgeAwareIRAnalyzer's analyze_edge) pass that
-   * edge to analyze_if() or analyze_switch(), so there an edge that is not
-   * EDGE_BRANCH is not necessarily the goto edge.
+   * No instruction takes a ghost edge: edge-aware analyzers
+   * (BaseEdgeAwareIRAnalyzer's analyze_edge) pass the state along it
+   * unchanged, without calling analyze_if(), analyze_switch(), analyze_throw()
+   * or analyze_no_throw().
    *
    * The call starts with reset_exit_block(), which frees the exit block of an
    * earlier call and its edges if it still has an incoming ghost edge, and

@@ -3190,3 +3190,44 @@ TEST_F(ConstantPropagationTest, MethodTypeConstantIsUnknown) {
 
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
+
+// javac's shape of `if (b) return; while (true) { switch (next()) {...} }`:
+// once the exit block is calculated, the loop head, which ends in the switch,
+// has a ghost edge to it. The ghost edge carries the loop's state unchanged;
+// no case of the switch applies to it.
+TEST_F(ConstantPropagationTest, SwitchHeadedInfiniteLoopWithGhostExit) {
+  auto code = assembler::ircode_from_string(R"(
+    (
+     (load-param v0)
+     (if-eqz v0 :loop)
+     (return-void)
+
+     (:loop)
+     (invoke-static () "LFoo;.next:()I")
+     (move-result v1)
+     (switch v1 (:a :b))
+     (goto :loop)
+
+     (:a 1)
+     (invoke-static () "LFoo;.a:()V")
+     (goto :loop)
+
+     (:b 2)
+     (invoke-static () "LFoo;.b:()V")
+     (goto :loop)
+    )
+  )");
+  code->build_cfg();
+  auto& cfg = code->cfg();
+  cfg.calculate_exit_block();
+  cp::NullCheckMethods null_check_methods;
+  cp::intraprocedural::FixpointIterator intra_cp(
+      cfg, cp::ConstantPrimitiveAnalyzer(),
+      cp::intraprocedural::make_default_no_throw_analyzer(&null_check_methods));
+  intra_cp.run(ConstantEnvironment());
+
+  // The exit joins the return (v0 is not zero) with the loop (v0 is zero).
+  auto exit_state = intra_cp.get_exit_state_at(cfg.exit_block());
+  EXPECT_EQ(exit_state.get<SignedConstantDomain>(0u),
+            SignedConstantDomain::top());
+}

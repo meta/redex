@@ -8595,3 +8595,57 @@ TEST_F(InterproceduralConstantPropagationTest,
       conf, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT | ACC_ANNOTATION,
       [](DexMethod*) {}));
 }
+
+// The pass calculates the exit block of every method before it analyzes them.
+// In a method that also returns, a closed loop whose head is a switch then has
+// a ghost edge to the synthetic exit block. The switch never takes that edge,
+// so no case condition applies to it.
+TEST_F(InterproceduralConstantPropagationTest, switchLoopHeadWithExitBlock) {
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  const std::string body = R"((
+    (load-param v0)
+    (if-eqz v0 :ret)
+    (:loop)
+    (switch v0 (:a :b))
+    (invoke-static () "LFoo;.d:()V")
+    (goto :loop)
+    (:a 1)
+    (invoke-static () "LFoo;.a:()V")
+    (goto :loop)
+    (:b 2)
+    (invoke-static () "LFoo;.b:()V")
+    (goto :loop)
+    (:ret)
+    (return-void)
+  ))";
+  auto* method = assembler::method_from_string(
+      R"((method (public static) "LFoo;.test:(I)V" )" + body + ")");
+  method->rstate.set_root();
+  creator.add_method(method);
+  Scope scope{creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  PassImpl::Config config;
+  config.max_heap_analysis_iterations = 1;
+  PassImpl(config).run(make_simple_stores(scope), conf);
+
+  method->get_code()->clear_cfg();
+  auto expected = assembler::ircode_from_string(R"((
+    (load-param v0)
+    (if-eqz v0 :ret)
+    (:loop)
+    (switch v0 (:a :b))
+    (invoke-static () "LFoo;.d:()V")
+    (goto :loop)
+    (:b 2)
+    (invoke-static () "LFoo;.b:()V")
+    (goto :loop)
+    (:a 1)
+    (invoke-static () "LFoo;.a:()V")
+    (goto :loop)
+    (:ret)
+    (return-void)
+  ))");
+  EXPECT_CODE_EQ(method->get_code(), expected.get());
+}

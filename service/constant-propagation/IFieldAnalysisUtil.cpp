@@ -10,6 +10,9 @@
 #include <optional>
 
 #include "Debug.h"
+#include "LiveRange.h"
+#include "MethodUtil.h"
+#include "Resolver.h"
 #include "TypeSystem.h"
 #include "Walkers.h"
 
@@ -328,6 +331,58 @@ ConcurrentSet<DexField*> get_ifields_read_in_callees(
 } // namespace
 
 namespace constant_propagation {
+
+UnorderedSet<const DexType*> gather_classes_with_skipped_constructors(
+    const Scope& scope) {
+  ConcurrentSet<const DexType*> skipped;
+  walk::parallel::code(scope, [&](DexMethod* method, IRCode& code) {
+    const auto& cfg = code.cfg();
+    const auto* this_param = method::is_init(method)
+                                 ? cfg.get_param_instructions().begin()->insn
+                                 : nullptr;
+    const auto is_object = [&](const IRInstruction* insn) {
+      return insn == this_param || opcode::is_new_instance(insn->opcode());
+    };
+    auto ii = InstructionIterable(cfg);
+    if (this_param == nullptr &&
+        std::none_of(ii.begin(), ii.end(),
+                     [&](auto& mie) { return is_object(mie.insn); })) {
+      return;
+    }
+    live_range::MoveAwareChains chains(cfg, /* ignore_unreachable */ false,
+                                       is_object);
+    const auto def_use_chains = chains.get_def_use_chains();
+    for (const auto& [def, uses] : UnorderedIterable(def_use_chains)) {
+      // The first class the call may skip: the new object's own class, or
+      // inside a constructor, the superclass of the class it constructs.
+      const auto* first_skipped =
+          def == this_param ? type_class(method->get_class())->get_super_class()
+                            : def->get_type();
+      for (const auto& use : UnorderedIterable(uses)) {
+        if (!opcode::is_invoke_direct(use.insn->opcode()) ||
+            use.src_index != 0 || !method::is_init(use.insn->get_method())) {
+          continue;
+        }
+        const auto* resolved =
+            resolve_method(use.insn->get_method(), MethodSearch::Direct);
+        const auto* called =
+            resolved == nullptr ? nullptr : resolved->get_class();
+        if (def == this_param && called == method->get_class()) {
+          continue;
+        }
+        for (const auto* cls = type_class(first_skipped);
+             cls != nullptr && cls->get_type() != called &&
+             cls->get_type() != type::java_lang_Object() && !cls->is_external();
+             cls = type_class(cls->get_super_class())) {
+          skipped.insert(cls->get_type());
+        }
+      }
+    }
+  });
+  UnorderedSet<const DexType*> res;
+  insert_unordered_iterable(res, skipped);
+  return res;
+}
 
 EligibleIfields gather_safely_inferable_ifield_candidates(
     const Scope& scope,

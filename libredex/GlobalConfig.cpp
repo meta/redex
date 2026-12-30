@@ -398,8 +398,10 @@ void GlobalConfig::bind_config() {
       "ordinal gets no lines unless one of those classes has a value. A "
       "deobfuscated name several output classes share gets no line. A class "
       "without an ordinal whose name reads as a stable name gives no line, as "
-      "an absorbed class or as a merger. With `preserve_input_dexes`, compute "
-      "and write nothing. Changes no output dex.");
+      "an absorbed class or as a merger. With `preserve_input_dexes`, write "
+      "nothing; stable names are then computed only when the config, or a "
+      "list whose stable names Redex reads, contains text in a stable name's "
+      "form. Changes no output dex.");
   bind("enable_object_domain_null_check_elim", true, bool_param,
        "When true, enable null check elimination for object domains "
        "(NewObjectDomain, SingletonObjectDomain, ObjectWithImmutAttrDomain)");

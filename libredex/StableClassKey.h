@@ -472,6 +472,40 @@ class Index {
 // package may contain `$`).
 std::string_view outer_class(std::string_view prefix);
 
+// Whether `text` contains `#` followed by exactly 86 lowercase base32
+// characters and then no further base32 character: a scan, not validation, that
+// finds every name `StableName::parse_descriptor` accepts. A comment line
+// (`# generated`) has none. A hit alone does not establish that the text is a
+// valid stable name: list readers take a row as one only when
+// `ConfigFiles::is_stable_name_row` accepts it, and the preliminary config scan
+// uses a hit only to decide whether to compute names.
+bool text_contains_stable_name(std::string_view text);
+
+// What a list's stable-name rows came to, for its reader's metrics. `rows`
+// counts every stable-name line of the list; `distinct` and the step counts
+// (`exact` to `unmatched`, which add up to `distinct`) count each distinct row
+// once.
+struct ResolutionCounts {
+  size_t rows{0};
+  size_t distinct{0};
+  size_t exact{0};
+  size_t site{0};
+  size_t sketch{0};
+  size_t outer{0};
+  size_t duplicate{0};
+  size_t ambiguous{0};
+  size_t unmatched{0};
+  // Distinct rows resolved to more than one class (twins).
+  size_t shared{0};
+  // Count already-merged matches once per class per distinct row. Two merged
+  // twins on one row count 2; one merged class on two distinct rows also
+  // counts 2.
+  size_t merged{0};
+
+  void count(const std::map<std::string, Resolution>& resolutions);
+  std::vector<std::pair<std::string, size_t>> items() const;
+};
+
 /*
  * Records that `member` was merged into `survivor` and removed, so callers
  * can look up the classes a survivor absorbed (for their stable names, or to
@@ -498,6 +532,12 @@ std::vector<const DexClass*> merged_members(const DexType* survivor);
 // context has no record for `member`. After A merges into B and B into C,
 // `merger_of(A)` returns C.
 const DexType* merger_of(const DexClass* member);
+
+// Changes whenever the current name of a class can change within one
+// `RedexContext`: with every `record_merge` and every type rename
+// (`RedexContext::set_type_name`). A reader that caches classes' current names
+// rebuilds the cache when this value changes.
+uint64_t naming_epoch();
 
 /*
  * The lines of `redex-stable-class-keys.txt` for the output `scope`:

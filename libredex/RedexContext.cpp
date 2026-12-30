@@ -571,6 +571,7 @@ DexType* RedexContext::get_type(const DexString* dstring) {
 void RedexContext::set_type_name(DexType* type, const DexString* new_name) {
   alias_type_name(type, new_name);
   type->m_name = new_name;
+  ++m_type_renames;
 }
 
 void RedexContext::alias_type_name(DexType* type, const DexString* new_name) {

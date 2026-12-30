@@ -1632,6 +1632,23 @@ Index::Index(const UnorderedMap<const DexClass*, StableName>& names,
   }
 }
 
+bool text_contains_stable_name(std::string_view text) {
+  auto is_base32 = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7');
+  };
+  for (auto pos = text.find(SEPARATOR); pos != std::string_view::npos;
+       pos = text.find(SEPARATOR, pos + 1)) {
+    auto end = pos + 1 + SUFFIX_WIDTH;
+    if (end > text.size() ||
+        !std::all_of(text.begin() + pos + 1, text.begin() + end, is_base32) ||
+        (end < text.size() && is_base32(text[end]))) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 std::string_view outer_class(std::string_view prefix) {
   auto slash = prefix.rfind('/');
   size_t simple = slash == std::string_view::npos ? 0 : slash + 1;
@@ -1778,6 +1795,48 @@ std::map<std::string, Resolution> resolve(const std::vector<std::string>& rows,
   return out;
 }
 
+void ResolutionCounts::count(
+    const std::map<std::string, Resolution>& resolutions) {
+  distinct += resolutions.size();
+  for (const auto& [_, res] : resolutions) {
+    switch (res.match) {
+    case Match::EXACT:
+      ++exact;
+      break;
+    case Match::SITE:
+      ++site;
+      break;
+    case Match::SKETCH:
+      ++sketch;
+      break;
+    case Match::OUTER:
+      ++outer;
+      break;
+    case Match::DUPLICATE:
+      ++duplicate;
+      break;
+    case Match::AMBIGUOUS:
+      ++ambiguous;
+      break;
+    case Match::UNMATCHED:
+      ++unmatched;
+      break;
+    }
+    if (res.classes.size() > 1) {
+      ++shared;
+    }
+  }
+}
+
+std::vector<std::pair<std::string, size_t>> ResolutionCounts::items() const {
+  return {{"rows", rows},           {"distinct", distinct},
+          {"exact", exact},         {"site", site},
+          {"sketch", sketch},       {"outer", outer},
+          {"duplicate", duplicate}, {"ambiguous", ambiguous},
+          {"unmatched", unmatched}, {"shared", shared},
+          {"merged", merged}};
+}
+
 namespace {
 
 // The merges recorded in one RedexContext.
@@ -1791,6 +1850,8 @@ struct MergeRecord {
 // new context at the same address starts empty.
 struct MergeRecords {
   std::mutex mutex;
+  // Counts every recorded merge, in any context; never decreases.
+  uint64_t epoch{0};
   UnorderedMap<const RedexContext*, MergeRecord> by_context;
 
   // The record of `g_redex`. Requires `mutex`.
@@ -1841,6 +1902,17 @@ void record_merge(const DexType* survivor, const DexClass* member) {
   }
   absorbed.push_back(member);
   record.merger[member] = survivor;
+  ++records.epoch;
+}
+
+uint64_t naming_epoch() {
+  uint64_t merges = 0;
+  {
+    auto& records = merge_records();
+    std::lock_guard<std::mutex> lock(records.mutex);
+    merges = records.epoch;
+  }
+  return merges + (g_redex != nullptr ? g_redex->type_renames() : 0);
 }
 
 std::vector<const DexClass*> merged_members(const DexType* survivor) {

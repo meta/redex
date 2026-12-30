@@ -10,12 +10,15 @@
 #include <gtest/gtest.h>
 
 #include <boost/algorithm/string/replace.hpp>
+
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "ConfigFiles.h"
 #include "ControlFlow.h"
 #include "Creators.h"
 #include "DexCallSite.h"
@@ -25,6 +28,8 @@
 #include "IRAssembler.h"
 #include "OptimizeEnums.h"
 #include "OptimizeEnumsUnsafeType.h"
+#include "PassManager.h"
+#include "RedexOptions.h"
 #include "RedexTest.h"
 #include "ScopedCFG.h"
 #include "Show.h"
@@ -1111,5 +1116,87 @@ TEST_F(OptimizeEnumsTest, clinitAnalysisRejectsConstructorMethodHandleCall) {
     const auto attributes = optimize_enums::analyze_enum_clinit(cls, false);
     EXPECT_TRUE(attributes.m_constants_map.empty());
     EXPECT_EQ(show(ctor->get_code()->cfg()), before);
+  }
+}
+
+namespace {
+
+// Adds the generated `values` and `valueOf` to `bar` and returns them.
+std::pair<DexMethod*, DexMethod*> add_generated_methods(DexClass* bar) {
+  auto* values = assembler::method_from_string(R"(
+    (method (public static) "LBar;.values:()[LBar;"
+     (
+      (sget-object "LBar;.$VALUES:[LBar;")
+      (move-result-pseudo-object v0)
+      (return-object v0)
+     )
+    )
+  )");
+  auto* value_of = assembler::method_from_string(R"(
+    (method (public static) "LBar;.valueOf:(Ljava/lang/String;)LBar;"
+     (
+      (load-param-object v0)
+      (const-class "LBar;")
+      (move-result-pseudo-object v1)
+      (invoke-static (v1 v0) "Ljava/lang/Enum;.valueOf:(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+      (move-result-object v1)
+      (check-cast v1 "LBar;")
+      (move-result-pseudo-object v1)
+      (return-object v1)
+     )
+    )
+  )");
+  bar->add_method(values);
+  bar->add_method(value_of);
+  return {values, value_of};
+}
+
+} // namespace
+
+// `static int ordinal(Bar bar) { return bar.ordinal(); }` makes an allowed
+// call, so the pass deletes Bar's `values` and `valueOf` with boxing disabled.
+// The input defines only some of the allowlisted `java.lang.Enum` methods, as
+// an input loaded without the SDK does, and the pass runs in two contexts in a
+// row.
+TEST_F(OptimizeEnumsTest, allowedCallWithoutSdkLetsGeneratedMethodsGo) {
+  for (int run = 0; run < 2; ++run) {
+    if (run > 0) {
+      delete g_redex;
+      g_redex = new RedexContext();
+    }
+    auto store = create_enum_store();
+    auto* bar = type_class(DexType::get_type("LBar;"));
+    auto [values, value_of] = add_generated_methods(bar);
+    ClassCreator uc(DexType::make_type("LUser;"));
+    uc.set_super(type::java_lang_Object());
+    uc.set_access(ACC_PUBLIC);
+    uc.add_method(assembler::method_from_string(R"(
+      (method (public static) "LUser;.ordinal:(LBar;)I"
+       (
+        (load-param-object v0)
+        (invoke-virtual (v0) "LBar;.ordinal:()I")
+        (move-result v1)
+        (return v1)
+       )
+      )
+    )"));
+    store.add_classes({uc.create()});
+    DexStoresVector stores({std::move(store)});
+    walk::code(build_class_scope(stores),
+               [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+    Json::Value json_conf;
+    json_conf["OptimizeEnumsPass"]["max_enum_size"] = 0;
+    ConfigFiles conf(json_conf);
+    conf.parse_global_config();
+    optimize_enums::OptimizeEnumsPass pass;
+    PassManager manager({&pass}, conf, RedexOptions{});
+    manager.run_passes(stores, conf);
+
+    const auto& dmethods = bar->get_dmethods();
+    EXPECT_EQ(std::find(dmethods.begin(), dmethods.end(), values),
+              dmethods.end());
+    EXPECT_EQ(std::find(dmethods.begin(), dmethods.end(), value_of),
+              dmethods.end());
   }
 }

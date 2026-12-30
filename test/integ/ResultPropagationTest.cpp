@@ -11,6 +11,7 @@
 #include "DexInstruction.h"
 #include "DexUtil.h"
 #include "IRCode.h"
+#include "NoOptimizationsMatcher.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "Trace.h"
@@ -65,6 +66,17 @@ std::optional<ParamIndex> find_return_param_index(cfg::ControlFlowGraph& cfg) {
   }
 }
 
+std::optional<ParamIndex> find_method_return_param_index(const char* name) {
+  auto* method_ref = DexMethod::get_method(name);
+  always_assert_log(method_ref != nullptr && method_ref->is_def(), "missing %s",
+                    name);
+  auto* code = method_ref->as_def()->get_code();
+  code->build_cfg();
+  auto return_param_index = find_return_param_index(code->cfg());
+  code->clear_cfg();
+  return return_param_index;
+}
+
 class ResultPropagationTest : public RedexIntegrationTest {};
 
 TEST_F(ResultPropagationTest, useSwitch) {
@@ -111,4 +123,33 @@ TEST_F(ResultPropagationTest, useSwitch) {
     }
   }
   EXPECT_EQ(num_test_classes, 6);
+}
+
+// A call that may run a method marked `no_optimizations`, directly or as an
+// override, keeps its result: the code that runs for such a method can differ
+// from the code Redex sees. A call to the unmarked static `Identity.identity`
+// still gets its result replaced by the argument.
+TEST_F(ResultPropagationTest, noOptimizationsCallees) {
+  // Uses the same `no_optimizations_blocklist` matcher as `redex-all`.
+  keep_rules::process_no_optimizations_rules(
+      /* no_optimizations_annos */ {},
+      /* no_optimizations_blocklist */
+      {"Lcom/facebook/redextest/Unoptimizable"}, build_class_scope(stores));
+
+  ResultPropagationPass pass;
+  run_passes({&pass});
+
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/NoOptimizationsCallers;"
+                ".callUnoptimizable:(Ljava/lang/Object;)Ljava/lang/Object;"),
+            std::nullopt);
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/NoOptimizationsCallers;"
+                ".callOverridden:(Lcom/facebook/redextest/Overridden;"
+                "Ljava/lang/Object;)Ljava/lang/Object;"),
+            std::nullopt);
+  EXPECT_EQ(find_method_return_param_index(
+                "Lcom/facebook/redextest/NoOptimizationsCallers;"
+                ".callOptimizable:(Ljava/lang/Object;)Ljava/lang/Object;"),
+            0);
 }

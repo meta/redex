@@ -120,7 +120,8 @@ class ResultPropagation {
 /*
  * This pass...
  * 1. identifies all methods which always return one of their incoming
- *    parameters
+ *    parameters, except methods marked no_optimizations: the code that runs
+ *    for them can differ from the code Redex sees
  * 2. turns all move-result-... into move instructions if the result of an
  *    invoke instruction can be predicted using the information computed in the
  *    first step.

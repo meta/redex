@@ -2098,22 +2098,15 @@ int main(int argc, char* argv[]) {
   // For better stacks in abort dumps.
   set_abort_if_not_this_thread();
 
-  // For Breadcrumbs issues, do not throw, do not print stack trace. Improves
-  // error readability.
-  redex_debug::set_exc_type_as_abort(RedexError::REJECTED_CODING_PATTERN);
-  redex_debug::disable_stack_trace_for_exc_type(
-      RedexError::REJECTED_CODING_PATTERN);
-
-  // Duplicate classes in the input are an input error, not a Redex crash.
-  redex_debug::set_exc_type_as_abort(RedexError::DUPLICATE_CLASSES);
-  redex_debug::disable_stack_trace_for_exc_type(RedexError::DUPLICATE_CLASSES);
-
-  // Input type check issues are a straight issue, not a Redex crash.
-  redex_debug::set_exc_type_as_abort(RedexError::TYPE_CHECK_ERROR);
-  redex_debug::disable_stack_trace_for_exc_type(RedexError::TYPE_CHECK_ERROR);
-  redex_debug::set_exc_type_as_abort(RedexError::TYPEDEF_ANNO_CHECKER_ERROR);
-  redex_debug::disable_stack_trace_for_exc_type(
-      RedexError::TYPEDEF_ANNO_CHECKER_ERROR);
+  for (const auto type : {
+           RedexError::REJECTED_CODING_PATTERN,
+           RedexError::DUPLICATE_CLASSES,
+           RedexError::TYPE_CHECK_ERROR,
+           RedexError::TYPEDEF_ANNO_CHECKER_ERROR,
+       }) {
+    redex_debug::set_exc_type_as_abort(type);
+    redex_debug::disable_stack_trace_for_exc_type(type);
+  }
 
   auto maybe_global_profile =
       ScopedCommandProfiling::maybe_from_env("GLOBAL_", "global");

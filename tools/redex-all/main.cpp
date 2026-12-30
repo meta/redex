@@ -2105,6 +2105,7 @@ int main(int argc, char* argv[]) {
            RedexError::TYPEDEF_ANNO_CHECKER_ERROR,
            RedexError::INVALID_BETAMAP,
            RedexError::UNSATISFIED_ANALYSIS_PASS,
+           RedexError::UNKNOWN_CONFIGURED_PASS,
        }) {
     redex_debug::set_exc_type_as_abort(type);
     redex_debug::disable_stack_trace_for_exc_type(type);

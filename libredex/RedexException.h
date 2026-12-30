@@ -27,7 +27,8 @@ enum RedexError {
   INVALID_DEX = 12,
   INVALID_JAVA = 13,
   TYPEDEF_ANNO_CHECKER_ERROR = 14,
-  MAX = 14,
+  UNKNOWN_CONFIGURED_PASS = 15,
+  MAX = UNKNOWN_CONFIGURED_PASS,
 };
 
 class RedexException : public std::exception {

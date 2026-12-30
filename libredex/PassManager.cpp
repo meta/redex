@@ -1970,8 +1970,14 @@ PassManager::ActivatedPasses PassManager::compute_activated_passes(
         continue;
       }
 
-      always_assert_log(false, "No pass named %s(%s)!", pass_name.c_str(),
-                        alias != nullptr ? alias->c_str() : "n/a");
+      if (alias == nullptr) {
+        always_assert_type_log(false, RedexError::UNKNOWN_CONFIGURED_PASS,
+                               "\nUnknown configured pass '%s'.",
+                               pass_name.c_str());
+      }
+      always_assert_type_log(false, RedexError::UNKNOWN_CONFIGURED_PASS,
+                             "\nPass alias '%s' refers to unknown pass '%s'.",
+                             pass_name.c_str(), alias->c_str());
     }
   } else {
     result.activated_passes.reserve(registered_passes.size());

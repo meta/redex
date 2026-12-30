@@ -3,7 +3,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""`dump_strings` on a dex compiled from `Feed.java`."""
+"""End-to-end tests of `dump_strings` and `check_derivation`."""
 
 import os
 import re
@@ -39,7 +39,8 @@ class DumpStringsTest(unittest.TestCase):
         proc = run(os.environ["DUMP_STRINGS"], *options, str(out), dex or self.dex)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         rows = {}
-        for line in out.read_text().splitlines():
+        # Names are modified UTF-8, as the dex spells them.
+        for line in out.read_text(errors="surrogateescape").splitlines():
             cls, *rest = line.split("\t")
             rows[cls] = rest
         return rows
@@ -178,6 +179,30 @@ class DumpStringsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["bad.dex"])
 
+    def test_unwritable_records_keep_earlier_output(self) -> None:
+        out = self.tmp / "names.tsv"
+        out.write_text("earlier\n")
+        records = self.tmp / "absent" / "names.rec"
+        proc = run(
+            os.environ["DUMP_STRINGS"], f"--render={records}", str(out), self.dex
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(out.read_text(), "earlier\n")
+
+    def test_outputs_through_a_dangling_link_stay(self) -> None:
+        # The table is a link to a file not created yet, and the run fails:
+        # neither the link nor its target changes.
+        target = self.tmp / "target.tsv"
+        link = self.tmp / "link.tsv"
+        link.symlink_to(target)
+        records = self.tmp / "absent" / "names.rec"
+        proc = run(
+            os.environ["DUMP_STRINGS"], f"--render={records}", str(link), self.dex
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(target.exists())
+
     def test_refuses_to_overwrite_a_library_jar(self) -> None:
         jar = self.tmp / "library.jar"
         shutil.copyfile(os.environ["ANDROID_JAR"], jar)
@@ -213,3 +238,56 @@ class DumpStringsTest(unittest.TestCase):
             proc = run(os.environ["DUMP_STRINGS"], str(out), self.dex)
             self.assertEqual(proc.returncode, 2, out)
         self.assertFalse((self.tmp / "new.dex").exists())
+
+    def test_render_matches_the_reference_code(self) -> None:
+        if shutil.which("gcc") is None:
+            self.skipTest("check_derivation compiles ref/fnv.c with gcc")
+        rows = self.dump(f"--render={self.tmp / 'names.rec'}")
+        records = (self.tmp / "names.rec").read_bytes()
+        # One `t` field per sketch item.
+        self.assertEqual(
+            records.count(b"\nt "),
+            sum(int(items) for _, _, items in rows.values()),
+        )
+        proc = run(os.environ["CHECK_DERIVATION"], str(self.tmp / "names.rec"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 names, 0 differ", proc.stdout)
+
+        # One changed character of one name is a difference.
+        start = records.index(b"token ")
+        start = records.index(b"#", start) + 1
+        changed = b"b" if records[start : start + 1] != b"b" else b"c"
+        bad = self.tmp / "bad.rec"
+        bad.write_bytes(records[:start] + changed + records[start + 1 :])
+        proc = run(os.environ["CHECK_DERIVATION"], str(bad))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("2 names, 1 differ", proc.stdout)
+
+    def test_names_outside_ascii_match_the_reference_code(self) -> None:
+        if shutil.which("gcc") is None:
+            self.skipTest("check_derivation compiles ref/fnv.c with gcc")
+        # `Digits$1` implements `Function\u0661`, a legal Java name whose last
+        # character (ARABIC-INDIC DIGIT ONE) is not the ASCII `1` of Kotlin's
+        # `Function1`, so `Digits$1` is an anonymous class. `\U00010400Host$1`
+        # is named with a letter outside the Basic Multilingual Plane.
+        records = self.tmp / "digits.rec"
+        self.dump(f"--render={records}", dex=os.environ["DIGITS_DEX_FILE"])
+        proc = run(os.environ["CHECK_DERIVATION"], str(records))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 names, 0 differ", proc.stdout)
+
+        # A mismatch report must show the class name's non-UTF-8 bytes as `\xNN`
+        # escapes.
+        data = records.read_bytes()
+        # U+10400 in modified UTF-8: two 3-byte surrogates.
+        host = b"\xed\xa0\x81\xed\xb0\x80Host$1"
+        start = data.index(b"token ", data.index(host))
+        start = data.index(b"#", start) + 1
+        changed = b"b" if data[start : start + 1] != b"b" else b"c"
+        bad = self.tmp / "bad.rec"
+        bad.write_bytes(data[:start] + changed + data[start + 1 :])
+        proc = run(os.environ["CHECK_DERIVATION"], str(bad))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("2 names, 1 differ", proc.stdout)
+        self.assertIn(r"\xed\xa0\x81\xed\xb0\x80Host$1", proc.stdout)

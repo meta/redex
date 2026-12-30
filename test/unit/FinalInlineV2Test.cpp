@@ -500,6 +500,121 @@ TEST_F(FinalInlineTest, transientFieldReadAfterDeserializationKept) {
 
 namespace {
 
+// Java, before inlining:
+//   class M { int x; M() { x = 1; } M(boolean unused) {} }
+//   class T extends M { T() { super(false); } }
+//   static int read(T t) { return t.x; }
+// `M(boolean)` implicitly calls `Object`'s constructor on `this`. With the
+// inliner's `relaxed_init_inline` option, Redex may inline `M(boolean)` at
+// any call site, not only at a `this(...)` call in another constructor of
+// `M`. The caller then calls `Object`'s constructor directly. Once
+// `M(boolean)` is inlined into its last caller and deleted, `M()` is the only
+// constructor `M` has, but it runs for no `T`, whose `x` stays 0. `t_ctor` is
+// `T`'s constructor and `extra` holds any further classes.
+struct SkippedConstructorClasses {
+  Scope scope;
+  DexMethod* read;
+};
+
+SkippedConstructorClasses create_classes_with_skipped_constructor(
+    const char* t_ctor, std::vector<DexClass*> extra = {}) {
+  ClassCreator m_creator(DexType::make_type("LM;"));
+  m_creator.set_super(type::java_lang_Object());
+  m_creator.add_field(
+      DexField::make_field("LM;.x:I")->make_concrete(ACC_PUBLIC));
+  m_creator.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LM;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (const v1 1)
+      (iput v1 v0 "LM;.x:I")
+      (return-void)
+     )
+    )
+  )"));
+  ClassCreator t_creator(DexType::make_type("LT;"));
+  t_creator.set_super(DexType::make_type("LM;"));
+  t_creator.add_method(assembler::method_from_string(t_ctor));
+  ClassCreator user_creator(DexType::make_type("LUser;"));
+  user_creator.set_super(type::java_lang_Object());
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LUser;.read:(LT;)I"
+     (
+      (load-param-object v0)
+      (iget v0 "LM;.x:I")
+      (move-result-pseudo v1)
+      (return v1)
+     )
+    )
+  )");
+  user_creator.add_method(read);
+  Scope scope{m_creator.create(), t_creator.create(), user_creator.create()};
+  scope.insert(scope.end(), extra.begin(), extra.end());
+  return {std::move(scope), read};
+}
+
+} // namespace
+
+// `T()` calls `Object`'s constructor directly, as left by inlining
+// `M(boolean)`, so `M()` runs for no `T`.
+TEST_F(FinalInlineTest,
+       constructorSkippingAnAncestorConstructorBlocksInference) {
+  auto [scope, read] = create_classes_with_skipped_constructor(R"(
+    (method (public constructor) "LT;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void)
+     )
+    )
+  )");
+  auto expected =
+      assembler::ircode_from_string(assembler::to_string(read->get_code()));
+
+  run(scope, nullptr);
+
+  EXPECT_CODE_EQ(read->get_code(), expected.get());
+}
+
+// `make` creates a `T` and calls `Object`'s constructor on it, as left by
+// inlining `T()` and then `M(boolean)` into it, so neither `T()` nor `M()` runs
+// for that `T`.
+TEST_F(FinalInlineTest,
+       relaxedInitSkippingAnAncestorConstructorBlocksInference) {
+  ClassCreator factory_creator(DexType::make_type("LFactory;"));
+  factory_creator.set_super(type::java_lang_Object());
+  factory_creator.add_method(assembler::method_from_string(R"(
+    (method (public static) "LFactory;.make:()LT;"
+     (
+      (new-instance "LT;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-object v0)
+     )
+    )
+  )"));
+  auto [scope, read] = create_classes_with_skipped_constructor(
+      R"(
+    (method (public constructor) "LT;.<init>:()V"
+     (
+      (load-param-object v0)
+      (invoke-direct (v0) "LM;.<init>:()V")
+      (return-void)
+     )
+    )
+  )",
+      {factory_creator.create()});
+  auto expected =
+      assembler::ircode_from_string(assembler::to_string(read->get_code()));
+
+  run(scope, nullptr);
+
+  EXPECT_CODE_EQ(read->get_code(), expected.get());
+}
+
+namespace {
+
 DexClass* create_class_with_methods(const char* type,
                                     DexType* super,
                                     const std::vector<const char*>& methods) {

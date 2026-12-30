@@ -61,6 +61,19 @@ class AllValues {
   }
 }
 
+// Its static initializer throws on device, so loading `L10` throws, but
+// constant propagation knows the wrapper the field holds when the initializer
+// completes.
+class Failing {
+  public static final MyLong L10 = new MyLong(10L);
+
+  static {
+    if (System.currentTimeMillis() > 100) {
+      throw new IllegalStateException();
+    }
+  }
+}
+
 class Intermediate {
   public static final MyLong L8 = AllValues.L8;
 }
@@ -173,6 +186,113 @@ public class WrappedPrimitives {
 
   public static long multipleDefs(Receiver r) {
     return r.getLong(System.currentTimeMillis() > 100 ? AllValues.L1 : AllValues.L2);
+  }
+
+  // Both wrappers are loaded before the branch that selects one of them. A
+  // register copy may supply the selected wrapper, so the call stays wrapped.
+  public static long selectLoaded(Receiver r, boolean flag) {
+    MyLong a = AllValues.L1;
+    MyLong b = AllValues.L2;
+    MyLong x = flag ? a : b;
+    return r.getLong(x);
+  }
+
+  // The wrappers trade places on every iteration, so the one that reaches the
+  // call depends on the number of iterations; register copies swap them, so
+  // the call stays wrapped.
+  public static long swapLoaded(Receiver r, int swaps) {
+    MyLong x = AllValues.L1;
+    MyLong y = AllValues.L2;
+    for (int i = 0; i < swaps; i++) {
+      MyLong t = x;
+      x = y;
+      y = t;
+    }
+    return r.getLong(x);
+  }
+
+  // Both arguments get the same selected wrapper. A register copy may supply
+  // it, so the call stays wrapped.
+  public static long sumSelected(Receiver r, boolean flag) {
+    MyLong a = AllValues.L1;
+    MyLong b = AllValues.L2;
+    MyLong x = flag ? a : b;
+    return r.sum(x, x);
+  }
+
+  // The wrapper that reaches the call depends on whether the try block throws;
+  // on the path from the handler, a register copy carries it to the call, so
+  // the call stays wrapped.
+  public static long caughtLoaded(Receiver r, boolean fail) {
+    MyLong x = AllValues.L1;
+    try {
+      x = AllValues.L2;
+      if (fail) {
+        throw new RuntimeException();
+      }
+      x = AllValues.L3;
+    } catch (RuntimeException e) {
+    }
+    return r.getLong(x);
+  }
+
+  // A parameter may reach the call: the call stays wrapped.
+  public static long selectParam(Receiver r, MyLong p, boolean flag) {
+    MyLong a = AllValues.L1;
+    MyLong x = flag ? a : p;
+    return r.getLong(x);
+  }
+
+  // A wrapper whose value is unknown may reach the call: the call stays
+  // wrapped.
+  public static long selectUnknown(Receiver r, boolean flag) {
+    MyLong a = AllValues.L1;
+    MyLong b = AllValues.L5;
+    MyLong x = flag ? a : b;
+    return r.getLong(x);
+  }
+
+  // Before unboxing, both calls read the wrapper register that each branch
+  // loads straight into. Each of the three arguments gets its own copy of the
+  // constant.
+  public static long sharedLoads(Receiver r, boolean flag) {
+    MyLong x = flag ? AllValues.L1 : AllValues.L2;
+    return r.sum(x, x) + r.getLong(x);
+  }
+
+  // Loading `Failing.L10` throws, so `getLong` must still receive 1. After
+  // unboxing, `LocalDce` in `InstrumentPass` may replace the unused field load
+  // with `init-class`. `InitClassLoweringPass` turns it into a static field
+  // read so that `Failing`'s static initializer still runs and throws.
+  public static long throwingLoad(Receiver r) {
+    MyLong x = AllValues.L1;
+    try {
+      x = Failing.L10;
+    } catch (LinkageError e) {
+    }
+    return r.getLong(x);
+  }
+
+  public static long[] runLiteralFollowsWrapper() {
+    Receiver r = new Receiver();
+    return new long[] {
+      selectLoaded(r, true),
+      selectLoaded(r, false),
+      swapLoaded(r, 0),
+      swapLoaded(r, 1),
+      swapLoaded(r, 2),
+      sumSelected(r, true),
+      sumSelected(r, false),
+      caughtLoaded(r, true),
+      caughtLoaded(r, false),
+      selectParam(r, AllValues.L5, true),
+      selectParam(r, AllValues.L5, false) - AllValues.L5.value,
+      selectUnknown(r, true),
+      selectUnknown(r, false) - AllValues.L5.value,
+      throwingLoad(r),
+      sharedLoads(r, true),
+      sharedLoads(r, false),
+    };
   }
 
   // Another expected usage; Interface type is given, and will need a check-cast

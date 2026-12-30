@@ -219,9 +219,10 @@ void WrappedPrimitives::increment_consts() { m_consts_inserted++; }
 void WrappedPrimitives::increment_casts() { m_casts_inserted++; }
 
 // The initial phase of analyzing a method; for a known ObjectWithImmutAttr
-// instance, keep track of the sget-object instruction that defines it, the
-// register they get moved into, and the primitive value that is stored.
-// Computing this up front can make subsequent transformations easier.
+// instance that an sget-object loads, keep track of the
+// move-result-pseudo-object that writes it to a register and the primitive
+// value that is stored. Computing this up front can make subsequent
+// transformations easier.
 UnorderedMap<IRInstruction*, KnownDef>
 WrappedPrimitives::build_known_definitions(
     const cp::intraprocedural::FixpointIterator& intra_cp,
@@ -255,12 +256,10 @@ WrappedPrimitives::build_known_definitions(
         const auto& value = reg_env.get(dest_reg);
         auto maybe_pair = extract_object_with_attr_value(value);
         if (maybe_pair != std::nullopt) {
-          // Store a mapping of primary instruction to its dest register and
-          // value. This may be useful later for ambiguous data flow into a
-          // wrapped API method.
-          KnownDef kd{maybe_pair->first, primary_insn, dest_reg,
-                      maybe_pair->second};
-          known_defs.emplace(primary_insn, kd);
+          // Keyed by the register write, so that the definitions
+          // `live_range::Chains` reports can be looked up directly.
+          KnownDef kd{maybe_pair->first, insn, maybe_pair->second};
+          known_defs.emplace(insn, kd);
         }
       }
     }
@@ -283,13 +282,17 @@ void WrappedPrimitives::optimize_method(
 
   TRACE(WP, 2, "optimize_method: %s", SHOW(method));
   TRACE(WP, 8, "Initial %s", SHOW(cfg));
-  // Initial replay of the analysis, to build up an understanding of sget-object
-  // instructions, their possible known value and the registers they populate.
+  // Initial replay of the analysis, to find the instructions that write a
+  // known wrapper to a register, and the constant each wrapper holds.
   auto known_defs = build_known_definitions(intra_cp, cfg);
-  // Subsequent replay of analysis, which will set up mutations as needed.
-  Lazy<live_range::LazyMoveAwareChains> move_aware_chains(
-      [&]() { return std::make_unique<live_range::LazyMoveAwareChains>(cfg); });
+  // The instructions that write each register a use reads, for the fallback
+  // below. Not move-aware: a move-object is a definition of its own, which
+  // `known_defs` does not hold, so the fallback leaves a call wrapped when a
+  // copied wrapper may reach it.
+  Lazy<live_range::UseDefChains> use_def_chains(
+      [&]() { return live_range::Chains(cfg).get_use_def_chains(); });
   cfg::CFGMutation mutation(cfg);
+  // Subsequent replay of analysis, which will set up mutations as needed.
   for (const auto& block : cfg.blocks()) {
     auto env = intra_cp.get_entry_state_at(block);
     // This block is unreachable
@@ -342,12 +345,11 @@ void WrappedPrimitives::optimize_method(
                 "look for multiple incoming definitions",
                 current_reg, idx);
           live_range::Use use{insn, idx};
-          auto f = move_aware_chains->use_def_chains->find(use);
+          auto f = use_def_chains->find(use);
           // Only check if there are multiple defs; a single def that was not
           // understood in the environment will have no value taking this
           // fallback path.
-          if (f == move_aware_chains->use_def_chains->end() ||
-              f->second.size() <= 1) {
+          if (f == use_def_chains->end() || f->second.size() <= 1) {
             return std::nullopt;
           }
           auto valid_defs = validate_known_defs(known_defs, f->second);
@@ -372,28 +374,33 @@ void WrappedPrimitives::optimize_method(
           unboxings.push_back(std::move(*unboxing));
         }
         if (unboxings.size() == twin.unboxed_args.size()) {
-          auto inject_const = [&](const cfg::InstructionIterator& anchor,
-                                  int64_t literal, reg_t literal_reg,
-                                  bool is_wide) {
-            auto* const_insn =
-                (new IRInstruction(is_wide ? OPCODE_CONST_WIDE : OPCODE_CONST))
-                    ->set_literal(literal)
-                    ->set_dest(literal_reg);
-            mutation.insert_before(anchor, {const_insn});
+          auto make_const = [&](int64_t literal, reg_t literal_reg,
+                                bool is_wide) {
             increment_consts();
+            return (new IRInstruction(is_wide ? OPCODE_CONST_WIDE
+                                              : OPCODE_CONST))
+                ->set_literal(literal)
+                ->set_dest(literal_reg);
           };
           auto* updated_insn = new IRInstruction(*insn);
           for (const auto& unboxing : unboxings) {
             auto literal_reg = unboxing.is_wide ? cfg.allocate_wide_temp()
                                                 : cfg.allocate_temp();
             if (unboxing.literal != std::nullopt) {
-              inject_const(cfg_it, *unboxing.literal, literal_reg,
-                           unboxing.is_wide);
+              mutation.insert_before(cfg_it,
+                                     {make_const(*unboxing.literal, literal_reg,
+                                                 unboxing.is_wide)});
             } else {
-              // Inject a const alongside each definition.
+              // All definitions of this argument share `literal_reg`, and each
+              // of them writes the argument's register. The literal goes right
+              // after the wrapper load succeeds, so the literal written last
+              // matches the wrapper in the argument's register, and a load
+              // that throws changes neither register.
               for (const auto& kd : unboxing.defs) {
-                inject_const(cfg.find_insn(kd.primary_insn), kd.primitive_value,
-                             literal_reg, unboxing.is_wide);
+                mutation.insert_after(
+                    cfg.find_insn(kd.move_result),
+                    {make_const(kd.primitive_value, literal_reg,
+                                unboxing.is_wide)});
               }
             }
             updated_insn->set_src(unboxing.src_index, literal_reg);

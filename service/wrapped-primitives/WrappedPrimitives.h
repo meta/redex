@@ -74,8 +74,8 @@ struct PrimitiveTwin {
 
 struct KnownDef {
   const DexType* wrapper_type;
-  IRInstruction* primary_insn;
-  reg_t dest_reg;
+  // The move-result-pseudo-object of the sget-object that loads the wrapper.
+  IRInstruction* move_result;
   int64_t primitive_value;
 };
 
@@ -103,6 +103,8 @@ class WrappedPrimitives {
   }
   void mark_roots();
   void unmark_roots();
+  // Maps the move-result-pseudo-object of each sget-object that loads a known
+  // wrapper to that wrapper's type and constant.
   UnorderedMap<IRInstruction*, KnownDef> build_known_definitions(
       const cp::intraprocedural::FixpointIterator& intra_cp,
       cfg::ControlFlowGraph& cfg);

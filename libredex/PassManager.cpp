@@ -1613,16 +1613,12 @@ class PassManager::RunPassesContext {
   // pass order. Each pass gets a current pass info for the duration of its own
   // eval_pass so that it can record metrics, and none afterwards.
   void eval_passes() {
-    if (mgr.m_redex_options.input_dex_version >= dex_version::kDefaultMethods) {
-      always_assert_log(
-          std::find_if(mgr.m_activated_passes.begin(),
-                       mgr.m_activated_passes.end(),
-                       [](const Pass* pass) {
-                         return pass->name() == CLASS_REORDERING_PASS_NAME;
-                       }) != mgr.m_activated_passes.end(),
-          "Dex version 37+ has stricter class order requirement. Enable "
-          "ClassReorderingPass to fulfill the requirement.");
-    }
+    always_assert_type_log(
+        mgr.m_redex_options.input_dex_version < dex_version::kDefaultMethods ||
+            mgr.find_pass(CLASS_REORDERING_PASS_NAME) != nullptr,
+        RedexError::UNSUPPORTED_DEX_CONFIGURATION,
+        "\nDex version 37+ has stricter class order requirement. Enable "
+        "ClassReorderingPass to fulfill the requirement.");
     for (size_t i = 0; i < mgr.m_activated_passes.size(); ++i) {
       Pass* pass = mgr.m_activated_passes[i];
       TRACE(PM, 1, "Evaluating %s...", pass->name().c_str());
@@ -1635,8 +1631,8 @@ class PassManager::RunPassesContext {
     }
   }
 
-  // Aborts if the feature scan finds a feature that the input's dex version
-  // has but the pass's declared version lacks. The
+  // Rejects input when the feature scan finds a feature that the input's dex
+  // version has but the pass's declared version lacks. The
   // feature scan walks every method and every static field value and
   // annotation, so its result is memoized in the has_dex3*_features members
   // for the rest of the run.
@@ -1723,10 +1719,11 @@ class PassManager::RunPassesContext {
          {std::pair{dex_version::kConstMethodHandles, has_dex39_features},
           std::pair{dex_version::kMethodHandles, has_dex38_features},
           std::pair{dex_version::kDefaultMethods, has_dex37_features}}) {
-      always_assert_log(
+      always_assert_type_log(
           !pass->need_dex_version_support(input_dex_version, version) ||
               !found.value(),
-          "Input APK has dex%d features that this pass %s doesn't support",
+          RedexError::UNSUPPORTED_DEX_CONFIGURATION,
+          "\nInput APK has dex%d features that this pass %s doesn't support",
           version, pass->name().c_str());
     }
   }

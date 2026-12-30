@@ -76,6 +76,15 @@ git clone https://github.com/facebook/redex.git
 cd redex
 ```
 
+By default, `configure` also prepares the test suite, so it needs GoogleTest
+and the Kotlin compiler (`kotlinc`), and it stops with an error if it cannot
+find them. `setup_oss_toolchain.sh` installs both on supported Ubuntu and
+Debian versions. Elsewhere, pass the GoogleTest installation prefix with
+`--with-googletest=/path/to/googletest` and the `kotlinc` executable with
+`--with-kotlinc=/path/to/kotlinc`, or build without the tests by running
+`./configure --disable-tests --disable-kotlin-tests` instead of `./configure`
+in the commands below.
+
 Now, build ReDex using autoconf and make.
 ```
 autoreconf -ivf && ./configure && make
@@ -174,8 +183,9 @@ You should see a `redex-all` executable, and the executable should show about 45
 ```
 
 ## Test
-Optionally, you can run our unit test suite.  We use gtest, which is automatically
-downloaded when testing (or by invoking a setup script directly).
+Optionally, you can run our unit test suite. It uses GoogleTest, which
+`configure` has to find (see above); `setup_oss_toolchain.sh` installs it on
+supported Ubuntu and Debian versions.
 
 Note: Testing is currently not supported for CMake-based builds.
 

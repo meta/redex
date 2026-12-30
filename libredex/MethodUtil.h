@@ -139,6 +139,9 @@ using ClInitHasNoSideEffectsPredicate = std::function<bool(const DexType*)>;
  * certain framework methods are benign, i.e. trigger no side effects. This is
  * somewhat optimistic, and not currently conservative.
  * TODO: Make this less optimistic and more precise.
+ *
+ * A method marked `no_optimizations` may have a different implementation at
+ * run time, so the analysis never uses its code to rule out side effects.
  */
 const DexClass* clinit_may_have_side_effects(
     const DexClass* cls,

@@ -5489,6 +5489,79 @@ TEST_F(InterproceduralConstantPropagationTest,
       read_folds_after_read_of_field_without_value(conf, /* in_try */ false));
 }
 
+class NegativeArrayLengthTest
+    : public InterproceduralConstantPropagationTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+// `allocate` runs `new-array` only when its parameter is negative, so the
+// instruction always throws. The handler sets `flag` to 1, directly or by
+// calling `mark`, so `read` must not fold `flag` to its initial value, 0.
+TEST_P(NegativeArrayLengthTest, allocationKeepsItsHandler) {
+  const auto [handler_calls_mark, use_multiple_callee_callgraph] = GetParam();
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(DexField::make_field("LFoo;.flag:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  const std::string set_flag = R"(
+      (const v2 1)
+      (sput v2 "LFoo;.flag:I")
+  )";
+  if (handler_calls_mark) {
+    creator.add_method(assembler::method_from_string(
+        R"((method (public static) "LFoo;.mark:()V" ()" + set_flag +
+        "(return-void)))"));
+  }
+  auto* allocate = assembler::method_from_string(
+      R"((method (public static) "LFoo;.allocate:(I)[I"
+     (
+      (load-param v0)
+      (if-gez v0 :no_array)
+      (.try_start a)
+      (new-array v0 "[I")
+      (move-result-pseudo-object v1)
+      (.try_end a)
+      (return-object v1)
+      (.catch (a) "Ljava/lang/NegativeArraySizeException;")
+      )" +
+      (handler_calls_mark ? R"((invoke-static () "LFoo;.mark:()V"))"
+                          : set_flag) +
+      R"(
+      (:no_array)
+      (const v1 0)
+      (return-object v1)
+     )
+    ))");
+  allocate->rstate.set_root();
+  creator.add_method(allocate);
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:()I"
+     (
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  read->rstate.set_root();
+  creator.add_method(read);
+
+  auto config = config_with_heap_analysis();
+  config.use_multiple_callee_callgraph = use_multiple_callee_callgraph;
+  run_ipcp({creator.create()}, conf, config);
+
+  EXPECT_FALSE(contains_const("LFoo;.read:()I", 0));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NegativeArrayLength,
+    NegativeArrayLengthTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+    [](const auto& info) {
+      return std::string(std::get<0>(info.param) ? "handler_calls"
+                                                 : "handler_writes") +
+             (std::get<1>(info.param) ? "_multiple_callee" : "_single_callee");
+    });
+
 // `LFoo;.<clinit>` sets `x` to 1, calls `LHelper;.copy`, and then calls a
 // method on null, so it never completes normally and `x` holds no value after
 // it. `copy` runs while the initializer is still running: its read of `x`

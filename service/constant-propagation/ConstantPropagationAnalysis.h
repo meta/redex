@@ -761,6 +761,9 @@ class NewObjectAnalyzer
       const ImmutableAttributeAnalyzerState* state,
       const IRInstruction* insn,
       ConstantEnvironment* env);
+  // An array creation whose length is known to be negative always throws. In
+  // that case, this returns false and leaves `env` unchanged, so that a handler
+  // of the exception stays reachable.
   static bool analyze_new_array(const ImmutableAttributeAnalyzerState* state,
                                 const IRInstruction* insn,
                                 ConstantEnvironment* env);

@@ -1855,6 +1855,11 @@ bool NewObjectAnalyzer::analyze_new_array(
   SignedConstantDomain array_length =
       env->get<SignedConstantDomain>(insn->src(0));
   array_length.meet_with(SignedConstantDomain(sign_domain::Interval::GEZ));
+  if (array_length.is_bottom()) {
+    // The length is negative, or `env` is already Bottom. Binding Bottom would
+    // also make the state on the exception edges Bottom.
+    return false;
+  }
   env->set(RESULT_REGISTER, NewObjectDomain(insn, array_length));
   return true;
 }

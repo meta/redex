@@ -73,6 +73,7 @@ check_PROGRAMS = \
     debug_test \
     dedup_blocks_test \
     dedup_strings_test \
+    del_super_no_optimizations_test \
     deobfuscated_alias_test \
     deterministic_containers_test \
     dex_annotation_test \
@@ -388,6 +389,8 @@ debug_test_SOURCES = DebugTest.cpp
 dedup_blocks_test_SOURCES = DedupBlocksTest.cpp VirtScopeHelper.cpp ScopeHelper.cpp
 
 dedup_strings_test_SOURCES = DedupStringsTest.cpp
+
+del_super_no_optimizations_test_SOURCES = DelSuperNoOptimizationsTest.cpp
 
 deobfuscated_alias_test_SOURCES = DeobfuscatedAliasTest.cpp
 

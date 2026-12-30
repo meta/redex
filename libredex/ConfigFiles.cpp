@@ -91,6 +91,34 @@ bool json_file_contains_stable_name(const std::string& path) {
   return reader.parse(input, root) && json_contains_stable_name(root);
 }
 
+// Take the maximum of each load count and the minimum last-modified count.
+// Prefer the more recent known edit age. With change-time checks enabled,
+// a nonpositive age makes the selector use the count instead. If either
+// row has a nonpositive age and a count below 1, keep the combined age at
+// 0 so that row's protection is not lost.
+ConfigFiles::DeadClassLoadCounts more_alive(
+    const ConfigFiles::DeadClassLoadCounts& a,
+    const ConfigFiles::DeadClassLoadCounts& b) {
+  ConfigFiles::DeadClassLoadCounts out;
+  out.sampled = std::max(a.sampled, b.sampled);
+  out.unsampled = std::max(a.unsampled, b.unsampled);
+  out.beta_unsampled = std::max(a.beta_unsampled, b.beta_unsampled);
+  out.last_modified_count =
+      std::min(a.last_modified_count, b.last_modified_count);
+  auto sa = a.seconds_since_last_modified;
+  auto sb = b.seconds_since_last_modified;
+  auto protected_by_count = [](const ConfigFiles::DeadClassLoadCounts& c) {
+    return c.seconds_since_last_modified <= 0 && c.last_modified_count < 1;
+  };
+  if (protected_by_count(a) || protected_by_count(b)) {
+    out.seconds_since_last_modified = 0;
+  } else {
+    out.seconds_since_last_modified =
+        (sa > 0 && sb > 0) ? std::min(sa, sb) : std::max(sa, sb);
+  }
+  return out;
+}
+
 bool file_contains_stable_name(const std::string& path) {
   if (path.empty()) {
     return false;
@@ -749,14 +777,6 @@ bool ConfigFiles::is_relocated_class(std::string_view name) const {
   return name.ends_with(CLASS_SPLITTING_RELOCATED_SUFFIX);
 }
 
-void ConfigFiles::remove_relocated_part(std::string_view* name) {
-  always_assert(name != nullptr);
-  if (name->length() < CLASS_SPLITTING_RELOCATED_SUFFIX_LEN) {
-    return;
-  }
-  name->remove_suffix(CLASS_SPLITTING_RELOCATED_SUFFIX_LEN);
-}
-
 void ConfigFiles::build_dead_class_list() {
   if (!m_dead_class_list_attempted) {
     m_dead_class_list_attempted = true;
@@ -789,9 +809,8 @@ void ConfigFiles::build_dead_class_list() {
           from_chars(splitter.get(), columns[i]);
         }
 
-        bool is_relocated = is_relocated_class(classname);
-        if (is_relocated) {
-          remove_relocated_part(&classname);
+        if (is_relocated_class(classname)) {
+          continue;
         }
         std::string converted;
         converted.reserve(classname.size() + 2);
@@ -799,9 +818,15 @@ void ConfigFiles::build_dead_class_list() {
         converted.append(classname);
         converted.append(1, ';');
         std::replace(converted.begin(), converted.end(), '.', '/');
-        if (!is_relocated) {
-          auto translated = m_proguard_map->translate_class(converted);
-          m_dead_classes.emplace(std::move(translated), load_counts);
+        // Key by the class's current name, which an earlier name of a renamed
+        // class also finds (`named_class`).
+        auto translated = m_proguard_map->translate_class(converted);
+        auto [entry, inserted] =
+            m_dead_classes.emplace(named_class(translated), load_counts);
+        // Two rows of one class, by the same name or by an earlier and the
+        // current name: combine them field by field (`more_alive`).
+        if (!inserted) {
+          entry->second = more_alive(entry->second, load_counts);
         }
       }
     }

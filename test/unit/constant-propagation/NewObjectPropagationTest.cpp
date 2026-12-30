@@ -259,3 +259,45 @@ TEST_F(NewObjectTest, filled_new_array_length) {
 
   EXPECT_CODE_EQ(code.get(), expected_code.get());
 }
+
+// static int allocate(int n) {
+//   int errors = 0;
+//   if (n < 0) {
+//     try {
+//       array = new int[n];  // always throws
+//     } catch (NegativeArraySizeException e) {
+//       errors = 1;
+//     }
+//   }
+//   return -errors;  // -1 for a negative n
+// }
+TEST_F(NewObjectTest, new_array_negative_length_keeps_handler) {
+  const auto* const code_str = R"(
+    (
+      (load-param v0)
+      (if-gez v0 :no_array)
+      (.try_start a)
+      (new-array v0 "[I")
+      (move-result-pseudo-object v0)
+      (.try_end a)
+      (sput-object v0 "LFoo;.array:[I")
+      (:no_array)
+      (const v0 0)
+      (goto :end)
+      (.catch (a) "Ljava/lang/NegativeArraySizeException;")
+      (const v0 1)
+      (:end)
+      (neg-int v0 v0)
+      (return v0)
+    )
+)";
+  auto code = assembler::ircode_from_string(code_str);
+  auto expected_code = assembler::ircode_from_string(code_str);
+  // `do_const_prop` builds and clears the CFG, which reorders the blocks.
+  expected_code->build_cfg();
+  expected_code->clear_cfg();
+
+  do_const_prop(code.get(), m_analyzer);
+
+  EXPECT_CODE_EQ(code.get(), expected_code.get());
+}

@@ -3326,3 +3326,107 @@ TEST_F(InterproceduralConstantPropagationTest, rConstArgumentPropagation) {
   m2->get_code()->clear_cfg();
   EXPECT_CODE_EQ(m2->get_code(), expected_code2.get());
 }
+
+namespace {
+
+void run_ipcp(const Scope& scope,
+              ConfigFiles& conf,
+              const InterproceduralConstantPropagationPass::Config& config) {
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+}
+
+// With no heap-analysis iterations, every whole-program value is Top, and no
+// field or method is ever Bottom.
+InterproceduralConstantPropagationPass::Config config_with_heap_analysis() {
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 3;
+  return config;
+}
+
+bool contains_const(const std::string& method, int64_t value) {
+  auto& cfg = DexMethod::get_method(method)->as_def()->get_code()->cfg();
+  for (const auto& mie : cfg::InstructionIterable(cfg)) {
+    if (mie.insn->opcode() == OPCODE_CONST &&
+        mie.insn->get_literal() == value) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+class NegativeArrayLengthTest
+    : public InterproceduralConstantPropagationTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+// `allocate` runs `new-array` only when its parameter is negative, so the
+// instruction always throws. The handler sets `flag` to 1, directly or by
+// calling `mark`, so `read` must not fold `flag` to its initial value, 0.
+TEST_P(NegativeArrayLengthTest, allocationKeepsItsHandler) {
+  const auto [handler_calls_mark, use_multiple_callee_callgraph] = GetParam();
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(DexField::make_field("LFoo;.flag:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  const std::string set_flag = R"(
+      (const v2 1)
+      (sput v2 "LFoo;.flag:I")
+  )";
+  if (handler_calls_mark) {
+    creator.add_method(assembler::method_from_string(
+        R"((method (public static) "LFoo;.mark:()V" ()" + set_flag +
+        "(return-void)))"));
+  }
+  auto* allocate = assembler::method_from_string(
+      R"((method (public static) "LFoo;.allocate:(I)[I"
+     (
+      (load-param v0)
+      (if-gez v0 :no_array)
+      (.try_start a)
+      (new-array v0 "[I")
+      (move-result-pseudo-object v1)
+      (.try_end a)
+      (return-object v1)
+      (.catch (a) "Ljava/lang/NegativeArraySizeException;")
+      )" +
+      (handler_calls_mark ? R"((invoke-static () "LFoo;.mark:()V"))"
+                          : set_flag) +
+      R"(
+      (:no_array)
+      (const v1 0)
+      (return-object v1)
+     )
+    ))");
+  allocate->rstate.set_root();
+  creator.add_method(allocate);
+  auto* read = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.read:()I"
+     (
+      (sget "LFoo;.flag:I")
+      (move-result-pseudo v0)
+      (return v0)
+     )
+    )
+  )");
+  read->rstate.set_root();
+  creator.add_method(read);
+
+  auto config = config_with_heap_analysis();
+  config.use_multiple_callee_callgraph = use_multiple_callee_callgraph;
+  run_ipcp({creator.create()}, conf, config);
+
+  EXPECT_FALSE(contains_const("LFoo;.read:()I", 0));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NegativeArrayLength,
+    NegativeArrayLengthTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+    [](const auto& info) {
+      return std::string(std::get<0>(info.param) ? "handler_calls"
+                                                 : "handler_writes") +
+             (std::get<1>(info.param) ? "_multiple_callee" : "_single_callee");
+    });

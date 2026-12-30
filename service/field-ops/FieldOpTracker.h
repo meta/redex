@@ -47,6 +47,13 @@ using FieldStatsMap = UnorderedMap<DexField*, FieldStats>;
 
 FieldStatsMap analyze(const Scope& scope);
 
+// Summarizes what the field instructions of a scope may store. The code of a
+// method marked `no_optimizations` may not be the code that runs, so each field
+// that code writes counts as receiving any value, and a marked constructor may
+// keep a reference to the object it initializes. Relies on L07, L08: Redex
+// assumes the app protects runtime-only accesses with a keep rule without
+// `allowshrinking`. RemoveUnusedFieldsPass rewrites a field's accesses only if
+// it may both delete and rename the field.
 struct FieldWrites {
   // All fields to which some potentially non-zero value is written.
   ConcurrentSet<DexField*> non_zero_written_fields;

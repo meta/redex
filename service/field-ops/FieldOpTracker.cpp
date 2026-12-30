@@ -15,6 +15,7 @@
 #include "IRCode.h"
 #include "IRInstruction.h"
 #include "Lazy.h"
+#include "MethodUtil.h"
 #include "ReachingDefinitions.h"
 #include "Resolver.h"
 #include "ScopedCFG.h"
@@ -71,8 +72,18 @@ class WritesAnalyzer {
   // elements, passed as the first argument to a constructor, or escape
   // otherwise. We also record writing a non-zero value to a field / array
   // element with a (relevant) lifetime type as an "other" escape.
+  //
+  // A method marked `no_optimizations` may run other code than the code that
+  // Redex sees, so the analysis treats each put in that code as storing an
+  // unknown value of the field's type: a reference stored there may keep an
+  // object alive, and a marked constructor may share the object it
+  // initializes with other code. Relies on L07, L08: Redex assumes the app
+  // protects runtime-only accesses with a keep rule without `allowshrinking`.
+  // RemoveUnusedFieldsPass rewrites a field's accesses only if it may both
+  // delete and rename the field.
   InstructionEscapes compute_insn_escapes(const DexMethod* method) const {
     const auto& cfg = method->get_code()->cfg();
+    const bool code_is_known = method::is_optimizable(method);
     Lazy<type_inference::TypeInference> type_inference([&cfg, method] {
       auto res = std::make_unique<type_inference::TypeInference>(cfg);
       res->run(method);
@@ -140,6 +151,16 @@ class WritesAnalyzer {
               return !inferred_type || this->has_lifetime(*inferred_type);
             };
         auto op = insn->opcode();
+        // A put in the code of a method marked `no_optimizations` can put any
+        // value; the store instruction represents that unknown value.
+        if (!code_is_known) {
+          if (opcode::is_an_iput(op) || opcode::is_an_sput(op)) {
+            auto* field = resolve_field(insn->get_field());
+            escape(sparta::PatriciaTreeSet<IRInstruction*>{insn}, field,
+                   nullptr, field == nullptr);
+          }
+          continue;
+        }
         if (opcode::is_an_iput(op) || opcode::is_an_sput(op)) {
           auto non_zero_value_defs = get_non_zero_defs(insn->src(0));
           if (non_zero_value_defs.empty()) {
@@ -225,6 +246,11 @@ class WritesAnalyzer {
           continue;
         }
       }
+    }
+    if (!code_is_known && method::is_init(method)) {
+      auto params = InstructionIterable(cfg.get_param_instructions());
+      escape(sparta::PatriciaTreeSet<IRInstruction*>{params.begin()->insn},
+             nullptr, nullptr, true);
     }
     return insn_escapes;
   }

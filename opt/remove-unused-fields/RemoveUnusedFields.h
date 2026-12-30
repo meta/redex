@@ -16,6 +16,10 @@
  * a non-zero static value get all of their read instructions replaced by
  * const 0 instructions.
  *
+ * The pass leaves methods marked `no_optimizations` unchanged. It counts their
+ * field accesses but learns no stored values from their code (see
+ * `field_op_tracker::FieldWrites`).
+ *
  * This pass relies on RemoveUnreachablePass running afterward to remove the
  * definitions of those fields entirely.
  *

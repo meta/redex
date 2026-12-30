@@ -298,6 +298,14 @@ std::string normalized_method_name(const DexMethodRef* ref,
       });
 }
 
+// Whether a method is a numbered synthetic member, judged by its input name and
+// the class of `def` when given, else of `ref`.
+bool is_numbered_method(const DexMethodRef* ref, const DexMethod* def) {
+  auto name = input_member_name(ref, def);
+  const auto* owner = def != nullptr ? def->get_class() : ref->get_class();
+  return is_numbered_synthetic_member(name, owner_suffix_spelling(name, owner));
+}
+
 // A string by its length and its bytes, so that no string reads as a sequence
 // of other rendered items.
 std::string quoted(const DexString* s) {
@@ -401,6 +409,12 @@ std::string normalize_member_name(std::string_view name,
     }
   }
   return std::string(name);
+}
+
+bool is_numbered_synthetic_member(std::string_view name,
+                                  std::string_view owner) {
+  return numbered_member_head(without_owner_suffix(name, owner)) ||
+         name.starts_with(R8_LAMBDA);
 }
 
 std::string StableName::str() const {
@@ -509,8 +523,15 @@ double StableName::similarity(const StableName& other) const {
   return static_cast<double>(equal) / SKETCH_SLOTS;
 }
 
+// The body digest (base32) of each numbered synthetic member that has code,
+// keyed by its definition.
+using MemberDigests = InsertOnlyConcurrentMap<const DexMethod*, std::string>;
+
 struct Renderer::Impl {
   InsertOnlyConcurrentMap<const DexClass*, ClassFacts> facts;
+  // Second-round digests, whose renderings write numbered callees as their
+  // first-round digests (`Renderer::Renderer`); class renderings use these.
+  MemberDigests member_digests;
 
   const ClassFacts& facts_of(const DexClass* cls) const {
     const auto* found = facts.get(cls);
@@ -522,10 +543,17 @@ struct Renderer::Impl {
 
 namespace {
 
+/*
+ * Renders one class, or one member of it for a member digest. A reference to a
+ * numbered synthetic member renders as its digest when `member_digests` holds
+ * one for its definition, else as its normalized name.
+ */
 class ClassRenderer {
  public:
-  ClassRenderer(const DexClass* cls, std::vector<std::string>* tokens)
-      : m_cls(cls), m_tokens(tokens) {}
+  ClassRenderer(const DexClass* cls,
+                const MemberDigests* member_digests,
+                std::vector<std::string>* tokens)
+      : m_cls(cls), m_member_digests(member_digests), m_tokens(tokens) {}
 
   // One `[` per array dimension, then the element type.
   std::string type(const DexType* t) const {
@@ -577,14 +605,21 @@ class ClassRenderer {
   }
 
   // `resolved`: the definition the reference resolves to, or nullptr; `use`:
-  // how the reference is used (`normalized_method_name`). A method reference
-  // that names the rendered class also carries its prototype, even when a
-  // superclass declares the method.
+  // how the reference is used (`normalized_method_name`). A method whose
+  // definition has a digest in `m_member_digests` is named `L:` and that
+  // digest, any other by its normalized name. A method reference that names the
+  // rendered class also carries its prototype, even when a superclass declares
+  // the method.
   std::string method(const DexMethodRef* m,
                      const DexMethod* resolved,
                      MethodKind use = MethodKind::UNKNOWN) const {
+    const auto* def = definition_of(m, resolved);
+    const auto* digest = m_member_digests == nullptr || def == nullptr
+                             ? nullptr
+                             : m_member_digests->get(def);
     auto out = "m:" + type(m->get_class()) + "." +
-               normalized_method_name(m, definition_of(m, resolved), use);
+               (digest != nullptr ? "L:" + *digest
+                                  : normalized_method_name(m, def, use));
     if (m->get_class() == m_cls->get_type()) {
       out += proto(m->get_proto());
     }
@@ -974,6 +1009,7 @@ class ClassRenderer {
 
  private:
   const DexClass* m_cls;
+  const MemberDigests* m_member_digests;
   std::vector<std::string>* m_tokens;
   // The method whose code `member` renders.
   mutable const DexMethod* m_caller{nullptr};
@@ -985,6 +1021,28 @@ Renderer::Renderer(const Scope& scope) : m_impl(std::make_unique<Impl>()) {
   walk::parallel::classes(scope, [&](DexClass* cls) {
     m_impl->facts.emplace(cls, compute_facts(cls));
   });
+  // Two rounds: the first writes numbered callees by normalized name, the
+  // second by their first-round digests. So a member that only calls another
+  // numbered member, as a D8 `$r8$lambda$` bridge calls its `lambda$f$N` body,
+  // carries that body's digest, and no digest depends on another of its own
+  // round.
+  auto digest_numbered_members = [&](const MemberDigests* inner,
+                                     MemberDigests* out) {
+    walk::parallel::classes(scope, [&](DexClass* cls) {
+      for (const auto* m : cls->get_all_methods()) {
+        if (m->get_code() == nullptr || !is_numbered_method(m, m)) {
+          continue;
+        }
+        ClassRenderer r(cls, inner,
+                        /* tokens */ nullptr);
+        out->emplace(
+            m, stable_hash::to_base32<64>(stable_hash::fnv1a64(r.member(m))));
+      }
+    });
+  };
+  MemberDigests inner_digests;
+  digest_numbered_members(/* inner */ nullptr, &inner_digests);
+  digest_numbered_members(&inner_digests, &m_impl->member_digests);
 }
 
 Renderer::~Renderer() = default;
@@ -992,7 +1050,7 @@ Renderer::~Renderer() = default;
 Rendering Renderer::render(const DexClass* cls) const {
   Rendering rendering;
   const auto& facts = m_impl->facts_of(cls);
-  ClassRenderer r(cls, &rendering.sketch_tokens);
+  ClassRenderer r(cls, &m_impl->member_digests, &rendering.sketch_tokens);
   rendering.access = cls->get_access();
   const auto* super = cls->get_super_class();
   rendering.super_name = super == nullptr ? std::string() : r.type(super);

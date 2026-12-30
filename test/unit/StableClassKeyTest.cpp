@@ -324,6 +324,20 @@ TEST_F(StableClassKeyTest, normalize_member_name) {
   EXPECT_EQ(normalize_member_name("run"), "run");
 }
 
+TEST_F(StableClassKeyTest, is_numbered_synthetic_member) {
+  EXPECT_TRUE(is_numbered_synthetic_member("lambda$bind$3"));
+  EXPECT_TRUE(is_numbered_synthetic_member("lambda$bind$3$Feed", "Feed"));
+  EXPECT_TRUE(is_numbered_synthetic_member("lambda$bind$0$com-x-Outer$1",
+                                           "com/x/Outer$1"));
+  EXPECT_TRUE(is_numbered_synthetic_member("bind$lambda$2"));
+  EXPECT_TRUE(is_numbered_synthetic_member("bind$lambda-2"));
+  EXPECT_TRUE(is_numbered_synthetic_member("access$000"));
+  EXPECT_TRUE(is_numbered_synthetic_member("$r8$lambda$aB9_x"));
+  EXPECT_FALSE(is_numbered_synthetic_member("run"));
+  EXPECT_FALSE(is_numbered_synthetic_member("getItems$feed_release"));
+  EXPECT_FALSE(is_numbered_synthetic_member("lambda$bind$3$Feed", "Other"));
+}
+
 TEST_F(StableClassKeyTest, parse_rejects_an_empty_prefix_and_other_kinds) {
   auto text = names({runnable("Lcom/x/Feed$1;")})[0].descriptor();
   ASSERT_TRUE(StableName::parse_descriptor(text));
@@ -764,6 +778,283 @@ TEST_F(StableClassKeyTest, enclosing_class_is_origin) {
   EXPECT_EQ(n[0].host, n[1].host);
 }
 
+// D8 lambdas whose bodies differ only in which host lambda body they call:
+// `lambda$f$N` is normalized, so without the callee's body digest they would
+// share a name.
+TEST_F(StableClassKeyTest, numbered_member_references_carry_the_body_digest) {
+  ClassSpec host;
+  host.name = "LHost;";
+  host.methods = {
+      R"((method (static) "LHost;.lambda$f$0:()V"
+        ((const-string "zero") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))",
+      R"((method (static) "LHost;.lambda$f$1:()V"
+        ((const-string "one") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))"};
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LHost;.lambda$f$0")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda1;",
+                                   "LHost;.lambda$f$1")),
+              make_class(host)};
+  auto n = names_of(scope, 2);
+  EXPECT_NE(n[0].body, n[1].body);
+  EXPECT_EQ(n[0].site, n[1].site);
+}
+
+// The callee's digest spells the callee's own name normalized, so a lambda
+// class whose callee was renumbered (`lambda$f$0` to `lambda$f$3`) keeps its
+// whole name.
+TEST_F(StableClassKeyTest, renumbered_callee_keeps_the_name) {
+  ClassSpec host;
+  host.name = "LHost;";
+  for (const auto* callee : {"lambda$f$0", "lambda$f$3"}) {
+    host.methods.push_back(R"((method (static) "LHost;.)" +
+                           std::string(callee) + R"(:()V" ((return-void))))");
+  }
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LHost;.lambda$f$0")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda1;",
+                                   "LHost;.lambda$f$3")),
+              make_class(host)};
+  auto n = names_of(scope, 2);
+  EXPECT_EQ(n[0], n[1]);
+}
+
+// Adding a lambda to `Feed.bind` renumbers the `refresh` lambda class from
+// `Feed$1` to `Feed$2`, and the instance body it calls through its captured
+// `Feed` from `lambda$refresh$1$Feed` to `lambda$refresh$2$Feed`. The lambda
+// class keeps its stable name. One `Feed` holds both bodies, since a test
+// defines each class once.
+TEST_F(StableClassKeyTest, feed_example_renumbered_instance_lambda_body) {
+  ClassSpec feed;
+  feed.name = "LFeed;";
+  for (const auto* body : {"lambda$refresh$1$Feed", "lambda$refresh$2$Feed"}) {
+    feed.methods.push_back(R"((method (public synthetic) "LFeed;.)" +
+                           std::string(body) + R"(:()V"
+        ((load-param-object v0)
+         (const-string "refresh") (move-result-pseudo-object v1)
+         (invoke-static (v1) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))");
+  }
+  // The D8 lambda class `name`, whose `run()` calls `body` on `f$0`.
+  auto lambda = [](const std::string& name, const std::string& body) {
+    auto field = name + ".f$0:LFeed;";
+    ClassSpec s;
+    s.name = name;
+    s.access = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
+    s.interfaces = {"Ljava/lang/Runnable;"};
+    s.fields = {{field, ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC}};
+    s.methods = {R"((method (public constructor) ")" + name +
+                     R"(.<init>:(LFeed;)V"
+        ((load-param-object v0) (load-param-object v1)
+         (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+         (iput-object v1 v0 ")" +
+                     field + R"(")
+         (return-void))))",
+                 R"((method (public final) ")" + name + R"(.run:()V"
+        ((load-param-object v0)
+         (iget-object v0 ")" +
+                     field + R"(")
+         (move-result-pseudo-object v1)
+         (invoke-virtual (v1) "LFeed;.)" +
+                     body + R"(:()V")
+         (return-void))))"};
+    return s;
+  };
+  auto* feed_class = make_class(feed);
+  Scope scope{make_class(lambda("LFeed$1;", "lambda$refresh$1$Feed")),
+              make_class(lambda("LFeed$2;", "lambda$refresh$2$Feed")),
+              feed_class};
+  auto n = names_of(scope, 2);
+  EXPECT_EQ(n[0], n[1]);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(text.find("m:Feed.L:"), std::string::npos) << text;
+}
+
+// For `lambda -> A -> B`, a change to B's body changes the lambda's name. For
+// `lambda -> A -> B -> C`, a change only in C's body does not: B's digest names
+// C by its normalized name. These fixtures pin that boundary.
+TEST_F(StableClassKeyTest, member_digests_are_two_levels_deep) {
+  auto calling = [](const std::string& name, const std::string& member,
+                    const std::string& callee) {
+    ClassSpec s;
+    s.name = name;
+    s.methods = {R"((method (public static) ")" + name + "." + member +
+                 R"(:()V" ((invoke-static () ")" + callee +
+                 R"(:()V") (return-void))))"};
+    return s;
+  };
+  auto logging = [](const std::string& name,
+                    const std::vector<std::string>& members) {
+    ClassSpec s;
+    s.name = name;
+    for (const auto& member : members) {
+      s.methods.push_back(R"((method (public static) ")" + name + "." + member +
+                          R"(:()V"
+        ((const-string ")" +
+                          member + R"(") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))");
+    }
+    return s;
+  };
+  Scope two{make_class(d8_lambda("La/Host$$ExternalSyntheticLambda0;",
+                                 "La/Host;.lambda$f$0")),
+            make_class(d8_lambda("La/Host$$ExternalSyntheticLambda1;",
+                                 "Lb/Host;.lambda$f$0")),
+            make_class(calling("La/Host;", "lambda$f$0", "LOther;.lambda$g$1")),
+            make_class(calling("Lb/Host;", "lambda$f$0", "LOther;.lambda$g$2")),
+            make_class(logging("LOther;", {"lambda$g$1", "lambda$g$2"}))};
+  auto n = names_of(two, 2);
+  EXPECT_NE(n[0], n[1]);
+  // Digests (FNV-1a 64) computed outside Redex. Outer member
+  // `La/Host;.lambda$f$0` (`docrfli3ilxge`) hashes:
+  //   method 9 lambda$f$# ():void
+  //     INVOKE_STATIC m:Other.L:mp7skgiubggko
+  //     RETURN_VOID
+  // Its callee `LOther;.lambda$g$1` (`mp7skgiubggko`) hashes:
+  //   method 9 lambda$g$# ():void
+  //     CONST_STRING s:10:lambda$g$1 >v0
+  //     INVOKE_STATIC v0 m:Log.d
+  //     RETURN_VOID
+  auto text = Renderer(two).render(two[0]).text;
+  EXPECT_NE(text.find("m:Host.L:docrfli3ilxge\n"), std::string::npos) << text;
+
+  Scope three{
+      make_class(d8_lambda("Lc/Host$$ExternalSyntheticLambda0;",
+                           "Lc/Host;.lambda$f$0")),
+      make_class(d8_lambda("Lc/Host$$ExternalSyntheticLambda1;",
+                           "Ld/Host;.lambda$f$0")),
+      make_class(calling("Lc/Host;", "lambda$f$0", "Lc/Mid;.lambda$m$0")),
+      make_class(calling("Ld/Host;", "lambda$f$0", "Ld/Mid;.lambda$m$0")),
+      make_class(calling("Lc/Mid;", "lambda$m$0", "LThird;.lambda$h$1")),
+      make_class(calling("Ld/Mid;", "lambda$m$0", "LThird;.lambda$h$2")),
+      make_class(logging("LThird;", {"lambda$h$1", "lambda$h$2"}))};
+  auto m = names_of(three, 2);
+  EXPECT_EQ(m[0].body, m[1].body);
+}
+
+// Reading `Host.left` rather than `Host.right` changes the method digest,
+// even when the field name is the only difference.
+TEST_F(StableClassKeyTest, digests_name_the_owners_fields) {
+  ClassSpec host;
+  host.name = "LHost;";
+  host.fields = {{"LHost;.left:I", ACC_STATIC}, {"LHost;.right:I", ACC_STATIC}};
+  for (const auto& [member, field] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"lambda$f$0", "left"}, {"lambda$f$1", "right"}}) {
+    host.methods.push_back(R"((method (static) "LHost;.)" + member +
+                           R"(:()V" ((sget "LHost;.)" + field +
+                           R"(:I") (move-result-pseudo v0) (return-void))))");
+  }
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LHost;.lambda$f$0")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda1;",
+                                   "LHost;.lambda$f$1")),
+              make_class(host)};
+  auto n = names_of(scope, 2);
+  EXPECT_NE(n[0], n[1]);
+}
+
+// `Child.access$000()` keeps `Child` in the rendering but uses the digest
+// of the method declared by `Base`. An unresolved reference keeps its
+// normalized method name.
+TEST_F(StableClassKeyTest, digest_of_the_resolved_definition) {
+  ClassSpec base;
+  base.name = "LBase;";
+  base.methods = {R"((method (static) "LBase;.access$000:()V"
+        ((const-string "base") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))"};
+  ClassSpec child;
+  child.name = "LChild;";
+  child.super = "LBase;";
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LChild;.access$000")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda1;",
+                                   "LBase;.access$000")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda2;",
+                                   "LMissing;.access$000")),
+              make_class(base), make_class(child)};
+  Renderer renderer(scope);
+  auto inherited = renderer.render(scope[0]).text;
+  auto declared = renderer.render(scope[1]).text;
+  auto at = declared.find("m:Base.L:");
+  ASSERT_NE(at, std::string::npos) << declared;
+  auto digest = declared.substr(at + 9, BODY_WIDTH);
+  EXPECT_NE(inherited.find("m:Child.L:" + digest + "\n"), std::string::npos)
+      << inherited;
+  auto missing = renderer.render(scope[2]).text;
+  EXPECT_NE(missing.find("m:Missing.access$#\n"), std::string::npos) << missing;
+}
+
+// D8 calls a private `lambda$f$N` body through a `$r8$lambda$` bridge in the
+// same class, and a bridge's digest carries its body's digest. The two bridges
+// in `a` call different bodies, so their lambda classes differ. The first
+// bridge in `b` calls the same body as the first in `a`, under another number,
+// so their lambda classes share a body digest.
+TEST_F(StableClassKeyTest, r8_lambda_bridges_carry_their_body_digest) {
+  auto host = [](const std::string& name, const std::string& first,
+                 const std::string& second) {
+    ClassSpec s;
+    s.name = name;
+    for (const auto& [member, text] :
+         std::vector<std::pair<std::string, std::string>>{{first, "one"},
+                                                          {second, "two"}}) {
+      s.methods.push_back(R"((method (private static) ")" + name + "." +
+                          member + R"(:()V"
+        ((const-string ")" +
+                          text + R"(") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))");
+    }
+    for (const auto& [bridge, member] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"$r8$lambda$Ab", first}, {"$r8$lambda$Cd", second}}) {
+      s.methods.push_back(R"((method (public static synthetic) ")" + name +
+                          "." + bridge + R"(:()V"
+        ((invoke-static () ")" +
+                          name + "." + member + R"(:()V") (return-void))))");
+    }
+    return s;
+  };
+  Scope scope{make_class(d8_lambda("La/Host$$ExternalSyntheticLambda0;",
+                                   "La/Host;.$r8$lambda$Ab")),
+              make_class(d8_lambda("La/Host$$ExternalSyntheticLambda1;",
+                                   "La/Host;.$r8$lambda$Cd")),
+              make_class(d8_lambda("Lb/Host$$ExternalSyntheticLambda0;",
+                                   "Lb/Host;.$r8$lambda$Ab")),
+              make_class(host("La/Host;", "lambda$f$0", "lambda$f$1")),
+              make_class(host("Lb/Host;", "lambda$f$1", "lambda$f$0"))};
+  auto n = names_of(scope, 3);
+  EXPECT_NE(n[0], n[1]);
+  EXPECT_EQ(n[0].body, n[2].body);
+}
+
+// A numbered member without code (`native`) has no digest and keeps its
+// normalized name: callbacks calling `lambda$open$0` and `lambda$close$0`
+// differ.
+TEST_F(StableClassKeyTest, codeless_numbered_callees_keep_their_names) {
+  ClassSpec natives;
+  natives.name = "LNative;";
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LNative;.lambda$open$0")),
+              make_class(d8_lambda("LHost$$ExternalSyntheticLambda1;",
+                                   "LNative;.lambda$close$0")),
+              make_class(natives)};
+  for (const auto* name : {"lambda$open$0", "lambda$close$0"}) {
+    auto* m = DexMethod::make_method(std::string("LNative;.") + name + ":()V")
+                  ->make_concrete(ACC_STATIC | ACC_NATIVE, false);
+    scope.back()->add_method(m);
+  }
+  auto n = names_of(scope, 2);
+  EXPECT_NE(n[0], n[1]);
+  auto text = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(text.find("m:Native.lambda$open$#\n"), std::string::npos) << text;
+}
+
 TEST_F(StableClassKeyTest, compute_all_names_only_numbered_classes) {
   Scope scope{make_class(runnable("LOuter$1;")),
               make_class(runnable("LOuter$Inner;"))};
@@ -939,7 +1230,7 @@ TEST_F(StableClassKeyTest, d8_owner_suffix_of_an_inner_class_named_alike) {
   auto n = names_of(scope, 2);
   EXPECT_EQ(n[0], n[1]);
   auto text = Renderer(scope).render(scope[0]).text;
-  EXPECT_NE(text.find("m:Host$a.lambda$f$#\n"), std::string::npos) << text;
+  EXPECT_NE(text.find("m:Host$a.L:"), std::string::npos) << text;
 }
 
 // The longer owner spelling wins when both leave a numbered name: for
@@ -960,7 +1251,7 @@ TEST_F(StableClassKeyTest, d8_owner_suffix_longest_spelling) {
   auto n = names_of(scope, 2);
   EXPECT_EQ(n[0], n[1]);
   auto text = Renderer(scope).render(scope[0]).text;
-  EXPECT_NE(text.find(".lambda$f$#\n"), std::string::npos) << text;
+  EXPECT_NE(text.find(".L:"), std::string::npos) << text;
 }
 
 // A parameter's register renders by the parameter it holds. In a three-register
@@ -1203,6 +1494,54 @@ TEST_F(StableClassKeyTest, own_fields_are_named) {
              subtracting("Lp/Host$$ExternalSyntheticLambda1;", "f$1", "f$0")});
   EXPECT_EQ(n[0].prefix, n[1].prefix);
   EXPECT_NE(n[0], n[1]);
+}
+
+// A reference to a numbered synthetic member renders as its owner, one `L:`
+// (never `L:L:`), and the member's body digest.
+TEST_F(StableClassKeyTest, numbered_member_reference_text) {
+  ClassSpec host;
+  host.name = "LHost;";
+  host.methods = {R"((method (static) "LHost;.lambda$f$0:()V"
+        ((return-void))))"};
+  Scope scope{make_class(d8_lambda("LHost$$ExternalSyntheticLambda0;",
+                                   "LHost;.lambda$f$0")),
+              make_class(host)};
+  auto text = Renderer(scope).render(scope[0]).text;
+  auto at = text.find("m:Host.L:");
+  ASSERT_NE(at, std::string::npos) << text;
+  EXPECT_EQ(text.find("L:L:"), std::string::npos) << text;
+  auto digest = text.substr(at + 9, BODY_WIDTH + 1);
+  EXPECT_EQ(digest.back(), '\n') << text;
+}
+
+// D8's `lambda$f$N$<owner>` body, renumbered: the owner suffix is stripped and
+// the number normalized, so the lambda class keeps its whole name; a callee
+// with other code gives another name.
+TEST_F(StableClassKeyTest, renumbered_d8_lambda_body_with_owner_suffix) {
+  ClassSpec host;
+  host.name = "La/Host$Inner;";
+  for (const auto* callee :
+       {"lambda$f$0$a-Host$Inner", "lambda$f$3$a-Host$Inner"}) {
+    host.methods.push_back(R"((method (static) "La/Host$Inner;.)" +
+                           std::string(callee) + R"(:()V" ((return-void))))");
+  }
+  host.methods.emplace_back(
+      R"((method (static) "La/Host$Inner;.lambda$f$5$a-Host$Inner:()V"
+        ((const-string "five") (move-result-pseudo-object v0)
+         (invoke-static (v0) "Lcom/a/Log;.d:(Ljava/lang/String;)V")
+         (return-void))))");
+  Scope scope{make_class(d8_lambda("La/Host$Inner$$ExternalSyntheticLambda0;",
+                                   "La/Host$Inner;.lambda$f$0$a-Host$Inner")),
+              make_class(d8_lambda("La/Host$Inner$$ExternalSyntheticLambda1;",
+                                   "La/Host$Inner;.lambda$f$3$a-Host$Inner")),
+              make_class(d8_lambda("La/Host$Inner$$ExternalSyntheticLambda2;",
+                                   "La/Host$Inner;.lambda$f$5$a-Host$Inner")),
+              make_class(host)};
+  auto n = names_of(scope, 3);
+  EXPECT_EQ(n[0], n[1]);
+  EXPECT_NE(n[0].body, n[2].body);
+  auto rendered = Renderer(scope).render(scope[0]).text;
+  EXPECT_NE(rendered.find("m:Host$Inner.L:"), std::string::npos) << rendered;
 }
 
 // A change to this expected name means list rows written under the old

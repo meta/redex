@@ -111,6 +111,16 @@ using Scope = std::vector<DexClass*>;
  *   `$EnumSwitchMapping$N` fields of a `$WhenMappings` class in the order it
  *   compiles `when`s over different enums, so swapping two such `when`s changes
  *   the rendering of each class that reads those fields.
+ * - A reference in code (an instruction's operand, also inside a method handle
+ *   or a call site's arguments) to a numbered synthetic member or `$r8$lambda$`
+ *   bridge renders that member's name as `L:` and its base32 body digest, when
+ *   the definition the reference resolves to has code in the scope. First hash
+ *   each numbered method with its callees written by normalized name. Then hash
+ *   it again using those first hashes for numbered callees. A D8 `$r8$lambda$`
+ *   bridge thus reflects its `lambda$f$N` body, without following a third body
+ *   or recursing around a cycle. A member without code (native, abstract, or
+ *   outside the scope) keeps its normalized name, as does the `EnclosingMethod`
+ *   origin.
  * - Code: IR instructions, with `p<i>` for the i-th parameter (receiver first)
  *   and `v<n>` for other registers, plus literals and every reference
  *   (`invoke-polymorphic` also adds its call site's prototype). Strings render
@@ -222,6 +232,12 @@ std::string normalize_member_name(std::string_view name,
                                   std::string_view owner = {},
                                   const MethodKindOf& kind_of = {});
 
+// Whether `name`, of a member of `owner` (as for `normalize_member_name`), is a
+// numbered synthetic member or a `$r8$lambda$` bridge, whose suffix
+// `normalize_member_name` replaces with `#`.
+bool is_numbered_synthetic_member(std::string_view name,
+                                  std::string_view owner = {});
+
 struct StableName {
   // Internal form without `L` and `;`: `com/x/Feed$bind`.
   std::string prefix;
@@ -280,7 +296,8 @@ struct Rendering {
  * loaded hierarchy, which can hold classes outside `scope`. Call before
  * building a control-flow graph. The constructor and `render` reject code still
  * in graph form; neither detects an instruction list reordered by an earlier
- * graph round trip. Thread-safe after construction.
+ * graph round trip. Thread-safe after construction. The constructor also
+ * computes the body digests of numbered synthetic members, in two rounds.
  */
 class Renderer {
  public:

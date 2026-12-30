@@ -743,6 +743,9 @@ std::shared_ptr<ReducedCode> MultiMethodInliner::rebuild_call_site_reduced_code(
 
 const DexType* MultiMethodInliner::get_needs_init_class(
     DexMethod* callee) const {
+  // Relies on L02: inlining a static call of a method that an
+  // `-assumenosideeffects` rule matches may skip the initialization of the
+  // method's class.
   if (!is_static(callee) || assumenosideeffects(callee)) {
     return nullptr;
   }

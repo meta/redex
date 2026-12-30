@@ -120,6 +120,8 @@ std::optional<std::string> descriptor_of_binary_name(std::string_view name) {
   return java_names::external_to_internal(name);
 }
 
+// Relies on L31: a class under one of `closed_world_prefixes` that is missing
+// from the input cannot be loaded at run time either.
 bool is_absent_from_closed_world(
     std::string_view descriptor,
     const std::vector<std::string>& closed_world_prefixes) {

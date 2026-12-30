@@ -247,7 +247,9 @@ size_t compute_conditionally_pure_methods(
 // Compute all methods with no side effects, i.e. methods which do not mutate
 // state and only call other methods which do not have side effects.
 // Relies on L05: such a method may still throw an unchecked exception, yet a
-// caller may remove a call of it whose result is unused.
+// caller may remove a call of it whose result is unused. Relies on L33: a call
+// of a method that an `-assumenosideeffects` rule matches, or that
+// `pure_methods` lists, counts as having no side effects.
 // The return value indicates how many iterations the fixed-point computation
 // required.
 size_t compute_no_side_effects_methods(

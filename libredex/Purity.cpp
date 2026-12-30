@@ -477,6 +477,8 @@ MethodOverrideAction get_base_or_overriding_method_action_impl(
     return MethodOverrideAction::EXCLUDE;
   }
 
+  // Relies on L33: a method that an `-assumenosideeffects` rule matches counts
+  // as having no effects, whatever its body does.
   if (ignore_methods_with_assumenosideeffects && assumenosideeffects(method)) {
     return MethodOverrideAction::EXCLUDE;
   }
@@ -527,6 +529,8 @@ bool process_base_and_overriding_methods_impl(
   if (methods_to_ignore && methods_to_ignore->count(method)) {
     return true;
   }
+  // Relies on L33: a call of such a method changes nothing, even when it runs
+  // an override that the rule does not match.
   if (ignore_methods_with_assumenosideeffects && assumenosideeffects(method)) {
     return true;
   }
@@ -881,6 +885,7 @@ static size_t analyze_read_locations(
         continue;
       }
       pure_methods_closure.insert(pure_method);
+      // Relies on L33: a configured pure method's overrides count as pure too.
       if (pure_method->is_virtual() && (method_override_graph != nullptr)) {
         const auto overriding_methods =
             method_override_graph::get_overriding_methods(

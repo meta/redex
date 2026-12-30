@@ -19,6 +19,7 @@
 #include "Show.h"
 #include "TypeUtil.h"
 
+// Exercises L32: the pass uses the values that the rules state, unchecked.
 class ResolveProguardAssumeValuesTest : public RedexTest {
 
  public:

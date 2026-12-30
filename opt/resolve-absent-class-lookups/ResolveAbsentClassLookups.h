@@ -32,8 +32,8 @@
  * `Lkotlinx/coroutines/test/`, under which the configuration promises that a
  * class the app does not define cannot be loaded at run time either, through
  * any class loader: not from the boot class path, a shared library, code the
- * app loads from elsewhere, or an instrumentation APK. Redex assumes this
- * promise; it cannot check it.
+ * app loads from elsewhere, or an instrumentation APK. Relies on L31: Redex
+ * assumes this promise; it cannot check it.
  *
  * Two kinds of lookup of a class under such a prefix that no class in the
  * scope defines, an app class or a library class Redex loaded, then always

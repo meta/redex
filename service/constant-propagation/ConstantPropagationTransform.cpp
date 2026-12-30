@@ -915,6 +915,9 @@ void Transform::remove_attribute_getter_call(
   }
 }
 
+// Relies on L33: a call of a method that an `-assumenosideeffects` rule
+// matches, or that the configuration lists as pure, may lose all its effects
+// once its result is replaced and the call removed.
 bool Transform::assumenosideeffects(DexMethodRef* ref, DexMethod* meth) const {
   if (::assumenosideeffects(meth)) {
     return true;

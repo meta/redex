@@ -19,6 +19,8 @@ namespace {
 
 const std::vector<std::string> kPrefixes = {"Lkotlinx/coroutines/test/"};
 
+// Exercises L31: the lookups resolved here are of classes missing from the
+// input under `kPrefixes`.
 class ResolveAbsentClassLookupsTest : public RedexTest {
  protected:
   // Runs the transformation on `code_str` and checks the result against

@@ -261,6 +261,11 @@ bool LocalDce::is_required(const cfg::ControlFlowGraph& cfg,
       if (meth == nullptr) {
         return true;
       }
+      // Relies on L33: a call of a method that an `-assumenosideeffects` rule
+      // matches, or that the configuration lists as pure, is not kept because
+      // of what the method's body does. It stays if its result is used or the
+      // method is a constructor; a static call that must initialize a class
+      // stays, or `dce` replaces it with an `init-class`.
       if (!assumenosideeffects(inst->get_method(), meth) ||
           method::is_init(meth)) {
         return true;

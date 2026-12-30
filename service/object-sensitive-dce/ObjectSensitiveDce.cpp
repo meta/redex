@@ -57,7 +57,9 @@ class CallGraphStrategy final : public ptrs::EscapeCallGraphStrategy {
   }
 
   bool is_pure(const IRInstruction* insn, const DexMethod* callee) const {
-    // This is what LocalDce does.
+    // This is what LocalDce does. Relies on L33: a call of a method that an
+    // `-assumenosideeffects` rule matches, or that the configuration lists as
+    // pure, changes nothing, whatever the method's body does.
     if (::assumenosideeffects(callee)) {
       return true;
     }

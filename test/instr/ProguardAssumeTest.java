@@ -13,6 +13,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import org.junit.Test;
 
+// Exercises L32, L33: the rules in ProguardAssumeTest.pro state values that the
+// code below does not compute, and let Redex drop calls whose field writes then
+// do not happen.
 @SuppressLint("JavatestsStaticField")
 public class ProguardAssumeTest {
   private int assumeNoSideEffectsField = 0;

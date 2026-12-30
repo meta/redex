@@ -195,7 +195,7 @@ TEST_F(DexUtilTest, create_abstract_method_error_block_emits_throw_sequence) {
 
 // A call of a method marked `assumenosideeffects` still runs the static
 // initializer of the method's class, but initialization need not be kept for
-// it: a later pass may remove the call.
+// it. Exercises L02: a later pass may remove the call.
 TEST_F(DexUtilTest, init_class_type_trigger_and_demand) {
   auto* method = assembler::method_from_string(R"(
     (method (public static) "LFoo;.f:()V"

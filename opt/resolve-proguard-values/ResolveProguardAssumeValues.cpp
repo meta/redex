@@ -67,6 +67,8 @@ void ResolveProguardAssumeValuesPass::run_pass(DexStoresVector& stores,
         stats.field_values_changed);
 }
 
+// Relies on L32: the value that a rule states is what the call returns or the
+// field holds; Redex does not check it.
 ResolveProguardAssumeValuesPass::Stats
 ResolveProguardAssumeValuesPass::process_for_code(cfg::ControlFlowGraph& cfg) {
 

@@ -273,6 +273,9 @@ struct ConfigFiles {
 
   const UnorderedSet<DexType*>& get_no_optimizations_annos();
   const UnorderedSet<std::string>& get_no_optimizations_blocklist();
+  // The methods that the `pure_methods` option lists. Relies on L33: Redex
+  // takes them as pure without checking their bodies, so it may remove an
+  // unused call and reuse the result of an earlier call with equal arguments.
   const UnorderedSet<DexMethodRef*>& get_pure_methods();
   const UnorderedSet<const DexString*>& get_finalish_field_names();
   const UnorderedSet<DexType*>& get_do_not_devirt_anon();

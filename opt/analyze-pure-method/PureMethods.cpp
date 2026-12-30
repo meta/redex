@@ -64,6 +64,8 @@ AnalyzePureMethodsPass::analyze_and_set_pure_methods(Scope& scope) {
     auto* code = method->get_code();
     bool is_method_pure = false;
     if (method->is_virtual()) {
+      // Relies on L33: a call of a method that an `-assumenosideeffects` rule
+      // matches changes nothing.
       is_method_pure = process_base_and_overriding_methods(
           method_override_graph.get(), method, nullptr,
           /* ignore_methods_with_assumenosideeffects */ true,

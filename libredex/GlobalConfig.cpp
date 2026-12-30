@@ -948,6 +948,8 @@ void GlobalConfig::bind_config() {
        "renamed and their manifest entries stay in place. The setting "
        "only applies when XML reachability is enabled for the unpacked "
        "app.");
+  // Relies on L33: Redex takes the listed methods as pure without checking
+  // their bodies.
   bind("pure_methods", {}, string_vector_param,
        "Lists full method descriptors, such as "
        "`Lcom/example/Util;.hash:(Ljava/lang/String;)I`, for calls Redex "

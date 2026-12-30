@@ -188,6 +188,7 @@ bool FixpointIterator::is_required(const IRInstruction* insn,
           return true;
         }
       } else if (assumenosideeffects(method)) {
+        // Relies on L33: such a call is needed only for its result.
         return used_vars.contains(RESULT_REGISTER);
       }
     }

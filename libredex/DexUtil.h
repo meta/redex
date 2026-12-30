@@ -45,8 +45,10 @@ const DexType* get_init_class_type_trigger(const IRInstruction* insn);
 
 /**
  * Given an instruction, determine which class' would get initialized, if any.
- * Like `get_init_class_type_trigger`, except that a call of a method marked
- * `assumenosideeffects` initializes nothing.
+ * Like `get_init_class_type_trigger`, except that a static call of a method
+ * marked `assumenosideeffects` demands nothing: while the call stays it still
+ * triggers the initialization, but a pass that removes it need not keep that
+ * initialization. Relies on L02: removing such a call may skip it.
  */
 const DexType* get_init_class_type_demand(const IRInstruction* insn);
 

@@ -9,6 +9,7 @@
 
 #include "CFGMutation.h"
 #include "KotlinLambdaAnalyzer.h"
+#include "MethodUtil.h"
 #include "ScopedCFG.h"
 #include "Show.h"
 #include "Trace.h"
@@ -20,11 +21,10 @@ ResolveMethodRefs::ResolveMethodRefs(
     const XStoreRefs& xstores) {
   Timer t("ResolveMethodRefs");
   walk::parallel::methods(scope, [&](DexMethod* method) {
-    auto* code = method->get_code();
-    if (code == nullptr) {
+    if (!method::is_optimizable(method)) {
       return;
     }
-    cfg::ScopedCFG cfg(code);
+    cfg::ScopedCFG cfg(method->get_code());
     auto lta = gta.get_replayable_local_analysis(method);
     // Using the result of GTA, check if an interface can be resolved to its
     // implementor at certain callsite.

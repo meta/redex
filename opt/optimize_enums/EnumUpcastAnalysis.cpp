@@ -133,8 +133,9 @@ class EnumUpcastDetector {
     }
     if (m_config->support_kt_19_enum_entries && method::is_clinit(m_method) &&
         m_candidate_enums->count_unsafe(m_method->get_class()) != 0u) {
-      m_clinit_chains.emplace(
-          [&cfg] { return std::make_unique<live_range::LazyLiveRanges>(cfg); });
+      m_clinit_chains.emplace([&cfg] {
+        return std::make_unique<live_range::LazyMoveAwareChains>(cfg);
+      });
     }
     for (const auto& block : cfg.blocks()) {
       EnumTypeEnvironment env = engine.get_entry_state_at(block);
@@ -960,7 +961,7 @@ class EnumUpcastDetector {
   std::optional<live_range::UseDefChains> m_ctor_chains;
   // The chains of a candidate's `<clinit>`, where Kotlin builds `$ENTRIES`;
   // absent elsewhere, and computed only when an instruction needs them.
-  mutable std::optional<Lazy<live_range::LazyLiveRanges>> m_clinit_chains;
+  mutable std::optional<Lazy<live_range::LazyMoveAwareChains>> m_clinit_chains;
   std::vector<std::pair<const DexType*, const DexType*>> m_compared_candidates;
 };
 

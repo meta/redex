@@ -63,6 +63,11 @@ using UseDefChains = UnorderedMap<Use, sparta::PatriciaTreeSet<Def>>;
 using Uses = UnorderedSet<Use>;
 using DefUseChains = UnorderedMap<Def, UnorderedSet<Use>>;
 
+/*
+ * Use-def and def-use chains whose definitions are the instructions that
+ * write the register a use reads, register copies and move-results included.
+ * An instruction that `filter` rejects is never reported as a definition.
+ */
 class Chains {
  public:
   explicit Chains(const cfg::ControlFlowGraph& cfg,
@@ -80,6 +85,15 @@ class Chains {
   bool m_ignore_unreachable;
 };
 
+/*
+ * Use-def and def-use chains that look through register copies and
+ * move-results: a register copy forwards the definitions of its source, and
+ * for a move-result these chains report the instruction that produced the
+ * result. So a definition may write a different register from the one the
+ * use reads, or no register at all. To find the instructions that write the
+ * register a use reads, use `Chains`. An instruction that `filter` rejects is
+ * never reported as a definition.
+ */
 class MoveAwareChains {
  public:
   explicit MoveAwareChains(const cfg::ControlFlowGraph& cfg,
@@ -118,11 +132,14 @@ class MoveAwareChains {
   bool m_ignore_unreachable;
 };
 
-struct LazyLiveRanges {
+/*
+ * `MoveAwareChains`, each map built on first use.
+ */
+struct LazyMoveAwareChains {
   live_range::MoveAwareChains chains;
   Lazy<live_range::DefUseChains> def_use_chains;
   Lazy<live_range::UseDefChains> use_def_chains;
-  explicit LazyLiveRanges(const cfg::ControlFlowGraph& cfg)
+  explicit LazyMoveAwareChains(const cfg::ControlFlowGraph& cfg)
       : chains(cfg),
         def_use_chains([this] { return chains.get_def_use_chains(); }),
         use_def_chains([this] { return chains.get_use_def_chains(); }) {}

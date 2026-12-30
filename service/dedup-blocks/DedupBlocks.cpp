@@ -545,8 +545,9 @@ class DedupBlocksImpl {
     const auto& blocks = cfg.blocks();
     Duplicates duplicates;
 
-    Lazy<live_range::LazyLiveRanges> live_ranges(
-        [&]() { return std::make_unique<live_range::LazyLiveRanges>(cfg); });
+    Lazy<live_range::LazyMoveAwareChains> move_aware_chains([&]() {
+      return std::make_unique<live_range::LazyMoveAwareChains>(cfg);
+    });
 
     for (cfg::Block* block : blocks) {
       if (is_eligible(block, cfg)) {
@@ -573,7 +574,7 @@ class DedupBlocksImpl {
     });
     remove_if(duplicates, [&](auto& blocks) {
       return is_singleton_or_inconsistent(
-          blocks, live_ranges, liveness_fixpoint_iter, type_inference);
+          blocks, move_aware_chains, liveness_fixpoint_iter, type_inference);
     });
     return duplicates;
   }
@@ -1523,7 +1524,8 @@ class DedupBlocksImpl {
   // invocation to an object that didn't come from a unique instruction.
   static std::optional<std::vector<IRInstruction*>>
   get_init_receiver_instructions_defined_outside_of_block(
-      cfg::Block* block, Lazy<live_range::LazyLiveRanges>& live_ranges) {
+      cfg::Block* block,
+      Lazy<live_range::LazyMoveAwareChains>& move_aware_chains) {
     std::vector<IRInstruction*> res;
     UnorderedSet<IRInstruction*> block_insns;
     for (auto& mie : InstructionIterable(block)) {
@@ -1532,7 +1534,8 @@ class DedupBlocksImpl {
           method::is_init(insn->get_method())) {
         TRACE(DEDUP_BLOCKS, 5, "[dedup blocks] found init invocation: %s",
               SHOW(insn));
-        auto& defs = (*live_ranges->use_def_chains)[live_range::Use{insn, 0}];
+        auto& defs =
+            (*move_aware_chains->use_def_chains)[live_range::Use{insn, 0}];
         always_assert(!defs.empty());
         if (defs.size() > 1) {
           // should never happen, but we are not going to fight that here
@@ -1601,7 +1604,7 @@ class DedupBlocksImpl {
 
   static bool is_singleton_or_inconsistent(
       const BlockSet& blocks,
-      Lazy<live_range::LazyLiveRanges>& live_ranges,
+      Lazy<live_range::LazyMoveAwareChains>& move_aware_chains,
       LivenessFixpointIterator& liveness_fixpoint_iter,
       Lazy<type_inference::TypeInference>& type_inference) {
     if (blocks.size() <= 1) {
@@ -1614,8 +1617,8 @@ class DedupBlocksImpl {
     std::optional<std::vector<IRInstruction*>> insns;
     for (cfg::Block* block : blocks) {
       auto other_insns =
-          get_init_receiver_instructions_defined_outside_of_block(block,
-                                                                  live_ranges);
+          get_init_receiver_instructions_defined_outside_of_block(
+              block, move_aware_chains);
       if (!other_insns) {
         return true;
       } else if (!insns) {
@@ -1703,9 +1706,10 @@ class DedupBlocksImpl {
         continue;
       }
       auto reaching_defs = reaching_defs::Domain::bottom();
-      auto init_reaching_defs = [&blocks, &live_ranges, &reaching_defs, reg]() {
+      auto init_reaching_defs = [&blocks, &move_aware_chains, &reaching_defs,
+                                 reg]() {
         if (reaching_defs.is_bottom()) {
-          const auto& fp_iter = live_ranges->chains.get_fp_iter();
+          const auto& fp_iter = move_aware_chains->chains.get_fp_iter();
           for (cfg::Block* block : blocks) {
             reaching_defs.join_with(fp_iter.get_entry_state_at(block).get(reg));
           }
@@ -1722,7 +1726,7 @@ class DedupBlocksImpl {
         init_reaching_defs();
         for (auto* reaching_def : reaching_defs.elements()) {
           for (const auto& use : UnorderedIterable(
-                   (*live_ranges->def_use_chains)[reaching_def])) {
+                   (*move_aware_chains->def_use_chains)[reaching_def])) {
             auto op = use.insn->opcode();
             if (opcode::is_an_aget(op) || opcode::is_an_iput(op) ||
                 opcode::is_an_sput(op) || opcode::is_a_method_invoke(op) ||
@@ -1743,8 +1747,8 @@ class DedupBlocksImpl {
       // instruction that expects *some* array type.
       init_reaching_defs();
       for (auto* reaching_def : reaching_defs.elements()) {
-        for (const auto& use :
-             UnorderedIterable((*live_ranges->def_use_chains)[reaching_def])) {
+        for (const auto& use : UnorderedIterable(
+                 (*move_aware_chains->def_use_chains)[reaching_def])) {
           auto op = use.insn->opcode();
           if (opcode::is_array_length(op) || opcode::is_an_aget(op) ||
               opcode::is_an_aput(op) || opcode::is_fill_array_data(op)) {

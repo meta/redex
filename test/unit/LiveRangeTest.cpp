@@ -469,7 +469,7 @@ TEST_F(LiveRangeTest, SingleDef) {
   )");
   code->build_cfg();
   const auto& cfg = code->cfg();
-  live_range::LazyLiveRanges live_ranges(cfg);
+  live_range::LazyMoveAwareChains move_aware_chains(cfg);
   IRInstruction* const_one = nullptr;
   IRInstruction* add = nullptr;
   for (const auto& mie : cfg::ConstInstructionIterable(cfg)) {
@@ -480,11 +480,13 @@ TEST_F(LiveRangeTest, SingleDef) {
     }
   }
   ASSERT_NE(add, nullptr);
-  EXPECT_EQ(live_range::get_single_def(*live_ranges.use_def_chains, add, 0),
-            const_one);
+  EXPECT_EQ(
+      live_range::get_single_def(*move_aware_chains.use_def_chains, add, 0),
+      const_one);
   // `v2` is defined on both paths into the join.
-  EXPECT_EQ(live_range::get_single_def(*live_ranges.use_def_chains, add, 1),
-            nullptr);
+  EXPECT_EQ(
+      live_range::get_single_def(*move_aware_chains.use_def_chains, add, 1),
+      nullptr);
 }
 
 namespace {

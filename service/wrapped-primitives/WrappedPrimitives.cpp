@@ -287,8 +287,8 @@ void WrappedPrimitives::optimize_method(
   // instructions, their possible known value and the registers they populate.
   auto known_defs = build_known_definitions(intra_cp, cfg);
   // Subsequent replay of analysis, which will set up mutations as needed.
-  Lazy<live_range::LazyLiveRanges> live_ranges(
-      [&]() { return std::make_unique<live_range::LazyLiveRanges>(cfg); });
+  Lazy<live_range::LazyMoveAwareChains> move_aware_chains(
+      [&]() { return std::make_unique<live_range::LazyMoveAwareChains>(cfg); });
   cfg::CFGMutation mutation(cfg);
   for (const auto& block : cfg.blocks()) {
     auto env = intra_cp.get_entry_state_at(block);
@@ -342,11 +342,11 @@ void WrappedPrimitives::optimize_method(
                 "look for multiple incoming definitions",
                 current_reg, idx);
           live_range::Use use{insn, idx};
-          auto f = live_ranges->use_def_chains->find(use);
+          auto f = move_aware_chains->use_def_chains->find(use);
           // Only check if there are multiple defs; a single def that was not
           // understood in the environment will have no value taking this
           // fallback path.
-          if (f == live_ranges->use_def_chains->end() ||
+          if (f == move_aware_chains->use_def_chains->end() ||
               f->second.size() <= 1) {
             return std::nullopt;
           }

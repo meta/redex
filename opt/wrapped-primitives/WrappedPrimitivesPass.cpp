@@ -283,8 +283,9 @@ void ValidateWrappedPrimitivesPass::run_pass(DexStoresVector& stores,
     }
     auto method_name = show_deobfuscated(m);
     auto& cfg = code->cfg();
-    Lazy<live_range::LazyLiveRanges> live_ranges(
-        [&]() { return std::make_unique<live_range::LazyLiveRanges>(cfg); });
+    Lazy<live_range::LazyMoveAwareChains> move_aware_chains([&]() {
+      return std::make_unique<live_range::LazyMoveAwareChains>(cfg);
+    });
     Lazy<PrecedingSourceBlockMap> sb_lookup(
         [&]() { return build_preceding_source_block_map(cfg); });
     for (MethodItemEntry& mie : cfg::InstructionIterable(cfg)) {
@@ -300,8 +301,8 @@ void ValidateWrappedPrimitivesPass::run_pass(DexStoresVector& stores,
           if (opcode == OPCODE_SGET_OBJECT) {
             incr_gets(def);
             if (traceEnabled(WP, 2)) {
-              auto search = live_ranges->def_use_chains->find(insn);
-              if (search != live_ranges->def_use_chains->end()) {
+              auto search = move_aware_chains->def_use_chains->find(insn);
+              if (search != move_aware_chains->def_use_chains->end()) {
                 // Print some info about immediate usages of the fields. Best
                 // effort to give some information that could point the reader
                 // to the original location of the usage before optimizations.

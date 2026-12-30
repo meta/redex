@@ -26,6 +26,7 @@
 #include "GlobalConfig.h"
 #include "MethodProfiles.h"
 #include "ProguardMap.h"
+#include "RedexException.h"
 #include "Show.h"
 #include "StableClassKey.h"
 #include "Timer.h"
@@ -508,12 +509,9 @@ ConfigFiles::ResolvedList ConfigFiles::load_coldstart_classes() {
   auto& coldstart_classes = result.rows;
 
   std::ifstream input(m_coldstart_class_filename);
-  if (!input) {
-    throw RedexException(
-        RedexError::INVALID_BETAMAP,
-        "[error] Cannot open <coldstart_classes> file, path is "s +
-            m_coldstart_class_filename);
-  }
+  always_assert_type_log(input, RedexError::INVALID_BETAMAP,
+                         "Cannot open <coldstart_classes> file, path is %s",
+                         m_coldstart_class_filename.c_str());
 
   auto validate_class_spec =
       [](std::string_view class_spec) -> std::pair<bool, size_t> {
@@ -580,12 +578,11 @@ ConfigFiles::ResolvedList ConfigFiles::load_coldstart_classes() {
   std::string clzname;
   while (input >> clzname) {
     auto [valid_class_spec, pos_tail] = validate_class_spec(clzname);
-    if (!valid_class_spec) {
-      throw RedexException(RedexError::INVALID_BETAMAP,
-                           "Bailing, invalid class spec"s +
-                               m_coldstart_class_filename +
-                               " in interdex file " + clzname);
-    }
+    always_assert_type_log(
+        valid_class_spec, RedexError::INVALID_BETAMAP,
+        "Invalid class entry '%s' in <coldstart_classes> file '%s'; "
+        "expected a class name ending in .class",
+        clzname.c_str(), m_coldstart_class_filename.c_str());
     clzname.replace(pos_tail, lentail, ";");
     clzname.insert(0, 1, 'L');
     // A row is a stable-name row exactly when `is_stable_name_row` accepts

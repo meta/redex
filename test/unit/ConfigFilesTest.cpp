@@ -21,6 +21,7 @@
 #include "GlobalConfig.h"
 #include "IRAssembler.h"
 #include "MethodProfiles.h"
+#include "RedexException.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "SourceBlocksViolations.h"
@@ -572,6 +573,35 @@ void define_class_with_method(const std::string& descriptor) {
 }
 
 } // namespace
+
+TEST_F(ConfigFilesTest, missing_betamap_throws) {
+  auto tmp_dir = redex::make_tmp_dir("redex_missing_betamap_%%%%%%%%");
+  Json::Value cfg;
+  cfg["coldstart_classes"] = tmp_dir.path + "/missing.txt";
+  ConfigFiles conf(cfg);
+
+  try {
+    conf.get_coldstart_classes();
+    FAIL() << "Expected INVALID_BETAMAP";
+  } catch (const RedexException& e) {
+    EXPECT_EQ(e.type, RedexError::INVALID_BETAMAP);
+  }
+}
+
+TEST_F(ConfigFilesTest, malformed_betamap_throws) {
+  auto tmp_dir = redex::make_tmp_dir("redex_malformed_betamap_%%%%%%%%");
+  Json::Value cfg;
+  cfg["coldstart_classes"] =
+      write_lines(tmp_dir.path, "betamap.txt", {"not-a-class-entry"});
+  ConfigFiles conf(cfg);
+
+  try {
+    conf.get_coldstart_classes();
+    FAIL() << "Expected INVALID_BETAMAP";
+  } catch (const RedexException& e) {
+    EXPECT_EQ(e.type, RedexError::INVALID_BETAMAP);
+  }
+}
 
 // `complement_betamap_with_method_profiles_symbols` splits method-profile
 // classes at appear_percent 20 and splices each bucket in immediately before

@@ -476,7 +476,7 @@ ir_assembler_test_SOURCES = IRAssemblerTest.cpp
 
 ir_code_test_SOURCES = IRCodeTest.cpp
 
-ir_instruction_test_SOURCES = IRInstructionTest.cpp OpcodeList.cpp
+ir_instruction_test_SOURCES = IRInstructionTest.cpp OpcodeList.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 ir_list_test_SOURCES = IRListTest.cpp
 ir_list_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

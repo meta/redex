@@ -66,14 +66,14 @@ bool may_be_invoke_target(const DexMethod* method);
 bool can_change_signature(const DexMethod* method);
 
 /**
- * The methods of a scope whose signature (name, prototype or whether it is
- * static) no pass may change, because code that the pass must not rewrite
- * would still call the old signature: `gather_signature_pins` gathers it. A
- * method of the app is pinned when an invoke in `no_optimizations` code names
- * it or resolves to it: a pass must not rewrite that invoke to use a new
- * signature, so the invoke would still call the old one.
- * `can_change_signature` also refuses a method that
- * `method::can_change_signature` refuses (keep rules, native,
+ * The methods of a scope that no pass may move to another class or give
+ * another signature (name, prototype or whether it is static), because code
+ * that the pass must not rewrite would still call them by that signature:
+ * `gather_signature_pins` gathers them. A method of the app is pinned when an
+ * invoke in `no_optimizations` code names it or resolves to it: a pass must
+ * not rewrite that invoke to name the new signature or class, so the invoke
+ * would still call the old one. `can_change_signature` also refuses a method
+ * that `method::can_change_signature` refuses (keep rules, native,
  * `no_optimizations`).
  * Calling a pinned virtual method can also run its overrides. A pass that
  * changes a virtual method must change all the methods that a call of it may
@@ -93,8 +93,8 @@ bool can_change_signature(const DexMethod* method);
  */
 class SignaturePins {
  public:
-  // Whether a pass may change the signature of `method`, given that it
-  // rewrites every invoke whose reference names `method`.
+  // Whether a pass may change the signature of `method` or move it to another
+  // class, given that it rewrites every invoke whose reference names `method`.
   bool can_change_signature(const DexMethod* method) const {
     return method::can_change_signature(method) && m_methods.count(method) == 0;
   }

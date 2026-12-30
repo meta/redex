@@ -195,9 +195,14 @@ void color_from_a_class(StaticCallGraph& graph, DexClass* cls, int color) {
 /**
  * Relocate static methods in the graph to their callers
  */
-int relocate_clusters(const StaticCallGraph& graph, const Scope& scope) {
+int relocate_clusters(const StaticCallGraph& graph,
+                      const Scope& scope,
+                      const method::SignaturePins& pins) {
   int relocated_methods = 0;
   for (const StaticCallGraph::Vertex& vertex : graph.vertices) {
+    // Moving a method rewrites every invoke that names it. A pinned method,
+    // such as one that `no_optimizations` code calls, stays in its class.
+    bool can_move = pins.can_change_signature(vertex.method);
     // Vertex is not colored, which means the method is unreachable outside the
     // static call graph. Do the proper logging or relocation for them if there
     // are such kind of unreachable static methods.
@@ -208,7 +213,7 @@ int relocate_clusters(const StaticCallGraph& graph, const Scope& scope) {
             "callers are all unreachable from other classes. Enable "
             "RemoveUnreachablePass to remove them.",
             show(vertex.method).c_str(), number_of_callers);
-      if (number_of_callers == 1) {
+      if (number_of_callers == 1 && can_move) {
         // Relocate the unreachable method to its caller class if only one
         // caller
         int caller_id = *unordered_any(graph.callers[vertex.id]);
@@ -223,8 +228,8 @@ int relocate_clusters(const StaticCallGraph& graph, const Scope& scope) {
       auto* to_class = type_class(scope[vertex.color]->get_type());
       // We can relocate method to a class only if the api level of the class is
       // higher or equal to the api level of the method.
-      if (to_class->rstate.get_api_level() >=
-          api::LevelChecker::get_method_level(vertex.method)) {
+      if (can_move && to_class->rstate.get_api_level() >=
+                          api::LevelChecker::get_method_level(vertex.method)) {
         change_visibility(vertex.method, to_class->get_type());
         relocate_method(vertex.method, to_class->get_type());
         relocated_methods++;
@@ -282,7 +287,7 @@ int StaticReloPassV2::run_relocation(
     color_from_a_class(graph, scope[color], static_cast<int>(color));
   }
 
-  return relocate_clusters(graph, scope);
+  return relocate_clusters(graph, scope, method::gather_signature_pins(scope));
 }
 
 void StaticReloPassV2::run_pass(DexStoresVector& stores,

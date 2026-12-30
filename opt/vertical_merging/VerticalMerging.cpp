@@ -556,6 +556,34 @@ void remove_both_have_clinit(ClassMap* mergeable_to_merger) {
 }
 
 /**
+ * A merge can run the subclass's static initializer in executions where the
+ * input initializes only the superclass. If the superclass is kept, it gains
+ * that initializer. If the subclass is kept, uses of the superclass's static
+ * members now initialize the subclass.
+ *
+ * Redex may change when a static initializer runs, but must not show a state
+ * that no initialization order of the input produces, so a pair is not merged
+ * when `clinit_may_have_side_effects` reports that the subclass's initializer
+ * may have an effect outside its class. For an initializer without such an
+ * effect, only when it runs changes. The check can refuse a safe merge: the
+ * analysis also reports the effects of superclass initializers, and the input
+ * may never initialize the superclass without the subclass.
+ */
+void remove_pairs_whose_subclass_clinit_may_have_side_effects(
+    ClassMap* mergeable_to_merger) {
+  unordered_erase_if(*mergeable_to_merger, [&](const auto& pair) {
+    const auto& [mergeable, merger] = pair;
+    const auto* subclass =
+        mergeable->get_super_class() == merger->get_type() ? mergeable : merger;
+    return subclass->get_clinit() != nullptr &&
+           method::clinit_may_have_side_effects(
+               subclass, /* allow_benign_method_invocations */ false,
+               /* clinit_has_no_side_effects */ nullptr,
+               /* non_true_virtuals */ nullptr) != nullptr;
+  });
+}
+
+/**
  * Remove pair of classes from merging if there are potentially name collision
  * for static method that can't be renamed.
  */
@@ -933,7 +961,10 @@ void VerticalMergingPass::move_methods(DexClass* from_cls,
           SHOW(method));
     if (method::is_clinit(method)) {
       // We have removed pairs that both have clinit, so we can just move
-      // clinit to target class.
+      // clinit to target class. A pair is not merged when the static
+      // initializer analysis reports that the subclass's <clinit> may have an
+      // effect outside its class
+      // (`remove_pairs_whose_subclass_clinit_may_have_side_effects`).
       auto* target_method_ref = DexMethod::get_method(
           target_cls_type, method->get_name(), method->get_proto());
       if (target_method_ref != nullptr) {
@@ -1055,6 +1086,8 @@ void VerticalMergingPass::run_pass(DexStoresVector& stores,
       collect_can_merge(scope, xstores, dont_merge_status, &num_single_extend);
 
   remove_both_have_clinit(&mergeable_to_merger);
+  remove_pairs_whose_subclass_clinit_may_have_side_effects(
+      &mergeable_to_merger);
   remove_unrenamable_collisions(&mergeable_to_merger);
   resolve_virtual_calls_to_merger(scope, mergeable_to_merger);
 

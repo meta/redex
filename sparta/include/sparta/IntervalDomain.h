@@ -116,16 +116,30 @@ class IntervalDomain final : public AbstractDomain<IntervalDomain<Num>> {
     return m_ub;
   }
 
+  /*
+   *    _|_  +   _   = _|_
+   *     _   +  _|_  = _|_
+   *   [a,b] + [c,d] = [a + c, b + d]
+   *
+   * An infinite bound of either operand (a lower bound of MIN or an upper
+   * bound of MAX) stays infinite in the sum, and finite bounds add with
+   * clamping to [MIN, MAX]. Clamping can make a bound infinite, but a lower
+   * bound of MAX or an upper bound of MIN stays finite: they are the finite
+   * bounds of high() and low().
+   */
   IntervalDomain& operator+=(const IntervalDomain& that) {
     if (that.is_bottom()) {
       set_to_bottom();
     } else if (!is_bottom()) {
-      m_lb = m_lb == MIN ? m_lb : clamped_add(m_lb, that.m_lb);
-      m_ub = m_ub == MAX ? m_ub : clamped_add(m_ub, that.m_ub);
+      m_lb =
+          m_lb == MIN || that.m_lb == MIN ? MIN : clamped_add(m_lb, that.m_lb);
+      m_ub =
+          m_ub == MAX || that.m_ub == MAX ? MAX : clamped_add(m_ub, that.m_ub);
     }
     return *this;
   }
 
+  /* Adds {b, b}, so MIN adds low() and MAX adds high(), not a point. */
   IntervalDomain& operator+=(Num b) { return *this += {b, b}; }
 
   IntervalDomain operator+(const IntervalDomain& that) const {

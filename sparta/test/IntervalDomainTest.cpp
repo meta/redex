@@ -71,6 +71,35 @@ TEST(IntervalDomainTest, saturatedAddition) {
   EXPECT_EQ(neg, Domain::bounded_above(-1));
 }
 
+TEST(IntervalDomainTest, additionKeepsInfiniteBoundsOfEitherOperand) {
+  const auto pp = Domain::finite(+1, +1);
+  const auto nn = Domain::finite(-1, -1);
+  const auto non_negative = Domain::bounded_below(0);
+  const auto non_positive = Domain::bounded_above(0);
+  const auto top = Domain::top();
+
+  const auto expect_both_orders = [](const Domain& a, const Domain& b,
+                                     const Domain& sum) {
+    EXPECT_EQ(a + b, sum);
+    EXPECT_EQ(b + a, sum);
+  };
+  expect_both_orders(pp, non_positive, Domain::bounded_above(+1));
+  expect_both_orders(nn, non_negative, Domain::bounded_below(-1));
+  expect_both_orders(pp, top, top);
+  expect_both_orders(pp, Domain::low(), Domain::bounded_above(Domain::MIN + 1));
+  expect_both_orders(nn, Domain::high(),
+                     Domain::bounded_below(Domain::MAX - 1));
+  expect_both_orders(Domain::bounded_above(-1), Domain::bounded_below(+1), top);
+
+  // `+= k` adds {k, k}, so MIN adds low() and MAX adds high().
+  auto plus_min = pp;
+  plus_min += Domain::MIN;
+  EXPECT_EQ(plus_min, Domain::bounded_above(Domain::MIN + 1));
+  auto plus_max = nn;
+  plus_max += Domain::MAX;
+  EXPECT_EQ(plus_max, Domain::bounded_below(Domain::MAX - 1));
+}
+
 TEST(IntervalDomainTest, ordering) {
   const auto a = Domain::finite(-5, 5);
   const auto b = Domain::finite(0, 10);

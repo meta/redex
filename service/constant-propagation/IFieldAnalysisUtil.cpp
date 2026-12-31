@@ -8,9 +8,10 @@
 #include "IFieldAnalysisUtil.h"
 
 #include <algorithm>
-#include <functional>
 #include <optional>
 #include <queue>
+
+#include <sparta/SmallSortedSetAbstractDomain.h>
 
 #include "ClassHierarchy.h"
 #include "ConcurrentContainers.h"
@@ -18,6 +19,7 @@
 #include "LiveRange.h"
 #include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
+#include "RedexContext.h"
 #include "Resolver.h"
 #include "Show.h"
 #include "TypeUtil.h"
@@ -316,9 +318,70 @@ class DispatchTargets {
 };
 
 namespace check_this {
-using ThisDomain = sparta::ConstantAbstractDomain<bool>;
+
+/**
+ * What a register may hold while an object is under construction:
+ * - This: the object under construction;
+ * - Other: anything else.
+ *
+ * A part is a value through which code can reach the object without an
+ * escape: of the values above, only This. Until an escape, every part stays
+ * in registers of the constructor and of the methods the check follows, or
+ * in fields of parts. Code the check does not follow can reach such a field
+ * only through a part. So, with the global option
+ * relaxed_constructor_this_escape_check (RedexContext), storing a part into a
+ * field of an object that is definitely a part does not count as an escape,
+ * as in `this.self = this`. The field must resolve to one that a class of the
+ * app declares. The check then records which parts each
+ * field of a part may hold (see PartFields), because loading such a field
+ * from a part may yield them. Every other store of a part, and every throw of
+ * one, is an escape. A store into an object that may exist already, as in
+ * `button.listener = this`, is such an escape. So is a store into a field
+ * that does not resolve, or into a field that an external class declares,
+ * which code of external classes may read. Without the option, the check
+ * counts every store of a part into a field as an escape, so it tracks no
+ * parts in fields.
+ */
+enum class Part : uint8_t { This, Other };
+// MaxCount is the number of values, so a join never makes a set Top. Top
+// arises only for a register that no instruction has set. It means every
+// Part, and remove() leaves it unchanged (see remove_part()).
+using PartsDomain = sparta::SmallSortedSetAbstractDomain<Part, 2>;
 using ThisEnvironment =
-    sparta::PatriciaTreeMapAbstractEnvironment<uint32_t, ThisDomain>;
+    sparta::PatriciaTreeMapAbstractEnvironment<uint32_t, PartsDomain>;
+
+// Maps each field of a part into which a part may be stored to the parts
+// that the field may hold.
+using PartFields = UnorderedMap<const DexField*, PartsDomain>;
+
+bool may_be_part(const PartsDomain& parts) {
+  return parts.contains(Part::This);
+}
+
+// Whether the value is definitely the object.
+bool must_be_part(const PartsDomain& parts) {
+  return parts.is_value() && !parts.empty() && !parts.contains(Part::Other);
+}
+
+// The parts among the values.
+PartsDomain keep_parts(const PartsDomain& values) {
+  return values.contains(Part::This) ? PartsDomain(Part::This) : PartsDomain();
+}
+
+PartsDomain remove_part(const PartsDomain& values, Part part) {
+  if (!values.is_top()) {
+    auto res = values;
+    res.remove(part);
+    return res;
+  }
+  PartsDomain res;
+  for (auto p : {Part::This, Part::Other}) {
+    if (p != part) {
+      res.add(p);
+    }
+  }
+  return res;
+}
 
 /**
  * Whether "this", the object under construction, may be an instance of the
@@ -407,43 +470,67 @@ bool may_be_receiver(const DispatchTargets& dispatch_targets,
 }
 
 /**
- * The registers of the method's parameters that may hold "this": those whose
- * types may hold it (see may_have_this_type). The method must have code.
+ * What each object parameter's register may hold. Parameters count from 0 in
+ * call order, the receiver and primitive parameters included. Parameter i
+ * may hold what `params[i]` says, or anything but a part when `params` has
+ * no entry for it, less "this" when its declared type cannot hold it (see
+ * may_have_this_type).
+ * A parameter never receives a part that its type cannot hold: a parameter
+ * whose type is a class holds only instances of that class. A dispatching
+ * call runs a method only on an instance of the method's class (JVMS 5.4.6).
+ * The verifier checks the receiver of every other call, and each argument
+ * whose declared type is a class. The method must have code.
  */
-UnorderedSet<reg_t> get_this_param_regs(const DexMethod* method,
-                                        const ThisTypes& this_types) {
+UnorderedMap<reg_t, PartsDomain> get_param_parts(
+    const DexMethod* method,
+    const std::vector<PartsDomain>& params,
+    const ThisTypes& this_types) {
   redex_assert(method->get_code() != nullptr);
   const auto& cfg = method->get_code()->cfg();
-  UnorderedSet<reg_t> this_param_regs;
+  UnorderedMap<reg_t, PartsDomain> param_parts;
   const auto* args = method->get_proto()->get_args();
   auto arg_it = args->begin();
   bool is_receiver = !is_static(method);
+  size_t index = 0;
   for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
     always_assert_log(is_receiver || arg_it != args->end(),
                       "%s has more parameter loads than parameters",
                       SHOW(method));
     const auto* param_type = is_receiver ? method->get_class() : *arg_it++;
     is_receiver = false;
-    if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT &&
-        may_have_this_type(this_types, param_type)) {
-      this_param_regs.insert(mie.insn->dest());
+    if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT) {
+      auto parts =
+          index < params.size() ? params[index] : PartsDomain(Part::Other);
+      if (!may_have_this_type(this_types, param_type)) {
+        parts = remove_part(parts, Part::This);
+      }
+      param_parts.emplace(mie.insn->dest(), std::move(parts));
     }
+    ++index;
   }
-  return this_param_regs;
+  return param_parts;
+}
+
+// Whether some parameter may hold a part, given what get_param_parts says.
+bool receives_part(const UnorderedMap<reg_t, PartsDomain>& param_parts) {
+  return unordered_any_of(param_parts,
+                          [](const auto& p) { return may_be_part(p.second); });
 }
 
 /**
- * Remembers, per method, whether it may return a value from one of its
- * parameters that may hold "this" (see get_this_param_regs). The answer does
- * not depend on which operand carries "this" at a call, so one answer serves
- * every call site.
- *
- * A value that the method loads from a field or an array does not count as
- * "this". "this" gets into the heap only through an escape that EarlyReadFinder
- * sees (visit_constructor, find_invokes_on_this), or through code it cannot see
- * that receives "this", other than the constructors of Object and Enum, which
- * run no code of the app on it. From either point on, EarlyReadFinder already
- * counts every field as read (observe_all).
+ * Remembers, per method, whether a call that may receive "this" may return
+ * it. One answer serves every call site, whichever operand carries "this". A
+ * call may return "this" when some method that it may run may return a value
+ * from a parameter that may hold "this" (see get_param_parts), or from a load
+ * of a field from a part (see PartFields). The only other way to return
+ * "this" is to read it back from the heap outside the fields of parts, which
+ * only an escape allows. EarlyReadFinder counts every field as read from each
+ * escape on. It sees every escape in the constructor (check_constructor) and
+ * in the methods it follows (find_invokes_on_this). A call that may give
+ * "this" to unknown code, other than the constructors of Object and Enum, also
+ * counts every field as read from there on. For a dispatching call to an
+ * abstract method, EarlyReadFinder skips that method when may_run returns false
+ * and still checks the other targets.
  *
  * Unknown code may return "this": a call that does not resolve, an unknown
  * inherited implementation (both nullptr), a method without code, and one
@@ -461,17 +548,30 @@ UnorderedSet<reg_t> get_this_param_regs(const DexMethod* method,
  * returns "this". Every summary starts at false, and a summary that needs
  * itself, directly or through other unfinished summaries, is solved by rounds
  * (see solve). A summary turns true only when a path of returns from a
- * parameter, or from unknown code, needs it, so the answers do not depend on
- * the order in which the methods are reached. The override graph leaves that
+ * parameter, from a load of a field from a part, or from unknown code needs
+ * it, so the answers do not depend on the order in which the methods are
+ * reached. The override graph leaves that
  * order open (its children are unordered).
  */
 class ReturnSummaries {
  public:
-  explicit ReturnSummaries(const DispatchTargets& dispatch_targets)
+  ReturnSummaries(const DispatchTargets& dispatch_targets,
+                  const PartFields& part_fields,
+                  bool relaxed_constructor_this_escape_check)
       : m_dispatch_targets(dispatch_targets),
-        m_this_types(dispatch_targets.this_types()) {}
+        m_this_types(dispatch_targets.this_types()),
+        m_part_fields(part_fields),
+        m_relaxed_constructor_this_escape_check(
+            relaxed_constructor_this_escape_check) {}
 
   bool may_return_this(const IRInstruction* insn, const DexMethod* caller);
+
+  // Forgets the summaries, which depend on the part fields.
+  void clear() {
+    redex_assert(m_computing.empty());
+    m_returns_this.clear();
+    m_dispatch_returns_this.clear();
+  }
 
  private:
   // Whether `method` may return "this": true for unknown code, the solved
@@ -498,6 +598,9 @@ class ReturnSummaries {
 
   const DispatchTargets& m_dispatch_targets;
   const ThisTypes& m_this_types;
+  const PartFields& m_part_fields;
+  // Whether the check tracks parts in fields (see Part).
+  const bool m_relaxed_constructor_this_escape_check;
   // The solved summaries.
   UnorderedMap<const DexMethod*, bool> m_returns_this;
   // Latest summary of each method the rounds have reached; false until
@@ -515,43 +618,55 @@ class ReturnSummaries {
   // the summary of every other method that a call to the callee may run on
   // any receiver, and many calls resolve to the same callee. Only an answer
   // whose computation starts while no summary is being computed is kept:
-  // every summary it reads is then solved, so the answer never changes.
+  // every summary it reads is then solved, so the answer does not change
+  // until clear().
   UnorderedMap<const DexMethod*, bool> m_dispatch_returns_this;
 };
 
 /**
- * A call that may receive "this", with one flag per operand that says whether
- * the operand may hold "this".
+ * A call that may receive a part, with what each operand may hold.
  */
 struct ThisInvoke {
   const IRInstruction* insn;
-  std::vector<bool> this_args;
+  std::vector<PartsDomain> operands;
 };
 
 /**
- * Tracks the registers that may hold the object under construction ("this"),
- * starting from the parameters in this_param_regs. Collects the calls,
- * escapes and returns through which "this" may leave those registers (see
- * Uses).
- * TODO(suree404): Switch to use existed LocalPointerAnalysis.
+ * Tracks what each register may hold (see Part), given what each parameter
+ * may hold, and finds the calls that may receive a part, the escapes of a part,
+ * the parts the method may return, and the parts it stores into fields of
+ * parts. LocalPointersAnalysis cannot replace this: it treats every value
+ * stored into an instance field as escaping, and this check needs stores into
+ * fields of parts not to escape (see Part).
  */
 class ThisObjectAnalysis final
     : public sparta::MonotonicFixpointIterator<cfg::GraphInterface,
                                                ThisEnvironment> {
  public:
   /**
-   * The parameters in this_param_regs may hold "this". return_summaries
-   * tells whether a call that may receive "this" may also return it, or an
-   * array that holds it.
+   * The parameters may hold what param_parts says (see get_param_parts). A
+   * call that may receive a part may also return one, unless its return type
+   * rules that out or return_summaries does. When
+   * relaxed_constructor_this_escape_check is true, the check treats a load
+   * from a part as possibly yielding the parts that part_fields records for
+   * its field, or any part when the field does not resolve. When it is false,
+   * the check counts every store of a part into a field as an escape and does
+   * not track parts through field loads (see Part).
    */
-  explicit ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
-                              const DexMethod* method,
-                              UnorderedSet<reg_t> this_param_regs,
-                              ReturnSummaries& return_summaries)
+  ThisObjectAnalysis(const cfg::ControlFlowGraph* cfg,
+                     const DexMethod* method,
+                     UnorderedMap<reg_t, PartsDomain> param_parts,
+                     const PartFields& part_fields,
+                     bool relaxed_constructor_this_escape_check,
+                     ReturnSummaries& return_summaries)
       : MonotonicFixpointIterator(*cfg, cfg->num_blocks()),
         m_method(method),
-        m_this_param_regs(std::move(this_param_regs)),
+        m_param_parts(std::move(param_parts)),
+        m_part_fields(part_fields),
+        m_relaxed_constructor_this_escape_check(
+            relaxed_constructor_this_escape_check),
         m_return_summaries(return_summaries) {}
+
   void analyze_node(const NodeId& node, ThisEnvironment* env) const override {
     for (auto& mie : InstructionIterable(*node)) {
       analyze_instruction(mie.insn, env);
@@ -563,17 +678,35 @@ class ThisObjectAnalysis final
     return exit_state_at_source;
   }
 
-  // The instructions through which "this" may leave the method's registers.
+  // How a part may leave the method's registers.
   struct Uses {
-    // Calls that may receive "this" (see ThisInvoke).
+    // The calls with an operand that may hold a part (see ThisInvoke).
     std::vector<ThisInvoke> invokes;
-    // Instructions that may store "this" into a field or array, or throw it,
-    // so that code this check does not follow may get the object.
+    // Instructions that may store a part into the heap outside the fields of
+    // parts, or throw it, from where code that this check does not follow may
+    // read it.
     std::vector<const IRInstruction*> escapes;
-    // Returns of a value that may be "this".
-    std::vector<const IRInstruction*> returns;
+    // The parts that the method may return.
+    PartsDomain returned;
+    // The fields of parts into which the method may store parts.
+    PartFields part_stores;
   };
 
+  // To find where other code might read a field during construction,
+  // track how parts (see `Part`) can leave this method's registers.
+  // An unreachable store such as `Registry.saved = this` cannot expose
+  // the object, so it must not make every field count as read.
+  //
+  // This scan visits every block. If no path from entry reaches a
+  // block, its registers start with no possible values (bottom).
+  // Register writes leave that state unchanged. No register there can
+  // hold a part, so stores, throws, calls and returns add nothing to
+  // `Uses`, with `relaxed_constructor_this_escape_check` on or off.
+  //
+  // `EarlyReadFinder::visit_method` scans for field reads separately.
+  // Unless the method's name is in `allowlist_method_names`, that scan
+  // includes unreachable blocks. It counts reads that resolve to instance
+  // fields declared by the class whose constructor the check analyzes.
   Uses collect_uses() const {
     Uses uses;
     const auto* code = m_method->get_code();
@@ -585,29 +718,36 @@ class ThisObjectAnalysis final
         auto op = insn->opcode();
         const auto& srcs = insn->srcs();
         if (opcode::is_an_invoke(op)) {
-          std::vector<bool> this_args;
-          this_args.reserve(srcs.size());
+          std::vector<PartsDomain> operands;
+          operands.reserve(srcs.size());
           for (auto src : srcs) {
-            this_args.push_back(may_hold_this(env, src));
+            operands.push_back(env.get(src));
           }
-          if (std::any_of(this_args.begin(), this_args.end(),
-                          std::identity{})) {
-            uses.invokes.push_back({insn, std::move(this_args)});
+          if (std::any_of(operands.begin(), operands.end(), may_be_part)) {
+            uses.invokes.push_back({insn, std::move(operands)});
           }
-        } else if (op == OPCODE_IPUT_OBJECT || op == OPCODE_SPUT_OBJECT ||
-                   op == OPCODE_APUT_OBJECT) {
-          if (may_hold_this(env, insn->src(0))) {
+        } else if (op == OPCODE_IPUT_OBJECT) {
+          const auto& value = env.get(insn->src(0));
+          if (may_be_part(value)) {
+            const auto* field = get_part_field(insn, env.get(insn->src(1)));
+            if (field == nullptr) {
+              uses.escapes.push_back(insn);
+            } else {
+              uses.part_stores[field].join_with(keep_parts(value));
+            }
+          }
+        } else if (op == OPCODE_SPUT_OBJECT || op == OPCODE_APUT_OBJECT) {
+          if (may_be_part(env.get(insn->src(0)))) {
             uses.escapes.push_back(insn);
           }
         } else if (op == OPCODE_FILLED_NEW_ARRAY || op == OPCODE_THROW) {
-          if (std::any_of(srcs.begin(), srcs.end(),
-                          [&](reg_t src) { return may_hold_this(env, src); })) {
+          if (std::any_of(srcs.begin(), srcs.end(), [&](reg_t src) {
+                return may_be_part(env.get(src));
+              })) {
             uses.escapes.push_back(insn);
           }
         } else if (op == OPCODE_RETURN_OBJECT) {
-          if (may_hold_this(env, insn->src(0))) {
-            uses.returns.push_back(insn);
-          }
+          uses.returned.join_with(keep_parts(env.get(insn->src(0))));
         }
         analyze_instruction(insn, &env);
       }
@@ -616,17 +756,61 @@ class ThisObjectAnalysis final
   }
 
  private:
-  static bool may_hold_this(const ThisEnvironment& env, reg_t reg) {
-    auto this_info = env.get(reg).get_constant();
-    return !this_info || *this_info;
+  // Returns the field that the iput-object writes when
+  // m_relaxed_constructor_this_escape_check is set, the target is definitely a
+  // part, and the field resolves to one that a class of the app declares.
+  // Returns nullptr otherwise, which makes the store an escape. Code of
+  // external classes may read a field that an external class declares. If the
+  // check has already counted every field as read at a superclass constructor
+  // call on this path, that call alone can prevent replacing a read. The store
+  // still counts as an escape. A constructor can instead call Object() directly
+  // (L15, specbreaker.md). That call counts no field as read, so the store can
+  // be the first point that keeps a read from being replaced.
+  const DexField* get_part_field(const IRInstruction* insn,
+                                 const PartsDomain& target) const {
+    if (!m_relaxed_constructor_this_escape_check || !must_be_part(target)) {
+      return nullptr;
+    }
+    const auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
+    if (field == nullptr || field->is_external()) {
+      return nullptr;
+    }
+    return field;
+  }
+
+  // The possible results of the iget-object always include Other. With
+  // m_relaxed_constructor_this_escape_check, if `object` may be a part, the
+  // check also includes the parts recorded for the field, or every part if the
+  // field does not resolve. Without it, the check does not track parts through
+  // fields: it counts every store of a part into a field as an escape, and from
+  // that point on every field of the object under construction already counts
+  // as read.
+  PartsDomain get_loaded_parts(const IRInstruction* insn,
+                               const PartsDomain& object) const {
+    PartsDomain res(Part::Other);
+    if (!m_relaxed_constructor_this_escape_check || !may_be_part(object)) {
+      return res;
+    }
+    const auto* field = resolve_field(insn->get_field(), FieldSearch::Instance);
+    if (field == nullptr) {
+      // A store through a field that did not resolve was an escape, but the
+      // load may read a field that a store resolved to.
+      res.add(Part::This);
+      return res;
+    }
+    auto it = m_part_fields.find(field);
+    if (it != m_part_fields.end()) {
+      res.join_with(it->second);
+    }
+    return res;
   }
 
   void analyze_instruction(IRInstruction* insn, ThisEnvironment* env) const {
     auto default_case = [&]() {
       if (insn->has_dest()) {
-        env->set(insn->dest(), ThisDomain(false));
+        env->set(insn->dest(), PartsDomain(Part::Other));
       } else if (insn->has_move_result_any()) {
-        env->set(RESULT_REGISTER, ThisDomain(false));
+        env->set(RESULT_REGISTER, PartsDomain(Part::Other));
       }
     };
     switch (insn->opcode()) {
@@ -635,11 +819,10 @@ class ThisObjectAnalysis final
       break;
     }
     case IOPCODE_LOAD_PARAM_OBJECT: {
-      if (m_this_param_regs.contains(insn->dest())) {
-        env->set(insn->dest(), ThisDomain(true));
-      } else {
-        env->set(insn->dest(), ThisDomain(false));
-      }
+      auto it = m_param_parts.find(insn->dest());
+      env->set(insn->dest(), it == m_param_parts.end()
+                                 ? PartsDomain(Part::Other)
+                                 : it->second);
       break;
     }
     case OPCODE_CHECK_CAST: {
@@ -651,28 +834,41 @@ class ThisObjectAnalysis final
       env->set(insn->dest(), env->get(RESULT_REGISTER));
       break;
     }
+    case OPCODE_IGET_OBJECT: {
+      env->set(RESULT_REGISTER, get_loaded_parts(insn, env->get(insn->src(0))));
+      break;
+    }
     default: {
       // The result of an invoke-custom or invoke-polymorphic is not tracked:
       // EarlyReadFinder counts such a call that may receive "this" as a read
       // of every field, so its result needs no tracking.
-      if (opcode::is_a_method_invoke(insn->opcode()) &&
-          std::any_of(insn->srcs().begin(), insn->srcs().end(),
-                      [&](reg_t src) { return may_hold_this(*env, src); })) {
-        const bool may_return_this =
-            m_return_summaries.may_return_this(insn, m_method);
-        if (may_return_this) {
-          env->set(RESULT_REGISTER, ThisDomain::top());
-          break;
-        }
+      if (!opcode::is_a_method_invoke(insn->opcode())) {
+        default_case();
+        break;
       }
-      default_case();
+      analyze_invoke(insn, env);
       break;
     }
     }
   }
 
+  void analyze_invoke(IRInstruction* insn, ThisEnvironment* env) const {
+    PartsDomain result(Part::Other);
+    if (std::any_of(insn->srcs().begin(), insn->srcs().end(),
+                    [&](reg_t src) { return may_be_part(env->get(src)); })) {
+      const bool may_return_this =
+          m_return_summaries.may_return_this(insn, m_method);
+      if (may_return_this) {
+        result.add(Part::This);
+      }
+    }
+    env->set(RESULT_REGISTER, std::move(result));
+  }
+
   const DexMethod* m_method;
-  const UnorderedSet<reg_t> m_this_param_regs;
+  const UnorderedMap<reg_t, PartsDomain> m_param_parts;
+  const PartFields& m_part_fields;
+  const bool m_relaxed_constructor_this_escape_check;
   ReturnSummaries& m_return_summaries;
 };
 
@@ -767,16 +963,22 @@ bool ReturnSummaries::summarize(const DexMethod* method) {
     auto it = m_latest.find(method);
     return it != m_latest.end() && it->second;
   }
-  auto this_param_regs = get_this_param_regs(method, m_this_types);
+  std::vector<PartsDomain> params(
+      method->get_proto()->get_args()->size() + (is_static(method) ? 0 : 1),
+      PartsDomain{Part::This, Part::Other});
+  auto param_parts = get_param_parts(method, params, m_this_types);
   bool res = false;
-  if (!this_param_regs.empty()) {
+  // A method with no parameter that may hold "this" cannot return it, so it
+  // needs no analysis.
+  if (receives_part(param_parts)) {
     m_computing.insert(method);
     // This recurses once per method of a call chain that passes "this" on,
     // as EarlyReadFinder::visit_method already does for the calls it follows.
     ThisObjectAnalysis fixpoint(&method->get_code()->cfg(), method,
-                                std::move(this_param_regs), *this);
+                                std::move(param_parts), m_part_fields,
+                                m_relaxed_constructor_this_escape_check, *this);
     fixpoint.run(ThisEnvironment());
-    res = !fixpoint.collect_uses().returns.empty();
+    res = fixpoint.collect_uses().returned.contains(Part::This);
     m_computing.erase(method);
   }
   auto& latest = m_latest[method];
@@ -885,22 +1087,27 @@ using Observations =
  * Finds, for each instance field of one class, the instructions of its
  * constructor at or after which code may read the field before the
  * constructor returns. A call is recorded for the fields its callees may
- * read. A store or throw of the object (check_this::ThisObjectAnalysis::Uses
- * escapes), or a call that lets code this check does not follow get the
- * object, is recorded for every field.
+ * read. An escape of a part (check_this::ThisObjectAnalysis::Uses escapes), or
+ * a call that may give a part to code this check does not follow, is recorded
+ * for every field.
  */
 class EarlyReadFinder {
  public:
   EarlyReadFinder(const DispatchTargets& dispatch_targets,
                   const AbstractTypeImplementations& impls,
                   const UnorderedSet<std::string>& allowlist_method_names,
-                  const DexClass* ifield_cls)
+                  const DexClass* ifield_cls,
+                  bool relaxed_constructor_this_escape_check)
       : m_dispatch_targets(dispatch_targets),
         m_impls(impls),
         m_allowlist_method_names(allowlist_method_names),
         m_ifield_cls(ifield_cls),
         m_this_types(dispatch_targets.this_types()),
-        m_return_summaries(dispatch_targets) {}
+        m_relaxed_constructor_this_escape_check(
+            relaxed_constructor_this_escape_check),
+        m_return_summaries(dispatch_targets,
+                           m_part_fields,
+                           relaxed_constructor_this_escape_check) {}
 
   /**
    * Visits the methods that the invoke instruction may call. Returns false
@@ -919,7 +1126,7 @@ class EarlyReadFinder {
     auto* callee = resolve_method(insn_method, opcode_to_search(insn), caller);
     const bool direct_or_static = insn->opcode() == OPCODE_INVOKE_DIRECT ||
                                   insn->opcode() == OPCODE_INVOKE_STATIC;
-    auto this_args = invoke.this_args;
+    auto operands = invoke.operands;
     // The receiver, operand 0 of a call that has one, is not the object when
     // the object cannot be an instance of the receiver's type (see
     // may_be_receiver). That type is the class of the method the call
@@ -935,14 +1142,16 @@ class EarlyReadFinder {
         callee != nullptr ? callee->get_class() : insn_method->get_class();
     if (insn->invoke_has_receiver() &&
         !check_this::may_be_receiver(m_dispatch_targets, resolved_cls)) {
-      this_args[0] = false;
+      operands[0] =
+          check_this::remove_part(operands[0], check_this::Part::This);
     }
-    if (std::none_of(this_args.begin(), this_args.end(), std::identity{})) {
+    if (std::none_of(operands.begin(), operands.end(),
+                     check_this::may_be_part)) {
       return true;
     }
     if (direct_or_static) {
       if (callee != nullptr && method::is_optimizable(callee)) {
-        return visit_method(callee, this_args);
+        return visit_method(callee, operands);
       }
       // Object() is empty, and Enum(String, int) only sets the fields `name`
       // and `ordinal` (jvm_rules.md, "Platform facts"), so neither reads a
@@ -961,39 +1170,36 @@ class EarlyReadFinder {
       // hand the object to other code, so visit_method counts every field as
       // read. Guards B01: an external superclass constructor may call an app
       // override that reads a field before the subclass constructor stores it.
-      return visit_method(callee, this_args);
+      return visit_method(callee, operands);
     }
     // Virtual, super and interface calls always have a receiver operand.
-    bool args_may_be_this =
-        std::any_of(this_args.begin() + 1, this_args.end(), std::identity{});
+    bool args_may_be_this = std::any_of(operands.begin() + 1, operands.end(),
+                                        check_this::may_be_part);
     // A callee that did not resolve makes visit_method count every field as
     // read: unknown code may read any field of the object. When an operand
-    // other than the receiver may hold the object, as in `w.observe(this)`,
-    // the receiver may be another object, so any override may run.
-    return visit_dispatch_targets(insn, callee, this_args,
+    // other than the receiver may hold a part, as in `w.observe(this)`, the
+    // receiver may be another object, so any override may run.
+    return visit_dispatch_targets(insn, callee, operands,
                                   /* any_receiver */ args_may_be_this);
   }
 
   /**
    * Observes the instance fields of ifield_cls that the method reads,
-   * directly or through its callees, when the parameters marked in this_args
-   * may hold the object. Returns false only after observe_all(), not when the
-   * reads found cover every field: until the next record(), further search
+   * directly or through its callees, when its parameters hold what `operands`
+   * says, and some of them may hold a part. Returns false only after
+   * observe_all(), not when the reads found cover every field: until the next
+   * record(), further search
    * cannot add a field.
    */
   bool visit_method(const DexMethod* method,
-                    const std::vector<bool>& this_args) {
-    // Visit a method again when a parameter not seen before may hold the
-    // object; the visit uses every parameter seen so far.
-    std::vector<bool> visited_params;
+                    const std::vector<check_this::PartsDomain>& operands) {
+    // Visit a method again only when a parameter may hold more than before.
+    std::vector<check_this::PartsDomain> visited_params;
     // Only the method's first visit since record() scans its field reads.
-    auto it = m_visited.find(method);
-    const bool first_visit =
-        it == m_visited.end() ||
-        std::none_of(it->second.begin(), it->second.end(), std::identity{});
+    const bool first_visit = m_visited.find(method) == m_visited.end();
     {
       auto& seen = m_visited[method];
-      if (!mark_params(this_args, &seen)) {
+      if (!mark_params(operands, &seen)) {
         return true;
       }
       visited_params = seen;
@@ -1011,16 +1217,18 @@ class EarlyReadFinder {
     // A name in the config exempts the methods so named only from the search
     // for field reads. Such a method may still receive the object, so it gets
     // every other check of any method: above, that Redex has code for it and
-    // may optimize it, and that it neither stores the object to the heap nor
-    // throws it; below, that its calls that may receive the object are
-    // followed.
+    // may optimize it, and that it lets no part escape (see Part); below,
+    // that its calls that may receive a part are followed.
     // TODO: Switch to a proper interprocedural fixpoint analysis.
     const bool reads_exempt = unordered_any_of(
         m_allowlist_method_names, [&](const std::string& name) {
           return method->get_name()->str() == name;
         });
     // The scan records every read of a field of ifield_cls, whatever object
-    // it reads, so a later visit with more parameters finds no other read.
+    // it reads, so the reads it finds in this method's own instructions do not
+    // depend on which parts (see Part) the parameters may hold. Scanning the
+    // method again with other parameters would find the same reads, so the
+    // scan runs only on a method's first visit since record().
     if (first_visit && !reads_exempt) {
       for (const auto& mie : InstructionIterable(method->get_code()->cfg())) {
         auto* insn = mie.insn;
@@ -1035,9 +1243,10 @@ class EarlyReadFinder {
         }
       }
     }
-    // This method neither stores the object to the heap nor throws it (see
-    // find_invokes_on_this). So of the code it runs, only the calls that may
-    // receive the object can reach the object.
+    // This method lets no part escape: it stores no part to the heap outside
+    // the fields of parts and throws none (see find_invokes_on_this). So of
+    // the code it runs, only the calls that may receive a part can reach the
+    // object.
     bool res = true;
     for (const auto& invoke : *invokes) {
       // Recursively check the methods that these calls may run.
@@ -1054,14 +1263,44 @@ class EarlyReadFinder {
    * each instance field of ifield_cls, see observations().
    */
   void visit_constructor(const DexMethod* ctor) {
+    // A load of a field from a part (see Part) yields the parts that the
+    // stores found so far put into that field. The check may find more such
+    // stores later, as in a loop that loads the field before the store that
+    // fills it. So it runs again until a run finds no new part in a field.
+    // m_part_fields never removes a recorded (field, part) pair. The input has
+    // finitely many fields, and Part has finitely many values, so eventually a
+    // run adds no pair.
+    // The check visits methods only while it follows a call in the
+    // constructor, and record() clears the visited methods after each such
+    // call, so each run starts with none. A method visited for one call can be
+    // checked again for another call or on the next run.
+    do {
+      redex_assert(m_visited.empty() && m_dispatched_on_this.empty() &&
+                   m_dispatched_on_any_receiver.empty());
+      m_found_new_parts = false;
+      m_observations.clear();
+      check_constructor(ctor);
+    } while (m_found_new_parts);
+  }
+
+  const Observations& observations() const { return m_observations; }
+
+ private:
+  void check_constructor(const DexMethod* ctor) {
     const auto& cfg = ctor->get_code()->cfg();
     check_this::ThisObjectAnalysis fixpoint(
-        &cfg, ctor, {cfg.get_first_param_instruction()->dest()},
+        &cfg, ctor,
+        check_this::get_param_parts(
+            ctor, {check_this::PartsDomain(check_this::Part::This)},
+            m_this_types),
+        m_part_fields, m_relaxed_constructor_this_escape_check,
         m_return_summaries);
     fixpoint.run(check_this::ThisEnvironment());
     auto uses = fixpoint.collect_uses();
-    // A store of this object into a field or array, or a throw of it, lets
-    // code that this check does not follow get the object and read any field.
+    record_new_parts(uses);
+    // A store of a part into the heap outside the fields of parts, or a throw
+    // of one, lets code that this check does not follow get the object and
+    // read any field.
     for (const auto* insn : uses.escapes) {
       observe_all();
       record(insn);
@@ -1076,9 +1315,39 @@ class EarlyReadFinder {
     }
   }
 
-  const Observations& observations() const { return m_observations; }
+  // Records which parts (see Part) a method may store into each field of a
+  // part. When a field gains a part, record_new_parts asks for another run of
+  // the constructor check. It also clears find_invokes_on_this's cache and
+  // m_return_summaries, which depend on the part fields: a summary computed
+  // earlier may miss a way to return the object. Only record_new_parts
+  // changes the part fields or clears either cache. If an answer survives
+  // into the next run, no field has gained a part since that answer was
+  // cached. Clearing also keeps the result independent of the order in which
+  // overrides are tried. The search over a call's overrides stops at the
+  // first one that may return the object, so which other overrides get a
+  // summary computed and cached depends on that order. Without the clear,
+  // under one order a later query could reuse a cached summary that the new
+  // facts made stale, while under another order it would compute that
+  // summary fresh.
+  // record_new_parts runs only after the analysis of a method, never while a
+  // summary is being computed. When it clears the summaries,
+  // ReturnSummaries::clear checks that no summary is in progress.
+  void record_new_parts(const check_this::ThisObjectAnalysis::Uses& uses) {
+    bool found_new_parts = false;
+    for (const auto& [field, parts] : UnorderedIterable(uses.part_stores)) {
+      auto& recorded = m_part_fields[field];
+      if (!parts.leq(recorded)) {
+        recorded.join_with(parts);
+        found_new_parts = true;
+      }
+    }
+    if (found_new_parts) {
+      m_found_new_parts = true;
+      m_invokes_on_this.clear();
+      m_return_summaries.clear();
+    }
+  }
 
- private:
   /**
    * Whether a dispatching call to the method may run the method itself, or
    * code this check does not see. An abstract method has no code: a call to
@@ -1105,25 +1374,26 @@ class EarlyReadFinder {
   }
 
   /**
-   * Visits the methods that the invoke instruction may run, for the operands
-   * marked in this_args: its callee, and the other methods that it may
-   * dispatch to on an instance of ifield_cls or, when any_receiver is set, on
-   * any receiver. The callee is skipped when the call dispatches and the
-   * callee cannot run (see may_run). Returns false
-   * only after observe_all(), not when the reads found cover every field:
-   * until the next record(), further search cannot add a field.
+   * Visits the methods that the invoke instruction may run, with operands
+   * that hold what `operands` says: its callee, and the other methods that it
+   * may dispatch to on an instance of ifield_cls or, when any_receiver is
+   * set, on any receiver. The callee is skipped when the call dispatches and
+   * the callee cannot run (see may_run). Returns false only after
+   * observe_all(), not when the reads found cover every field: until the
+   * next record(), further search cannot add a field.
    */
-  bool visit_dispatch_targets(const IRInstruction* insn,
-                              const DexMethod* callee,
-                              const std::vector<bool>& this_args,
-                              bool any_receiver) {
+  bool visit_dispatch_targets(
+      const IRInstruction* insn,
+      const DexMethod* callee,
+      const std::vector<check_this::PartsDomain>& operands,
+      bool any_receiver) {
     // When may_run(callee) is false, a dispatching call runs only the other
     // targets below, never the callee. An invoke-super does not dispatch: it
     // runs its target alone, so visit_method treats an abstract target as
     // unknown code.
     const bool keep_going =
         (DispatchTargets::dispatches(insn) && !may_run(callee)) ||
-        visit_method(callee, this_args);
+        visit_method(callee, operands);
     // When visit_method returns false, observe_all() has already counted every
     // field as read, so the other targets cannot add a read, and their list
     // need not be built.
@@ -1131,20 +1401,21 @@ class EarlyReadFinder {
       return false;
     }
     // The other targets depend only on the callee and on any_receiver. They
-    // are enumerated again only when this_args marks a parameter that no
-    // earlier call since the last record() marked for the callee. Otherwise
-    // earlier calls have visited each target with these parameters, or are
-    // still visiting them and stop early only once every field counts as read.
+    // are enumerated again only when an operand may hold more than in every
+    // earlier call for the callee since the last record(). Otherwise earlier
+    // calls have visited each target with operands that hold at least as
+    // much, or are still visiting them and stop early only once every field
+    // counts as read.
     if (!DispatchTargets::dispatches(insn)) {
       return true;
     }
     auto& dispatched =
         any_receiver ? m_dispatched_on_any_receiver : m_dispatched_on_this;
-    if (!mark_params(this_args, &dispatched[callee])) {
+    if (!mark_params(operands, &dispatched[callee])) {
       return true;
     }
     for (const auto* target : get_other_targets(insn, callee, any_receiver)) {
-      if (!visit_method(target, this_args)) {
+      if (!visit_method(target, operands)) {
         return false;
       }
     }
@@ -1175,84 +1446,114 @@ class EarlyReadFinder {
       m_dispatch_targets.for_each_other_target(
           insn, callee, any_receiver,
           [&](const DexMethod* target) { it->second.push_back(target); });
+      // visit_dispatch_targets stops at the first target after which every
+      // field counts as read (observe_all). The targets visited up to then may
+      // have recorded which fields may hold a part (record_new_parts), and the
+      // rest of the check uses those records. So the targets are sorted: the
+      // override graph's order varies between runs.
+      std::sort(it->second.begin(), it->second.end(), compare_dexmethods);
     }
     return it->second;
   }
 
   /**
-   * Returns the calls in the method that may receive the object when the
-   * parameters marked in this_args may hold it. Returns std::nullopt if the
-   * method may store the object in a field or an array, or throw it: code
-   * that this check does not follow could then read it.
+   * Given the possible parts in `params` (see Part), returns the calls this
+   * method makes that may receive a part. Returns std::nullopt instead if a
+   * part may escape. A heap store outside the fields of parts could expose it
+   * to code the check does not follow. If the method throws the part, a caller
+   * could catch and store it.
    * record() clears the visited methods after each constructor instruction
    * it records, so the check may ask about a method many times; the answer is
-   * cached per method and this_args. Caching is safe: the answer depends only
-   * on the method, the class definitions Redex sees (external classes
-   * included), this_args and the summaries in m_return_summaries.
-   * The finder asks m_return_summaries only while no summary is being
-   * computed: computing a summary never calls back into the finder. So each
-   * answer comes from solved summaries, which ReturnSummaries keeps, and
-   * ReturnSummaries also keeps each dispatch_returns_this answer it computes
-   * then. An answer the finder has read therefore never changes.
+   * cached per method and params. Caching is safe: the answer depends only on
+   * the method, the class definitions Redex sees (external classes included),
+   * params, m_part_fields and the summaries in m_return_summaries. Only
+   * record_new_parts changes m_part_fields. When it adds a part to a field,
+   * it clears this cache and m_return_summaries. Computing a return summary
+   * never calls back into this function, so when this function queries
+   * ReturnSummaries, no summary is in progress and each answer is final, not
+   * a stand-in for an unfinished summary. ReturnSummaries keeps those finished
+   * summaries and dispatch_returns_this answers until the next clear, so
+   * asking again gives the same answer, and this function can reuse its
+   * cached result until then.
    */
   std::optional<std::vector<check_this::ThisInvoke>> find_invokes_on_this(
-      const DexMethod* method, const std::vector<bool>& this_args) {
+      const DexMethod* method,
+      const std::vector<check_this::PartsDomain>& params) {
     auto& answers = m_invokes_on_this[method];
     for (const auto& answer : answers) {
-      if (answer.this_args == this_args) {
+      if (answer.params == params) {
         return answer.invokes;
       }
     }
     redex_assert(method->get_code() != nullptr);
     const auto& cfg = method->get_code()->cfg();
-    UnorderedSet<reg_t> this_param_regs;
+    // This loop keeps the parts (see Part) that `params` gives each object
+    // parameter. Unlike get_param_parts, it does not drop parts that a
+    // parameter's declared type cannot hold. Keeping an extra part may add a
+    // call to follow or a possible part stored in a field. It may also make a
+    // use count as an escape, in which case every field counts as possibly
+    // read.
+    UnorderedMap<reg_t, check_this::PartsDomain> param_parts;
     size_t index = 0;
     for (const auto& mie : InstructionIterable(cfg.get_param_instructions())) {
-      // collect_uses records one entry per call operand, and this_args
-      // combines those entries over the calls that reach this method. For
+      // collect_uses records one entry per call operand, and params combines
+      // those entries over the calls that reach this method. For
       // invoke-static, Redex matches direct methods by name and prototype.
       // With separate compilation it can find a private instance method in a
       // superclass. That method loads a receiver before its arguments. The
-      // static call supplies no receiver and cannot enter that body. Its
-      // entries, one position off, can only add marks, and each extra mark
-      // only makes the check follow more calls or count more escapes. If no
-      // other call reaches the method, this_args has no entry for the
-      // trailing load, which stays unmarked.
-      if (index < this_args.size() && this_args[index]) {
-        this_param_regs.insert(mie.insn->dest());
+      // static call supplies no receiver and cannot enter that body.
+      // Joining the shifted entries cannot remove a possibility supplied
+      // by a call that can enter this method. If only the static call
+      // reaches the method, params has no entry for the last load. If
+      // that load is an object load, use Part::Other, which marks the
+      // register as holding no part of the object: no call that can enter
+      // the body supplied a value for it.
+      if (mie.insn->opcode() == IOPCODE_LOAD_PARAM_OBJECT) {
+        param_parts.emplace(
+            mie.insn->dest(),
+            index < params.size()
+                ? params[index]
+                : check_this::PartsDomain(check_this::Part::Other));
       }
       ++index;
     }
     std::optional<std::vector<check_this::ThisInvoke>> invokes =
         std::vector<check_this::ThisInvoke>();
-    if (!this_param_regs.empty()) {
+    check_this::ThisObjectAnalysis::Uses uses;
+    if (check_this::receives_part(param_parts)) {
       check_this::ThisObjectAnalysis fixpoint(
-          &cfg, method, std::move(this_param_regs), m_return_summaries);
+          &cfg, method, std::move(param_parts), m_part_fields,
+          m_relaxed_constructor_this_escape_check, m_return_summaries);
       fixpoint.run(check_this::ThisEnvironment());
-      auto uses = fixpoint.collect_uses();
+      uses = fixpoint.collect_uses();
       if (uses.escapes.empty()) {
         invokes = std::move(uses.invokes);
       } else {
         invokes = std::nullopt;
       }
     }
-    answers.push_back({this_args, invokes});
+    answers.push_back({params, invokes});
+    // Record the new parts only after caching this answer: if
+    // record_new_parts clears the cache, this answer goes too, since it was
+    // computed without those parts.
+    record_new_parts(uses);
     return invokes;
   }
 
-  // Marks in seen the parameters marked in params. Returns whether one of them
-  // was not marked before.
-  static bool mark_params(const std::vector<bool>& params,
-                          std::vector<bool>* seen) {
-    bool new_param = false;
-    seen->resize(std::max(seen->size(), params.size()));
+  // Joins what each operand may hold into seen. Returns whether seen grew.
+  static bool mark_params(const std::vector<check_this::PartsDomain>& params,
+                          std::vector<check_this::PartsDomain>* seen) {
+    bool grew = false;
+    if (seen->size() < params.size()) {
+      seen->resize(params.size(), check_this::PartsDomain::bottom());
+    }
     for (size_t i = 0; i < params.size(); ++i) {
-      if (params[i] && !(*seen)[i]) {
-        (*seen)[i] = true;
-        new_param = true;
+      if (!params[i].leq((*seen)[i])) {
+        (*seen)[i].join_with(params[i]);
+        grew = true;
       }
     }
-    return new_param;
+    return grew;
   }
 
   bool observe_all() {
@@ -1288,27 +1589,35 @@ class EarlyReadFinder {
   // The types that the object under construction may be an instance of (see
   // DispatchTargets::this_types()).
   const ThisTypes& m_this_types;
-  // Per class: every summary depends on m_this_types.
+  // Which parts each field of a part may hold (see PartFields), from every
+  // store the check has found.
+  check_this::PartFields m_part_fields;
+  // Whether the check tracks parts in fields (see check_this::Part).
+  const bool m_relaxed_constructor_this_escape_check;
+  // Whether the check found a new part in a field.
+  bool m_found_new_parts{false};
+  // Per class: every summary depends on m_this_types and m_part_fields.
   check_this::ReturnSummaries m_return_summaries;
-  // What find_invokes_on_this returned for a method when its parameters
-  // marked in this_args may hold the object.
+  // What find_invokes_on_this returned for a method when its parameters held
+  // what `params` says.
   struct InvokesOnThis {
-    std::vector<bool> this_args;
+    std::vector<check_this::PartsDomain> params;
     std::optional<std::vector<check_this::ThisInvoke>> invokes;
   };
   // For each method, find_invokes_on_this's answers. Like the rest of the
   // finder, only one thread uses them: find_early_observations builds a
   // finder per class.
   UnorderedMap<const DexMethod*, std::vector<InvokesOnThis>> m_invokes_on_this;
-  // For each visited method, the parameters it was visited with that may hold
-  // the object.
-  UnorderedMap<const DexMethod*, std::vector<bool>> m_visited;
-  // For each callee, the union of this_args over the calls for which
-  // visit_dispatch_targets has enumerated the callee's other targets on an
-  // instance of ifield_cls or a subclass.
-  UnorderedMap<const DexMethod*, std::vector<bool>> m_dispatched_on_this;
-  // The same, for the other targets on a receiver that may be another object.
-  UnorderedMap<const DexMethod*, std::vector<bool>>
+  // For each visited method, what its parameters may hold over its visits.
+  UnorderedMap<const DexMethod*, std::vector<check_this::PartsDomain>>
+      m_visited;
+  // For each callee whose other targets visit_dispatch_targets has enumerated
+  // on an instance of ifield_cls or of its subclasses, what the operands it
+  // enumerated them with may hold.
+  UnorderedMap<const DexMethod*, std::vector<check_this::PartsDomain>>
+      m_dispatched_on_this;
+  // The same, for the other targets on any receiver.
+  UnorderedMap<const DexMethod*, std::vector<check_this::PartsDomain>>
       m_dispatched_on_any_receiver;
   // For each callee, the list that get_other_targets built for calls on an
   // instance of ifield_cls or a subclass.
@@ -1407,22 +1716,25 @@ find_early_observations(const Scope& scope,
     }
   });
   AbstractTypeImplementations impls(std::move(concrete_subtypes));
-  walk::parallel::classes(relevant_classes,
-                          [&observations, &override_graph, &hierarchy, &impls,
-                           &allowlist_method_names](DexClass* cls) {
-                            auto* ctor = cls->get_ctors().front();
-                            auto* code = ctor->get_code();
-                            always_assert(code != nullptr);
-                            DispatchTargets dispatch_targets(override_graph,
-                                                             hierarchy, cls);
-                            EarlyReadFinder finder(dispatch_targets, impls,
-                                                   allowlist_method_names, cls);
-                            finder.visit_constructor(ctor);
-                            for (const auto& [field, insns] :
-                                 UnorderedIterable(finder.observations())) {
-                              observations.emplace(field, insns);
-                            }
-                          });
+  const bool relaxed_constructor_this_escape_check =
+      g_redex->relaxed_constructor_this_escape_check;
+  walk::parallel::classes(
+      relevant_classes,
+      [&observations, &override_graph, &hierarchy, &impls,
+       &allowlist_method_names,
+       relaxed_constructor_this_escape_check](DexClass* cls) {
+        auto* ctor = cls->get_ctors().front();
+        auto* code = ctor->get_code();
+        always_assert(code != nullptr);
+        DispatchTargets dispatch_targets(override_graph, hierarchy, cls);
+        EarlyReadFinder finder(dispatch_targets, impls, allowlist_method_names,
+                               cls, relaxed_constructor_this_escape_check);
+        finder.visit_constructor(ctor);
+        for (const auto& [field, insns] :
+             UnorderedIterable(finder.observations())) {
+          observations.emplace(field, insns);
+        }
+      });
   return observations;
 }
 

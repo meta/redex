@@ -286,6 +286,22 @@ struct RedexContext {
   // and IRTypeChecker build TypeInference with the same rules and must agree
   // on them.
   bool polymorphic_zero_constants{false};
+  // Whether the early-read check
+  // (constant_propagation::gather_inferable_ifields) tracks the object under
+  // construction through its own fields. When on, the check does not count a
+  // store of the object as an escape when it knows that the store targets the
+  // object under construction and the field resolves to one that a class of the
+  // app declares, as in `this.self = this`. This holds in the constructor and
+  // in the methods it calls. The check then treats loads of that field from the
+  // object as possibly yielding the object. When off, the check counts every
+  // store of the object into a field as an escape: from there on, Redex assumes
+  // that other code may read every field of the object. FinalInlinePassV2
+  // relies on L17 (specbreaker.md) for the stores a constructor makes before
+  // the first possible escape or early read. A store such as `this.self = this`
+  // gives no other code a reference, so with the option on it is not that first
+  // possible escape. redex-all and redex-opt set the option once from the
+  // config before any pass runs.
+  bool relaxed_constructor_this_escape_check{false};
   bool insert_remarks{false};
 
   bool ordering_changes_allowed() const { return m_ordering_changes_allowed; }

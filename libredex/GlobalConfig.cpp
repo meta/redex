@@ -926,6 +926,20 @@ void GlobalConfig::bind_config() {
        "read, as Android's verifiers do, so passes still know the register "
        "is null and may emit code that reads one zero both ways. When off, "
        "the first such read makes the zero an int or a reference.");
+  bind("relaxed_constructor_this_escape_check", false, bool_param,
+       "Controls how `FinalInlinePassV2` and global type analysis check "
+       "whether other code can read a field while a constructor is still "
+       "running. When on, Redex does not count a store of the object under "
+       "construction into one of its own fields as an escape (a point after "
+       "which other code may reach the object). Redex must know that the "
+       "target is the object, and a class of the app must declare the field, "
+       "as in `this.self = this`. This applies to stores in the constructor "
+       "and in the methods it calls; Redex then treats loads of that field as "
+       "possibly yielding the object. When off, Redex counts every store of "
+       "the unfinished object into a field as an escape and assumes that other "
+       "code may read any of its fields from there on. `FinalInlinePassV2` may "
+       "then keep a field read that it could replace with a constant, and "
+       "global type analysis may leave a field's type unknown.");
   bind("preserve_count_integrity", false, bool_param,
        "Use this with block-level profiles that contain execution "
        "counts. When supported rewrites copy or combine blocks, Redex "

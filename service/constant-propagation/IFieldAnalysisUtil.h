@@ -96,12 +96,24 @@ struct InferableIfields {
 // does a call that may pass the object to a method whose code Redex does not
 // know: an external or native method, an abstract method (except as described
 // below), one that does not resolve or is excluded from optimization, or the
-// target of an invoke-custom or invoke-polymorphic call. In the constructor and
-// every method it calls, a call is followed when its receiver or one of its
-// arguments may hold the object. For a virtual or interface call, Redex
-// considers the implementations that can run on the object's class and its
-// subclasses; if an argument other than the receiver may hold the object, the
-// receiver may be any object, so it also considers overrides in classes
+// target of an invoke-custom or invoke-polymorphic call. When the global option
+// `relaxed_constructor_this_escape_check` (in `RedexContext`) is on, storing
+// the object into one of its own fields, as in `this.self = this`, does not
+// make every field count as read. This applies only when the target is
+// definitely the object under construction and the field resolves to one that a
+// class of the app declares; the check then follows the object through loads of
+// that field. With the option on, a load of an unresolved field from the object
+// may also yield the object, because Redex cannot rule out that the field holds
+// it. Without the option, every store of the object into a field makes every
+// field count as read. Either way, instructions in blocks that cannot be
+// reached from a method's entry do not count as stores, throws, calls or
+// returns of the object. In the methods it follows whose field reads are not
+// exempt, Redex counts field reads even in unreachable blocks. In the
+// constructor and every method it calls, a call is followed when its receiver
+// or one of its arguments may hold the object. For a virtual or interface call,
+// Redex considers the implementations that can run on the object's class and
+// its subclasses; if an argument other than the receiver may hold the object,
+// the receiver may be any object, so it also considers overrides in classes
 // unrelated to the object's class. For direct, virtual, interface and super
 // calls, Redex tests the receiver against the class that declares the resolved
 // method or, if the call does not resolve, against the class named in the call.

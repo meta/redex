@@ -2263,6 +2263,8 @@ int main(int argc, char* argv[]) {
 
     g_redex->disable_violation_fixes = conf.disable_violation_fixes();
     g_redex->polymorphic_zero_constants = conf.polymorphic_zero_constants();
+    g_redex->relaxed_constructor_this_escape_check =
+        conf.relaxed_constructor_this_escape_check();
     g_redex->preserve_count_integrity = conf.preserve_count_integrity();
 
     if (conf.evaluate_package_name()) {

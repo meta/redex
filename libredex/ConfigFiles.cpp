@@ -1608,6 +1608,10 @@ bool ConfigFiles::polymorphic_zero_constants() const {
   return m_json.get("polymorphic_zero_constants", false);
 }
 
+bool ConfigFiles::relaxed_constructor_this_escape_check() const {
+  return m_json.get("relaxed_constructor_this_escape_check", false);
+}
+
 bool ConfigFiles::preserve_count_integrity() const {
   return m_json.get("preserve_count_integrity", false) &&
          !disable_violation_fixes();

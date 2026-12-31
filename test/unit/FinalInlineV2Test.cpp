@@ -13020,6 +13020,653 @@ TEST_F(FinalInlineTest, nativeImplementationOfAbstractCallbackBlocksInference) {
   EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
 }
 
+TEST_F(FinalInlineTest, objectStoredIntoItsOwnFieldAllowsInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Foo {
+  //   final int count;
+  //   Foo self;
+  //   Foo() { self = this; count = 7; }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  // Code can read self only through the Foo, so the store does not let code
+  // the check does not follow reach the Foo, and every read of count sees 7.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoItsOwnFieldKeepsReadByDefault) {
+  //   class Foo {
+  //     final int count;
+  //     Foo self;
+  //     Foo() { self = this; count = 7; }
+  //     static int getCount(Foo foo) { return foo.count; }
+  //   }
+  // Without relaxed_constructor_this_escape_check, the check counts
+  // `self = this` as an escape, so getCount() keeps its read of count.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoItsOwnFieldIsObservedByDefault) {
+  // Foo of objectStoredIntoItsOwnFieldAllowsInference, without getCount().
+  // Without relaxed_constructor_this_escape_check, the check lists the
+  // store `self = this` for count, and nothing else.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const Scope scope{m_cc->create()};
+  const auto stores = find_insns(ctor, OPCODE_IPUT_OBJECT);
+
+  auto observed_from = gather_observed_from(scope);
+
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")],
+            std::set<const IRInstruction*>(stores.begin(), stores.end()));
+}
+
+TEST_F(FinalInlineTest, storeOfThisInUnreachableBlockIsNotRecorded) {
+  // class Foo {
+  //   final int count;
+  //   Foo() { count = 7; }
+  // }
+  // An unreachable block in Foo() stores `this` into Registry.saved. Building
+  // a CFG removes unreachable blocks, but a pass that edits a CFG can leave
+  // one behind, so the test adds the block after building the CFG. The store
+  // cannot run, so it cannot let other code read count, with either setting
+  // of relaxed_constructor_this_escape_check.
+  std::vector<DexClass*> classes;
+  create_registry(&classes);
+  add_count_field();
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  classes.push_back(m_cc->create());
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  const auto candidates = constant_propagation::gather_constructor_only_ifields(
+      classes, local_pointers::analyze_constructors(classes, {}),
+      method::gather_method_handle_pins(classes));
+  auto& cfg = ctor->get_code()->cfg();
+  auto* unreachable = cfg.create_block();
+  unreachable->push_back(
+      (new IRInstruction(OPCODE_SPUT_OBJECT))
+          ->set_src(0, 0)
+          ->set_field(DexField::get_field("LRegistry;.saved:LFoo;")));
+  unreachable->push_back(new IRInstruction(OPCODE_RETURN_VOID));
+  const auto override_graph = method_override_graph::build_graph(classes);
+
+  for (bool relaxed : {false, true}) {
+    g_redex->relaxed_constructor_this_escape_check = relaxed;
+    const auto inferable = constant_propagation::gather_inferable_ifields(
+        classes, candidates, {}, *override_graph);
+    EXPECT_EQ(inferable.observed_from.count(
+                  DexField::get_field("LFoo;.count:I")->as_def()),
+              0u)
+        << "relaxed_constructor_this_escape_check = " << relaxed;
+    EXPECT_TRUE(
+        inferable.fields.count(DexField::get_field("LFoo;.count:I")->as_def()))
+        << "relaxed_constructor_this_escape_check = " << relaxed;
+  }
+  walk::code(classes, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
+}
+
+// The class of the two tests below:
+//   class Foo {
+//     static Foo saved;
+//     final int count;
+//     Foo() { saved = peek(this); count = 7; }
+//     static Foo peek(Foo f) { return f.missing; }
+//   }
+// Foo declares no field `missing`, so the load of `missing` does not
+// resolve. Adds the two methods; the caller adds the fields.
+DexMethod* add_peek_through_missing_field(ClassCreator* cc) {
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-static (v0) "LFoo;.peek:(LFoo;)LFoo;")
+       (move-result-object v1)
+       (sput-object v1 "LFoo;.saved:LFoo;")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  cc->add_method(ctor);
+  cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.peek:(LFoo;)LFoo;"
+      ((load-param-object v0)
+       (iget-object v0 "LFoo;.missing:LFoo;")
+       (move-result-pseudo-object v1)
+       (return-object v1)))
+  )"));
+  return ctor;
+}
+
+TEST_F(FinalInlineTest, unresolvedLoadMakesStaticStoreAnEscape) {
+  // With relaxed_constructor_this_escape_check, the check follows the Foo
+  // through loads of its fields. The load of `missing` does not resolve, so the
+  // check cannot rule out that it reads a field that holds the Foo. It
+  // therefore treats the result of peek() as possibly the Foo and counts
+  // `saved = peek(this)` as an escape.
+  g_redex->relaxed_constructor_this_escape_check = true;
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:LFoo;", m_cc.get());
+  auto* ctor = add_peek_through_missing_field(m_cc.get());
+  const Scope scope{m_cc->create()};
+  const auto escapes = find_insns(ctor, OPCODE_SPUT_OBJECT);
+
+  auto observed_from = gather_observed_from(scope);
+
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")],
+            std::set<const IRInstruction*>(escapes.begin(), escapes.end()));
+}
+
+TEST_F(FinalInlineTest, unresolvedLoadDoesNotMakeStaticStoreAnEscapeByDefault) {
+  // Without relaxed_constructor_this_escape_check, the check counts every store
+  // of the Foo into a field as an escape, so it does not follow the Foo through
+  // fields and does not treat the result of peek() as the Foo. It records no
+  // escape at `saved = peek(this)`, and nothing is listed for count.
+  add_count_field();
+  create_field_with_zero_value("LFoo;.saved:LFoo;", m_cc.get());
+  add_peek_through_missing_field(m_cc.get());
+  const Scope scope{m_cc->create()};
+
+  auto observed_from = gather_observed_from(scope);
+
+  EXPECT_FALSE(observed_from.count(DexField::get_field("LFoo;.count:I")));
+}
+
+TEST_F(FinalInlineTest, objectReadBackBeforeItsStoreInLoopBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Foo {
+  //   final int count;
+  //   Foo self;
+  //   Foo() {
+  //     for (int i = 0; i < 2; i++) {
+  //       if (self != null) self.observe();  // reads count while it is 0
+  //       self = this;
+  //     }
+  //     count = 7;
+  //   }
+  //   void observe() { observed = count; }
+  // }
+  // The load of self comes before the store that puts the Foo there in the
+  // code, but runs after it in the loop's second iteration.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (const v3 0)
+       (const v4 2)
+       (:loop)
+       (if-ge v3 v4 :done)
+       (iget-object v0 "LFoo;.self:LFoo;")
+       (move-result-pseudo-object v1)
+       (if-eqz v1 :store)
+       (invoke-virtual (v1) "LFoo;.observe:()V")
+       (:store)
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (add-int/lit v3 v3 1)
+       (goto :loop)
+       (:done)
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* observe = assembler::method_from_string(R"(
+    (method (public) "LFoo;.observe:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectReturnedFromItsOwnFieldBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Foo {
+  //   final int count;
+  //   Foo self;
+  //   Foo() { self = this; self().observe(); count = 7; }
+  //   private Foo self() { return self; }
+  //   void observe() { observed = count; }  // reads count while it is 0
+  // }
+  // self() returns the Foo, which it loads from the field self.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (invoke-direct (v0) "LFoo;.self:()LFoo;")
+       (move-result-object v1)
+       (invoke-virtual (v1) "LFoo;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_self = assembler::method_from_string(R"(
+    (method (private) "LFoo;.self:()LFoo;"
+      ((load-param-object v0)
+       (iget-object v0 "LFoo;.self:LFoo;")
+       (move-result-pseudo-object v1)
+       (return-object v1)))
+  )");
+  m_cc->add_method(foo_self);
+  auto* observe = assembler::method_from_string(R"(
+    (method (public) "LFoo;.observe:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoExistingObjectBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Box {
+  //   static Box LAST;
+  //   static int seen;
+  //   Foo owner;
+  //   static void poll() { seen = LAST.owner.count; }  // sees 0
+  // }
+  // class Foo {
+  //   final int count;
+  //   Foo() { Box.LAST.owner = this; Box.poll(); count = 7; }
+  // }
+  // When Box.LAST already refers to a Box, poll() reaches the new Foo through
+  // LAST.owner and reads count while it is still 0. Box.LAST is no part of
+  // the Foo, so storing the Foo into its field is an escape, as in
+  // button.listener = this.
+  auto* box_type = DexType::make_type("LBox;");
+  ClassCreator box_cc(box_type);
+  box_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LBox;.LAST:LBox;", &box_cc);
+  create_field_with_zero_value("LBox;.seen:I", &box_cc);
+  auto* owner_ref = DexField::make_field("LBox;.owner:LFoo;");
+  auto* owner_field = owner_ref->make_concrete(ACC_PUBLIC);
+  box_cc.add_field(owner_field);
+  auto* poll = assembler::method_from_string(R"(
+    (method (public static) "LBox;.poll:()V"
+      ((sget-object "LBox;.LAST:LBox;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LBox;.owner:LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v2)
+       (sput v2 "LBox;.seen:I")
+       (return-void)))
+  )");
+  box_cc.add_method(poll);
+  auto* box = box_cc.create();
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (sget-object "LBox;.LAST:LBox;")
+       (move-result-pseudo-object v1)
+       (iput-object v0 v1 "LBox;.owner:LFoo;")
+       (invoke-static () "LBox;.poll:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(poll->get_code());
+
+  run({box, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(poll->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoMaybeExistingObjectBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Holder {
+  //   static Foo EXISTING;
+  //   static int seen;
+  //   static void poll() {
+  //     if (EXISTING != null) seen = EXISTING.self.count;
+  //   }
+  // }
+  // class Foo {
+  //   final int count;
+  //   Foo self;
+  //   Foo(boolean flag) {
+  //     (flag ? this : Holder.EXISTING).self = this;
+  //     Holder.poll();
+  //     count = 7;
+  //   }
+  // }
+  // After `Holder.EXISTING = new Foo(true); new Foo(false);`, the second
+  // constructor stores the new Foo into the first Foo's self field. poll()
+  // then reads the new Foo's count while it is still 0. The target may be
+  // the Foo or Holder.EXISTING, so the store may put the new Foo into an
+  // object that already exists: an escape.
+  auto* holder_type = DexType::make_type("LHolder;");
+  ClassCreator holder_cc(holder_type);
+  holder_cc.set_super(type::java_lang_Object());
+  create_field_with_zero_value("LHolder;.EXISTING:LFoo;", &holder_cc);
+  create_field_with_zero_value("LHolder;.seen:I", &holder_cc);
+  auto* poll = assembler::method_from_string(R"(
+    (method (public static) "LHolder;.poll:()V"
+      ((sget-object "LHolder;.EXISTING:LFoo;")
+       (move-result-pseudo-object v0)
+       (if-eqz v0 :done)
+       (iget-object v0 "LFoo;.self:LFoo;")
+       (move-result-pseudo-object v1)
+       (iget v1 "LFoo;.count:I")
+       (move-result-pseudo v2)
+       (sput v2 "LHolder;.seen:I")
+       (:done)
+       (return-void)))
+  )");
+  holder_cc.add_method(poll);
+  auto* holder = holder_cc.create();
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;", ACC_PUBLIC);
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(Z)V"
+      ((load-param-object v0)
+       (load-param v1)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (move-object v2 v0)
+       (if-nez v1 :store)
+       (sget-object "LHolder;.EXISTING:LFoo;")
+       (move-result-pseudo-object v2)
+       (:store)
+       (iput-object v0 v2 "LFoo;.self:LFoo;")
+       (invoke-static () "LHolder;.poll:()V")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(poll->get_code());
+
+  run({holder, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(poll->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoExternalFieldBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // public class ExtTagged {  // external
+  //   public Object tag;
+  //   public ExtTagged() {}
+  // }
+  // class Foo extends ExtTagged {
+  //   final int count;
+  //   Foo() { super(); tag = this; count = 7; }
+  //   static int getCount(Foo foo) { return foo.count; }
+  // }
+  // External code may read the Foo stored in ExtTagged.tag. Foo() first
+  // passes `this` to ExtTagged(), whose code Redex cannot inspect. That call
+  // alone keeps the read of count in getCount().
+  // objectStoredIntoExternalFieldIsObserved checks that `tag = this` is also
+  // recorded for count.
+  auto* ext_type = DexType::make_type("LExtTagged;");
+  ClassCreator ext_cc(ext_type);
+  ext_cc.set_super(type::java_lang_Object());
+  ext_cc.set_external();
+  add_external_method(&ext_cc, "LExtTagged;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  auto* tag_ref = DexField::make_field("LExtTagged;.tag:Ljava/lang/Object;");
+  auto* tag = dynamic_cast<DexField*>(tag_ref);
+  tag->set_access(ACC_PUBLIC);
+  tag->set_external();
+  ext_cc.add_field(tag);
+  auto* ext = ext_cc.create();
+  m_cc->set_super(ext->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtTagged;.<init>:()V")
+       (iput-object v0 v0 "LExtTagged;.tag:Ljava/lang/Object;")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoExternalFieldIsObserved) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // The classes of objectStoredIntoExternalFieldBlocksInference:
+  //   public class ExtTagged { public Object tag; public ExtTagged() {} }
+  //   class Foo extends ExtTagged {
+  //     final int count;
+  //     Foo() { super(); tag = this; count = 7; }
+  //   }
+  // Foo() calls ExtTagged() before storing `this` in the external field tag.
+  // The check treats both instructions as possible escapes. Its entries for
+  // count must be exactly that call and that store.
+  auto* ext_type = DexType::make_type("LExtTagged;");
+  ClassCreator ext_cc(ext_type);
+  ext_cc.set_super(type::java_lang_Object());
+  ext_cc.set_external();
+  add_external_method(&ext_cc, "LExtTagged;.<init>:()V",
+                      ACC_PUBLIC | ACC_CONSTRUCTOR, /* is_virtual */ false);
+  auto* tag_ref = DexField::make_field("LExtTagged;.tag:Ljava/lang/Object;");
+  auto* tag = dynamic_cast<DexField*>(tag_ref);
+  tag->set_access(ACC_PUBLIC);
+  tag->set_external();
+  ext_cc.add_field(tag);
+  auto* ext = ext_cc.create();
+  m_cc->set_super(ext->get_type());
+  add_count_field();
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtTagged;.<init>:()V")
+       (iput-object v0 v0 "LExtTagged;.tag:Ljava/lang/Object;")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const Scope scope{m_cc->create()};
+  const auto calls = find_insns(ctor, OPCODE_INVOKE_DIRECT);
+  const auto stores = find_insns(ctor, OPCODE_IPUT_OBJECT);
+
+  auto observed_from = gather_observed_from(scope);
+
+  std::set<const IRInstruction*> expected(calls.begin(), calls.end());
+  expected.insert(stores.begin(), stores.end());
+  EXPECT_EQ(observed_from[DexField::get_field("LFoo;.count:I")], expected);
+}
+
+TEST_F(FinalInlineTest, objectStoredIntoItsOwnFieldByCalleeBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // class Foo {
+  //   static int observed;
+  //   final int count;
+  //   Foo self;
+  //   Foo() { initSelf(); self.observe(); count = 7; }
+  //   private void initSelf() { self = this; }
+  //   void observe() { observed = count; }  // sees 0
+  // }
+  // The store into self happens in a method the constructor calls, and the
+  // later load of self yields the Foo.
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-direct (v0) "LFoo;.initSelf:()V")
+       (iget-object v0 "LFoo;.self:LFoo;")
+       (move-result-pseudo-object v1)
+       (invoke-virtual (v1) "LFoo;.observe:()V")
+       (const v2 7)
+       (iput v2 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_init_self = assembler::method_from_string(R"(
+    (method (private) "LFoo;.initSelf:()V"
+      ((load-param-object v0)
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_init_self);
+  auto* observe = assembler::method_from_string(R"(
+    (method (public) "LFoo;.observe:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(observe);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(observe->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(observe->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       objectStoredIntoItsOwnFieldAfterPublishingConstructorBlocksInference) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // final class Foo extends ExtBase {
+  //   static int seen;
+  //   final int count;
+  //   Foo self;
+  //   Foo() { super(); self = this; inspect(); count = 7; }
+  //   static void inspect() { seen = ((Foo) ExtBase.last).self.count; }
+  // }
+  // ExtBase() stores the Foo in ExtBase.last, so inspect() reaches self, and
+  // the Foo through it, although it receives no part of the Foo. The store
+  // into self is no escape, but the call of ExtBase() is one: every field
+  // counts as read from there on, before count is 7.
+  auto* base = create_publishing_base();
+  m_cc->set_super(base->get_type());
+  m_cc->set_access(ACC_PUBLIC | ACC_FINAL);
+  add_count_field();
+  add_instance_field("LFoo;.self:LFoo;");
+  create_field_with_zero_value("LFoo;.seen:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LExtBase;.<init>:()V")
+       (iput-object v0 v0 "LFoo;.self:LFoo;")
+       (invoke-static () "LFoo;.inspect:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* inspect = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.inspect:()V"
+      ((sget-object "LExtBase;.last:LExtBase;")
+       (move-result-pseudo-object v0)
+       (check-cast v0 "LFoo;")
+       (move-result-pseudo-object v0)
+       (iget-object v0 "LFoo;.self:LFoo;")
+       (move-result-pseudo-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.seen:I")
+       (return-void)))
+  )");
+  m_cc->add_method(inspect);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(inspect->get_code());
+
+  run({cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(inspect->get_code()), original);
+}
+
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {
   // Java-like code where Foo's superclass is missing from the input, so the
   // input does not show that a Foo is an Object:
@@ -13145,4 +13792,151 @@ TEST_F(FinalInlineTest, objectReturnWithMissingSuperclassBlocksInference) {
   run({helper, foo}, nullptr);
 
   EXPECT_EQ(assembler::to_s_expr(read->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, earlyReadsDoNotDependOnOverrideOrder) {
+  g_redex->relaxed_constructor_this_escape_check = true;
+  // Java-like code:
+  //   class P { Foo pick(Foo f) { return null; } }
+  //   class V extends P { Foo pick(Foo f) { return f.a; } }
+  //   class Y extends P { Foo pick(Foo f) { return f; } }
+  //   class Foo {
+  //     static Foo saved;
+  //     final int count;
+  //     Foo a;
+  //     Foo b;
+  //     Foo(P p, V v) {
+  //       saved = b;
+  //       a = this;
+  //       count = 7;
+  //       p.pick(this);
+  //       work(this, v);
+  //     }
+  //     static void work(Foo f, V v) { saved = v.pick(f); fill(f); }
+  //     static void fill(Foo f) { f.b = f; }
+  //   }
+  // At p.pick(this), the search over P.pick's overrides can stop at Y.pick,
+  // which returns f. If it tries V.pick first, it summarizes V.pick before
+  // the check records that `a` may hold `this`: record_new_parts runs only
+  // after the constructor's analysis. That first-run summary says V.pick
+  // cannot return the object. Once the check records `a = this`, the answer is
+  // stale. Reusing it while analyzing work() would hide the escape at
+  // `saved = v.pick(f)`. The check would then follow fill() and learn that b
+  // may hold `this`. On the next run it would flag `saved = b`. Clearing the
+  // summaries makes both orders report the same number of constructor
+  // instructions for `count`.
+  auto make_picker = [](const char* name, DexType* super, const char* body) {
+    ClassCreator cc(DexType::make_type(name));
+    cc.set_super(super);
+    auto* method = assembler::method_from_string(body);
+    cc.add_method(method);
+    return std::pair{cc.create(), method};
+  };
+  auto [p, pick] = make_picker("LP;", type::java_lang_Object(), R"(
+    (method (public) "LP;.pick:(LFoo;)LFoo;"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (const v2 0)
+       (return-object v2)))
+  )");
+  auto [v, via] = make_picker("LV;", p->get_type(), R"(
+    (method (public) "LV;.pick:(LFoo;)LFoo;"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (iget-object v1 "LFoo;.a:LFoo;")
+       (move-result-pseudo-object v2)
+       (return-object v2)))
+  )");
+  auto [y, yes] = make_picker("LY;", p->get_type(), R"(
+    (method (public) "LY;.pick:(LFoo;)LFoo;"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (return-object v1)))
+  )");
+  auto* count = DexField::make_field("LFoo;.count:I")
+                    ->make_concrete(ACC_PUBLIC | ACC_FINAL);
+  m_cc->add_field(count);
+  add_instance_field("LFoo;.a:LFoo;", ACC_PUBLIC);
+  add_instance_field("LFoo;.b:LFoo;", ACC_PUBLIC);
+  create_field_with_zero_value("LFoo;.saved:LFoo;", m_cc.get());
+  auto* ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:(LP;LV;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (load-param-object v2)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (iget-object v0 "LFoo;.b:LFoo;")
+       (move-result-pseudo-object v3)
+       (sput-object v3 "LFoo;.saved:LFoo;")
+       (iput-object v0 v0 "LFoo;.a:LFoo;")
+       (const v3 7)
+       (iput v3 v0 "LFoo;.count:I")
+       (invoke-virtual (v1 v0) "LP;.pick:(LFoo;)LFoo;")
+       (invoke-static (v0 v2) "LFoo;.work:(LFoo;LV;)V")
+       (return-void)))
+  )");
+  m_cc->add_method(ctor);
+  const auto work_calls = find_insns(ctor, OPCODE_INVOKE_STATIC);
+  const auto self_stores = find_insns(ctor, OPCODE_IPUT_OBJECT);
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.work:(LFoo;LV;)V"
+      ((load-param-object v0)
+       (load-param-object v1)
+       (invoke-virtual (v1 v0) "LV;.pick:(LFoo;)LFoo;")
+       (move-result-object v2)
+       (sput-object v2 "LFoo;.saved:LFoo;")
+       (invoke-static (v0) "LFoo;.fill:(LFoo;)V")
+       (return-void)))
+  )"));
+  m_cc->add_method(assembler::method_from_string(R"(
+    (method (public static) "LFoo;.fill:(LFoo;)V"
+      ((load-param-object v0)
+       (iput-object v0 v0 "LFoo;.b:LFoo;")
+       (return-void)))
+  )"));
+  const Scope scope{p, v, y, m_cc->create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  // Builds an override graph that adds `overrides`, in order, as overrides of
+  // P.pick, and returns the constructor instructions that observed_from lists
+  // for `count`.
+  auto observed_for_count = [&](std::initializer_list<DexMethod*> overrides) {
+    method_override_graph::Graph graph;
+    for (auto* override_method : overrides) {
+      graph.add_edge(pick, override_method);
+    }
+    auto result = constant_propagation::gather_inferable_ifields(scope, {count},
+                                                                 {}, graph);
+    auto it = result.observed_from.find(count);
+    return it == result.observed_from.end()
+               ? std::set<const IRInstruction*>()
+               : std::set<const IRInstruction*>(it->second.begin(),
+                                                it->second.end());
+  };
+  EXPECT_EQ(observed_for_count({via, yes}).size(),
+            observed_for_count({yes, via}).size());
+  // This graph lists only V.pick as an override of P.pick, so there is no
+  // order of overrides to vary. The first run summarizes V.pick before
+  // record_new_parts records that `a` may hold `this`, so that summary says
+  // V.pick cannot return the object. Clearing the summaries when `a` is
+  // recorded lets work()'s check find the escape at `saved = v.pick(f)`, so
+  // the call of work() is the only instruction listed for `count`. A stale
+  // summary would hide that escape; the check would then follow fill(),
+  // learn that `b` may hold `this`, and flag `saved = b` on the next run.
+  EXPECT_EQ(
+      observed_for_count({via}),
+      std::set<const IRInstruction*>(work_calls.begin(), work_calls.end()));
+  // Without relaxed_constructor_this_escape_check, the check counts
+  // `a = this` as an escape, and also `f.b = f` in fill(), which work()
+  // calls. It does not follow `this` through `a`, so it does not treat the
+  // result of V.pick as `this`. For all three override graphs, the check lists
+  // the same two instructions for `count`: the store into `a` and the call of
+  // work().
+  g_redex->relaxed_constructor_this_escape_check = false;
+  std::set<const IRInstruction*> expected_by_default(work_calls.begin(),
+                                                     work_calls.end());
+  expected_by_default.insert(self_stores.begin(), self_stores.end());
+  EXPECT_EQ(observed_for_count({via, yes}), expected_by_default);
+  EXPECT_EQ(observed_for_count({yes, via}), expected_by_default);
+  EXPECT_EQ(observed_for_count({via}), expected_by_default);
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.clear_cfg(); });
 }

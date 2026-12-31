@@ -236,6 +236,8 @@ int main(int argc, char* argv[]) {
   ConfigFiles conf(config_data, args.output_ir_dir);
   conf.parse_global_config();
   g_redex->polymorphic_zero_constants = conf.polymorphic_zero_constants();
+  g_redex->relaxed_constructor_this_escape_check =
+      conf.relaxed_constructor_this_escape_check();
 
   const auto& passes = PassRegistry::get().get_passes();
   PassManager manager(passes, conf, args.redex_options);

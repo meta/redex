@@ -466,6 +466,11 @@ struct ConfigFiles {
 
   bool disable_violation_fixes() const;
   bool polymorphic_zero_constants() const;
+  // The config's `relaxed_constructor_this_escape_check`, false when unset.
+  // redex-all and redex-opt copy it into `RedexContext`, where the early-read
+  // check reads it. The comment on that `RedexContext` field describes what
+  // the option changes.
+  bool relaxed_constructor_this_escape_check() const;
 
   // Whether `preserve_count_integrity` is set and `disable_violation_fixes` is
   // not: `disable_violation_fixes` turns count-integrity handling off with the

@@ -421,6 +421,27 @@ void TypedefAnnoChecker::check_instruction(IRInstruction* insn) {
   }
 }
 
+bool TypedefAnnoChecker::is_input_value_of_graphql_enum(
+    const DexType* annotation, IRInstruction* invoke) const {
+  auto reads_output_enum_of = [&](IRInstruction* insn) {
+    auto type = m_envs->find(insn)->second.get_dex_type(insn->src(0));
+    return type && is_graphql_input_typedef_of(annotation, *type);
+  };
+  if (reads_output_enum_of(invoke)) {
+    return true;
+  }
+  auto defs = m_ud_chains->find(live_range::Use{invoke, 0});
+  if (defs == m_ud_chains->end() || defs->second.empty()) {
+    return false;
+  }
+  for (IRInstruction* def : defs->second) {
+    if (def->opcode() != OPCODE_CHECK_CAST || !reads_output_enum_of(def)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::optional<std::string> TypedefAnnoChecker::check_typedef_value(
     const std::optional<const DexType*>& annotation,
     IRInstruction* insn,
@@ -543,14 +564,10 @@ std::optional<std::string> TypedefAnnoChecker::check_typedef_value(
       if (def_method == nullptr || should_skip_method(def_method)) {
         break;
       }
-      // The method ref erases the argument to `Enum`, so its class comes from
-      // type inference.
       if (def->opcode() == OPCODE_INVOKE_STATIC &&
-          def_method == DexMethod::get_method(GRAPHQL_INPUT_VALUE_OR_NULL)) {
-        auto arg_type = m_envs->find(def)->second.get_dex_type(def->src(0));
-        if (arg_type && is_graphql_input_typedef_of(*annotation, *arg_type)) {
-          break;
-        }
+          def_method == DexMethod::get_method(GRAPHQL_INPUT_VALUE_OR_NULL) &&
+          is_input_value_of_graphql_enum(*annotation, def)) {
+        break;
       }
       auto callees = resolve_callees(def_method);
       for (const DexMethod* callee : UnorderedIterable(callees)) {

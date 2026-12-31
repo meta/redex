@@ -167,6 +167,14 @@ class TypedefAnnoChecker {
       IRInstruction* insn,
       src_index_t src);
 
+  // Whether `invoke`, a call of `EnumInputValues.inputValueOrNull`, reads the
+  // output enum whose input typedef is `annotation`. The method ref erases the
+  // argument to `Enum`, so its class comes from type inference. kotlinc casts
+  // the argument to `Enum` before the call, so when every def of the argument
+  // is such a `check-cast`, the class is the one of the value each cast reads.
+  bool is_input_value_of_graphql_enum(const DexType* annotation,
+                                      IRInstruction* invoke) const;
+
   void add_error(const std::string& error);
   std::string format_source_loc(const IRInstruction* insn) const;
 

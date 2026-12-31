@@ -490,6 +490,12 @@ class ReturnSummaries {
   // in the same round.
   bool summarize(const DexMethod* method);
 
+  // Whether a target other than the callee that insn may dispatch to, on any
+  // receiver, may return "this" (see DispatchTargets::for_each_other_target).
+  // False when the callee is nullptr or insn does not dispatch.
+  bool dispatch_returns_this(const IRInstruction* insn,
+                             const DexMethod* callee);
+
   const DispatchTargets& m_dispatch_targets;
   const ThisTypes& m_this_types;
   // The solved summaries.
@@ -505,6 +511,12 @@ class ReturnSummaries {
   bool m_read_unfinished{false};
   // Whether the round changed a summary.
   bool m_changed{false};
+  // For each callee, dispatch_returns_this's answer. Computing it may read
+  // the summary of every other method that a call to the callee may run on
+  // any receiver, and many calls resolve to the same callee. Only an answer
+  // whose computation starts while no summary is being computed is kept:
+  // every summary it reads is then solved, so the answer never changes.
+  UnorderedMap<const DexMethod*, bool> m_dispatch_returns_this;
 };
 
 /**
@@ -671,7 +683,26 @@ bool ReturnSummaries::may_return_this(const IRInstruction* insn,
     return false;
   }
   const auto* callee = resolve_invoke_method(insn, caller);
-  bool res = returns_this(callee);
+  const bool callee_returns_this = returns_this(callee);
+  if (callee_returns_this) {
+    return true;
+  }
+  const bool other_target_returns_this = dispatch_returns_this(insn, callee);
+  return other_target_returns_this;
+}
+
+bool ReturnSummaries::dispatch_returns_this(const IRInstruction* insn,
+                                            const DexMethod* callee) {
+  if (callee == nullptr || !DispatchTargets::dispatches(insn)) {
+    return false;
+  }
+  auto it = m_dispatch_returns_this.find(callee);
+  if (it != m_dispatch_returns_this.end()) {
+    return it->second;
+  }
+  // While a summary is being computed, the targets' summaries may still change.
+  const bool solving = !m_computing.empty();
+  bool res = false;
   // "this" may be an argument rather than the receiver, so the receiver
   // may be any object.
   m_dispatch_targets.for_each_other_target(
@@ -682,6 +713,9 @@ bool ReturnSummaries::may_return_this(const IRInstruction* insn,
         const bool target_returns_this = returns_this(target);
         res = target_returns_this;
       });
+  if (!solving) {
+    m_dispatch_returns_this.emplace(callee, res);
+  }
   return res;
 }
 
@@ -1087,26 +1121,62 @@ class EarlyReadFinder {
     // targets below, never the callee. An invoke-super does not dispatch: it
     // runs its target alone, so visit_method treats an abstract target as
     // unknown code.
-    bool keep_going = (DispatchTargets::dispatches(insn) && !may_run(callee)) ||
-                      visit_method(callee, this_args);
+    const bool keep_going =
+        (DispatchTargets::dispatches(insn) && !may_run(callee)) ||
+        visit_method(callee, this_args);
+    // When visit_method returns false, observe_all() has already counted every
+    // field as read, so the other targets cannot add a read, and their list
+    // need not be built.
+    if (!keep_going) {
+      return false;
+    }
     // The other targets depend only on the callee and on any_receiver. They
     // are enumerated again only when this_args marks a parameter that no
     // earlier call since the last record() marked for the callee. Otherwise
     // earlier calls have visited each target with these parameters, or are
     // still visiting them and stop early only once every field counts as read.
     if (!DispatchTargets::dispatches(insn)) {
-      return keep_going;
+      return true;
     }
     auto& dispatched =
         any_receiver ? m_dispatched_on_any_receiver : m_dispatched_on_this;
     if (!mark_params(this_args, &dispatched[callee])) {
-      return keep_going;
+      return true;
     }
-    m_dispatch_targets.for_each_other_target(
-        insn, callee, any_receiver, [&](const DexMethod* target) {
-          keep_going = keep_going && visit_method(target, this_args);
-        });
-    return keep_going;
+    for (const auto* target : get_other_targets(insn, callee, any_receiver)) {
+      if (!visit_method(target, this_args)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The other targets that insn, a dispatching call to the callee, may run (see
+   * DispatchTargets::for_each_other_target). For a dispatching call they depend
+   * only on the callee and any_receiver. Suppose `other` has type `Base` and
+   * `Base.check` is an empty app method that Redex may optimize, so visiting it
+   * adds no read and does not stop the search. In `other.check(this)`, `other`
+   * can be any `Base`. It need not be the object under construction.
+   * visit_invoke sets any_receiver because `this` is passed as an argument
+   * other than the receiver. The list then includes every non-abstract override
+   * of `Base.check` in the override graph. Each time record() records a call in
+   * the constructor or a point where the object escapes, it forgets which
+   * methods the finder visited, so a later call in the constructor can lead to
+   * the same callee again. The finder therefore builds each list once and keeps
+   * it.
+   */
+  const std::vector<const DexMethod*>& get_other_targets(
+      const IRInstruction* insn, const DexMethod* callee, bool any_receiver) {
+    auto& other_targets = any_receiver ? m_other_targets_on_any_receiver
+                                       : m_other_targets_on_this;
+    auto [it, inserted] = other_targets.try_emplace(callee);
+    if (inserted) {
+      m_dispatch_targets.for_each_other_target(
+          insn, callee, any_receiver,
+          [&](const DexMethod* target) { it->second.push_back(target); });
+    }
+    return it->second;
   }
 
   /**
@@ -1119,9 +1189,11 @@ class EarlyReadFinder {
    * cached per method and this_args. Caching is safe: the answer depends only
    * on the method, the class definitions Redex sees (external classes
    * included), this_args and the summaries in m_return_summaries.
-   * m_return_summaries only gains summaries. Computing one never calls back
-   * into the finder, so the finder reads only finished summaries, which
-   * ReturnSummaries keeps and never recomputes.
+   * The finder asks m_return_summaries only while no summary is being
+   * computed: computing a summary never calls back into the finder. So each
+   * answer comes from solved summaries, which ReturnSummaries keeps, and
+   * ReturnSummaries also keeps each dispatch_returns_this answer it computes
+   * then. An answer the finder has read therefore never changes.
    */
   std::optional<std::vector<check_this::ThisInvoke>> find_invokes_on_this(
       const DexMethod* method, const std::vector<bool>& this_args) {
@@ -1192,8 +1264,9 @@ class EarlyReadFinder {
    * Records insn for each field observed since the last record(), or for
    * every field after observe_all(). Then forgets the visited methods: a
    * method that this instruction reached may also run from a later one, and
-   * its reads must be recorded there too. find_invokes_on_this's cache
-   * stays: its answers do not depend on the constructor instruction.
+   * its reads must be recorded there too. The caches of find_invokes_on_this
+   * and get_other_targets stay: their answers do not depend on the
+   * constructor instruction.
    */
   void record(const IRInstruction* insn) {
     for (auto* field : m_ifield_cls->get_ifields()) {
@@ -1237,6 +1310,13 @@ class EarlyReadFinder {
   // The same, for the other targets on a receiver that may be another object.
   UnorderedMap<const DexMethod*, std::vector<bool>>
       m_dispatched_on_any_receiver;
+  // For each callee, the list that get_other_targets built for calls on an
+  // instance of ifield_cls or a subclass.
+  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>
+      m_other_targets_on_this;
+  // The same, for calls on any receiver.
+  UnorderedMap<const DexMethod*, std::vector<const DexMethod*>>
+      m_other_targets_on_any_receiver;
   // The fields observed since the last record(). When m_observes_all is set,
   // every field counts as observed, whatever this set holds.
   UnorderedSet<const DexField*> m_observed;

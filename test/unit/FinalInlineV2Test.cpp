@@ -12722,6 +12722,304 @@ TEST_F(FinalInlineTest, otherObjectOfMissingTypeAllowsInference) {
   EXPECT_CODE_EQ(reader->get_code(), expected.get());
 }
 
+namespace {
+
+// Creates `AbstractBase`, whose constructor calls the abstract `hook()`:
+//   abstract class AbstractBase {
+//     AbstractBase() { hook(); }
+//     public abstract void hook();
+//   }
+DexClass* create_abstract_base_calling_hook() {
+  auto* base_type = DexType::make_type("LAbstractBase;");
+  ClassCreator base_cc(base_type);
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  auto* abstract_base_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LAbstractBase;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-virtual (v0) "LAbstractBase;.hook:()V")
+       (return-void)))
+  )");
+  base_cc.add_method(abstract_base_ctor);
+  auto* abstract_hook_ref = DexMethod::make_method("LAbstractBase;.hook:()V");
+  auto* abstract_hook = dynamic_cast<DexMethod*>(abstract_hook_ref);
+  abstract_hook->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                               /* is_virtual */ true);
+  base_cc.add_method(abstract_hook);
+  return base_cc.create();
+}
+
+} // namespace
+
+TEST_F(FinalInlineTest, abstractSuperclassConstructorCallbackAllowsInference) {
+  // class Foo extends AbstractBase {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public void hook() { observed = 1; }  // does not read count
+  // }
+  // Every read of count sees 7.
+  auto* base = create_abstract_base_calling_hook();
+
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAbstractBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (const v1 1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_hook);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest,
+       abstractCallbackExcludedFromOptimizationBlocksInference) {
+  // As abstractSuperclassConstructorCallbackAllowsInference, but
+  // AbstractBase.hook() is excluded from optimization (no_optimizations), as
+  // for a class whose build-time code may differ from what runs: what runs
+  // in its place is unknown, so the fold stays blocked.
+  auto* base = create_abstract_base_calling_hook();
+  auto* hook_ref = DexMethod::get_method("LAbstractBase;.hook:()V");
+  auto* abstract_hook = hook_ref->as_def();
+  abstract_hook->rstate.set_no_optimizations();
+
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAbstractBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (const v1 1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_hook);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest,
+       packagePrivateCallbackShadowedInOtherPackageBlocksInference) {
+  // package p;
+  // public abstract class Base {
+  //   protected Base() { hook(); }
+  //   abstract void hook();
+  // }
+  // public abstract class Impl extends Base {
+  //   native void hook();
+  // }
+  //
+  // (default package)
+  // class Foo extends p.Impl {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   void hook() {}  // package-private elsewhere: overrides nothing in p
+  // }
+  // Base() runs the native Impl.hook() on a Foo, which may read count while
+  // it is still 0.
+  auto* base_type = DexType::make_type("Lp/Base;");
+  ClassCreator base_cc(base_type);
+  base_cc.set_super(type::java_lang_Object());
+  base_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  auto* base_ctor = assembler::method_from_string(R"(
+    (method (protected constructor) "Lp/Base;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+       (invoke-virtual (v0) "Lp/Base;.hook:()V")
+       (return-void)))
+  )");
+  base_cc.add_method(base_ctor);
+  auto* base_hook_ref = DexMethod::make_method("Lp/Base;.hook:()V");
+  auto* base_hook = base_hook_ref->make_concrete(ACC_ABSTRACT,
+                                                 /* is_virtual */ true);
+  base_cc.add_method(base_hook);
+  auto* base = base_cc.create();
+
+  auto* impl_type = DexType::make_type("Lp/Impl;");
+  ClassCreator impl_cc(impl_type);
+  impl_cc.set_super(base_type);
+  impl_cc.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  auto* impl_ctor = assembler::method_from_string(R"(
+    (method (protected constructor) "Lp/Impl;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Lp/Base;.<init>:()V")
+       (return-void)))
+  )");
+  impl_cc.add_method(impl_ctor);
+  auto* impl_hook_ref = DexMethod::make_method("Lp/Impl;.hook:()V");
+  auto* impl_hook = impl_hook_ref->make_concrete(ACC_NATIVE,
+                                                 /* is_virtual */ true);
+  impl_cc.add_method(impl_hook);
+  auto* impl = impl_cc.create();
+
+  m_cc->set_super(impl_type);
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "Lp/Impl;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* foo_hook = assembler::method_from_string(R"(
+    (method () "LFoo;.hook:()V"
+      ((return-void)))
+  )");
+  m_cc->add_method(foo_hook);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({base, impl, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, abstractSuperclassConstructorCallbackBlocksInference) {
+  // Like abstractSuperclassConstructorCallbackAllowsInference, but Foo.hook()
+  // reads count, which is still 0 when AbstractBase() calls it:
+  //   public void hook() { observed = count; }
+  auto* base = create_abstract_base_calling_hook();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  create_field_with_zero_value("LFoo;.observed:I", m_cc.get());
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAbstractBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook = assembler::method_from_string(R"(
+    (method (public) "LFoo;.hook:()V"
+      ((load-param-object v0)
+       (iget v0 "LFoo;.count:I")
+       (move-result-pseudo v1)
+       (sput v1 "LFoo;.observed:I")
+       (return-void)))
+  )");
+  m_cc->add_method(hook);
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(hook->get_code());
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(hook->get_code()), original);
+}
+
+TEST_F(FinalInlineTest, abstractCallbackOfRootClassAllowsInference) {
+  // abstract class Foo extends AbstractBase {  // root
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  // }
+  // No non-abstract app class extends AbstractBase. Exercises L10: making
+  // Foo a root does not let a class missing from the input extend it. So no
+  // implementation of hook() can run, and every read of count sees 7.
+  auto* base = create_abstract_base_calling_hook();
+
+  m_cc->set_super(base->get_type());
+  m_cc->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAbstractBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  cls->rstate.set_root();
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  auto expected = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (const v0 7)
+      (return v0)
+    )
+  )");
+  EXPECT_CODE_EQ(reader->get_code(), expected.get());
+}
+
+TEST_F(FinalInlineTest, nativeImplementationOfAbstractCallbackBlocksInference) {
+  // class Foo extends AbstractBase {
+  //   final int count;
+  //   Foo() { super(); count = 7; }
+  //   public native void hook();  // JNI may read count: 0
+  // }
+  // The nearest declaration of hook() in Foo's class chain has no code that
+  // the check can analyze.
+  auto* base = create_abstract_base_calling_hook();
+  m_cc->set_super(base->get_type());
+  add_count_field();
+  auto* foo_ctor = assembler::method_from_string(R"(
+    (method (public constructor) "LFoo;.<init>:()V"
+      ((load-param-object v0)
+       (invoke-direct (v0) "LAbstractBase;.<init>:()V")
+       (const v1 7)
+       (iput v1 v0 "LFoo;.count:I")
+       (return-void)))
+  )");
+  m_cc->add_method(foo_ctor);
+  auto* hook_ref = DexMethod::make_method("LFoo;.hook:()V");
+  auto* hook_method =
+      hook_ref->make_concrete(ACC_PUBLIC | ACC_NATIVE, /* is_virtual */ true);
+  m_cc->add_method(hook_method);
+  auto* reader = add_count_reader();
+  auto* cls = m_cc->create();
+  const auto original = assembler::to_s_expr(reader->get_code());
+
+  run({base, cls}, /* xstores */ nullptr);
+
+  EXPECT_EQ(assembler::to_s_expr(reader->get_code()), original);
+}
+
 TEST_F(FinalInlineTest, objectParameterWithMissingSuperclassBlocksInference) {
   // Java-like code where Foo's superclass is missing from the input, so the
   // input does not show that a Foo is an Object:

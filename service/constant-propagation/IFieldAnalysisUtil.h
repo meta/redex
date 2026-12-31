@@ -94,36 +94,49 @@ struct InferableIfields {
 // counts as giving it to such code, also when the
 // value is a call result that may be the object or an array that holds it. So
 // does a call that may pass the object to a method whose code Redex does not
-// know: an external, native or abstract method, one that does not resolve or is
-// excluded from optimization, or the target of an invoke-custom or
-// invoke-polymorphic call. In the constructor and every method it calls, a call
-// is followed when its receiver or one of its arguments may hold the object.
-// For a virtual or interface call, Redex considers the implementations that can
-// run on the object's class and its subclasses; if an argument other than the
-// receiver may hold the object, the receiver may be any object, so it also
-// considers overrides in classes unrelated to the object's class. For direct,
-// virtual, interface and super calls, Redex tests the receiver against the
-// class that declares the resolved method or, if the call does not resolve,
-// against the class named in the call. If the object cannot be an instance of
-// that class, Redex rules it out as the receiver. Redex assumes that the
-// receiver of an interface call implements the interface (jvm_rules.md). The
-// object may be an instance of its class, a superclass, a known subclass, or an
-// interface that the class definitions show one of these implements. If one of
-// those superclasses is missing from the input, such as a missing
-// `java.lang.Enum`, it may also be an instance of `Object` or of any class or
-// interface that is not part of the app. If the object's class, a superclass or
-// a known subclass implements an interface missing from the input, the object
-// may also be the receiver of a call on a type that is missing from the input
-// or is an external interface. That type is the class that declares the
-// resolved method, or else the class the call names. A call of `Object`'s or
-// `Enum`'s constructor reads no field and neither stores nor throws the object:
-// `Object()` is empty, and `Enum(String, int)` calls `Object()` and sets only
-// `name` and `ordinal`
+// know: an external or native method, an abstract method (except as described
+// below), one that does not resolve or is excluded from optimization, or the
+// target of an invoke-custom or invoke-polymorphic call. In the constructor and
+// every method it calls, a call is followed when its receiver or one of its
+// arguments may hold the object. For a virtual or interface call, Redex
+// considers the implementations that can run on the object's class and its
+// subclasses; if an argument other than the receiver may hold the object, the
+// receiver may be any object, so it also considers overrides in classes
+// unrelated to the object's class. For direct, virtual, interface and super
+// calls, Redex tests the receiver against the class that declares the resolved
+// method or, if the call does not resolve, against the class named in the call.
+// If the object cannot be an instance of that class, Redex rules it out as the
+// receiver. Redex assumes that the receiver of an interface call implements the
+// interface (jvm_rules.md). The object may be an instance of its class, a
+// superclass, a known subclass, or an interface that the class definitions show
+// one of these implements. If one of those superclasses is missing from the
+// input, such as a missing `java.lang.Enum`, it may also be an instance of
+// `Object` or of any class or interface that is not part of the app. If the
+// object's class, a superclass or a known subclass implements an interface
+// missing from the input, the object may also be the receiver of a call on a
+// type that is missing from the input or is an external interface. That type is
+// the class that declares the resolved method, or else the class the call
+// names. A call of `Object`'s or `Enum`'s constructor reads no field and
+// neither stores nor throws the object: `Object()` is empty, and `Enum(String,
+// int)` calls `Object()` and sets only `name` and `ordinal`
 // (`method::is_platform_ctor_only_initializing_own_fields`). The field reads in
 // the code of a method named in `allowlist_method_names` are ignored;
 // everything else it does is checked as for any other method, so a name never
 // exempts a method that Redex has no code for or that is excluded from
 // optimization.
+// For a virtual call to an abstract method of an app class other than an
+// interface, Redex skips the abstract declaration and checks the other methods
+// the call may run if two conditions hold. First, the abstract method is not
+// excluded from optimization. Second, for every non-abstract app subclass of
+// the abstract method's class, the nearest virtual method with the same name
+// and prototype in that subclass or a superclass has code, is not excluded from
+// optimization and, if the abstract method is package-private, is in the
+// abstract method's package. Otherwise the declaration counts as unknown code.
+// An abstract interface method always counts as unknown code: the runtime can
+// implement an interface without an app class, as a proxy does. `scope` must
+// hold every app class: the check finds those subclasses from it. The check
+// assumes that no external class extends an app class. It relies on L10
+// (specbreaker.md): no type missing from the input extends one either.
 InferableIfields gather_inferable_ifields(
     const Scope& scope,
     const UnorderedSet<const DexField*>& candidate_ifields,
@@ -134,7 +147,8 @@ InferableIfields gather_inferable_ifields(
 // for a consumer that does not check where the constructor keeps a field's
 // value. Only classes with one constructor are
 // checked: the final fields of a class with several constructors are
-// included unchecked.
+// included unchecked. `scope` must hold every app class: the early-read
+// check concludes from it which classes may implement an abstract method.
 EligibleIfields gather_safely_inferable_ifield_candidates(
     const Scope& scope,
     const UnorderedSet<const DexField*>& candidate_ifields,

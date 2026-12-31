@@ -384,3 +384,7 @@ public class TypedefAnnoCheckerTest {
   }
 
 }
+
+class GraphQLInputSink {
+  static void takesFoo(@com.crossapp.graphql.facebook.calls.Foo String value) {}
+}

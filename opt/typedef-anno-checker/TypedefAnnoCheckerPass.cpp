@@ -8,6 +8,7 @@
 #include "TypedefAnnoCheckerPass.h"
 
 #include <sstream>
+#include <string_view>
 
 #include "AnnoUtils.h"
 #include "ClassUtil.h"
@@ -74,6 +75,47 @@ class ErrorBuilder {
 
   std::string str() const { return m_out.str(); }
 };
+
+// GraphQL codegen gives each enum `Foo` of a schema whose Android packages
+// share the root `R` the output enum `LR/enums/GraphQLFoo;` and the input
+// typedef `LR/calls/Foo;`, whose values are the output enum's `toString()`
+// values except the client-only `UNSET_OR_UNRECOGNIZED_ENUM_VALUE`. This
+// helper returns null for null and for that value, else `toString()`. The
+// checker assumes both contracts; it cannot check either.
+constexpr std::string_view GRAPHQL_INPUT_VALUE_OR_NULL =
+    "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:"
+    "(Ljava/lang/Enum;)Ljava/lang/String;";
+constexpr std::string_view GRAPHQL_ROOT_PREFIX = "Lcom/crossapp/graphql/";
+
+// Splits a class name `L<root><package>/<prefix><simple>;` into `L<root>` and
+// `<simple>;`, or returns nullopt for a name of another shape.
+std::optional<std::pair<std::string_view, std::string_view>>
+split_graphql_class_name(std::string_view name,
+                         std::string_view package,
+                         std::string_view prefix) {
+  auto slash = name.rfind('/');
+  if (slash == std::string_view::npos) {
+    return std::nullopt;
+  }
+  auto qualifier = name.substr(0, slash);
+  auto simple = name.substr(slash + 1);
+  if (!qualifier.ends_with(package) || !simple.starts_with(prefix)) {
+    return std::nullopt;
+  }
+  return std::make_pair(qualifier.substr(0, qualifier.size() - package.size()),
+                        simple.substr(prefix.size()));
+}
+
+bool is_graphql_input_typedef_of(const DexType* annotation,
+                                 const DexType* output_enum) {
+  auto enum_parts =
+      split_graphql_class_name(output_enum->str(), "/enums", "GraphQL");
+  auto anno_parts = split_graphql_class_name(annotation->str(), "/calls", "");
+  return enum_parts && anno_parts &&
+         enum_parts->first.size() > GRAPHQL_ROOT_PREFIX.size() &&
+         enum_parts->first.starts_with(GRAPHQL_ROOT_PREFIX) &&
+         *enum_parts == *anno_parts;
+}
 
 } // namespace
 
@@ -498,6 +540,15 @@ std::optional<std::string> TypedefAnnoChecker::check_typedef_value(
       }
       if (should_skip_method(def_method)) {
         break;
+      }
+      // The method ref erases the argument to `Enum`, so its class comes from
+      // type inference.
+      if (def->opcode() == OPCODE_INVOKE_STATIC &&
+          def_method == DexMethod::get_method(GRAPHQL_INPUT_VALUE_OR_NULL)) {
+        auto arg_type = m_envs->find(def)->second.get_dex_type(def->src(0));
+        if (arg_type && is_graphql_input_typedef_of(*annotation, *arg_type)) {
+          break;
+        }
       }
       auto callees = resolve_callees(def_method);
       for (const DexMethod* callee : UnorderedIterable(callees)) {

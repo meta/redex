@@ -19,6 +19,7 @@ COMMON_INCLUDES = \
 	-I$(top_srcdir)/opt/annokill \
 	-I$(top_srcdir)/opt/basic-block \
 	-I$(top_srcdir)/opt/branch-prefix-hoisting \
+	-I$(top_srcdir)/opt/break-throw-catch-loops \
 	-I$(top_srcdir)/opt/bridge \
 	-I$(top_srcdir)/opt/builder_pattern \
 	-I$(top_srcdir)/opt/callsite-never-inline-cloning \

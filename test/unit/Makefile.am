@@ -44,6 +44,7 @@ check_PROGRAMS = \
     block_offset_sink_test \
     boxed_boolean_propagation_test \
     branch_prefix_hoisting_test \
+    break_throw_catch_loops_test \
     bridge_synth_inline_pass_test \
     builder_analysis_test \
     call_graph_unresolved_calls_test \
@@ -370,6 +371,8 @@ blaming_escape_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 boxed_boolean_propagation_test_SOURCES = constant-propagation/BoxedBooleanPropagationTest.cpp
 
 branch_prefix_hoisting_test_SOURCES = BranchPrefixHoistingTest.cpp ScopeHelper.cpp
+
+break_throw_catch_loops_test_SOURCES = BreakThrowCatchLoopsTest.cpp
 
 bridge_synth_inline_pass_test_SOURCES = BridgeSynthInlinePassTest.cpp
 

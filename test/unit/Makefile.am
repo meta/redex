@@ -201,6 +201,7 @@ check_PROGRAMS = \
     never_compile_selection_test \
     never_inline_eligibility_test \
     no_optimizations_code_unchanged_checker_test \
+    no_throw_catch_loops_checker_test \
     nopper_test \
     null_propagation_test \
     obfuscate_method_handle_test \
@@ -785,6 +786,8 @@ never_compile_selection_test_SOURCES = NeverCompileSelectionTest.cpp
 never_inline_eligibility_test_SOURCES = NeverInlineEligibilityTest.cpp
 
 no_optimizations_code_unchanged_checker_test_SOURCES = NoOptimizationsCodeUnchangedCheckerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
+
+no_throw_catch_loops_checker_test_SOURCES = NoThrowCatchLoopsCheckerTest.cpp $(top_srcdir)/test/common/RedexTestUtils.cpp
 
 nopper_test_SOURCES = NopperTest.cpp
 

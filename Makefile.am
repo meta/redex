@@ -105,6 +105,7 @@ libredex_la_SOURCES = \
 	checkers/NoInitClassInstructionsChecker.cpp \
 	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoResolvablePureRefsChecker.cpp \
+	checkers/NoThrowCatchLoopsChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoWriteBarrierInstructionsChecker.cpp \
 	liblocator/locator.cpp \
@@ -435,6 +436,7 @@ libopt_la_SOURCES = \
 	checkers/NoOptimizationsCodeUnchangedChecker.cpp \
 	checkers/NoUnreachableInstructionsChecker.cpp \
 	checkers/NoSpuriousGetClassCallsChecker.cpp \
+	checkers/NoThrowCatchLoopsChecker.cpp \
 	checkers/RenameClassChecker.cpp \
 	analysis/ip-reflection-analysis/IPReflectionAnalysis.cpp \
 	opt/access-marking/AccessMarking.cpp \

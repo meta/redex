@@ -51,6 +51,8 @@
 #include <sparta/PatriciaTreeMap.h>
 #include <sparta/PatriciaTreeSet.h>
 
+#include "LeanRuntime.h"
+
 namespace {
 
 // The C interface of test/LeanSpartaExport.lean, for keys of width W bits.
@@ -87,7 +89,6 @@ namespace {
   lean_object* lsp##W##_set_shape(lean_object*);
 
 extern "C" {
-void lean_initialize_runtime_module();
 lean_object* initialize_LeanSpartaExport(uint8_t builtin);
 LEANSPARTA_DECLARE(32, uint32_t)
 LEANSPARTA_DECLARE(64, uint64_t)
@@ -158,21 +159,7 @@ bool lean_bool(uint8_t b) {
 }
 
 void initialize_lean_once() {
-  static const bool initialized = [] {
-    lean_initialize_runtime_module();
-    // A combining-function id the interface does not accept panics; exit
-    // then, instead of going on with the default value `panic!` returns.
-    lean_set_exit_on_panic(true);
-    lean_object* result = initialize_LeanSpartaExport(/* builtin */ 1);
-    if (!lean_io_result_is_ok(result)) {
-      lean_io_result_show_error(result);
-      std::abort();
-    }
-    lean_dec_ref(result);
-    lean_io_mark_end_initialization();
-    return true;
-  }();
-  (void)initialized;
+  lean_sparta_test::initialize_lean_once(initialize_LeanSpartaExport);
 }
 
 constexpr uint32_t kAllOnes = 0xFFFFFFFF;

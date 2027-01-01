@@ -7,10 +7,11 @@ LICENSE file in the root directory of this source tree.
 import LeanSparta.Tree.WF
 
 /-!
-# Iteration and size
+# Iteration, size and `any`
 
 Iteration (`toList`, and `fold` over it) visits every binding of the tree
-exactly once, so `size` counts the keys.
+exactly once, so `size` counts the keys, and `any` asks whether one of
+those bindings satisfies a predicate.
 -/
 
 namespace LeanSparta.Tree
@@ -88,5 +89,14 @@ theorem fold_eq_foldl {β : Type} (f : β → K → α → β) :
   | init, .br _ _ l r => by
     simp only [fold, toList, List.foldl_append]
     rw [fold_eq_foldl f init l, fold_eq_foldl f _ r]
+
+omit [PatriciaKey K] in
+theorem any_eq_toList_any (pred : K → α → Bool) :
+    ∀ t : Tree K α, any pred t = (toList t).any fun kv => pred kv.1 kv.2
+  | .nil => rfl
+  | .leaf _ _ => by simp [any, toList]
+  | .br _ _ l r => by
+    simp only [any, toList, List.any_append, any_eq_toList_any pred l,
+      any_eq_toList_any pred r]
 
 end LeanSparta.Tree

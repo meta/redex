@@ -36,6 +36,8 @@ variable {K : Type} [PatriciaKey K]
 /-- The set with no element. -/
 def empty : Set K := ⟨.nil, trivial⟩
 
+instance : Inhabited (Set K) := ⟨empty⟩
+
 /-- Whether the set has no element; Sparta's `empty()`. -/
 def isEmpty (s : Set K) : Bool :=
   match s.tree with
@@ -141,6 +143,13 @@ theorem ext {s t : Set K} (h : ∀ k, s.contains k = t.contains k) : s = t := by
     · rfl
   subst this
   rfl
+
+/-- **Equal sets.** `equals` answers `true` exactly for the same set. -/
+theorem equals_iff_eq (s t : Set K) : s.equals t = true ↔ s = t :=
+  (equals_iff s t).trans ⟨ext, fun h k => by rw [h]⟩
+
+/-- Equality of sets, decided by `equals`. -/
+instance : DecidableEq (Set K) := fun s t => decidable_of_bool (s.equals t) (equals_iff_eq s t)
 
 /-- Sparta's `filter`. -/
 def filter (pred : K → Bool) (s : Set K) : Set K :=

@@ -16,9 +16,10 @@ Building this file checks these things, and fails when any changes:
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
    `find?`, `EqTestSound`, the conditions on combining functions and the
-   others), each named definition of the interval model and the key
-   instances, so a changed definition cannot change what a pinned
-   statement means unnoticed;
+   others), each named definition of the interval model, the key
+   instances, and the equality instances of maps and sets, which the
+   kernel is also shown to evaluate, so a changed definition cannot
+   change what a pinned statement means unnoticed;
 3. every declaration of every LeanSparta module, private ones and the ones
    Lean generates included: none is an axiom; each rests only on Lean's
    standard axioms `propext`, `Classical.choice` and `Quot.sound`, so no
@@ -211,6 +212,13 @@ info: @LeanSparta.Tree.fold_eq_foldl : ∀ {K α β : Type} (f : β → K → α
 #check @LeanSparta.Tree.fold_eq_foldl
 
 /--
+info: @LeanSparta.Tree.any_eq_toList_any : ∀ {K α : Type} (pred : K → α → Bool) (t : LeanSparta.Tree K α),
+  LeanSparta.Tree.any pred t = t.toList.any fun kv => pred kv.fst kv.snd
+-/
+#guard_msgs in
+#check @LeanSparta.Tree.any_eq_toList_any
+
+/--
 info: @LeanSparta.Tree.size_eq_length_toList : ∀ {K α : Type} (t : LeanSparta.Tree K α), t.size = t.toList.length
 -/
 #guard_msgs in
@@ -391,6 +399,13 @@ info: @LeanSparta.Map.ext : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] 
 #check @LeanSparta.Map.ext
 
 /--
+info: @LeanSparta.Map.equals_iff_eq : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [LawfulBEq α] {d : α}
+  (m n : LeanSparta.Map K α d), m.equals n = true ↔ m = n
+-/
+#guard_msgs in
+#check @LeanSparta.Map.equals_iff_eq
+
+/--
 info: @LeanSparta.Map.get_transform : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] [inst_1 : BEq α] [inst_2 : LawfulBEq α]
   {d : α} (g : α → α) (m : LeanSparta.Map K α d) (k : K),
   (LeanSparta.Map.transform g m).get k =
@@ -499,6 +514,13 @@ info: @LeanSparta.Map.get_eraseAllMatching : ∀ {K α : Type} [inst : LeanSpart
 #check @LeanSparta.Map.get_eraseAllMatching
 
 /--
+info: @LeanSparta.Map.any_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (pred : K → α → Bool)
+  (m : LeanSparta.Map K α d), LeanSparta.Map.any pred m = true ↔ ∃ k v, m.find? k = some v ∧ pred k v = true
+-/
+#guard_msgs in
+#check @LeanSparta.Map.any_iff
+
+/--
 info: @LeanSparta.Set.contains_insert : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (k : K) (s : LeanSparta.Set K)
   (k' : K), (LeanSparta.Set.insert k s).contains k' = (k' == k || s.contains k')
 -/
@@ -553,6 +575,13 @@ info: @LeanSparta.Set.ext : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] {s 
 -/
 #guard_msgs in
 #check @LeanSparta.Set.ext
+
+/--
+info: @LeanSparta.Set.equals_iff_eq : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (s t : LeanSparta.Set K),
+  s.equals t = true ↔ s = t
+-/
+#guard_msgs in
+#check @LeanSparta.Set.equals_iff_eq
 
 /--
 info: @LeanSparta.Set.contains_filter : ∀ {K : Type} [inst : LeanSparta.PatriciaKey K] (pred : K → Bool)
@@ -1810,6 +1839,49 @@ info: @LeanSparta.Tree.leafKey?.eq_def : ∀ {K α : Type} (x : LeanSparta.Tree 
 -/
 #guard_msgs in
 #check @LeanSparta.Tree.leafKey?.eq_def
+
+/-! The equality of maps and of sets is decidable, by `equals`, in a way
+Lean's kernel can evaluate. -/
+
+/--
+info: @[instance_reducible] def LeanSparta.Map.instDecidableEq : {K α : Type} →
+  [inst : LeanSparta.PatriciaKey K] → [inst_1 : BEq α] → [LawfulBEq α] → {d : α} → DecidableEq (LeanSparta.Map K α d) :=
+fun {K α} [LeanSparta.PatriciaKey K] [BEq α] [LawfulBEq α] {d} m n => decidable_of_bool (m.equals n) ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Map.instDecidableEq
+
+/--
+info: @[instance_reducible] def LeanSparta.Set.instDecidableEq : {K : Type} →
+  [inst : LeanSparta.PatriciaKey K] → DecidableEq (LeanSparta.Set K) :=
+fun {K} [LeanSparta.PatriciaKey K] s t => decidable_of_bool (s.equals t) ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Set.instDecidableEq
+
+example {K α : Type} [LeanSparta.PatriciaKey K] [BEq α] [LawfulBEq α] {d : α} :
+    (inferInstance : DecidableEq (LeanSparta.Map K α d)) = LeanSparta.Map.instDecidableEq :=
+  rfl
+
+example {K : Type} [LeanSparta.PatriciaKey K] :
+    (inferInstance : DecidableEq (LeanSparta.Set K)) = LeanSparta.Set.instDecidableEq :=
+  rfl
+
+example : ((LeanSparta.Map.empty.insertOrAssign 1 2).insertOrAssign 3 4 :
+      LeanSparta.Map UInt32 UInt32 0) =
+    (LeanSparta.Map.empty.insertOrAssign 3 4).insertOrAssign 1 2 := by
+  decide
+
+example : (LeanSparta.Map.empty.insertOrAssign 1 2 : LeanSparta.Map UInt32 UInt32 0) ≠
+    LeanSparta.Map.empty := by
+  decide
+
+example : ((LeanSparta.Set.empty.insert 1).insert 3 : LeanSparta.Set UInt32) =
+    (LeanSparta.Set.empty.insert 3).insert 1 := by
+  decide
+
+example : (LeanSparta.Set.empty.insert 1 : LeanSparta.Set UInt32) ≠ LeanSparta.Set.empty := by
+  decide
 
 /-! ## The conditions on combining functions
 

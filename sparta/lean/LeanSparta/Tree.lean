@@ -263,6 +263,12 @@ def size : Tree K α → Nat
   | .leaf _ _ => 1
   | .br _ _ l r => size l + size r
 
+/-- Whether some binding satisfies `pred`. -/
+def any (pred : K → α → Bool) : Tree K α → Bool
+  | .nil => false
+  | .leaf k v => pred k v
+  | .br _ _ l r => any pred l || any pred r
+
 /-- The key of a tree that is a single leaf; Sparta's `as_leaf_key`. A
 well-formed tree with one key is a leaf. -/
 def leafKey? : Tree K α → Option K

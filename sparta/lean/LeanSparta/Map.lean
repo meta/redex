@@ -65,6 +65,8 @@ private def ofTree (t : Tree K α) (w : t.WF) (h : ∀ k v, t.find? k = some v �
 /-- The map that gives every key the default. -/
 def empty : Map K α d := ⟨.nil, trivial, trivial⟩
 
+instance : Inhabited (Map K α d) := ⟨empty⟩
+
 /-- Whether the map gives every key the default; Sparta's `empty()`. -/
 def isEmpty (m : Map K α d) : Bool :=
   match m.tree with
@@ -292,6 +294,13 @@ theorem ext {m n : Map K α d} (h : ∀ k, m.get k = n.get k) : m = n := by
   cases same_tree
   rfl
 
+/-- **Equal maps.** `equals` answers `true` exactly for the same map. -/
+theorem equals_iff_eq (m n : Map K α d) : m.equals n = true ↔ m = n :=
+  (equals_iff m n).trans ⟨ext, fun h k => by rw [h]⟩
+
+/-- Equality of maps, decided by `equals`. -/
+instance : DecidableEq (Map K α d) := fun m n => decidable_of_bool (m.equals n) (equals_iff_eq m n)
+
 /-! ## Transforming and filtering -/
 
 private theorem transform_noDefault (g : α → α) (m : Map K α d) (k : K) (v : α)
@@ -398,6 +407,18 @@ omit [BEq α] [LawfulBEq α] in
 theorem fold_eq_foldl {β : Type} (f : β → K → α → β) (init : β) (m : Map K α d) :
     m.fold f init = m.toList.foldl (fun acc kv => f acc kv.1 kv.2) init :=
   Tree.fold_eq_foldl f init m.tree
+
+/-- Whether some stored binding satisfies `pred`. A key that maps to the
+default has no stored binding, so it does not count. -/
+def any (pred : K → α → Bool) (m : Map K α d) : Bool := m.tree.any pred
+
+omit [BEq α] [LawfulBEq α] in
+/-- **Some stored binding.** `any` answers `true` exactly when a stored
+binding satisfies `pred`. -/
+theorem any_iff (pred : K → α → Bool) (m : Map K α d) :
+    m.any pred = true ↔ ∃ k v, m.find? k = some v ∧ pred k v = true := by
+  rw [any, Tree.any_eq_toList_any, List.any_eq_true]
+  simp only [Prod.exists, Tree.mem_toList m.wf, find?]
 
 end Map
 

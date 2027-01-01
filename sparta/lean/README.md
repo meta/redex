@@ -51,7 +51,8 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
   top or the bottom of the value order; `is_subset_of` and equality decide
   what they say;
 - two well-formed trees with the same contents are the same tree, and
-  iteration lists each binding exactly once;
+  iteration lists each binding exactly once; `Map.any` answers whether
+  some stored binding satisfies a predicate (`Map.any_iff`);
 - Sparta's shortcuts for subtrees that both operands hold as the same node,
   and its reuse of unchanged leaves and branches, give the same trees as
   the plain operations (`LeanSparta/Tree/Shared.lean`). This needs a law
@@ -61,7 +62,8 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
 - `Map` and `Set` wrap the trees as Sparta offers them, and each of their
   operations is specified key by key, by `Map.get` and `Set.contains`. Two
   maps or sets with the same contents are the same map or set (`Map.ext`,
-  `Set.ext`).
+  `Set.ext`), and their `DecidableEq` instances decide equality by
+  `equals` (`Map.equals_iff_eq`, `Set.equals_iff_eq`).
 
 The map operations take, as proof arguments, the conditions that
 `PatriciaTreeMap.h` states for their combining functions
@@ -83,7 +85,8 @@ C++ needs it.
 | sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names, and the conditions on combining functions. It checks
+definitions it names, the conditions on combining functions, and the
+equality instances of maps and sets. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
 that none compiles to code other than its definition (no `opaque`,

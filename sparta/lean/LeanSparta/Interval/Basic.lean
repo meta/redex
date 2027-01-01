@@ -14,8 +14,9 @@ A model of `sparta::IntervalDomain<Num>`
 bits, `n > 0`, in two layers, as LeanSparta's trees have them:
 
 - `Raw n` is the pair of fields the C++ stores, `m_lb` and `m_ub`. Addition
-  is written on `Raw` as the header writes it: the same comparisons and
-  checks, in the same order, with the assignments to the two separate fields written as one pair.
+  and the lattice operations are written on `Raw` as the header writes
+  them: the same comparisons and checks, in the same order, with the
+  assignments to the two separate fields written as one pair.
 - `Interval n` is the subtype of the `Raw` values the C++ can reach through
   its public interface (`Raw.WF`): bounds in order, or bottom in its one
   encoding `{MAX, MIN}`. Every such value is a constructor's result
@@ -46,10 +47,11 @@ Only signed `Num` is modeled, which is all the C++ accepts: its
 
 The base class's `operator==` and `operator!=` call `equals`; they are Lean's
 `==` and `!=` on intervals (`beq_eq_equals`, `bne_eq_not_equals`).
+`Lattice.lean` models the lattice operations; its functional operations
+also give the results of the base class's copying `join`, `meet`,
+`widening` and `narrowing`.
 
-Not modeled here: `hash` and `operator<<`; the lattice operations
-`join_with`, `meet_with`, `widen_with` and `narrow_with`, and the base
-class's copying wrappers around them; `set_to_bottom()` and `set_to_top()`,
+Not modeled: `hash` and `operator<<`; `set_to_bottom()` and `set_to_top()`,
 which store `bottom()` and `top()`; the exceptions the runtime checks throw;
 and mutation, since every operation here returns its result.
 -/

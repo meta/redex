@@ -47,16 +47,20 @@ namespace {
 // The C interface of test/LeanSpartaIntervalExport.lean for bounds of W bits,
 // each passed as the unsigned integer with the same bits. Every function
 // takes ownership of its lean_object arguments.
-#define LEANSPARTA_INTERVAL_DECLARE(W, Bits)              \
-  lean_object* lspi##W##_make(uint8_t, Bits, Bits);       \
-  uint8_t lspi##W##_accepts(uint8_t, Bits, Bits);         \
-  lean_object* lspi##W##_add(lean_object*, lean_object*); \
-  lean_object* lspi##W##_add_num(lean_object*, Bits);     \
-  uint8_t lspi##W##_is_bottom(lean_object*);              \
-  uint8_t lspi##W##_is_top(lean_object*);                 \
-  uint8_t lspi##W##_leq(lean_object*, lean_object*);      \
-  uint8_t lspi##W##_equals(lean_object*, lean_object*);   \
-  Bits lspi##W##_lower(lean_object*);                     \
+#define LEANSPARTA_INTERVAL_DECLARE(W, Bits)                 \
+  lean_object* lspi##W##_make(uint8_t, Bits, Bits);          \
+  uint8_t lspi##W##_accepts(uint8_t, Bits, Bits);            \
+  lean_object* lspi##W##_add(lean_object*, lean_object*);    \
+  lean_object* lspi##W##_add_num(lean_object*, Bits);        \
+  lean_object* lspi##W##_join(lean_object*, lean_object*);   \
+  lean_object* lspi##W##_meet(lean_object*, lean_object*);   \
+  lean_object* lspi##W##_widen(lean_object*, lean_object*);  \
+  lean_object* lspi##W##_narrow(lean_object*, lean_object*); \
+  uint8_t lspi##W##_is_bottom(lean_object*);                 \
+  uint8_t lspi##W##_is_top(lean_object*);                    \
+  uint8_t lspi##W##_leq(lean_object*, lean_object*);         \
+  uint8_t lspi##W##_equals(lean_object*, lean_object*);      \
+  Bits lspi##W##_lower(lean_object*);                        \
   Bits lspi##W##_upper(lean_object*);
 
 extern "C" {
@@ -72,6 +76,10 @@ LEANSPARTA_INTERVAL_DECLARE(64, uint64_t)
   static constexpr auto accepts = lspi##W##_accepts;     \
   static constexpr auto add = lspi##W##_add;             \
   static constexpr auto add_num = lspi##W##_add_num;     \
+  static constexpr auto join = lspi##W##_join;           \
+  static constexpr auto meet = lspi##W##_meet;           \
+  static constexpr auto widen = lspi##W##_widen;         \
+  static constexpr auto narrow = lspi##W##_narrow;       \
   static constexpr auto is_bottom = lspi##W##_is_bottom; \
   static constexpr auto is_top = lspi##W##_is_top;       \
   static constexpr auto leq = lspi##W##_leq;             \
@@ -356,8 +364,37 @@ std::string answers(bool cpp, bool lean) {
          (lean ? "true" : "false");
 }
 
-// Checks the constructor itself, `set_to_bottom()`, `set_to_top()`, the
-// operations with `a` as both operands, and `a += k` for each `k`.
+// An in-place lattice operation `a.op(b)` of IntervalDomain, with the C
+// interface function that runs it in Lean.
+template <typename Num>
+struct LatticeOperation {
+  using Domain = sparta::IntervalDomain<Num>;
+  const char* in_place_name;
+  void (Domain::*in_place)(const Domain&);
+  // The base class's copying wrapper, which copies `*this` and calls
+  // `in_place` on the copy.
+  const char* copying_name;
+  Domain (Domain::*copying)(const Domain&) const;
+  lean_object* (*lean)(lean_object*, lean_object*);
+};
+
+template <typename Num>
+constexpr std::array<LatticeOperation<Num>, 4> lattice_operations() {
+  using Domain = sparta::IntervalDomain<Num>;
+  using L = Lean<Num>;
+  return {{
+      {"join_with", &Domain::join_with, "join", &Domain::join, L::join},
+      {"meet_with", &Domain::meet_with, "meet", &Domain::meet, L::meet},
+      {"widen_with", &Domain::widen_with, "widening", &Domain::widening,
+       L::widen},
+      {"narrow_with", &Domain::narrow_with, "narrowing", &Domain::narrowing,
+       L::narrow},
+  }};
+}
+
+// Checks the constructor itself, `set_to_bottom()`, `set_to_top()`, `a + a`, `a
+// += a`, `a.leq(a)`, `a.equals(a)`, `a += k` for each `k`, and each lattice
+// operation of `a` with itself, in place and through its copying wrapper.
 template <typename Num>
 void check_one(const ConstructorCall<Num>& call,
                const std::vector<Num>& scalars,
@@ -411,10 +448,27 @@ void check_one(const ConstructorCall<Num>& call,
                    sum,
                    LeanInterval(L::add_num(lean_a.shared(), to_bits(k))));
   }
+
+  // `result` is also the argument, so this checks each in-place operation
+  // on the object itself rather than on an equal copy.
+  for (const auto& operation : lattice_operations<Num>()) {
+    const LeanInterval lean_result(
+        operation.lean(lean_a.shared(), lean_a.shared()));
+    Domain result = a;
+    (result.*operation.in_place)(result);
+    report.compare(std::string("a.") + operation.in_place_name + "(a)",
+                   input,
+                   result,
+                   lean_result);
+    report.compare(std::string("a.") + operation.copying_name + "(a)",
+                   input,
+                   (a.*operation.copying)(a),
+                   lean_result);
+  }
 }
 
-// Checks both constructors, `leq`, `equals`, `==`, `!=`, `a + b`, `a += b`,
-// and that `a += b` returns `a`.
+// Checks both constructors, `leq`, `equals`, `==`, `!=`, `a + b`, `a += b`
+// and its return, and each lattice operation in place and copied.
 template <typename Num>
 void check_pair(const ConstructorCall<Num>& call_a,
                 const ConstructorCall<Num>& call_b,
@@ -453,6 +507,21 @@ void check_pair(const ConstructorCall<Num>& call_a,
   report.compare("a += b", inputs, sum, lean_sum);
   report.check(
       "a += b returns a", inputs, &returned == &sum, "returns another object");
+
+  for (const auto& operation : lattice_operations<Num>()) {
+    const LeanInterval lean_result(
+        operation.lean(lean_a.shared(), lean_b.shared()));
+    Domain result = a;
+    (result.*operation.in_place)(b);
+    report.compare(std::string("a.") + operation.in_place_name + "(b)",
+                   inputs,
+                   result,
+                   lean_result);
+    report.compare(std::string("a.") + operation.copying_name + "(b)",
+                   inputs,
+                   (a.*operation.copying)(b),
+                   lean_result);
+  }
 }
 
 // The bounds where clamping and the infinite bounds act.
@@ -500,6 +569,10 @@ std::vector<std::string> single_checks() {
   std::vector<std::string> checks{
       "constructor", "set_to_bottom()", "set_to_top()", "a + a",
       "a += a",      "a.leq(a)",        "a.equals(a)"};
+  for (const auto& operation : lattice_operations<int8_t>()) {
+    checks.push_back(std::string("a.") + operation.in_place_name + "(a)");
+    checks.push_back(std::string("a.") + operation.copying_name + "(a)");
+  }
   return checks;
 }
 
@@ -508,6 +581,10 @@ std::vector<std::string> pair_checks() {
   std::vector<std::string> checks{"leq",    "equals",           "a == b",
                                   "a != b", "constructor of b", "a + b",
                                   "a += b", "a += b returns a"};
+  for (const auto& operation : lattice_operations<int8_t>()) {
+    checks.push_back(std::string("a.") + operation.in_place_name + "(b)");
+    checks.push_back(std::string("a.") + operation.copying_name + "(b)");
+  }
   return checks;
 }
 

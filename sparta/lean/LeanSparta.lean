@@ -20,3 +20,5 @@ import LeanSparta.Set
 import LeanSparta.Interval.Bounds
 import LeanSparta.Interval.Basic
 import LeanSparta.Interval.Add
+import LeanSparta.Interval.Lattice
+import LeanSparta.Interval.DomainLaws

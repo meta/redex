@@ -5,6 +5,7 @@ This source code is licensed under the MIT license found in the
 LICENSE file in the root directory of this source tree.
 -/
 import LeanSparta.Interval.Add
+import LeanSparta.Interval.Lattice
 
 /-!
 # C interface for the interval differential test
@@ -75,6 +76,10 @@ private def flag (b : Bool) : UInt8 := if b then 1 else 0
   flag (accepts kind lb.toBitVec ub.toBitVec)
 @[export lspi8_add] def add8 (a b : Interval 8) : Interval 8 := add a b
 @[export lspi8_add_num] def addNum8 (a : Interval 8) (k : UInt8) : Interval 8 := addNum a k.toBitVec
+@[export lspi8_join] def join8 (a b : Interval 8) : Interval 8 := join a b
+@[export lspi8_meet] def meet8 (a b : Interval 8) : Interval 8 := meet a b
+@[export lspi8_widen] def widen8 (a b : Interval 8) : Interval 8 := widen a b
+@[export lspi8_narrow] def narrow8 (a b : Interval 8) : Interval 8 := narrow a b
 @[export lspi8_is_bottom] def isBottom8 (a : Interval 8) : UInt8 := flag a.isBottom
 @[export lspi8_is_top] def isTop8 (a : Interval 8) : UInt8 := flag a.isTop
 @[export lspi8_leq] def leq8 (a b : Interval 8) : UInt8 := flag (leq a b)
@@ -90,6 +95,10 @@ private def flag (b : Bool) : UInt8 := if b then 1 else 0
   flag (accepts kind lb.toBitVec ub.toBitVec)
 @[export lspi32_add] def add32 (a b : Interval 32) : Interval 32 := add a b
 @[export lspi32_add_num] def addNum32 (a : Interval 32) (k : UInt32) : Interval 32 := addNum a k.toBitVec
+@[export lspi32_join] def join32 (a b : Interval 32) : Interval 32 := join a b
+@[export lspi32_meet] def meet32 (a b : Interval 32) : Interval 32 := meet a b
+@[export lspi32_widen] def widen32 (a b : Interval 32) : Interval 32 := widen a b
+@[export lspi32_narrow] def narrow32 (a b : Interval 32) : Interval 32 := narrow a b
 @[export lspi32_is_bottom] def isBottom32 (a : Interval 32) : UInt8 := flag a.isBottom
 @[export lspi32_is_top] def isTop32 (a : Interval 32) : UInt8 := flag a.isTop
 @[export lspi32_leq] def leq32 (a b : Interval 32) : UInt8 := flag (leq a b)
@@ -105,6 +114,10 @@ private def flag (b : Bool) : UInt8 := if b then 1 else 0
   flag (accepts kind lb.toBitVec ub.toBitVec)
 @[export lspi64_add] def add64 (a b : Interval 64) : Interval 64 := add a b
 @[export lspi64_add_num] def addNum64 (a : Interval 64) (k : UInt64) : Interval 64 := addNum a k.toBitVec
+@[export lspi64_join] def join64 (a b : Interval 64) : Interval 64 := join a b
+@[export lspi64_meet] def meet64 (a b : Interval 64) : Interval 64 := meet a b
+@[export lspi64_widen] def widen64 (a b : Interval 64) : Interval 64 := widen a b
+@[export lspi64_narrow] def narrow64 (a b : Interval 64) : Interval 64 := narrow a b
 @[export lspi64_is_bottom] def isBottom64 (a : Interval 64) : UInt8 := flag a.isBottom
 @[export lspi64_is_top] def isTop64 (a : Interval 64) : UInt8 := flag a.isTop
 @[export lspi64_leq] def leq64 (a b : Interval 64) : UInt8 := flag (leq a b)

@@ -18,7 +18,7 @@
 namespace sparta {
 
 /*
- * Closed integer intervals with boundaries of type Num -- a bounded integral
+ * Closed integer intervals with boundaries of type Num -- a signed integral
  * type.
  *
  * The minimal and maximal elements of `Num` are designated as MIN and MAX
@@ -29,12 +29,9 @@ namespace sparta {
  *   [min, min] is approximated by [-inf, min]
  *   [max, max] is approximated by [max, +inf]
  *
- * Because of the handling of extremal values, it is recommended that Num be a
- * signed type, even when only non-negative values are interesting, as on an
- * unsigned type, 0 will take the position of MIN, causing a loss of precision:
- *
- *   [0, 0] + [1, 1] = [-inf, min] + [1, 1]
- *                   = [-inf, 1]
+ * Num must be signed. On an unsigned type, 0 would take the position of MIN,
+ * so the encoding would lose the precision callers usually want at the low
+ * end; a caller with only non-negative values should still use a signed type.
  *
  * _|_ has a special encoding of [MAX, MIN], making it the only inhabitant of
  * the type for which the upperbound is strictly smaller than the lowerbound.
@@ -44,7 +41,8 @@ namespace sparta {
  */
 template <typename Num>
 class IntervalDomain final : public AbstractDomain<IntervalDomain<Num>> {
-  static_assert(std::is_integral<Num>::value, "expecting integer bounds.");
+  static_assert(std::is_integral<Num>::value && std::is_signed<Num>::value,
+                "expecting signed integer bounds.");
 
  public:
   static constexpr Num MIN = std::numeric_limits<Num>::min();

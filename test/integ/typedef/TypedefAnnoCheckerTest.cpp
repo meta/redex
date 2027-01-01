@@ -2088,6 +2088,71 @@ TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfSameSchemaEnum) {
   EXPECT_FALSE(error.has_value()) << *error;
 }
 
+// kotlinc casts the receiver of an extension on `Enum<*>?` to `Enum` before
+// the call, so type inference sees `Enum` at the call itself.
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfSameSchemaEnumAfterCast) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;)V"
+     (
+      (load-param-object v0)
+      (check-cast v0 "Ljava/lang/Enum;")
+      (move-result-pseudo-object v2)
+      (invoke-static (v2) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  EXPECT_FALSE(error.has_value()) << *error;
+}
+
+// The shape kotlinc emits for `x.takeIf { ... }?.inputValueOrNull()`: the
+// value or null, cast to `Enum` once it is known not to be null.
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfNullableEnumAfterCast) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLFoo;Z)V"
+     (
+      (load-param-object v0)
+      (load-param v3)
+      (if-eqz v3 :null)
+      (move-object v2 v0)
+      (goto :check)
+      (:null)
+      (const v2 0)
+      (:check)
+      (if-eqz v2 :skip)
+      (check-cast v2 "Ljava/lang/Enum;")
+      (move-result-pseudo-object v2)
+      (invoke-static (v2) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (:skip)
+      (return-void)
+     )
+    )
+  )");
+  EXPECT_FALSE(error.has_value()) << *error;
+}
+
+TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfOtherEnumAfterCast) {
+  auto error = check_graphql_caller(R"(
+    (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLBar;)V"
+     (
+      (load-param-object v0)
+      (check-cast v0 "Ljava/lang/Enum;")
+      (move-result-pseudo-object v2)
+      (invoke-static (v2) "Lcom/facebook/graphql/enums/EnumInputValues;.inputValueOrNull:(Ljava/lang/Enum;)Ljava/lang/String;")
+      (move-result-object v1)
+      (invoke-static (v1) "Lcom/facebook/redextest/GraphQLInputSink;.takesFoo:(Ljava/lang/String;)V")
+      (return-void)
+     )
+    )
+  )");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_THAT(*error, ::testing::HasSubstr("inputValueOrNull"));
+}
+
 TEST_F(TypedefAnnoCheckerTest, TestGraphQLInputValueOfOtherEnum) {
   auto error = check_graphql_caller(R"(
     (method (public static) "LGraphQLInputCaller;.send:(Lcom/crossapp/graphql/facebook/enums/GraphQLBar;)V"

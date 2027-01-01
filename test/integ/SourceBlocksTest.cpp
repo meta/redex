@@ -396,6 +396,7 @@ TEST_F(SourceBlocksTest, source_blocks_insert_after_exc) {
                     << max_seen;
       continue;
     }
+    EXPECT_EQ(max_seen, it->second) << show(m);
   }
 }
 

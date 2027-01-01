@@ -1,7 +1,8 @@
 # LeanSparta
 
-Sparta's Patricia-tree maps and sets in Lean 4, with machine-checked proofs,
-and a differential test that compares them with Sparta's C++ in CI.
+Sparta's Patricia-tree maps and sets, and its `IntervalDomain`, in Lean 4,
+with machine-checked proofs, and a differential test that compares the trees
+with Sparta's C++ in CI.
 
 ## Why a second implementation
 
@@ -121,6 +122,48 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 - key types other than `UInt32` and `UInt64`, such as Sparta's pointer
   keys.
 
+## Intervals
+
+`LeanSparta/Interval` models `IntervalDomain<Num>` for a signed `Num` of any
+positive width, as the header has it: the bounds are fixed-width signed
+integers; in a non-bottom interval a lower bound of `MIN` and an upper bound
+of `MAX` are infinite, while a lower bound of `MAX` and an upper bound of
+`MIN` are ordinary; bottom is stored as `{MAX, MIN}`; and `clamped_add`
+clamps. `gamma a x` says which integers the interval `a` describes. Proven,
+for every positive width:
+
+- each step of `clamped_add` that runs, under the guard that leads to it,
+  gives the integer result, and the result is the integer sum clamped to
+  `[MIN, MAX]`;
+- adding two intervals is sound (`add_sound`), gives the smallest interval
+  that holds every sum (`add_least`, and in one equation `add_eq_alpha`) and
+  so is monotone (`add_leq_add`), holds exactly the sums for non-bottom
+  operands under the conditions of `add_exact`, and is commutative as a
+  representation (`add_comm`); adding a value `k` of `Num` (`a += k`) is
+  sound (`addNum_sound`) and least for interior `k` (`addNum_least`). What clamping costs is proven too: addition isn't
+  exact, associative (at two or more bits) or complete
+  (`not_forall_add_exact`, `not_forall_add_assoc`,
+  `not_forall_add_complete`);
+- every interval is a constructor's result (`eq_constructor`); what each
+  constructor describes; that bottom and top each have one representation
+  among the intervals; and that an interval has no holes and holds its own
+  bounds (`gamma_convex`, `gamma_iff_bounds`);
+- `leq` is inclusion of the integers described (`leq_iff`) and a partial
+  order with bottom least and top greatest, an interval is determined by
+  its integers (`gamma_injective`), and `equals` is equality
+  (`equals_iff`), and the base class's `==` is too, while `!=` is its negation;
+- every set of integers has a best interval, `alpha`, in a Galois
+  connection with `gamma` (`alpha_leq_iff`, `alpha_gamma`). `alpha` is
+  mathematics about the model, not a C++ operation.
+
+For `Num` narrower than `int`, the C++ computes in `int` after promotion.
+That gives the same values, since no step that runs leaves the range of
+`Num`, but no proof covers the C++ itself. The C++ requires signed bounds too, and its
+runtime checks throw exceptions, which the model replaces by proof
+arguments. Redex's uses are signed: `SignedConstantDomain` constructs an
+`IntervalDomain<int64_t>` from its own bounds when a caller asks for one,
+and `BlamingAnalysis` counts in `IntervalDomain<int8_t>`.
+
 ## What is assumed
 
 - Lean's kernel and compiler.
@@ -148,6 +191,9 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 | `Audit.lean` | the audit |
 | `LeanSparta/Contracts.lean` | the conditions on combining functions |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
+| `LeanSparta/Interval/Bounds.lean` | signed bounds and their integer values |
+| `LeanSparta/Interval/Basic.lean` | `IntervalDomain`: representation, constructors, meaning |
+| `LeanSparta/Interval/Add.lean` | interval addition |
 | `test/LeanSpartaExport.lean` | the C interface the differential test calls |
 | `test/DifferentialTest.cpp` | the differential test |
 

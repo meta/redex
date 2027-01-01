@@ -16,10 +16,10 @@ Building this file checks these things, and fails when any changes:
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
    `find?`, `EqTestSound`, the conditions on combining functions and the
-   others), the key instances, and the key and value types the compiled
-   operations accept (`RuntimeFaithful` and its closed list `Faithful`), so
-   a changed definition cannot change what a pinned statement means
-   unnoticed;
+   others), each named definition of the interval model, the key instances,
+   and the key and value types the compiled operations accept
+   (`RuntimeFaithful` and its closed list `Faithful`), so a changed
+   definition cannot change what a pinned statement means unnoticed;
 3. every declaration whose compiled code runs a different definition
    (`@[implemented_by]`), with that definition, which must be the shortcut
    operation (`*S`) applied to Lean's address comparison `ptrEq` and to the
@@ -715,6 +715,419 @@ info: @LeanSparta.Set.isEmpty_iff : ∀ {K : Type} [inst : LeanSparta.PatriciaKe
 #guard_msgs in
 #check @LeanSparta.Set.isEmpty_iff
 
+/-! Sparta's `IntervalDomain` (`LeanSparta/Interval`): addition, what the
+constructors describe, the order, and the best interval for a set. -/
+
+/--
+info: @LeanSparta.Interval.toInt_intMax_sub_of_pos : ∀ {n : Nat} {a : BitVec n},
+  0 < a.toInt → (BitVec.intMax n - a).toInt = (BitVec.intMax n).toInt - a.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_intMax_sub_of_pos
+
+/--
+info: @LeanSparta.Interval.toInt_intMin_sub_of_neg : ∀ {n : Nat} [NeZero n] {a : BitVec n},
+  a.toInt < 0 → (BitVec.intMin n - a).toInt = (BitVec.intMin n).toInt - a.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_intMin_sub_of_neg
+
+/--
+info: @LeanSparta.Interval.toInt_add_of_not_clamped : ∀ {n : Nat} [NeZero n] {a b : BitVec n},
+  ¬(0 < a.toInt ∧ (BitVec.intMax n - a).toInt < b.toInt) →
+    ¬(a.toInt < 0 ∧ b.toInt < (BitVec.intMin n - a).toInt) → (a + b).toInt = a.toInt + b.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.toInt_add_of_not_clamped
+
+/--
+info: @LeanSparta.Interval.clampedAdd_toInt : ∀ {n : Nat} [NeZero n] (a b : BitVec n),
+  (LeanSparta.Interval.clampedAdd a b).toInt =
+    max (BitVec.intMin n).toInt (min (BitVec.intMax n).toInt (a.toInt + b.toInt))
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.clampedAdd_toInt
+
+/--
+info: @LeanSparta.Interval.clampedAdd_comm : ∀ {n : Nat} [NeZero n] (a b : BitVec n),
+  LeanSparta.Interval.clampedAdd a b = LeanSparta.Interval.clampedAdd b a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.clampedAdd_comm
+
+/--
+info: @LeanSparta.Interval.add_sound : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n) {x y : Int},
+  a.gamma x → b.gamma y → (a.add b).gamma (x + y)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_sound
+
+/--
+info: @LeanSparta.Interval.addNum_sound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n) {x : Int},
+  a.gamma x → (a.addNum k).gamma (x + k.toInt)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_sound
+
+/--
+info: @LeanSparta.Interval.add_comm : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.add b = b.add a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_comm
+
+/--
+info: @LeanSparta.Interval.add_bottom_left : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.add a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_bottom_left
+
+/--
+info: @LeanSparta.Interval.add_bottom_right : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.add LeanSparta.Interval.bottom = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_bottom_right
+
+/--
+info: @LeanSparta.Interval.isBottom_add : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a.add b).isBottom = (a.isBottom || b.isBottom)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_add
+
+/--
+info: @LeanSparta.Interval.isBottom_addNum : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n),
+  (a.addNum k).isBottom = a.isBottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_addNum
+
+/--
+info: @LeanSparta.Interval.addNum_bottom : ∀ {n : Nat} [inst : NeZero n] (k : BitVec n),
+  LeanSparta.Interval.bottom.addNum k = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_bottom
+
+/--
+info: @LeanSparta.Interval.add_least : ∀ {n : Nat} [inst : NeZero n] (a b c : LeanSparta.Interval n),
+  (∀ (x y : Int), a.gamma x → b.gamma y → c.gamma (x + y)) → (a.add b).leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_least
+
+/--
+info: @LeanSparta.Interval.add_leq_add : ∀ {n : Nat} [inst : NeZero n] {a b c d : LeanSparta.Interval n},
+  a.leq c = true → b.leq d = true → (a.add b).leq (c.add d) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_leq_add
+
+/--
+info: @LeanSparta.Interval.add_exact : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.isBottom = false →
+    b.isBottom = false →
+      (a.val.lb ≠ BitVec.intMin n →
+          b.val.lb ≠ BitVec.intMin n →
+            (BitVec.intMin n).toInt < a.val.lb.toInt + b.val.lb.toInt ∧
+              a.val.lb.toInt + b.val.lb.toInt ≤ (BitVec.intMax n).toInt) →
+        (a.val.ub ≠ BitVec.intMax n →
+            b.val.ub ≠ BitVec.intMax n →
+              (BitVec.intMin n).toInt ≤ a.val.ub.toInt + b.val.ub.toInt ∧
+                a.val.ub.toInt + b.val.ub.toInt < (BitVec.intMax n).toInt) →
+          ∀ (z : Int), (a.add b).gamma z ↔ ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_exact
+
+/--
+info: @LeanSparta.Interval.add_eq_alpha : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.add b = LeanSparta.Interval.alpha fun z => ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.add_eq_alpha
+
+/--
+info: @LeanSparta.Interval.addNum_least : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) (k : BitVec n),
+  k ≠ BitVec.intMin n →
+    k ≠ BitVec.intMax n →
+      ∀ (c : LeanSparta.Interval n), (∀ (x : Int), a.gamma x → c.gamma (x + k.toInt)) → (a.addNum k).leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_least
+
+/--
+info: @LeanSparta.Interval.addNum_zero : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), 2 ≤ n → a.addNum 0 = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.addNum_zero
+
+/--
+info: @LeanSparta.Interval.not_forall_add_exact : ∀ {n : Nat} [inst : NeZero n],
+  ¬∀ (a b : LeanSparta.Interval n) (z : Int), (a.add b).gamma z → ∃ x y, a.gamma x ∧ b.gamma y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_exact
+
+/--
+info: @LeanSparta.Interval.not_forall_add_assoc : ∀ {n : Nat} [inst : NeZero n],
+  2 ≤ n → ¬∀ (a b c : LeanSparta.Interval n), (a.add b).add c = a.add (b.add c)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_assoc
+
+/--
+info: @LeanSparta.Interval.not_forall_add_complete : ∀ {n : Nat} [inst : NeZero n],
+  ¬∀ (S T : Int → Prop),
+      (LeanSparta.Interval.alpha S).add (LeanSparta.Interval.alpha T) =
+        LeanSparta.Interval.alpha fun z => ∃ x y, S x ∧ T y ∧ x + y = z
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.not_forall_add_complete
+
+/--
+info: @LeanSparta.Interval.gamma_finite : ∀ {n : Nat} [inst : NeZero n] (lb ub : BitVec n)
+  (h : (BitVec.intMin n).slt lb = true ∧ lb.sle ub = true ∧ ub.slt (BitVec.intMax n) = true) (x : Int),
+  (LeanSparta.Interval.finite lb ub h).gamma x ↔ lb.toInt ≤ x ∧ x ≤ ub.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_finite
+
+/--
+info: @LeanSparta.Interval.gamma_boundedBelow : ∀ {n : Nat} [inst : NeZero n] (lb : BitVec n)
+  (h : (BitVec.intMin n).slt lb = true) (x : Int), (LeanSparta.Interval.boundedBelow lb h).gamma x ↔ lb.toInt ≤ x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_boundedBelow
+
+/--
+info: @LeanSparta.Interval.gamma_boundedAbove : ∀ {n : Nat} [inst : NeZero n] (ub : BitVec n)
+  (h : ub.slt (BitVec.intMax n) = true) (x : Int), (LeanSparta.Interval.boundedAbove ub h).gamma x ↔ x ≤ ub.toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_boundedAbove
+
+/--
+info: @LeanSparta.Interval.gamma_top : ∀ {n : Nat} [inst : NeZero n] (x : Int), LeanSparta.Interval.top.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_top
+
+/--
+info: @LeanSparta.Interval.gamma_bottom : ∀ {n : Nat} [inst : NeZero n] (x : Int), ¬LeanSparta.Interval.bottom.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_bottom
+
+/--
+info: @LeanSparta.Interval.gamma_high : ∀ {n : Nat} [inst : NeZero n] (x : Int),
+  LeanSparta.Interval.high.gamma x ↔ (BitVec.intMax n).toInt ≤ x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_high
+
+/--
+info: @LeanSparta.Interval.gamma_low : ∀ {n : Nat} [inst : NeZero n] (x : Int),
+  LeanSparta.Interval.low.gamma x ↔ x ≤ (BitVec.intMin n).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_low
+
+/--
+info: @LeanSparta.Interval.gamma_nonempty_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  (∃ x, a.gamma x) ↔ a.isBottom = false
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_nonempty_iff
+
+/--
+info: @LeanSparta.Interval.isBottom_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.isBottom = true ↔ a = LeanSparta.Interval.bottom
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isBottom_iff
+
+/--
+info: @LeanSparta.Interval.isTop_iff : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.isTop = true ↔ a = LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.isTop_iff
+
+/--
+info: @LeanSparta.Interval.default_eq_top : ∀ {n : Nat} [inst : NeZero n], default = LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.default_eq_top
+
+/--
+info: @LeanSparta.Interval.lowerBound_sle_upperBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), (a.lowerBound h).sle (a.upperBound h) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.lowerBound_sle_upperBound
+
+/--
+info: @LeanSparta.Interval.gamma_iff_bounds : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false) (x : Int),
+  a.gamma x ↔
+    (a.lowerBound h = BitVec.intMin n ∨ (a.lowerBound h).toInt ≤ x) ∧
+      (a.upperBound h = BitVec.intMax n ∨ x ≤ (a.upperBound h).toInt)
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_iff_bounds
+
+/--
+info: @LeanSparta.Interval.gamma_lowerBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), a.gamma (a.lowerBound h).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_lowerBound
+
+/--
+info: @LeanSparta.Interval.gamma_upperBound : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n)
+  (h : a.isBottom = false), a.gamma (a.upperBound h).toInt
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_upperBound
+
+/--
+info: @LeanSparta.Interval.gamma_convex : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n) {x y z : Int},
+  a.gamma x → a.gamma z → x ≤ y → y ≤ z → a.gamma y
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_convex
+
+/--
+info: @LeanSparta.Interval.leq_iff : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.leq b = true ↔ ∀ (x : Int), a.gamma x → b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_iff
+
+/--
+info: @LeanSparta.Interval.gamma_mono : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  a.leq b = true → ∀ (x : Int), a.gamma x → b.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_mono
+
+/--
+info: @LeanSparta.Interval.leq_refl : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n), a.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_refl
+
+/--
+info: @LeanSparta.Interval.leq_trans : ∀ {n : Nat} [inst : NeZero n] {a b c : LeanSparta.Interval n},
+  a.leq b = true → b.leq c = true → a.leq c = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_trans
+
+/--
+info: @LeanSparta.Interval.leq_antisymm : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  a.leq b = true → b.leq a = true → a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_antisymm
+
+/--
+info: @LeanSparta.Interval.equals_iff_leq : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  a.equals b = true ↔ a.leq b = true ∧ b.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.equals_iff_leq
+
+/--
+info: @LeanSparta.Interval.gamma_injective : ∀ {n : Nat} [inst : NeZero n] {a b : LeanSparta.Interval n},
+  (∀ (x : Int), a.gamma x ↔ b.gamma x) → a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_injective
+
+/--
+info: @LeanSparta.Interval.leq_top : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a.leq LeanSparta.Interval.top = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.leq_top
+
+/--
+info: @LeanSparta.Interval.bottom_ne_top : ∀ {n : Nat} [inst : NeZero n], LeanSparta.Interval.bottom ≠ LeanSparta.Interval.top
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bottom_ne_top
+
+/--
+info: @LeanSparta.Interval.bottom_leq : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.bottom.leq a = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bottom_leq
+
+/--
+info: @LeanSparta.Interval.equals_iff : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), a.equals b = true ↔ a = b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.equals_iff
+
+/--
+info: @LeanSparta.Interval.beq_eq_equals : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n), (a == b) = a.equals b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.beq_eq_equals
+
+/--
+info: @LeanSparta.Interval.bne_eq_not_equals : ∀ {n : Nat} [inst : NeZero n] (a b : LeanSparta.Interval n),
+  (a != b) = !a.equals b
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.bne_eq_not_equals
+
+/--
+info: @LeanSparta.Interval.eq_constructor : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  a = LeanSparta.Interval.bottom ∨
+    a = LeanSparta.Interval.top ∨
+      (∃ lb h, a = LeanSparta.Interval.boundedBelow lb h) ∨
+        (∃ ub h, a = LeanSparta.Interval.boundedAbove ub h) ∨ ∃ lb ub h, a = LeanSparta.Interval.finite lb ub h
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.eq_constructor
+
+/--
+info: @LeanSparta.Interval.alpha_leq_iff : ∀ {n : Nat} [inst : NeZero n] (S : Int → Prop) (a : LeanSparta.Interval n),
+  (LeanSparta.Interval.alpha S).leq a = true ↔ ∀ (x : Int), S x → a.gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_leq_iff
+
+/--
+info: @LeanSparta.Interval.gamma_alpha : ∀ {n : Nat} [inst : NeZero n] (S : Int → Prop) {x : Int},
+  S x → (LeanSparta.Interval.alpha S).gamma x
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.gamma_alpha
+
+/--
+info: @LeanSparta.Interval.alpha_gamma : ∀ {n : Nat} [inst : NeZero n] (a : LeanSparta.Interval n),
+  LeanSparta.Interval.alpha a.gamma = a
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_gamma
+
+/--
+info: @LeanSparta.Interval.alpha_mono : ∀ {n : Nat} [inst : NeZero n] {S T : Int → Prop},
+  (∀ (x : Int), S x → T x) → (LeanSparta.Interval.alpha S).leq (LeanSparta.Interval.alpha T) = true
+-/
+#guard_msgs in
+#check @LeanSparta.Interval.alpha_mono
+
+/-- Lean's `=` on intervals, which is the C++ `equals` (`equals_iff`), is
+decidable. -/
+example {n : Nat} [NeZero n] : DecidableEq (LeanSparta.Interval n) := inferInstance
+
 /-! ## The definitions the statements name
 
 The statements above name these definitions without unfolding them, so they
@@ -1177,6 +1590,251 @@ fun {α} d f => ∀ (x : α), f d x = d
 -/
 #guard_msgs in
 #print LeanSparta.DefaultAbsorbs
+
+/-! ## The interval model
+
+The definitions of the interval model: the representation, its invariant
+and meaning, the constructors, the queries and addition. -/
+
+/--
+info: structure LeanSparta.Interval.Raw (n : Nat) : Type
+number of parameters: 1
+fields:
+  LeanSparta.Interval.Raw.lb : BitVec n
+  LeanSparta.Interval.Raw.ub : BitVec n
+constructor:
+  LeanSparta.Interval.Raw.mk {n : Nat} (lb ub : BitVec n) : LeanSparta.Interval.Raw n
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw
+
+/--
+info: def LeanSparta.Interval.Raw.bottom : {n : Nat} → LeanSparta.Interval.Raw n :=
+fun {n} => { lb := BitVec.intMax n, ub := BitVec.intMin n }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.bottom
+
+/--
+info: def LeanSparta.Interval.Raw.top : {n : Nat} → LeanSparta.Interval.Raw n :=
+fun {n} => { lb := BitVec.intMin n, ub := BitVec.intMax n }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.top
+
+/--
+info: def LeanSparta.Interval.Raw.isBottom : {n : Nat} → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a => a.ub.slt a.lb
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.isBottom
+
+/--
+info: def LeanSparta.Interval.Raw.isTop : {n : Nat} → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a => a.lb == BitVec.intMin n && a.ub == BitVec.intMax n
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.isTop
+
+/--
+info: def LeanSparta.Interval.Raw.leq : {n : Nat} → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a b => a.isBottom || b.lb.sle a.lb && a.ub.sle b.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.leq
+
+/--
+info: def LeanSparta.Interval.Raw.equals : {n : Nat} → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → Bool :=
+fun {n} a b => a.lb == b.lb && a.ub == b.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.equals
+
+/--
+info: def LeanSparta.Interval.Raw.WF : {n : Nat} → LeanSparta.Interval.Raw n → Prop :=
+fun {n} a => a.lb.sle a.ub = true ∨ a = LeanSparta.Interval.Raw.bottom
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.WF
+
+/--
+info: def LeanSparta.Interval.Raw.gamma : {n : Nat} → LeanSparta.Interval.Raw n → Int → Prop :=
+fun {n} a x =>
+  a.isBottom = false ∧ (a.lb = BitVec.intMin n ∨ a.lb.toInt ≤ x) ∧ (a.ub = BitVec.intMax n ∨ x ≤ a.ub.toInt)
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.gamma
+
+/--
+info: @[reducible] def LeanSparta.Interval : (n : Nat) → [NeZero n] → Type :=
+fun n [NeZero n] => { a // a.WF }
+-/
+#guard_msgs in
+#print LeanSparta.Interval
+
+/--
+info: def LeanSparta.Interval.bottom : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨LeanSparta.Interval.Raw.bottom, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.bottom
+
+/--
+info: def LeanSparta.Interval.top : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨LeanSparta.Interval.Raw.top, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.top
+
+/--
+info: def LeanSparta.Interval.finite : {n : Nat} →
+  [inst : NeZero n] →
+    (lb ub : BitVec n) →
+      (BitVec.intMin n).slt lb = true ∧ lb.sle ub = true ∧ ub.slt (BitVec.intMax n) = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] lb ub h => ⟨{ lb := lb, ub := ub }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.finite
+
+/--
+info: def LeanSparta.Interval.boundedBelow : {n : Nat} →
+  [inst : NeZero n] → (lb : BitVec n) → (BitVec.intMin n).slt lb = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] lb _h => ⟨{ lb := lb, ub := BitVec.intMax n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.boundedBelow
+
+/--
+info: def LeanSparta.Interval.boundedAbove : {n : Nat} →
+  [inst : NeZero n] → (ub : BitVec n) → ub.slt (BitVec.intMax n) = true → LeanSparta.Interval n :=
+fun {n} [NeZero n] ub _h => ⟨{ lb := BitVec.intMin n, ub := ub }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.boundedAbove
+
+/--
+info: def LeanSparta.Interval.high : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨{ lb := BitVec.intMax n, ub := BitVec.intMax n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.high
+
+/--
+info: def LeanSparta.Interval.low : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n :=
+fun {n} [NeZero n] => ⟨{ lb := BitVec.intMin n, ub := BitVec.intMin n }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.low
+
+/--
+info: @[instance_reducible] def LeanSparta.Interval.instInhabited : {n : Nat} →
+  [inst : NeZero n] → Inhabited (LeanSparta.Interval n) :=
+fun {n} [NeZero n] => { default := LeanSparta.Interval.top }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.instInhabited
+
+/--
+info: def LeanSparta.Interval.isBottom : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a => a.val.isBottom
+-/
+#guard_msgs in
+#print LeanSparta.Interval.isBottom
+
+/--
+info: def LeanSparta.Interval.isTop : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a => a.val.isTop
+-/
+#guard_msgs in
+#print LeanSparta.Interval.isTop
+
+/--
+info: def LeanSparta.Interval.leq : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a b => a.val.leq b.val
+-/
+#guard_msgs in
+#print LeanSparta.Interval.leq
+
+/--
+info: def LeanSparta.Interval.equals : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → Bool :=
+fun {n} [NeZero n] a b => a.val.equals b.val
+-/
+#guard_msgs in
+#print LeanSparta.Interval.equals
+
+/--
+info: def LeanSparta.Interval.lowerBound : {n : Nat} →
+  [inst : NeZero n] → (a : LeanSparta.Interval n) → a.isBottom = false → BitVec n :=
+fun {n} [NeZero n] a _h => a.val.lb
+-/
+#guard_msgs in
+#print LeanSparta.Interval.lowerBound
+
+/--
+info: def LeanSparta.Interval.upperBound : {n : Nat} →
+  [inst : NeZero n] → (a : LeanSparta.Interval n) → a.isBottom = false → BitVec n :=
+fun {n} [NeZero n] a _h => a.val.ub
+-/
+#guard_msgs in
+#print LeanSparta.Interval.upperBound
+
+/--
+info: def LeanSparta.Interval.gamma : {n : Nat} → [inst : NeZero n] → LeanSparta.Interval n → Int → Prop :=
+fun {n} [NeZero n] a x => a.val.gamma x
+-/
+#guard_msgs in
+#print LeanSparta.Interval.gamma
+
+/--
+info: def LeanSparta.Interval.alpha : {n : Nat} → [inst : NeZero n] → (Int → Prop) → LeanSparta.Interval n :=
+fun {n} [NeZero n] S => Classical.choose ⋯
+-/
+#guard_msgs in
+#print LeanSparta.Interval.alpha
+
+/--
+info: def LeanSparta.Interval.clampedAdd : {n : Nat} → BitVec n → BitVec n → BitVec n :=
+fun {n} a b =>
+  if ((0#n).slt a && (BitVec.intMax n - a).slt b) = true then BitVec.intMax n
+  else if (a.slt 0#n && b.slt (BitVec.intMin n - a)) = true then BitVec.intMin n else a + b
+-/
+#guard_msgs in
+#print LeanSparta.Interval.clampedAdd
+
+/--
+info: def LeanSparta.Interval.Raw.add : {n : Nat} →
+  LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n → LeanSparta.Interval.Raw n :=
+fun {n} a b =>
+  if b.isBottom = true then LeanSparta.Interval.Raw.bottom
+  else
+    if a.isBottom = true then a
+    else
+      {
+        lb :=
+          if a.lb = BitVec.intMin n ∨ b.lb = BitVec.intMin n then BitVec.intMin n
+          else LeanSparta.Interval.clampedAdd a.lb b.lb,
+        ub :=
+          if a.ub = BitVec.intMax n ∨ b.ub = BitVec.intMax n then BitVec.intMax n
+          else LeanSparta.Interval.clampedAdd a.ub b.ub }
+-/
+#guard_msgs in
+#print LeanSparta.Interval.Raw.add
+
+/--
+info: def LeanSparta.Interval.add : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → LeanSparta.Interval n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a b => ⟨a.val.add b.val, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.add
+
+/--
+info: def LeanSparta.Interval.addNum : {n : Nat} →
+  [inst : NeZero n] → LeanSparta.Interval n → BitVec n → LeanSparta.Interval n :=
+fun {n} [NeZero n] a k => a.add ⟨{ lb := k, ub := k }, ⋯⟩
+-/
+#guard_msgs in
+#print LeanSparta.Interval.addNum
 
 /-! ## The key and value types the compiled operations accept
 

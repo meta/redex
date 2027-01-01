@@ -15,11 +15,11 @@ Building this file checks these things, and fails when any changes:
 1. the exact statement of each main theorem (`#guard_msgs` around `#check`),
    so a weakened statement cannot pass unnoticed;
 2. the definitions those statements name without unfolding them (`WF`,
-   `find?`, `EqTestSound`, the conditions on combining functions and the
-   others), each named definition of the interval model, the key
-   instances, and the equality instances of maps and sets, which the
-   kernel is also shown to evaluate, so a changed definition cannot
-   change what a pinned statement means unnoticed;
+   `find?`, `EqTestSound`, the conditions on combining functions,
+   `ValueInterface` and the others), each named definition of the
+   interval model, the key instances, and the equality instances of maps
+   and sets, which the kernel is also shown to evaluate, so a changed
+   definition cannot change what a pinned statement means unnoticed;
 3. every declaration of every LeanSparta module, private ones and the ones
    Lean generates included: none is an axiom; each rests only on Lean's
    standard axioms `propext`, `Classical.choice` and `Quot.sound`, so no
@@ -366,20 +366,18 @@ info: @LeanSparta.Map.get_differenceWith : ∀ {K α : Type} [inst : LeanSparta.
 #check @LeanSparta.Map.get_differenceWith
 
 /--
-info: @LeanSparta.Map.leq_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (le : α → α → Bool)
-  (hle : ∀ (x : α), le x x = true) (kind : LeanSparta.Tree.DefaultKind) (m n : LeanSparta.Map K α d),
-  LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), LeanSparta.Tree.leqOpt le kind (m.find? k) (n.find? k) = true
+info: @LeanSparta.Map.leq_iff : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (vi : LeanSparta.ValueInterface α d)
+  (m n : LeanSparta.Map K α d),
+  LeanSparta.Map.leq vi m n = true ↔
+    ∀ (k : K), LeanSparta.Tree.leqOpt vi.leq vi.defaultKind (m.find? k) (n.find? k) = true
 -/
 #guard_msgs in
 #check @LeanSparta.Map.leq_iff
 
 /--
-info: @LeanSparta.Map.leq_iff_get : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α} (le : α → α → Bool)
-  (hle : ∀ (x : α), le x x = true) (kind : LeanSparta.Tree.DefaultKind),
-  (∀ (x : α),
-      x ≠ d →
-        le x d = (kind == LeanSparta.Tree.DefaultKind.top) ∧ le d x = (kind == LeanSparta.Tree.DefaultKind.bottom)) →
-    ∀ (m n : LeanSparta.Map K α d), LeanSparta.Map.leq le hle kind m n = true ↔ ∀ (k : K), le (m.get k) (n.get k) = true
+info: @LeanSparta.Map.leq_iff_get : ∀ {K α : Type} [inst : LeanSparta.PatriciaKey K] {d : α}
+  (vi : LeanSparta.ValueInterface α d) (m n : LeanSparta.Map K α d),
+  LeanSparta.Map.leq vi m n = true ↔ ∀ (k : K), vi.leq (m.get k) (n.get k) = true
 -/
 #guard_msgs in
 #check @LeanSparta.Map.leq_iff_get
@@ -1883,7 +1881,7 @@ example : ((LeanSparta.Set.empty.insert 1).insert 3 : LeanSparta.Set UInt32) =
 example : (LeanSparta.Set.empty.insert 1 : LeanSparta.Set UInt32) ≠ LeanSparta.Set.empty := by
   decide
 
-/-! ## The conditions on combining functions
+/-! ## The conditions on combining functions, and the value interface
 
 The statements above name these conditions without unfolding them, so they
 do not pin what the conditions say; these do. -/
@@ -1915,6 +1913,30 @@ fun {α} d f => ∀ (x : α), f d x = d
 -/
 #guard_msgs in
 #print LeanSparta.DefaultAbsorbs
+
+/--
+info: structure LeanSparta.ValueInterface (α : Type) (d : α) : Type
+number of parameters: 2
+fields:
+  LeanSparta.ValueInterface.defaultKind : LeanSparta.Tree.DefaultKind
+  LeanSparta.ValueInterface.leq : α → α → Bool
+  LeanSparta.ValueInterface.leq_refl : ∀ (x : α), self.leq x x = true
+  LeanSparta.ValueInterface.extremal : ∀ (x : α),
+      x ≠ d →
+        self.leq x d = (self.defaultKind == LeanSparta.Tree.DefaultKind.top) ∧
+          self.leq d x = (self.defaultKind == LeanSparta.Tree.DefaultKind.bottom)
+constructor:
+  LeanSparta.ValueInterface.mk {α : Type} {d : α} (defaultKind : LeanSparta.Tree.DefaultKind) (leq : α → α → Bool)
+    (leq_refl : ∀ (x : α), leq x x = true)
+    (extremal :
+      ∀ (x : α),
+        x ≠ d →
+          leq x d = (defaultKind == LeanSparta.Tree.DefaultKind.top) ∧
+            leq d x = (defaultKind == LeanSparta.Tree.DefaultKind.bottom)) :
+    LeanSparta.ValueInterface α d
+-/
+#guard_msgs in
+#print LeanSparta.ValueInterface
 
 /-! ## The interval model
 

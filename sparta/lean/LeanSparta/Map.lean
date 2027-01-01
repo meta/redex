@@ -18,10 +18,12 @@ never stored. Its operations are Sparta's, and each compiles to the plain
 tree operation its theorems are about. They take none of Sparta's shortcuts
 for shared subtrees, which give the same trees (`LeanSparta.Tree.Shared`).
 Each combining operation takes, as proof arguments, the conditions of
-`LeanSparta.Contracts` that `PatriciaTreeMap.h` states for it, and `leq`
-takes the reflexivity of the value order. The operations here do not use
-these proofs: the conditions are the contract of Sparta's C++ operations,
-so a caller that proves them meets that contract.
+`LeanSparta.Contracts` that `PatriciaTreeMap.h` states for it. The
+operations here do not use these proofs: the conditions are the contract
+of Sparta's C++ operations, so a caller that proves them meets that
+contract. `leq` takes the order of the values and the kind of the default
+from a `ValueInterface`, as Sparta's `leq` takes them from the map's value
+interface, a template parameter.
 
 The theorems give the value of every key after each operation. `get` is
 Sparta's `at`; `find?` is `none` exactly for the keys that map to `d`
@@ -246,34 +248,31 @@ theorem get_differenceWith {f : α → α → α} (hf : SelfDiffIsDefault d f)
 
 /-! ## Comparing maps -/
 
-/-- Sparta's `leq`, for a default that is the bottom or the top of the
-value order `le` (`kind`), which must be reflexive. -/
-def leq (le : α → α → Bool) (_hle : ∀ x, le x x = true) (kind : DefaultKind)
-    (m n : Map K α d) : Bool :=
-  Tree.leq le kind m.tree n.tree
+/-- Sparta's `leq`, with the value order and the kind of the default that
+the value interface `vi` gives. -/
+def leq (vi : ValueInterface α d) (m n : Map K α d) : Bool :=
+  m.tree.leq vi.leq vi.defaultKind n.tree
 
 omit [BEq α] [LawfulBEq α] in
-theorem leq_iff (le : α → α → Bool) (hle : ∀ x, le x x = true) (kind : DefaultKind)
-    (m n : Map K α d) :
-    m.leq le hle kind n = true ↔ ∀ k, leqOpt le kind (m.find? k) (n.find? k) = true := by
-  unfold leq find?
-  exact leq_spec le kind m.wf n.wf
+theorem leq_iff (vi : ValueInterface α d) (m n : Map K α d) :
+    m.leq vi n = true ↔ ∀ k, leqOpt vi.leq vi.defaultKind (m.find? k) (n.find? k) = true :=
+  leq_spec vi.leq vi.defaultKind m.wf n.wf
 
 omit [BEq α] [LawfulBEq α] in
-/-- **`leq` by values.** When the default is the top, every other value is
-below it and it is below no other value; when it is the bottom, the other
-way around. Then `leq` compares the value of every key. -/
-theorem leq_iff_get (le : α → α → Bool) (hle : ∀ x, le x x = true) (kind : DefaultKind)
-    (hd : ∀ x, x ≠ d → le x d = (kind == .top) ∧ le d x = (kind == .bottom))
-    (m n : Map K α d) :
-    m.leq le hle kind n = true ↔ ∀ k, le (m.get k) (n.get k) = true := by
+/-- **`leq` by values.** `leq` compares the value of every key; a key that
+a map does not store compares as its default, which `extremal` makes the
+top or the bottom of the order as `vi` says. -/
+theorem leq_iff_get (vi : ValueInterface α d) (m n : Map K α d) :
+    m.leq vi n = true ↔ ∀ k, vi.leq (m.get k) (n.get k) = true := by
   rw [leq_iff]
   refine forall_congr' fun k => ?_
   simp only [get]
   cases hm : m.find? k <;> cases hn : n.find? k <;> simp only [leqOpt, Option.getD_none,
-    Option.getD_some, hle]
-  · rw [(hd _ (find?_ne_default hn)).2]
-  · rw [(hd _ (find?_ne_default hm)).1]
+    Option.getD_some, vi.leq_refl]
+  · -- `k` is stored only on the right
+    rw [(vi.extremal _ (find?_ne_default hn)).2]
+  · -- `k` is stored only on the left
+    rw [(vi.extremal _ (find?_ne_default hm)).1]
 
 /-- Sparta's `equals`. -/
 def equals (m n : Map K α d) : Bool := equal (· == ·) m.tree n.tree

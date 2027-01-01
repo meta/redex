@@ -83,15 +83,12 @@ C++ needs it.
 | sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names, the conditions on combining functions, and the key and
-value types that the compiled operations accept. It also pins each declaration
-whose compiled code runs a different definition, together with that definition
-and its body, and checks that both sides of each such pair require
-`RuntimeFaithful` for the key and the value type. It checks
+definitions it names, and the conditions on combining functions. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
-that no declaration except those compiled operations and their
-implementations runs code the kernel never checked, and that Lean's kernel
+that none compiles to code other than its definition (no `opaque`,
+`partial def`, `@[extern]`, `@[csimp]`, `@[implemented_by]` or `unsafe`),
+and that Lean's kernel
 accepts each declaration again. It also
 checks that the kernel rejects a corrupted proof, and that `LeanSparta.lean`
 imports every module, so that the audit sees them all.
@@ -187,16 +184,10 @@ generates; it does not show that the two sides agree on other inputs or widths.
 
 ## What is assumed
 
-- Lean's kernel and compiler.
-- The compiled pointer comparison behind the shortcuts answers `true` only
-  for equal trees. This needs keys and values whose runtime form keeps all
-  their information; Lean erases types and propositions at runtime (erased
-  proofs do no harm: any two proofs of one proposition are equal). The
-  compiled operations, and the `Map` and `Set` operations built on them,
-  accept only the key and value types that the closed list `Faithful`
-  names, each one this assumption for one type: `UInt8`, `UInt16`,
-  `UInt32`, `UInt64`, `Nat`, `Bool` and `Unit` (see
-  `LeanSparta/Tree/Shared.lean`).
+- Lean's kernel and compiler. The `Map` and `Set` operations compile to
+  the plain tree operations their theorems are about, with no list of
+  allowed key or value types, so the compiled code is the proven code; it
+  takes none of Sparta's shortcuts.
 - That the trees here are Sparta's trees: no proof covers the C++. The
   differential test checks it on random operations, comparing contents and
   shapes after every step.
@@ -212,7 +203,7 @@ generates; it does not show that the two sides agree on other inputs or widths.
 | `LeanSparta/Bits.lean`, `LeanSparta/Key.lean` | bit-vector facts, and keys of any width |
 | `LeanSparta/Tree.lean` | the tree operations |
 | `LeanSparta/Tree/*.lean` | their proofs |
-| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees, and the compiled operations |
+| `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees |
 | `Audit.lean` | the audit |
 | `LeanSparta/Contracts.lean` | the conditions on combining functions |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |

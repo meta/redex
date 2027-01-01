@@ -4,9 +4,11 @@ Copyright (c) Meta Platforms, Inc. and affiliates.
 This source code is licensed under the MIT license found in the
 LICENSE file in the root directory of this source tree.
 -/
+import LeanSparta.Tree.Canonical
 import LeanSparta.Tree.Filter
 import LeanSparta.Tree.Fold
-import LeanSparta.Tree.Shared
+import LeanSparta.Tree.Merge
+import LeanSparta.Tree.Order
 
 /-!
 # Patricia-tree sets
@@ -15,7 +17,8 @@ import LeanSparta.Tree.Shared
 Sparta's sets combine with fixed functions: keep the element for union and
 intersection, drop it for difference. These satisfy the laws that Sparta's
 shortcuts need of a combining function (`f x x = x`, and `f x x` dropped
-for difference), so sets take no conditions.
+for difference), so sets take no conditions. As for maps, each operation
+compiles to the plain tree operation its theorems are about.
 -/
 
 namespace LeanSparta
@@ -28,9 +31,7 @@ structure Set (K : Type) [PatriciaKey K] where
 
 namespace Set
 
-variable {K : Type} [PatriciaKey K] [RuntimeFaithful K]
-
-private theorem lawful_unit : EqTestSound (fun _ _ : Unit => true) := fun _ _ _ => rfl
+variable {K : Type} [PatriciaKey K]
 
 /-- The set with no element. -/
 def empty : Set K := ⟨.nil, trivial⟩
@@ -43,10 +44,8 @@ def isEmpty (s : Set K) : Bool :=
 
 def contains (s : Set K) (k : K) : Bool := s.tree.contains k
 
-omit [RuntimeFaithful K] in
 @[simp] theorem contains_empty (k : K) : (empty : Set K).contains k = false := rfl
 
-omit [RuntimeFaithful K] in
 theorem isEmpty_iff {s : Set K} : s.isEmpty = true ↔ ∀ k, s.contains k = false := by
   obtain ⟨t, w⟩ := s
   cases t with
@@ -62,91 +61,71 @@ theorem isEmpty_iff {s : Set K} : s.isEmpty = true ↔ ∀ k, s.contains k = fal
     simpa [contains, Tree.contains, hk] using h k
 
 def insert (k : K) (s : Set K) : Set K :=
-  ⟨alterP (fun _ _ => true) (fun _ => some ()) k s.tree s.wf lawful_unit,
-   by rw [alterP_eq]; exact WF_alter _ _ s.wf⟩
+  ⟨alter (fun _ => some ()) k s.tree, WF_alter _ _ s.wf⟩
 
 def remove (k : K) (s : Set K) : Set K :=
-  ⟨alterP (fun _ _ => true) (fun _ => none) k s.tree s.wf lawful_unit,
-   by rw [alterP_eq]; exact WF_alter _ _ s.wf⟩
+  ⟨alter (fun _ => none) k s.tree, WF_alter _ _ s.wf⟩
 
 theorem contains_insert (k : K) (s : Set K) (k' : K) :
     (s.insert k).contains k' = (k' == k || s.contains k') := by
   simp only [insert, contains, Tree.contains]
-  rw [alterP_eq, find?_alter _ _ s.wf]
+  rw [find?_alter _ _ s.wf]
   by_cases h : k' = k <;> simp [h]
 
 theorem contains_remove (k : K) (s : Set K) (k' : K) :
     (s.remove k).contains k' = (k' != k && s.contains k') := by
   simp only [remove, contains, Tree.contains]
-  rw [alterP_eq, find?_alter _ _ s.wf]
+  rw [find?_alter _ _ s.wf]
   by_cases h : k' = k <;> simp [h]
 
 /-- Sparta's `union_with`. -/
 def union (s t : Set K) : Set K :=
-  ⟨unionP (fun _ _ => true) (fun _ _ => some ()) s.tree t.tree s.wf t.wf
-    (AllV_true _) (fun _ _ => rfl) lawful_unit,
-   by
-    rw [unionP_eq]
-    exact WF_union _ s.wf t.wf⟩
+  ⟨Tree.union (fun _ _ => some ()) s.tree t.tree, WF_union _ s.wf t.wf⟩
 
 /-- Sparta's `intersection_with`. -/
 def inter (s t : Set K) : Set K :=
-  ⟨interP (fun _ _ => true) (fun _ _ => some ()) s.tree t.tree s.wf t.wf
-    (AllV_true _) (fun _ _ => rfl) lawful_unit,
-   by
-    rw [interP_eq]
-    exact WF_inter _ s.wf t.wf⟩
+  ⟨Tree.inter (fun _ _ => some ()) s.tree t.tree, WF_inter _ s.wf t.wf⟩
 
 /-- Sparta's `difference_with`. -/
 def diff (s t : Set K) : Set K :=
-  ⟨diffP (fun _ _ => true) (fun _ _ => none) s.tree t.tree s.wf t.wf
-    (AllV_true _) (fun _ _ => rfl) lawful_unit,
-   by
-    rw [diffP_eq]
-    exact WF_diff _ s.wf t.wf⟩
+  ⟨Tree.diff (fun _ _ => none) s.tree t.tree, WF_diff _ s.wf t.wf⟩
 
 theorem contains_union (s t : Set K) (k : K) :
     (s.union t).contains k = (s.contains k || t.contains k) := by
   simp only [union, contains, Tree.contains]
-  rw [unionP_eq, find?_union _ s.wf t.wf]
+  rw [find?_union _ s.wf t.wf]
   cases s.tree.find? k <;> cases t.tree.find? k <;> rfl
 
 theorem contains_inter (s t : Set K) (k : K) :
     (s.inter t).contains k = (s.contains k && t.contains k) := by
   simp only [inter, contains, Tree.contains]
-  rw [interP_eq, find?_inter _ s.wf t.wf]
+  rw [find?_inter _ s.wf t.wf]
   cases s.tree.find? k <;> cases t.tree.find? k <;> rfl
 
 theorem contains_diff (s t : Set K) (k : K) :
     (s.diff t).contains k = (s.contains k && !t.contains k) := by
   simp only [diff, contains, Tree.contains]
-  rw [diffP_eq, find?_diff _ s.wf t.wf]
+  rw [find?_diff _ s.wf t.wf]
   cases s.tree.find? k <;> cases t.tree.find? k <;> rfl
 
 /-- Sparta's `is_subset_of`, computed as a `leq` with a missing element as
 the bottom. -/
-def isSubsetOf (s t : Set K) : Bool :=
-  leqP (fun _ _ => true) .bottom s.tree t.tree s.wf t.wf (AllV_true _) (fun _ _ => rfl)
+def isSubsetOf (s t : Set K) : Bool := s.tree.subset t.tree
 
 theorem isSubsetOf_iff (s t : Set K) :
-    s.isSubsetOf t = true ↔ ∀ k, s.contains k = true → t.contains k = true := by
-  unfold isSubsetOf
-  rw [leqP_eq]
-  exact subset_spec s.wf t.wf
+    s.isSubsetOf t = true ↔ ∀ k, s.contains k = true → t.contains k = true :=
+  subset_spec s.wf t.wf
 
 /-- Sparta's `equals`. -/
-def equals (s t : Set K) : Bool :=
-  equalP (fun _ _ => true) s.tree t.tree (AllV_true _) (fun _ _ => rfl)
+def equals (s t : Set K) : Bool := equal (fun _ _ => true) s.tree t.tree
 
 theorem equals_iff (s t : Set K) : s.equals t = true ↔ ∀ k, s.contains k = t.contains k := by
   unfold equals
-  rw [equalP_eq,
-    equal_spec _ (fun _ _ => by simp) s.wf t.wf]
+  rw [equal_spec _ (fun _ _ => by simp) s.wf t.wf]
   refine forall_congr' fun k => ?_
   simp only [contains, Tree.contains]
   cases s.tree.find? k <;> cases t.tree.find? k <;> simp
 
-omit [RuntimeFaithful K] in
 /-- **Same elements, same set.** Two sets with the same elements are the
 same set: the same tree. -/
 theorem ext {s t : Set K} (h : ∀ k, s.contains k = t.contains k) : s = t := by
@@ -167,7 +146,6 @@ theorem ext {s t : Set K} (h : ∀ k, s.contains k = t.contains k) : s = t := by
 def filter (pred : K → Bool) (s : Set K) : Set K :=
   ⟨Tree.filter (fun k _ => pred k) s.tree, WF_filter _ s.wf⟩
 
-omit [RuntimeFaithful K] in
 theorem contains_filter (pred : K → Bool) (s : Set K) (k : K) :
     (s.filter pred).contains k = (s.contains k && pred k) := by
   simp only [filter, contains, Tree.contains, find?_filter _ s.wf]
@@ -178,7 +156,6 @@ theorem contains_filter (pred : K → Bool) (s : Set K) (k : K) :
 def eraseAllMatching (keyMask : K) (s : Set K) : Set K :=
   ⟨eraseMatching keyMask s.tree, WF_eraseMatching _ s.wf⟩
 
-omit [RuntimeFaithful K] in
 theorem contains_eraseAllMatching (keyMask : K) (s : Set K) (k : K) :
     (s.eraseAllMatching keyMask).contains k = (decide (keyMask &&& k = 0) && s.contains k) := by
   simp only [eraseAllMatching, contains, Tree.contains, find?_eraseMatching _ s.wf]
@@ -211,7 +188,6 @@ where
     | .br p m l r =>
       combine (combine (combine (combine 0 (keyHash p)) (keyHash m)) (go l)) (go r)
 
-omit [RuntimeFaithful K] in
 theorem mem_toList (s : Set K) (k : K) : k ∈ s.toList ↔ s.contains k = true := by
   simp only [toList, List.mem_map, contains, Tree.contains]
   constructor
@@ -222,7 +198,6 @@ theorem mem_toList (s : Set K) (k : K) : k ∈ s.toList ↔ s.contains k = true 
     | none => rw [hf] at h; cases h
     | some v => exact ⟨(k, v), (Tree.mem_toList s.wf k v).mpr hf, rfl⟩
 
-omit [RuntimeFaithful K] in
 /-- **Hash.** Sets with the same elements have the same hash, whatever
 `keyHash` and `combine` are: they are the same tree. -/
 theorem hash_eq_of_contains_eq (keyHash : K → UInt64) (combine : UInt64 → UInt64 → UInt64)
@@ -230,20 +205,16 @@ theorem hash_eq_of_contains_eq (keyHash : K → UInt64) (combine : UInt64 → UI
     s.hash keyHash combine = t.hash keyHash combine := by
   rw [ext h]
 
-omit [RuntimeFaithful K] in
 theorem toList_nodup (s : Set K) : s.toList.Nodup :=
   Tree.toList_keys_distinct s.wf
 
-omit [RuntimeFaithful K] in
 theorem size_eq_length_toList (s : Set K) : s.size = s.toList.length := by
   simp [size, toList, Tree.size_eq_length_toList]
 
-omit [RuntimeFaithful K] in
 theorem fold_eq_foldl {β : Type} (f : β → K → β) (init : β) (s : Set K) :
     s.fold f init = s.toList.foldl f init := by
   simp only [fold, toList, Tree.fold_eq_foldl, List.foldl_map]
 
-omit [RuntimeFaithful K] in
 /-- `singleton?` gives the element of a set with exactly one. -/
 theorem singleton?_eq_some_iff {s : Set K} {k : K} : s.singleton? = some k ↔ s.toList = [k] := by
   obtain ⟨t, w⟩ := s

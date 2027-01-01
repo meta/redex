@@ -2262,11 +2262,19 @@ TEST_F(StableClassKeyTest, resolver_steps) {
     return resolve_rows(build, rows, mode, items).at(rows[0].descriptor());
   };
 
-  // Lone candidate: taken without a sketch check.
-  auto res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+  // Lone candidate: taken when 2 of its 32 slots equal the row's (it needs
+  // neither half the slots nor a margin); refused with fewer, and the row gets
+  // no class.
+  auto res = resolve_one({{c1, synthetic_name(2, slots_like(2))}},
                          {synthetic_name(1, base_slots())});
   EXPECT_EQ(res.match, Match::SITE);
   EXPECT_EQ(res.classes, std::vector<const DexClass*>{c1});
+  for (size_t equal : {0u, 1u}) {
+    res = resolve_one({{c1, synthetic_name(2, slots_like(equal))}},
+                      {synthetic_name(1, base_slots())});
+    EXPECT_EQ(res.match, Match::AMBIGUOUS) << equal;
+    EXPECT_TRUE(res.classes.empty()) << equal;
+  }
 
   // A claimed clear best match: a duplicate, never redirected to the
   // runner-up, which agrees with the row on 22 of 32 slots and would be a
@@ -2394,8 +2402,16 @@ TEST_F(StableClassKeyTest, resolver_steps) {
         << equal;
   }
   // A row repeated in a list is one row, not its own rival.
-  EXPECT_EQ(resolve_all({{c1, synthetic_name(2, slots_like(0))}}, {best, best}),
+  EXPECT_EQ(resolve_all({{c1, synthetic_name(2, slots_like(2))}}, {best, best}),
             (std::vector<Match>{Match::SITE, Match::SITE}));
+  // A refused lone class stays unclaimed, so another row whose site has no
+  // class can take it in the outer step: here the only class of `a/Feed` with
+  // host 200, and that row is the only one with it.
+  EXPECT_EQ(
+      resolve_all({{c1, synthetic_name(2, slots_like(1), "a/Feed", 7, 200)}},
+                  {synthetic_name(1, base_slots(), "a/Feed", 7, 100),
+                   synthetic_name(3, slots_like(1), "a/Feed$go", 8, 200)}),
+      (std::vector<Match>{Match::AMBIGUOUS, Match::OUTER}));
   // A row whose site has classes never takes the outer step, even when it is
   // ambiguous there and the outer step would find one class; the same row
   // without the site's classes takes the outer step. The site's classes have
@@ -2436,7 +2452,8 @@ TEST_F(StableClassKeyTest, resolver_steps) {
                 .match,
             Match::UNMATCHED);
 
-  res = resolve_one({{c1, synthetic_name(2, slots_like(0))}},
+  // The exact step alone does not take the lone candidate the full mode takes.
+  res = resolve_one({{c1, synthetic_name(2, slots_like(2))}},
                     {synthetic_name(1, base_slots())}, ResolveMode::EXACT_ONLY);
   EXPECT_EQ(res.match, Match::UNMATCHED);
   res = resolve_one({{c1, synthetic_name(1, base_slots())},

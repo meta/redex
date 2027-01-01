@@ -37,7 +37,9 @@ The rules:
 - Exact: every class with the row's prefix and body. These classes are claimed.
 - Site (prefix, kind, site), for a row the exact step left:
   - a lone candidate (one class there, unclaimed, and no other unresolved row
-    of the list at that site) is taken without a sketch check (`site`);
+    of the list at that site) is taken (`site`) if at least 2 of its 32 slots
+    equal the row's (`LONE_SIM`), else the row is `ambiguous` and the class
+    stays unclaimed;
   - otherwise the best candidate must match at least half the slots. The row
     must lead by at least the margin in two comparisons: against its next-best
     class, and against every rival row's score on the best class. A tie fails.
@@ -62,6 +64,9 @@ from collections import Counter, defaultdict
 import stable_name as sn
 
 T_SIM, M_SIM = 0.5, 0.1
+# The similarity a lone candidate needs, 2 equal slots (Redex's
+# `LONE_CLASS_FLOOR`).
+LONE_SIM = 2 / sn.SLOTS
 
 
 def dex_order(name: str) -> bytes:
@@ -181,7 +186,10 @@ def resolve_descriptors(  # noqa: C901
             continue
         rivals = [x for x in at_site[site_key(p)] if x != r]
         if len(S) == 1 and not rivals and S[0] not in claimed:
-            picks[r] = ((S[0],), "site")
+            if sn.similarity(p.slots, index.slots[S[0]]) >= LONE_SIM:
+                picks[r] = ((S[0],), "site")
+            else:
+                out[r] = ((), "ambiguous")
             continue
         scored = sorted(
             ((sn.similarity(p.slots, index.slots[q]), q) for q in S),

@@ -370,8 +370,10 @@ UnorderedMap<const DexClass*, StableName> compute_all(
  * 2. Exact: every class with the row's prefix and body (twins included).
  *    Those classes are claimed.
  * 3. Site, for a row step 2 left, among the classes with its prefix, kind and
- *    site: a lone unclaimed class at the site, with no other unresolved row
- *    there, is taken as is (`SITE`). Otherwise the best class must match at
+ *    site: if exactly one class has them, step 2 did not claim it, and no
+ *    other unresolved row has them, the row takes it (`SITE`) when at least 2
+ *    of its 32 slots equal the row's; with fewer the row is `AMBIGUOUS` and
+ *    the class stays unclaimed. In other cases the best class must match at
  *    least half the slots. This row must beat its runner-up class by at least
  *    the margin. On the best class, it must also beat every other unresolved
  *    row at this site by that margin. A tie for best does not produce a

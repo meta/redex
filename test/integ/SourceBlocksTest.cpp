@@ -360,13 +360,6 @@ TEST_F(SourceBlocksTest, source_blocks_insert_after_exc) {
        "String;)Ljava/lang/String;",
        2},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V", 2},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       2},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V", 2},
   };
 
   for (auto* m : cls->get_all_methods()) {
@@ -562,14 +555,6 @@ TEST_F(SourceBlocksTest, source_blocks_profile) {
        "B0: 0(0:0)"},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V",
        "B0: 0(0:0)"},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       "B0: 0(0:0)"},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V",
-       "B0: 0(0:0)"},
   };
 
   for (auto* m : cls->get_all_methods()) {
@@ -630,13 +615,6 @@ TEST_F(SourceBlocksTest, source_blocks_profile_no_always_inject) {
        "String;)Ljava/lang/String;",
        "B0:"},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V", "B0:"},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       "B0:"},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V", "B0:"},
   };
 
   for (auto* m : cls->get_all_methods()) {
@@ -702,14 +680,6 @@ TEST_F(SourceBlocksTest, source_blocks_profile_exc) {
        "B0: 0(0:0) 1(0:0)"},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V",
        "B0: 0(0:0) 1(0:0)"},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       "B0: 0(0:0) 1(0:0)"},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V",
-       "B0: 0(0:0) 1(0:0)"},
   };
 
   for (auto* m : cls->get_all_methods()) {
@@ -772,13 +742,6 @@ TEST_F(SourceBlocksTest, source_blocks_profile_exc_no_always_inject) {
        "String;)Ljava/lang/String;",
        "B0:"},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V", "B0:"},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       "B0:"},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V", "B0:"},
   };
 
   for (auto* m : cls->get_all_methods()) {
@@ -851,14 +814,6 @@ TEST_F(SourceBlocksTest, source_blocks_profile_always_inject_method_profiles) {
        "String;)Ljava/lang/String;",
        "B0: 0(0:0)"},
       {"Lcom/facebook/redextest/SourceBlocksTest;.access$100:()V",
-       "B0: 0(0:0)"},
-      // D8 desugars javac 11+ nestmates into these bridges; javac 8 emits the
-      // access$NNN pair above instead. Both forms are listed so the map stays
-      // exhaustive whichever javac target the fixture is compiled with.
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$sfputmWorld:(Ljava/"
-       "lang/String;)V",
-       "B0: 0(0:0)"},
-      {"Lcom/facebook/redextest/SourceBlocksTest;.-$$Nest$smbazzz:()V",
        "B0: 0(0:0)"},
   };
 
@@ -1193,6 +1148,7 @@ TEST_F(SourceBlocksTest, source_blocks_access_methods) {
        "SourceBlocksTest;.access$redex1bc24000ccc37110$00:()V@0"},
   };
 
+  size_t matched{0};
   for (auto* m : cls->get_all_methods()) {
     if (m->get_code() == nullptr) {
       continue;
@@ -1208,7 +1164,10 @@ TEST_F(SourceBlocksTest, source_blocks_access_methods) {
       continue;
     }
     EXPECT_EQ(actual, it->second) << show(m);
+    ++matched;
   }
+  EXPECT_EQ(matched, kExpectations.size())
+      << "The fixture lacks some of the expected javac access methods";
 }
 
 TEST_F(SourceBlocksTest, fix_hot_method_cold_entry_violations_test) {
@@ -1880,6 +1839,7 @@ TEST_P(SourceBlocksAccessMethodsTest, profile) {
        param.method_access},
   };
 
+  size_t matched{0};
   for (auto* m : cls->get_all_methods()) {
     if (m->get_code() == nullptr) {
       continue;
@@ -1895,7 +1855,10 @@ TEST_P(SourceBlocksAccessMethodsTest, profile) {
       continue;
     }
     EXPECT_EQ(actual, it->second) << show(m);
+    ++matched;
   }
+  EXPECT_EQ(matched, kExpectations.size())
+      << "The fixture lacks some of the expected javac access methods";
 }
 
 INSTANTIATE_TEST_SUITE_P(

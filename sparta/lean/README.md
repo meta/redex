@@ -48,8 +48,9 @@ For keys of 32 or 64 bits (`UInt32`, `UInt64`, or any other type with a
   `erase_all_matching`. These plain operations need no law of the combining
   function;
 - `leq` compares each key's values, with a missing key standing for the
-  top or the bottom of the value order; `is_subset_of` and equality decide
-  what they say;
+  top or the bottom of the value order, as the map's value interface
+  (`ValueInterface`) says; `is_subset_of` and equality decide what they
+  say;
 - two well-formed trees with the same contents are the same tree, and
   iteration lists each binding exactly once; `Map.any` answers whether
   some stored binding satisfies a predicate (`Map.any_iff`);
@@ -70,7 +71,9 @@ The map operations take, as proof arguments, the conditions that
 (`LeanSparta/Contracts.lean`). The default as the identity of union's
 function is what makes the union of maps key by key (`Map.get_unionWith`).
 Difference also takes the default absorbing from the left, although only the
-C++ needs it.
+C++ needs it. `Map.leq` takes the order of the values and the kind of the
+default from a `ValueInterface`, which `LeanSparta/Contracts.lean` also
+defines.
 
 | Operation | Theorems |
 |---|---|
@@ -85,8 +88,8 @@ C++ needs it.
 | sets | `Set.contains_insert` and the other `Set.contains_*` theorems, `Set.isSubsetOf_iff`, `Set.equals_iff`, `Set.ext`, `Set.isEmpty_iff`, `Set.singleton?_eq_some_iff` |
 
 `Audit.lean` pins the statement of each of these theorems and the
-definitions it names, the conditions on combining functions, and the
-equality instances of maps and sets. It checks
+definitions it names, the conditions on combining functions and the value
+interface, and the equality instances of maps and sets. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
 that none compiles to code other than its definition (no `opaque`,
@@ -112,9 +115,10 @@ as Sparta: the same keys and values, in the same shape. It does not model:
 - the Booleans that Sparta's `transform` and `erase_all_matching` return,
   `reference_equals`, and Sparta's hash function (`Set.hash` takes the key
   hash and the combining function as arguments);
-- Sparta's value interface: values are compared with Lean's equality, where
-  Sparta uses `ValueInterface::equals`, which may treat different values as
-  equal;
+- the equality of Sparta's value interface: values are compared with Lean's
+  equality, where Sparta uses `ValueInterface::equals`, which may treat
+  different values as equal (`ValueInterface` models the order and the
+  default's kind, not the equality);
 - the key that Sparta's `leq` passes to its comparison, and the pointer and
   hash comparisons with which `leq` and equality stop early;
 - the separate walk of Sparta's `is_subset_of`, which the model computes as
@@ -208,7 +212,7 @@ generates; it does not show that the two sides agree on other inputs or widths.
 | `LeanSparta/Tree/*.lean` | their proofs |
 | `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees |
 | `Audit.lean` | the audit |
-| `LeanSparta/Contracts.lean` | the conditions on combining functions |
+| `LeanSparta/Contracts.lean` | the conditions on combining functions, and the value interface |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
 | `LeanSparta/Interval/Bounds.lean` | signed bounds and their integer values |
 | `LeanSparta/Interval/Basic.lean` | `IntervalDomain`: representation, constructors, meaning |

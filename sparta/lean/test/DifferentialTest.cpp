@@ -67,7 +67,7 @@ namespace {
   lean_object* lsp##W##_inter(uint32_t, uint8_t, lean_object*, lean_object*); \
   lean_object* lsp##W##_diff(uint32_t, uint8_t, lean_object*, lean_object*);  \
   uint32_t lsp##W##_at(uint32_t, lean_object*, Key);                          \
-  uint8_t lsp##W##_leq(uint32_t, uint8_t, lean_object*, lean_object*);        \
+  uint8_t lsp##W##_leq(uint32_t, lean_object*, lean_object*);                 \
   uint8_t lsp##W##_equal(uint32_t, lean_object*, lean_object*);               \
   lean_object* lsp##W##_transform(uint32_t, uint8_t, lean_object*);           \
   lean_object* lsp##W##_filter(uint32_t, uint8_t, lean_object*);              \
@@ -973,8 +973,8 @@ class MapTest {
     expect(m_cpp[a].at(k) == model_at(ma, k), "Sparta: at");
     expect(L::at(Default, shared(m_lean[a]), k) == model_at(ma, k), "Lean: at");
     expect(m_cpp[a].leq(m_cpp[b]) == leq, "Sparta: leq");
-    expect(lean_bool(L::leq(Default, kTop, shared(m_lean[a]),
-                            shared(m_lean[b]))) == leq,
+    expect(lean_bool(L::leq(Default, shared(m_lean[a]), shared(m_lean[b]))) ==
+               leq,
            "Lean: leq");
     expect(m_cpp[a].equals(m_cpp[b]) == equal, "Sparta: equals");
     expect(lean_bool(L::equal(Default, shared(m_lean[a]), shared(m_lean[b]))) ==

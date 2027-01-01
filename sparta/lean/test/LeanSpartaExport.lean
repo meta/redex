@@ -192,6 +192,30 @@ def bitLe (a b : UInt32) : Bool := a &&& ~~~b == 0
 theorem bitLe_refl (x : UInt32) : bitLe x x = true := by
   simp [bitLe, UInt32.and_not_self]
 
+theorem bitLe_bottom (x : UInt32) (h : x ≠ 0) : bitLe x 0 = false ∧ bitLe 0 x = true := by
+  simp [bitLe, h]
+
+/-- Only all ones has no zero bit: `~~~x = 0` means `x` is all ones. -/
+theorem eq_allOnes_of_not_eq_zero {x : UInt32} (hx : ~~~x = 0) : x = -1 := by
+  simpa using congrArg (~~~·) hx
+
+theorem bitLe_top (x : UInt32) (h : x ≠ 0xFFFFFFFF) :
+    bitLe x 0xFFFFFFFF = true ∧ bitLe 0xFFFFFFFF x = false := by
+  rw [allOnes_eq] at h ⊢
+  constructor
+  · simp [bitLe]
+  · have hx : ~~~x ≠ 0 := fun hx => h (eq_allOnes_of_not_eq_zero hx)
+    simp [bitLe, hx]
+
+/-- The value interface of the test's maps for the default `d`: the subset
+order on bit sets, whose bottom is 0 and whose top is all ones, for the two
+defaults the test uses. -/
+def bitInterface? (d : UInt32) : Option (ValueInterface UInt32 d) :=
+  match d with
+  | 0 => some ⟨.bottom, bitLe, bitLe_refl, bitLe_bottom⟩
+  | 0xFFFFFFFF => some ⟨.top, bitLe, bitLe_refl, bitLe_top⟩
+  | _ => none
+
 /-! ## Maps and sets -/
 
 section Generic
@@ -223,10 +247,12 @@ def diff (d : UInt32) (fid : UInt8) (m n : Map K UInt32 d) : Map K UInt32 d :=
 
 def get (d : UInt32) (m : Map K UInt32 d) (k : K) : UInt32 := m.get k
 
-/-- `leq` with the subset order on bit sets; `top` is 1 when the default is
-the top. -/
-def leq (d : UInt32) (top : UInt8) (m n : Map K UInt32 d) : UInt8 :=
-  (m.leq bitLe bitLe_refl (if top == 1 then .top else .bottom) n).toUInt8
+/-- `leq` with the subset order on bit sets, under the value interface for
+the default `d`. -/
+def leq (d : UInt32) (m n : Map K UInt32 d) : UInt8 :=
+  match bitInterface? d with
+  | some vi => (m.leq vi n).toUInt8
+  | none => panic! "no value interface for this default"
 
 def equal (d : UInt32) (m n : Map K UInt32 d) : UInt8 := (m.equals n).toUInt8
 
@@ -316,8 +342,8 @@ end Generic
   diff d fid m n
 @[export lsp32_at] def at32 (d : UInt32) (m : Map UInt32 UInt32 d) (k : UInt32) : UInt32 :=
   get d m k
-@[export lsp32_leq] def leq32 (d : UInt32) (top : UInt8) (m n : Map UInt32 UInt32 d) : UInt8 :=
-  leq d top m n
+@[export lsp32_leq] def leq32 (d : UInt32) (m n : Map UInt32 UInt32 d) : UInt8 :=
+  leq d m n
 @[export lsp32_equal] def equal32 (d : UInt32) (m n : Map UInt32 UInt32 d) : UInt8 :=
   equal d m n
 @[export lsp32_transform] def transform32 (d : UInt32) (gid : UInt8) (m : Map UInt32 UInt32 d) : Map UInt32 UInt32 d :=
@@ -377,8 +403,8 @@ becomes a C variable set at initialization, not a C function. -/
   diff d fid m n
 @[export lsp64_at] def at64 (d : UInt32) (m : Map UInt64 UInt32 d) (k : UInt64) : UInt32 :=
   get d m k
-@[export lsp64_leq] def leq64 (d : UInt32) (top : UInt8) (m n : Map UInt64 UInt32 d) : UInt8 :=
-  leq d top m n
+@[export lsp64_leq] def leq64 (d : UInt32) (m n : Map UInt64 UInt32 d) : UInt8 :=
+  leq d m n
 @[export lsp64_equal] def equal64 (d : UInt32) (m n : Map UInt64 UInt32 d) : UInt8 :=
   equal d m n
 @[export lsp64_transform] def transform64 (d : UInt32) (gid : UInt8) (m : Map UInt64 UInt32 d) : Map UInt64 UInt32 d :=

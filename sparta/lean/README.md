@@ -1,8 +1,8 @@
 # LeanSparta
 
 Sparta's Patricia-tree maps and sets, and its `IntervalDomain`, in Lean 4,
-with machine-checked proofs, and a differential test that compares the trees
-with Sparta's C++ in CI.
+with machine-checked proofs, and differential tests that compare them with
+Sparta's C++ in CI.
 
 ## Why a second implementation
 
@@ -164,6 +164,15 @@ arguments. Redex's uses are signed: `SignedConstantDomain` constructs an
 `IntervalDomain<int64_t>` from its own bounds when a caller asks for one,
 and `BlamingAnalysis` counts in `IntervalDomain<int8_t>`.
 
+`test/IntervalDifferentialTest.cpp` runs
+`IntervalDomain` and the compiled model side by side, for `int8_t`, `int32_t`
+and `int64_t` on every pair of constructor calls on a grid of boundary values,
+and for `int32_t` and `int64_t` also on random pairs. It compares the bounds
+each result stores and the answers to yes-or-no queries, and checks that the C++
+runtime checks accept exactly the constructor calls the Lean has proofs for. The
+test fails when a C++ change changes a result it checks on an input it
+generates; it does not show that the two sides agree on other inputs or widths.
+
 ## What is assumed
 
 - Lean's kernel and compiler.
@@ -179,6 +188,10 @@ and `BlamingAnalysis` counts in `IntervalDomain<int8_t>`.
 - That the trees here are Sparta's trees: no proof covers the C++. The
   differential test checks it on random operations, comparing contents and
   shapes after every step.
+- That the interval model is Sparta's `IntervalDomain`: no proof covers the
+  C++. The interval differential test checks it on its grids and random
+  pairs, comparing the stored bounds and the yes-or-no answers of every
+  check.
 
 ## Layout
 
@@ -196,6 +209,9 @@ and `BlamingAnalysis` counts in `IntervalDomain<int8_t>`.
 | `LeanSparta/Interval/Add.lean` | interval addition |
 | `test/LeanSpartaExport.lean` | the C interface the differential test calls |
 | `test/DifferentialTest.cpp` | the differential test |
+| `test/LeanSpartaIntervalExport.lean` | the C interface the interval differential test calls |
+| `test/IntervalDifferentialTest.cpp` | the interval differential test |
+| `test/LeanRuntime.h` | starts the Lean runtime for both differential tests |
 
 ## Build
 

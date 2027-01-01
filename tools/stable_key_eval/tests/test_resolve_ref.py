@@ -183,7 +183,7 @@ class ResolveTest(unittest.TestCase):
                 self.assertEqual(out[r], (("La/X$1;",), "site"), rows)
 
     def test_both_spellings_of_a_name_are_one_row(self) -> None:
-        idx = index({"La/Feed$1;": name(body=2, slots=like(BASE, 0))})
+        idx = index({"La/Feed$1;": name(body=2, slots=like(BASE, 2))})
         bare = name(body=1)
         desc = "L" + bare + ";"
         dotted = bare.replace("/", ".")
@@ -205,10 +205,22 @@ class ResolveTest(unittest.TestCase):
             rr.resolve_descriptors(iter([bare, desc, dotted]), idx), expected
         )
 
-    def test_lone_candidate_needs_no_sketch(self) -> None:
-        idx = index({"La/Feed$1;": name(body=2, slots=like(BASE, 0))})
+    def test_lone_candidate_needs_two_equal_slots(self) -> None:
         row = name(body=1)
+        idx = index({"La/Feed$1;": name(body=2, slots=like(BASE, 2))})
         self.assertEqual(rr.resolve([row], idx)[row], (("La/Feed$1;",), "site"))
+        for equal in (0, 1):
+            idx = index({"La/Feed$1;": name(body=2, slots=like(BASE, equal))})
+            self.assertEqual(rr.resolve([row], idx)[row], ((), "ambiguous"))
+
+    def test_refused_lone_candidate_stays_unclaimed(self) -> None:
+        # Another row whose site has no class takes it in the outer step.
+        idx = index({"La/Feed$1;": name(body=2, host=200, slots=like(BASE, 1))})
+        row = name(body=1)
+        other = name(prefix="a/Feed$go", body=3, site=8, host=200, slots=like(BASE, 1))
+        out = rr.resolve([row, other], idx)
+        self.assertEqual(out[row], ((), "ambiguous"))
+        self.assertEqual(out[other], (("La/Feed$1;",), "outer"))
 
     def test_lone_candidate_with_a_rival_row_needs_a_clear_sketch(self) -> None:
         idx = index({"La/Feed$1;": name(body=3, slots=BASE)})

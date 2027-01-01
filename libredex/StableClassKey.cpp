@@ -1661,6 +1661,12 @@ namespace {
 
 constexpr double FLOOR = 0.5;
 constexpr double MARGIN = 0.1;
+// A lone class at a site needs 2 of its 32 slots to equal the row's: when the
+// class a row names is gone, the one class left at its site can be unrelated
+// code. Independent uniform 8-bit slots would agree in at least one of 32
+// about 1 time in 8, and in two or more under 1 time in 100; unrelated classes
+// that share parts, such as a superclass, agree more often.
+constexpr double LONE_CLASS_FLOOR = 2.0 / SKETCH_SLOTS;
 
 template <typename Map, typename Key>
 const typename Map::mapped_type* find_entries(const Map& map, const Key& key) {
@@ -1736,7 +1742,13 @@ std::map<std::string, Resolution> resolve(const std::vector<std::string>& rows,
     const auto& at_site = rows_at_site.at(site_key(name));
     bool rivals = at_site.size() > 1;
     if (site->size() == 1 && !rivals && !claimed.contains((*site)[0]->cls)) {
-      picks.emplace_back(row, Resolution{{(*site)[0]->cls}, Match::SITE});
+      const auto* lone = (*site)[0];
+      if (name.similarity(*lone->stable_name) >= LONE_CLASS_FLOOR) {
+        picks.emplace_back(row, Resolution{{lone->cls}, Match::SITE});
+      } else {
+        // Not claimed: another row's outer step may still take the class.
+        out[*row].match = Match::AMBIGUOUS;
+      }
       continue;
     }
     const Index::Entry* best = nullptr;

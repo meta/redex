@@ -154,7 +154,19 @@ for every positive width:
   (`equals_iff`), and the base class's `==` is too, while `!=` is its negation;
 - every set of integers has a best interval, `alpha`, in a Galois
   connection with `gamma` (`alpha_leq_iff`, `alpha_gamma`). `alpha` is
-  mathematics about the model, not a C++ operation.
+  mathematics about the model, not a C++ operation;
+- join is the least upper bound — `alpha` of the union
+  (`join_eq_alpha`) — and meet the greatest lower bound, which keeps
+  exactly the integers of both; any family has both bounds too, through
+  `alpha` of its union and intersection, empty family included. Widening
+  holds both arguments, and each change it makes lowers a rank that runs
+  from 3 (bottom) to 0; narrowing lies between the meet and its left
+  argument, and each change it makes raises that rank. Either operation,
+  fed back as its own left argument against any sequence at all, stops
+  changing altogether (`widen_stabilizes`, `narrow_stabilizes`,
+  `Lattice.lean`);
+- the routine abstract-domain laws beyond those, such as idempotence and
+  the identities and absorption of bottom and top (`DomainLaws.lean`).
 
 For `Num` narrower than `int`, the C++ computes in `int` after promotion.
 That gives the same values, since no step that runs leaves the range of
@@ -207,6 +219,7 @@ generates; it does not show that the two sides agree on other inputs or widths.
 | `LeanSparta/Interval/Bounds.lean` | signed bounds and their integer values |
 | `LeanSparta/Interval/Basic.lean` | `IntervalDomain`: representation, constructors, meaning |
 | `LeanSparta/Interval/Add.lean` | interval addition |
+| `LeanSparta/Interval/Lattice.lean`, `LeanSparta/Interval/DomainLaws.lean` | join, meet, widening and narrowing, arbitrary bounds, stabilization, and the abstract-domain laws |
 | `test/LeanSpartaExport.lean` | the C interface the differential test calls |
 | `test/DifferentialTest.cpp` | the differential test |
 | `test/LeanSpartaIntervalExport.lean` | the C interface the interval differential test calls |

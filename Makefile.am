@@ -252,6 +252,7 @@ libredex_la_SOURCES = \
 	libredex/StringTreeSet.cpp \
 	libredex/Timer.cpp \
 	libredex/ThreadPool.cpp \
+	libredex/ThrowCatchLoops.cpp \
 	libredex/ThrowPropagationImpl.cpp \
 	libredex/Trace.cpp \
 	libredex/Transform.cpp \

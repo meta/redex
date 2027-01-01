@@ -289,6 +289,7 @@ check_PROGRAMS = \
     switch_dispatch_test \
     switch_equiv_test \
     tail_duplication_test \
+    throw_catch_loops_test \
     throw_propagation_test \
     rare_suffix_selection_test \
     rare_suffix_method_splitting_test \
@@ -976,6 +977,8 @@ string_switch_transform_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
 
 switch_equiv_test_SOURCES = SwitchEquivFinderTest.cpp
 switch_equiv_test_LDADD = $(COMMON_MOCK_TEST_LIBS)
+
+throw_catch_loops_test_SOURCES = ThrowCatchLoopsTest.cpp
 
 throw_propagation_test_SOURCES = ThrowPropagationTest.cpp
 throw_propagation_test_LDADD = $(COMMON_MOCK_TEST_LIBS)

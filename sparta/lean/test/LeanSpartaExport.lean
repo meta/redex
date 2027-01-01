@@ -198,10 +198,6 @@ section Generic
 
 variable {K : Type} [PatriciaKey K]
 
-/-- `panic!` needs a value to return; the test makes every panic exit the
-process (`lean_set_exit_on_panic`), so this one is never seen. -/
-instance {d : UInt32} : Inhabited (Map K UInt32 d) := ⟨Map.empty⟩
-
 def insert (d : UInt32) (m : Map K UInt32 d) (k : K) (v : UInt32) : Map K UInt32 d :=
   m.insertOrAssign k v
 

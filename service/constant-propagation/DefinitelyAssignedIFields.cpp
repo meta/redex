@@ -17,9 +17,10 @@
 
 #include "BaseIRAnalyzer.h"
 #include "Debug.h"
+#include "IFieldAnalysisUtil.h"
 #include "IRCode.h"
 #include "IRInstruction.h"
-#include "LiveRange.h"
+#include "MethodUtil.h"
 #include "Resolver.h"
 #include "Timer.h"
 #include "TypeUtil.h"
@@ -324,38 +325,15 @@ UnorderedSet<const DexField*> get_definitely_assigned_ifields(
             })
         .first;
   };
-  ConcurrentSet<const DexType*> classes_with_relaxed_invoke_init;
-  walk::parallel::code(scope, [&](DexMethod*, IRCode& code) {
-    auto ii = InstructionIterable(code.cfg());
-    if (std::none_of(ii.begin(), ii.end(), [](auto& mie) {
-          return opcode::is_new_instance(mie.insn->opcode());
-        })) {
-      return;
-    }
-    live_range::MoveAwareChains chains(
-        code.cfg(), /* ignore_unreachable */ false,
-        [&](auto* insn) { return opcode::is_new_instance(insn->opcode()); });
-    auto def_use_chains = chains.get_def_use_chains();
-    for (auto& [def, uses] : UnorderedIterable(def_use_chains)) {
-      always_assert(opcode::is_new_instance(def->opcode()));
-      for (const auto& use : UnorderedIterable(uses)) {
-        if (opcode::is_invoke_direct(use.insn->opcode()) &&
-            use.src_index == 0 && method::is_init(use.insn->get_method())) {
-          auto* resolved = resolve_method_deprecated(use.insn->get_method(),
-                                                     MethodSearch::Direct);
-          if (resolved == nullptr || resolved->get_class() != def->get_type()) {
-            classes_with_relaxed_invoke_init.insert(def->get_type());
-          }
-        }
-      }
-    }
-  });
+  const auto classes_with_skipped_ctors =
+      gather_classes_with_skipped_constructors(scope);
   ConcurrentSet<const DexField*> res;
   walk::parallel::classes(scope, [&](DexClass* cls) {
-    if (classes_with_relaxed_invoke_init.count(cls->get_type()) != 0u) {
+    if (classes_with_skipped_ctors.count(cls->get_type()) != 0u) {
       // All constructors, if any, of this class may be skipped.
-      // TODO: Analyze all new-instance occurrences to see if the fields still
-      // get initialized before being used.
+      // TODO: Analyze the code around each constructor call that skips them, on
+      // a new object or on `this` in a subclass's constructor, to see if the
+      // fields still get initialized before being used.
       return;
     }
     const auto ctors = cls->get_ctors();

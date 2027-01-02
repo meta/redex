@@ -1706,6 +1706,10 @@ TEST_P(InterproceduralConstantPropagationUnresolvedCallTest,
 
   Scope scope{i, d, user};
   walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  // The missing superclass of `D` makes `I.m` a root too, so check the call.
+  const auto override_graph = method_override_graph::build_graph(scope);
+  const call_graph::SingleCalleeStrategy strategy(*override_graph, scope);
+  EXPECT_EQ(strategy.get_unresolved_call_targets().count(default_method), 1);
 
   InterproceduralConstantPropagationPass::Config config;
   config.max_heap_analysis_iterations = 1;
@@ -7522,6 +7526,95 @@ TEST_F(InterproceduralConstantPropagationTest,
   clinit->get_code()->clear_cfg();
   EXPECT_EQ(assembler::to_s_expr(clinit->get_code()), expected);
 }
+
+// interface MissingCallback { void fire(); }  // missing from the input
+// class Base { public void fire() { Foo.helper(0); } }  // when `inherited`
+// class Cb extends Base implements MissingCallback {
+//   public void fire() { Foo.helper(0); }  // when not `inherited`
+// }
+// class Foo {
+//   static int mode;
+//   static void main() { helper(5); }
+//   static void helper(int x) { if (x == 0) mode = 1; }
+// }
+// A class that is not part of the app may call `fire` through
+// `MissingCallback`. The input shows no such call, so from `main` alone the
+// call graph reaches only `helper(5)`. Yet `helper` must keep its test of `x`,
+// because `fire` passes 0.
+class MissingSupertypeTest
+    : public InterproceduralConstantPropagationTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(MissingSupertypeTest, argumentOfACallbackReachesItsCallee) {
+  const auto [inherited, use_multiple_callee_callgraph] = GetParam();
+  ClassCreator base_creator(DexType::make_type("LBase;"));
+  base_creator.set_super(type::java_lang_Object());
+  ClassCreator cb_creator(DexType::make_type("LCb;"));
+  cb_creator.set_super(base_creator.get_type());
+  cb_creator.add_interface(DexType::make_type("LMissingCallback;"));
+  const std::string fire = inherited ? "LBase;.fire:()V" : "LCb;.fire:()V";
+  (inherited ? base_creator : cb_creator)
+      .add_method(assembler::method_from_string(R"(
+    (method (public) ")" + fire + R"("
+     (
+      (load-param-object v1)
+      (const v0 0)
+      (invoke-static (v0) "LFoo;.helper:(I)V")
+      (return-void)
+     )
+    )
+  )"));
+
+  ClassCreator creator(DexType::make_type("LFoo;"));
+  creator.set_super(type::java_lang_Object());
+  creator.add_field(DexField::make_field("LFoo;.mode:I")
+                        ->make_concrete(ACC_PUBLIC | ACC_STATIC));
+  auto* main = assembler::method_from_string(R"(
+    (method (public static) "LFoo;.main:()V"
+     (
+      (const v0 5)
+      (invoke-static (v0) "LFoo;.helper:(I)V")
+      (return-void)
+     )
+    )
+  )");
+  main->rstate.set_root();
+  creator.add_method(main);
+  const std::string helper_body = R"(
+     (
+      (load-param v0)
+      (if-nez v0 :end)
+      (const v1 1)
+      (sput v1 "LFoo;.mode:I")
+      (:end)
+      (return-void)
+     )
+  )";
+  auto* helper = assembler::method_from_string(
+      R"((method (public static) "LFoo;.helper:(I)V")" + helper_body + ")");
+  creator.add_method(helper);
+  Scope scope{base_creator.create(), cb_creator.create(), creator.create()};
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.use_multiple_callee_callgraph = use_multiple_callee_callgraph;
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+
+  auto expected = assembler::ircode_from_string(helper_body);
+  helper->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(helper->get_code(), expected.get());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MissingSupertypes,
+    MissingSupertypeTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool()),
+    [](const auto& info) {
+      return std::string(std::get<0>(info.param) ? "inherited" : "declared") +
+             (std::get<1>(info.param) ? "_multiple_callee_call_graph"
+                                      : "_single_callee_call_graph");
+    });
 
 // Tool-generated: Foo.<clinit> loads a static-put method handle of Foo.x that
 // Bar holds and runs it through the library's

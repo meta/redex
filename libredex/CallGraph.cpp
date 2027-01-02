@@ -9,6 +9,7 @@
 
 #include <utility>
 
+#include "ClassUtil.h"
 #include "ConcurrentContainers.h"
 #include "Debug.h"
 #include "MethodOverrideGraph.h"
@@ -23,6 +24,46 @@ namespace mog = method_override_graph;
 namespace {
 
 AccumulatingTimer s_timer("CallGraph");
+
+// Finds virtual methods of the app that Redex cannot see all callers of,
+// because of a type missing from the input. Let C be a class or interface of
+// the app with a missing supertype. Each virtual method that C declares or
+// inherits may override or implement a method of the missing type. A class that
+// is not part of the app may then call it through that type. So these methods
+// are returned if they have code.
+//
+// If C overrides a method of a superclass, the superclass's method is returned
+// too. That costs only precision.
+//
+// Guards B02: these methods are roots, like overrides of external methods.
+// Relies on L10: a type of the app is never a supertype of a missing type or of
+// an external class. So C inherits no app method through a missing type, and
+// external classes need no check.
+// Relies on L25: if the library jars leave out a method of an external class,
+// that class still does not count as missing. So an app method is not returned
+// just because it overrides such a method.
+InsertOnlyConcurrentSet<const DexMethod*> get_overrides_of_missing_supertypes(
+    const Scope& scope) {
+  InsertOnlyConcurrentSet<const DexMethod*> methods;
+  walk::parallel::classes(scope, [&](const DexClass* cls) {
+    UnorderedSet<const DexType*> types{cls->get_type()};
+    if (klass::add_supertypes(cls, &types)) {
+      return;
+    }
+    for (const auto* type : UnorderedIterable(types)) {
+      const auto* type_cls = type_class_internal(type);
+      if (type_cls == nullptr) {
+        continue;
+      }
+      for (const auto* method : type_cls->get_vmethods()) {
+        if (method->get_code() != nullptr) {
+          methods.insert(method);
+        }
+      }
+    }
+  });
+  return methods;
+}
 
 } // namespace
 
@@ -96,6 +137,8 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
   // annotation holds the handle, are roots, like methods called from classes
   // that are not part of the app.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
+  insert_unordered_iterable(roots,
+                            get_overrides_of_missing_supertypes(m_scope));
   // Relies on L25, as BuildStrategy says: overriding an external method that
   // the library jars leave out does not make a method definitely virtual.
   walk::code(m_scope, [&](DexMethod* method, IRCode& /* code */) {
@@ -239,6 +282,11 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
   // SingleCalleeStrategy::get_roots, and so are their overrides in classes; a
   // subinterface default method that overrides one is not rooted yet.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
+  // The overrides of these methods need not be added here. Suppose a call
+  // through a missing type runs an override. Then the receiver's class has that
+  // missing supertype, so the override is in this set already.
+  insert_unordered_iterable(roots,
+                            get_overrides_of_missing_supertypes(m_scope));
   walk::methods(m_scope, [&](DexMethod* method) {
     if (method::is_clinit(method)) {
       roots.insert(method);
@@ -369,6 +417,8 @@ RootAndDynamic CompleteCallGraphStrategy::get_roots() const {
   // SingleCalleeStrategy::get_roots, and so are their overrides in classes; a
   // subinterface default method that overrides one is not rooted yet.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
+  insert_unordered_iterable(roots,
+                            get_overrides_of_missing_supertypes(m_scope));
   walk::methods(m_scope, [&](DexMethod* method) {
     const bool is_method_handle_callee = method_handle_pins.is_callee(method);
     if (root(method) || is_method_handle_callee || method::is_clinit(method) ||

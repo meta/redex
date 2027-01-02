@@ -1507,3 +1507,129 @@ TEST_P(GlobalTypeAnalysisNoOptimizationsTest, InstanceOfOnResultTest) {
                                /* null_assertion_set */ {});
   EXPECT_EQ(stats.type_check_removed, excluded() ? 0u : 1u);
 }
+
+// A class that is not part of the app calls Job.run() through
+// MissingTimerTask, which is missing from the input, so Job.run() must be a
+// call graph root: the only `C` that reaches Holder.task comes from it. Without
+// that root, the analysis infers that Holder.task holds only a `B`, although
+// `work` also runs `C.run()`.
+//
+// abstract class Task { abstract void run(); }
+// class B extends Task { void run() {} }
+// class C extends Task { void run() {} }
+// class Holder {
+//   Task task;
+//   Holder(Task t) { task = t; }
+//   void work() { task.run(); }
+//   static void main() { new Holder(new B()).work(); }
+// }
+// class Job extends MissingTimerTask {
+//   public void run() { new Holder(new C()).work(); }
+// }
+class MissingSupertypeFieldTypeTest
+    : public GlobalTypeAnalysisTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(MissingSupertypeFieldTypeTest, fieldStoredBelowMissingSupertype) {
+  Scope scope;
+  prepare_scope(scope);
+
+  ClassCreator task(DexType::make_type("LTask;"));
+  task.set_super(type::java_lang_Object());
+  task.set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  task.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LTask;.<init>:()V"
+     ((load-param-object v0)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (return-void))))"));
+  task.add_method(DexMethod::make_method("LTask;.run:()V")
+                      ->make_concrete(ACC_PUBLIC | ACC_ABSTRACT,
+                                      /* is_virtual */ true));
+  scope.push_back(task.create());
+  for (const std::string sub : {"LB;", "LC;"}) {
+    ClassCreator creator(DexType::make_type(sub));
+    creator.set_super(DexType::make_type("LTask;"));
+    creator.add_method(assembler::method_from_string(
+        R"((method (public constructor) ")" + sub + R"(.<init>:()V"
+         ((load-param-object v0)
+          (invoke-direct (v0) "LTask;.<init>:()V")
+          (return-void))))"));
+    creator.add_method(assembler::method_from_string(R"((method (public) ")" +
+                                                     sub + R"(.run:()V"
+         ((load-param-object v0) (return-void))))"));
+    scope.push_back(creator.create());
+  }
+
+  ClassCreator holder(DexType::make_type("LHolder;"));
+  holder.set_super(type::java_lang_Object());
+  auto* field =
+      DexField::make_field("LHolder;.task:LTask;")->make_concrete(ACC_PUBLIC);
+  holder.add_field(field);
+  holder.add_method(assembler::method_from_string(R"(
+    (method (public constructor) "LHolder;.<init>:(LTask;)V"
+     ((load-param-object v0)
+      (load-param-object v1)
+      (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+      (iput-object v1 v0 "LHolder;.task:LTask;")
+      (return-void))))"));
+  auto* work = assembler::method_from_string(R"(
+    (method (public) "LHolder;.work:()V"
+     ((load-param-object v0)
+      (iget-object v0 "LHolder;.task:LTask;")
+      (move-result-pseudo-object v1)
+      (invoke-virtual (v1) "LTask;.run:()V")
+      (return-void))))");
+  holder.add_method(work);
+  auto* main = assembler::method_from_string(R"(
+    (method (public static) "LHolder;.main:()V"
+     ((new-instance "LB;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LB;.<init>:()V")
+      (new-instance "LHolder;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1 v0) "LHolder;.<init>:(LTask;)V")
+      (invoke-virtual (v1) "LHolder;.work:()V")
+      (return-void))))");
+  main->rstate.set_root();
+  holder.add_method(main);
+  scope.push_back(holder.create());
+
+  ClassCreator job(DexType::make_type("LJob;"));
+  job.set_super(DexType::make_type("LMissingTimerTask;"));
+  job.add_method(assembler::method_from_string(R"(
+    (method (public) "LJob;.run:()V"
+     ((load-param-object v2)
+      (new-instance "LC;")
+      (move-result-pseudo-object v0)
+      (invoke-direct (v0) "LC;.<init>:()V")
+      (new-instance "LHolder;")
+      (move-result-pseudo-object v1)
+      (invoke-direct (v1 v0) "LHolder;.<init>:(LTask;)V")
+      (invoke-virtual (v1) "LHolder;.work:()V")
+      (return-void))))"));
+  scope.push_back(job.create());
+
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+  GlobalTypeAnalysis analysis(/* max_global_analysis_iteration */ 10,
+                              /* use_multiple_callee_callgraph */ GetParam());
+  auto gta = analysis.analyze(scope);
+  const auto field_type = gta->get_whole_program_state().get_field_type(field);
+  EXPECT_FALSE(field_type.is_top()) << field_type;
+  EXPECT_TRUE(get_type_domain("LB;").leq(field_type)) << field_type;
+  EXPECT_TRUE(get_type_domain("LC;").leq(field_type)) << field_type;
+  auto lta = gta->get_replayable_local_analysis(work);
+  const auto receiver =
+      lta->get_exit_state_at(work->get_code()->cfg().exit_block())
+          .get_reg_environment()
+          .get(1);
+  EXPECT_TRUE(get_type_domain("LB;").leq(receiver)) << receiver;
+  EXPECT_TRUE(get_type_domain("LC;").leq(receiver)) << receiver;
+}
+
+INSTANTIATE_TEST_SUITE_P(CallGraph,
+                         MissingSupertypeFieldTypeTest,
+                         ::testing::Bool(),
+                         [](const auto& info) {
+                           return info.param ? "MultipleCallee"
+                                             : "SingleCallee";
+                         });

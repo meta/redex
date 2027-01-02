@@ -18,7 +18,6 @@
 namespace {
 
 using ::testing::HasSubstr;
-using ::testing::Not;
 using ::testing::NotNull;
 
 static constexpr std::string_view default_method_name = "getTestDefault";
@@ -77,7 +76,11 @@ TEST_F(ComposeUITest, UnoptimizedHasTestDefault) {
       << assembler::to_string(code_super_text);
 }
 
-TEST_F(ComposeUITest, OptimizedDoesNotHaveTestDefault) {
+// `SuperTextPrinter` also runs from its restart lambda, which the Compose
+// runtime calls through `Function2`. The test input lacks `Function2`, so a
+// class that is not part of the app may call the lambda's `invoke`, and the
+// `$default` that it passes back is unknown: the default may be used.
+TEST_F(ComposeUITest, OptimizedKeepsTestDefaultOfRestartLambda) {
   Pass* constp = new InterproceduralConstantPropagationPass();
   std::vector<Pass*> passes = {constp};
   run_passes(passes);
@@ -86,7 +89,7 @@ TEST_F(ComposeUITest, OptimizedDoesNotHaveTestDefault) {
       DexMethod::get_method(super_text_printer_method_signature);
   auto* code_super_text = super_text_method->as_def()->get_code();
   ASSERT_THAT(code_super_text, NotNull()) << "SuperText method not found";
-  EXPECT_THAT(*code_super_text, Not(ContainsGetTestDefaultCall()))
+  EXPECT_THAT(*code_super_text, ContainsGetTestDefaultCall())
       << default_method_name << " call is unexpectedly optimized out: "
       << assembler::to_string(code_super_text);
 }

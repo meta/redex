@@ -88,6 +88,10 @@ class BuildStrategy {
   explicit BuildStrategy(const Scope& scope) : m_scope(scope) {}
   virtual ~BuildStrategy() {}
 
+  // The roots include virtual methods that may be called through a type missing
+  // from the input: if a class or interface of the app has a missing supertype,
+  // the virtual methods that it declares or inherits, if they have code. This
+  // holds for the single, multiple and complete callee strategies.
   virtual RootAndDynamic get_roots() const = 0;
 
   virtual CallSites get_callsites(const DexMethod*) const = 0;

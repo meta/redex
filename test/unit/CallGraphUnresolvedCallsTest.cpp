@@ -290,3 +290,68 @@ TEST_F(CallGraphUnresolvedCallsTest, handleCalleeIsRootButNamedMethodIsNot) {
     EXPECT_FALSE(is_root(graph, a_m));
   }
 }
+
+// interface MissingCallback { void fire(); }  // missing from the input
+// class Declaring implements MissingCallback { public void fire() {} }
+// class Base { public void fire() {} }
+// class Inheriting extends Base implements MissingCallback {}
+// A class that is not part of the app may call `fire` through
+// `MissingCallback`, which runs `Declaring.fire` or `Base.fire`. No call in the
+// input names either, so every call graph makes both roots.
+TEST_F(CallGraphUnresolvedCallsTest, implementationsOfAMissingTypeAreRoots) {
+  auto* missing = DexType::make_type("LMissingCallback;");
+  ClassCreator declaring(DexType::make_type("LDeclaring;"));
+  declaring.set_super(type::java_lang_Object());
+  declaring.add_interface(missing);
+  auto* declaring_fire = add_method(declaring, R"(
+    (method (public) "LDeclaring;.fire:()V"
+     ((load-param-object v0) (return-void)))
+  )");
+  ClassCreator base(DexType::make_type("LBase;"));
+  base.set_super(type::java_lang_Object());
+  auto* base_fire = add_method(base, R"(
+    (method (public) "LBase;.fire:()V" ((load-param-object v0) (return-void)))
+  )");
+  ClassCreator inheriting(DexType::make_type("LInheriting;"));
+  inheriting.set_super(base.get_type());
+  inheriting.add_interface(missing);
+  Scope scope{declaring.create(), base.create(), inheriting.create()};
+  auto override_graph = mog::build_graph(scope);
+
+  EXPECT_TRUE(is_root_of_every_graph(*override_graph, scope, declaring_fire));
+  EXPECT_TRUE(is_root_of_every_graph(*override_graph, scope, base_fire));
+}
+
+// interface MissingCallback { void fire(); }  // missing from the input
+// class Base { public void fire() {} }
+// class Inheriting extends Base implements MissingCallback {}
+// class Sibling extends Base { public void fire() {} }
+// A call through `MissingCallback` cannot run `Sibling.fire`: `Sibling` is not
+// below the missing type. (The single callee graph roots it, as it roots every
+// method that is overridden or overrides.)
+TEST_F(CallGraphUnresolvedCallsTest, overrideBesideAMissingTypeIsNoRoot) {
+  ClassCreator base(DexType::make_type("LBase;"));
+  base.set_super(type::java_lang_Object());
+  auto* base_fire = add_method(base, R"(
+    (method (public) "LBase;.fire:()V" ((load-param-object v0) (return-void)))
+  )");
+  ClassCreator inheriting(DexType::make_type("LInheriting;"));
+  inheriting.set_super(base.get_type());
+  inheriting.add_interface(DexType::make_type("LMissingCallback;"));
+  ClassCreator sibling(DexType::make_type("LSibling;"));
+  sibling.set_super(base.get_type());
+  auto* sibling_fire = add_method(sibling, R"(
+    (method (public) "LSibling;.fire:()V"
+     ((load-param-object v0) (return-void)))
+  )");
+  Scope scope{base.create(), inheriting.create(), sibling.create()};
+  auto override_graph = mog::build_graph(scope);
+
+  for (const auto& graph :
+       {call_graph::multiple_callee_graph(*override_graph, scope,
+                                          /* big_override_threshold */ 5),
+        call_graph::complete_call_graph(*override_graph, scope)}) {
+    EXPECT_TRUE(is_root(graph, base_fire));
+    EXPECT_FALSE(is_root(graph, sibling_fire));
+  }
+}

@@ -1532,11 +1532,12 @@ INSTANTIATE_TEST_SUITE_P(InterproceduralConstantPropagationSuperSummaryTests,
                                              : "no_call_graph";
                          });
 
-// `Base` extends a class without a definition, so `Base.m` does not resolve,
-// yet a call to it on a `Sub` runs `Sub.m` with its argument 0. Nothing in the
-// input says `Sub.m` overrides a method, so it was no root, and `callSub`'s 5
-// was its only argument. `Other` is no subclass of `Base`, so the call cannot
-// run `Other.m`, which is still folded.
+// `Base` extends the external class `Library`, which declares `m` on the device
+// but not in the input. So `Base.m` does not resolve, yet a call to it on a
+// `Sub` runs `Sub.m` and passes it 0. Only that call makes `Sub.m` a root:
+// it overrides no method that the input declares, and no type is missing from
+// the input. `Other` is no subclass of `Base`, so the call cannot run
+// `Other.m`, which is still folded.
 class InterproceduralConstantPropagationUnresolvedCallTest
     : public InterproceduralConstantPropagationTest,
       public ::testing::WithParamInterface<bool> {};
@@ -1544,7 +1545,10 @@ class InterproceduralConstantPropagationUnresolvedCallTest
 TEST_P(InterproceduralConstantPropagationUnresolvedCallTest,
        unresolvedCallArgumentReachesOverride) {
   ClassCreator base_creator(DexType::make_type("LBase;"));
-  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  ClassCreator library_creator(DexType::make_type("LLibrary;"));
+  library_creator.set_super(type::java_lang_Object());
+  library_creator.set_external();
+  base_creator.set_super(library_creator.create()->get_type());
   auto* base = base_creator.create();
 
   ClassCreator sub_creator(DexType::make_type("LSub;"));

@@ -18,12 +18,23 @@ namespace mog = method_override_graph;
 
 namespace {
 
-class CallGraphUnresolvedCallsTest : public RedexTest {};
+class CallGraphUnresolvedCallsTest : public RedexTest {
+ protected:
+  CallGraphUnresolvedCallsTest() { create_object_class(); }
+};
 
 DexMethod* add_method(ClassCreator& creator, const char* method) {
   auto* m = assembler::method_from_string(method);
   creator.add_method(m);
   return m;
+}
+
+// class Library {}
+DexClass* create_library_class() {
+  ClassCreator creator(DexType::make_type("LLibrary;"));
+  creator.set_super(type::java_lang_Object());
+  creator.set_external();
+  return creator.create();
 }
 
 // Whether `graph` has an edge from its ghost entry to `method`.
@@ -124,14 +135,17 @@ TEST_F(CallGraphUnresolvedCallsTest, unresolvedCallTargetsArePossibleTargets) {
   }
 }
 
-// class Base extends UndefinedSuper {}
+// class Library {}  // external; on the device it also declares `int m()`
+// class Base extends Library {}
 // class Sub extends Base { int m() { return helper(); } static int helper() }
-// `b.m()` on a `Base b` does not resolve, yet it may run `Sub.m`, so every call
-// graph makes `Sub.m` a root: an edge from the ghost entry. CompleteCallers
-// reaches it too, so it lists `Sub.m` as the caller of `Sub.helper`.
+// `b.m()` on a `Base b` does not resolve in the input, yet it runs `Sub.m` for
+// a `Sub`, so every call graph makes `Sub.m` a root: an edge from the ghost
+// entry. CompleteCallers reaches it too, so it lists `Sub.m` as the caller of
+// `Sub.helper`. No type is missing from the input, so only the call makes
+// `Sub.m` a root.
 TEST_F(CallGraphUnresolvedCallsTest, unresolvedCallTargetsAreGraphRoots) {
   ClassCreator base_creator(DexType::make_type("LBase;"));
-  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  base_creator.set_super(create_library_class()->get_type());
   auto* base = base_creator.create();
 
   ClassCreator sub_creator(DexType::make_type("LSub;"));
@@ -183,7 +197,8 @@ TEST_F(CallGraphUnresolvedCallsTest, unresolvedCallTargetsAreGraphRoots) {
   EXPECT_EQ(callers.count(sub_m), 1);
 }
 
-// class Base extends UndefinedSuper {}
+// class Library {}  // external; on the device it also declares `int m()`
+// class Base extends Library {}
 // class Sub extends Base { int m() }
 // class User { static void use() { <invoke-instance handle of Base.m> } }
 // The handle resolves to no method, so calling it may run `Sub.m`, and every
@@ -191,7 +206,7 @@ TEST_F(CallGraphUnresolvedCallsTest, unresolvedCallTargetsAreGraphRoots) {
 TEST_F(CallGraphUnresolvedCallsTest,
        methodsThatAnUnresolvedHandleMayRunAreGraphRoots) {
   ClassCreator base_creator(DexType::make_type("LBase;"));
-  base_creator.set_super(DexType::make_type("LUndefinedSuper;"));
+  base_creator.set_super(create_library_class()->get_type());
   auto* base = base_creator.create();
 
   ClassCreator sub_creator(DexType::make_type("LSub;"));

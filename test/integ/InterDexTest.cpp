@@ -8,14 +8,18 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <json/json.h>
+#include <optional>
 
 #include "Debug.h"
 #include "DexClass.h"
 #include "DexLimits.h"
+#include "DexStructure.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 
 #include "InterDexPass.h"
+#include "InterDexPassMetrics.h"
 
 #include "CleanupDynamicallyDead.h"
 
@@ -737,3 +741,56 @@ TEST_F(InterDexTest, last_dexes_halfnosis) {
 }
 
 /* clang-format on */
+
+namespace {
+
+// Reserves method refs until it runs.
+class ReservingPass : public Pass {
+ public:
+  ReservingPass(const std::string& name, size_t mrefs)
+      : Pass(name), m_mrefs(mrefs) {}
+
+  void eval_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    m_handle = mgr.reserve_refs(name(), ReserveRefsInfo(0, 0, m_mrefs));
+  }
+
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    mgr.release_reserved_refs(*m_handle);
+  }
+
+ private:
+  size_t m_mrefs;
+  std::optional<ReserveRefsInfoHandle> m_handle;
+};
+
+// Records the method refs it must leave free when it runs.
+class ReservedRefsProbe : public Pass {
+ public:
+  ReservedRefsProbe() : Pass("ReservedRefsProbe") {}
+
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    mrefs = interdex::get_interdex_reserved_refs(mgr).mrefs;
+  }
+
+  size_t mrefs{0};
+};
+
+} // namespace
+
+// A pass after InterDex leaves free what InterDex's own option and the passes
+// that have not run yet reserve, not what a pass that has run reserved.
+TEST_F(InterDexTest, reserved_refs_after_interdex) {
+  auto tmp_dir = redex::make_tmp_dir("redex_interdex_test_%%%%%%%%");
+  Json::Value cfg(Json::objectValue);
+  cfg["apk_dir"] = tmp_dir.path;
+  cfg["InterDexPass"]["reserved_mrefs"] = 100;
+
+  auto* probe = new ReservedRefsProbe();
+  std::vector<Pass*> passes = {
+      new interdex::InterDexPass(/* register_plugins = */ false),
+      new ReservingPass("RunsBeforeProbe", 20), probe,
+      new ReservingPass("RunsAfterProbe", 7)};
+  run_passes(passes, nullptr, cfg);
+
+  EXPECT_EQ(probe->mrefs, 107);
+}

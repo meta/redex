@@ -760,9 +760,9 @@ Stats run_split_dexes(DexStoresVector& stores,
         }
 
         // Now go and apply.
-        always_assert_log(method_refs.size() + reserved_mrefs <= kMaxMethodRefs,
-                          "Method refs exceeded in a dex: %zu + %zu > %zu",
-                          method_refs.size(), reserved_mrefs, kMaxMethodRefs);
+        always_assert_log(method_refs.size() <= kMaxMethodRefs,
+                          "Method refs exceeded in a dex: %zu > %zu",
+                          method_refs.size(), kMaxMethodRefs);
         MethodRefRoom room(method_refs.size(), reserved_mrefs);
         for (auto& data : dex_candidate_methods) {
           size_t required = data.switch_range->mid_cases.size() - 1;

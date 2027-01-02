@@ -371,14 +371,14 @@ void InterDexPass::run_pass(DexStoresVector& stores,
     root_refs_info += plugin->get_reserve_refs();
   }
 
-  // Publish refs_info, not root_refs_info: passes after InterDex read these as
-  // headroom that is still free in every dex, and the plugin share is not. The
-  // plugins' cleanup() spends it -- as real methods and types in the emitted
-  // dexes -- before InterDex returns, so advertising it would make those refs
-  // count twice against a downstream pass's budget.
-  mgr.set_metric(METRIC_RESERVED_FREFS, refs_info.frefs);
-  mgr.set_metric(METRIC_RESERVED_TREFS, refs_info.trefs);
-  mgr.set_metric(METRIC_RESERVED_MREFS, refs_info.mrefs);
+  // Publish only what InterDex's own options reserve, which no pass releases.
+  // `PassManager::get_reserved_refs()` has what other passes reserve, for as
+  // long as they hold it. The plugins' cleanup() spends their share -- as real
+  // methods and types in the emitted dexes -- before InterDex returns, so
+  // counting it as reserved would charge those refs twice to a later pass.
+  mgr.set_metric(METRIC_RESERVED_FREFS, m_reserve_refs.frefs);
+  mgr.set_metric(METRIC_RESERVED_TREFS, m_reserve_refs.trefs);
+  mgr.set_metric(METRIC_RESERVED_MREFS, m_reserve_refs.mrefs);
   mgr.set_metric(METRIC_PLUGIN_RESERVED_FREFS,
                  root_refs_info.frefs - refs_info.frefs);
   mgr.set_metric(METRIC_PLUGIN_RESERVED_TREFS,

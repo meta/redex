@@ -93,11 +93,24 @@ interface, and the equality instances of maps and sets. It checks
 that every declaration of every module rests only on Lean's standard axioms
 `propext`, `Classical.choice` and `Quot.sound` (no `sorry`, no native code),
 that none compiles to code other than its definition (no `opaque`,
-`partial def`, `@[extern]`, `@[csimp]`, `@[implemented_by]` or `unsafe`),
-and that Lean's kernel
-accepts each declaration again. It also
+`partial def`, `@[extern]`, `@[csimp]`, `@[init]`, `@[implemented_by]` or
+`unsafe`), and that Lean's kernel accepts each declaration again. It also
 checks that the kernel rejects a corrupted proof, and that `LeanSparta.lean`
 imports every module, so that the audit sees them all.
+
+One thing stays outside the audit. For a recursive definition, Lean
+compiles a `partial` copy of its own making (`<definition>._unsafe_rec`),
+and compiled code that calls the definition runs that copy. The walk checks
+the shape of the copy, not its body, and the kernel's second check skips
+it, so the copy is trusted as part of Lean's compiler.
+
+The walk over every declaration, the kernel replay and the check that the
+audit imports every module are the library `AuditChecks.lean`
+(`:audit-checks`), which any package's audit can run on its own
+declarations; the pins and the corrupted-proof check are LeanSparta's own.
+`test/AuditChecksTest.lean` (`:audit-checks-test`) checks that the walk
+rejects a declaration with `@[init]` and that the import check rejects an
+empty module list.
 
 ## What is modeled, and what is not
 
@@ -211,7 +224,8 @@ generates; it does not show that the two sides agree on other inputs or widths.
 | `LeanSparta/Tree.lean` | the tree operations |
 | `LeanSparta/Tree/*.lean` | their proofs |
 | `LeanSparta/Tree/Shared.lean` | Sparta's shortcuts for shared subtrees |
-| `Audit.lean` | the audit |
+| `Audit.lean`, `AuditChecks.lean` | the audit, and the checks every package's audit runs |
+| `test/AuditChecksTest.lean`, `test/AuditInitFixture.lean` | the test that those checks reject what they must |
 | `LeanSparta/Contracts.lean` | the conditions on combining functions, and the value interface |
 | `LeanSparta/Map.lean`, `LeanSparta/Set.lean` | maps and sets, as Sparta offers them |
 | `LeanSparta/Interval/Bounds.lean` | signed bounds and their integer values |

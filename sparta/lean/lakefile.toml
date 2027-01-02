@@ -9,6 +9,10 @@ autoImplicit = false
 [[lean_lib]]
 name = "LeanSparta"
 
+# The checks every package's audit runs.
+[[lean_lib]]
+name = "AuditChecks"
+
 # Building `Audit.lean` runs the audit.
 [[lean_lib]]
 name = "Audit"

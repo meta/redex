@@ -5,6 +5,7 @@ This source code is licensed under the MIT license found in the
 LICENSE file in the root directory of this source tree.
 -/
 import LeanSparta
+import AuditChecks
 import Lean
 
 /-!
@@ -21,16 +22,21 @@ Building this file checks these things, and fails when any changes:
    and sets, which the kernel is also shown to evaluate, so a changed
    definition cannot change what a pinned statement means unnoticed;
 3. every declaration of every LeanSparta module, private ones and the ones
-   Lean generates included: none is an axiom; each rests only on Lean's
-   standard axioms `propext`, `Classical.choice` and `Quot.sound`, so no
-   `sorry` (`sorryAx`) and no native-code axiom (`Lean.ofReduceBool`,
-   `bv_decide`'s) is behind any of them; and none compiles to code other
-   than its definition: none is `opaque`, `partial def`, `@[extern]`,
-   `@[csimp]`, `@[implemented_by]` or `unsafe`;
-4. that Lean's kernel accepts every declaration of every LeanSparta module
-   when they are added again, so none was stored without its check (as
-   `debug.skipKernelTC` allows), and that no LeanSparta module uses the
-   module system;
+   Lean generates included, with the walk of `AuditChecks` (the
+   `:audit-checks` library every package's audit runs): none is an axiom;
+   each rests only on Lean's standard axioms `propext`, `Classical.choice`
+   and `Quot.sound`, so no `sorry` (`sorryAx`) and no native-code axiom
+   (`Lean.ofReduceBool`, `bv_decide`'s) is behind any of them; none is
+   `opaque`, `partial def`, `@[extern]`, `@[csimp]`, `@[init]`,
+   `@[implemented_by]` or `unsafe`; and the only `partial` declarations are
+   the copies Lean makes of recursive definitions for its compiler, whose
+   shape the walk checks;
+4. that Lean's kernel accepts the declarations of every LeanSparta module
+   when they are added to it a second time, so none was stored without its
+   check (as `debug.skipKernelTC` allows), and that no LeanSparta module
+   uses the module system. Lean's replay skips the `partial` copies of
+   check 3, and compiled code that calls a recursive definition runs its
+   copy, so the copies' bodies are trusted as part of Lean's compiler;
 5. that Lean's kernel rejects a corrupted proof: the proof of
    `find?_inter` offered for the statement of `find?_union`. The same check
    with `find?_union`'s own proof must pass, so the rejection comes from the
@@ -2288,32 +2294,7 @@ fun {n} [NeZero n] a =>
 
 /-! ## Every declaration -/
 
-run_cmd do
-  let env ← getEnv
-  let standard := [``propext, ``Classical.choice, ``Quot.sound]
-  let mut theorems := 0
-  for (name, info) in env.constants.toList do
-    let some module := env.getModuleIdxFor? name | continue
-    unless (`LeanSparta).isPrefixOf env.header.moduleNames[module.toNat]! do continue
-    if info.isAxiom then
-      throwError "{name} is an axiom; prove the claim instead"
-    for axiomName in ← collectAxioms name do
-      unless standard.contains axiomName do
-        throwError "{name} uses the axiom {axiomName}"
-    if info matches .opaqueInfo _ then
-      throwError "{name} is opaque (`opaque` or `partial def`), so no theorem can unfold it"
-    if isExtern env name then
-      throwError "{name} has @[extern], so it runs code the theorems do not describe"
-    if Compiler.hasCSimpAttribute env name then
-      throwError "{name} has @[csimp], so compiled code runs another definition"
-    if info.isUnsafe then
-      throwError "{name} is unsafe, so the kernel never checks it"
-    if let some impl := Compiler.implementedByAttr.getParam? env name then
-      throwError "{name} runs {impl}, so compiled code runs another definition"
-    if info.isTheorem then
-      theorems := theorems + 1
-  if theorems == 0 then
-    throwError "no LeanSparta theorems found"
+run_cmd AuditChecks.checkDeclarations `LeanSparta
 
 /-! ## Every declaration, checked again by the kernel
 
@@ -2323,23 +2304,7 @@ in Lean's kernel, to the modules LeanSparta imports from outside itself, as
 `lean4checker` does. It also fails when a LeanSparta module uses the module
 system, whose compiled modules need not carry their private declarations. -/
 
-run_cmd do
-  let env ← getEnv
-  let mut constants : Std.HashMap Name ConstantInfo := {}
-  let mut outside : Array Import := #[]
-  for module in env.header.moduleNames, data in env.header.moduleData do
-    unless (`LeanSparta).isPrefixOf module do continue
-    if data.isModule then
-      throwError "{module} uses the module system"
-    for info in data.constants do
-      constants := constants.insert info.name info
-    for imported in data.imports do
-      unless (`LeanSparta).isPrefixOf imported.module || outside.contains imported do
-        outside := outside.push imported
-  if constants.isEmpty then
-    throwError "no LeanSparta declarations found"
-  let base ← importModules outside {}
-  discard <| base.toKernelEnv.replay constants
+run_cmd AuditChecks.replayDeclarations `LeanSparta
 
 /-- Type checks `find?_union`'s statement under a new name with the proof
 `proofOf` names, in Lean's kernel. -/
@@ -2369,23 +2334,11 @@ run_cmd do
 /-! ## Every module -/
 
 /-- The LeanSparta modules this file imports, all of whose declarations the
-check above sees. -/
-elab "audited_modules%" : term => do
-  let modules := (← getEnv).header.moduleNames.toList.filter (`LeanSparta).isPrefixOf
-  return toExpr (modules.map toString)
-
-def auditedModules : List String := audited_modules%
+checks above see. -/
+def auditedModules : List String := audited_modules% `LeanSparta
 
 /-- Fails when a module of `:LeanSparta`, which its `[modules]` file lists
 one per line, is not among the modules this file imports: `LeanSparta.lean`
 must import every module. -/
-def main (args : List String) : IO UInt32 := do
-  let [listing] := args
-    | IO.eprintln "usage: audit <the [modules] file of :LeanSparta>"
-      return 2
-  let modules := (← IO.FS.readFile listing).splitOn "\n" |>.filter (· != "")
-  let missing := modules.filter (!auditedModules.contains ·)
-  unless missing.isEmpty do
-    IO.eprintln s!"LeanSparta.lean does not import {missing}, so the audit does not see their declarations"
-    return 1
-  return 0
+def main : List String → IO UInt32 :=
+  AuditChecks.checkImports "LeanSparta.lean" auditedModules

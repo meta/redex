@@ -1193,3 +1193,38 @@ TEST_F(LocalDceTryTest, invokePolymorphicKillsEarlierResult) {
   LocalDce(&init_classes_with_side_effects, pure_methods).dce(code.get());
   EXPECT_CODE_EQ(code.get(), expected.get());
 }
+
+TEST_F(LocalDceEnhanceTest, HiddenImplementorIntfTest) {
+  // `LMissing;` has no definition and may declare `m()`, which `LD;` inherits
+  // as its implementation of `LA;.m`. That method may have side effects, so
+  // the call stays, although no method of the input implements `LA;.m`.
+  Scope scope = create_empty_scope();
+  auto* void_void =
+      DexProto::make_proto(type::_void(), DexTypeList::make_type_list({}));
+  DexType* a_type = DexType::make_type("LA;");
+  DexClass* a_cls = create_internal_class(a_type, type::java_lang_Object(), {},
+                                          ACC_PUBLIC | ACC_INTERFACE);
+  create_abstract_method(a_cls, "m", void_void);
+  DexClass* d_cls = create_internal_class(
+      DexType::make_type("LD;"), DexType::make_type("LMissing;"), {a_type});
+  scope.push_back(a_cls);
+  scope.push_back(d_cls);
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-interface (v0) "LA;.m:()V")
+      (return-void)
+    )
+  )");
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-interface (v0) "LA;.m:()V")
+      (return-void)
+    )
+  )");
+  IRCode* ircode = code.get();
+  dce(scope, ircode);
+  EXPECT_CODE_EQ(ircode, expected_code.get());
+}

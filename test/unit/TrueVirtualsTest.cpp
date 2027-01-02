@@ -9,8 +9,10 @@
 #include <gtest/gtest.h>
 #include <memory>
 
+#include "Creators.h"
 #include "Debug.h"
 #include "DexClass.h"
+#include "IRAssembler.h"
 #include "MethodOverrideGraph.h"
 #include "RedexTest.h"
 #include "ScopeHelper.h"
@@ -507,4 +509,28 @@ TEST_F(DevirtualizerTest, GenericRichHierarchy) {
               ::testing::UnorderedElementsAre(
                   "LA;.final1:()V", "LABA;.final2:()V", "LAA;.final1:(I)V",
                   "LAAB;.final2:()V", "LAAA;.final2:()V"));
+}
+
+TEST_F(DevirtualizerTest, DefaultMethodImplementedByMissingSuperclass) {
+  // `LMissing;` has no definition and may declare `m()`, which `LD;` inherits
+  // and which a call of the default method `LI;.m` on a `D` runs instead.
+  std::vector<DexClass*> scope = create_empty_scope();
+  ClassCreator intf_creator(DexType::make_type("LI;"));
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* default_method =
+      DexMethod::make_method("LI;.m:()V")->make_concrete(ACC_PUBLIC, true);
+  default_method->set_code(assembler::ircode_from_string(R"((
+    (load-param-object v0)
+    (return-void)
+  ))"));
+  intf_creator.add_method(default_method);
+  scope.push_back(intf_creator.create());
+  scope.push_back(assembler::class_from_string(
+      R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))"));
+
+  auto graph = mog::build_graph(scope);
+  EXPECT_TRUE(mog::is_true_virtual(*graph, default_method));
+  EXPECT_TRUE(
+      get_method_names(mog::get_non_true_virtuals(*graph, scope)).empty());
 }

@@ -129,3 +129,23 @@ TEST_F(ClassUtilTest, missing_inheritance_of_class_with_missing_interface) {
   EXPECT_TRUE(inheritance.may_run_missing_method(
       DexMethod::get_method("LSink;.accept:()V")));
 }
+
+// abstract class Base extends VendorRoot implements Sink {}
+// class Adapter extends Base {}
+// `VendorRoot` is missing. No object is a direct instance of `Base`, so without
+// a subclass `Base` adds no method that a call may run. An `Adapter` inherits
+// its `accept` from `VendorRoot` through `Base`.
+TEST_F(ClassUtilTest, missing_inheritance_through_abstract_class) {
+  create_object_class();
+  auto* sink = make_interface("LSink;", "LSink;.accept:()V");
+  auto* base = make_class("LBase;", DexType::make_type("LVendorRoot;"),
+                          {sink->get_type()});
+  base->set_access(ACC_PUBLIC | ACC_ABSTRACT);
+  auto* accept = DexMethod::get_method("LSink;.accept:()V");
+  EXPECT_FALSE(
+      klass::MissingInheritance({sink, base}).may_run_missing_method(accept));
+
+  auto* adapter = make_class("LAdapter;", base->get_type());
+  EXPECT_TRUE(klass::MissingInheritance({sink, base, adapter})
+                  .may_run_missing_method(accept));
+}

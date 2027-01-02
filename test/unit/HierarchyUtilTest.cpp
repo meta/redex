@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "Creators.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 
 using namespace hierarchy_util;
@@ -68,4 +69,27 @@ TEST_F(RedexTest, findNonOverriddenVirtuals) {
   EXPECT_THAT(set,
               ::testing::UnorderedElementsAre(final_method, nonfinal_method,
                                               ext_final_method));
+}
+
+TEST_F(RedexTest, nonOverriddenVirtualsExcludeHiddenImplementations) {
+  // `LMissing;` has no definition and may declare `m()`, which `LD;`
+  // inherits, so a call of the default method `LI;.m` on a `D` runs
+  // `Missing.m` instead.
+  ClassCreator intf_cc(DexType::make_type("LI;"));
+  intf_cc.set_super(type::java_lang_Object());
+  intf_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* default_method =
+      DexMethod::make_method("LI;.m:()V")
+          ->make_concrete(ACC_PUBLIC,
+                          assembler::ircode_from_string(
+                              "((load-param-object v0) (return-void))"),
+                          /* is_virtual */ true);
+  intf_cc.add_method(default_method);
+  Scope scope{
+      intf_cc.create(),
+      assembler::class_from_string(
+          R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))")};
+
+  NonOverriddenVirtuals non_overridden_virtuals(scope);
+  EXPECT_EQ(non_overridden_virtuals.count(default_method), 0);
 }

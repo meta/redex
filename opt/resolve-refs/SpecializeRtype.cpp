@@ -294,6 +294,13 @@ void RtypeSpecialization::specialize_true_virtuals(
     const DexType* better_rtype,
     InsertOnlyConcurrentMap<DexMethod*, const DexType*>& virtual_roots,
     RtypeStats& stats) const {
+  // A class may inherit its implementation of the method from a type missing
+  // from the input; that method keeps its signature. Such a method can be a
+  // true virtual that overrides nothing and that nothing overrides, which the
+  // rest of this function does not expect.
+  if (override_graph.missing_inheritance().may_run_missing_method(meth)) {
+    return;
+  }
   const auto& overridings =
       method_override_graph::get_overriding_methods(override_graph, meth, true);
   if (!overridings.empty()) {

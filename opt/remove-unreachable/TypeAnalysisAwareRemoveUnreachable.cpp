@@ -219,10 +219,14 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
         TRACE(TRMU, 5, "Resolved callee %s for analysis cls %s",
               SHOW(resolved_callee), SHOW(*analysis_cls));
       } else {
-        // nullptr: the analysis type is too generic, or the target is unknown,
-        // e.g. through a supertype missing from the input. Either way this
-        // falls back to the method reference, which can miss what a missing
-        // supertype may run (T300139341).
+        // If the analysis type is too generic and we cannot resolve a concrete
+        // callee based on that type, we fall back to the method reference at
+        // the call site. The search also finds nothing when a supertype of
+        // the analysis type is missing from the input and may declare the
+        // target; when the analysis type extends or implements the class of
+        // the method reference, the check below, which calls
+        // may_run_missing_method on the method reference, covers every object
+        // whose class may inherit the target from a missing type.
         TRACE(TRMU, 5, "Unresolved callee at %s for analysis cls %s",
               SHOW(invoke), SHOW(*analysis_cls));
       }
@@ -243,6 +247,8 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
     auto* base_cls = type_class(base_type);
     if (base_cls == nullptr || base_cls->is_external() ||
         (!is_abstract(resolved_callee) && resolved_callee->is_external()) ||
+        method_override_graph->missing_inheritance().may_run_missing_method(
+            invoke->get_method()) ||
         // We cannot rule out that there are dynamically added classes, possibly
         // even created at runtime via Proxy.newProxyInstance, that override
         // this method. So we assume the worst.

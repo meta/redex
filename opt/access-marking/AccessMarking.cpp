@@ -55,7 +55,11 @@ size_t mark_methods_final(const Scope& scope,
       if (!may_finalize || is_abstract(method) || is_final(method)) {
         continue;
       }
-      if (override_graph.get_node(method).children.empty()) {
+      // A class may inherit its implementation of the method from a type
+      // missing from the input, which then overrides it at run time.
+      if (override_graph.get_node(method).children.empty() &&
+          !override_graph.missing_inheritance().may_run_missing_method(
+              method)) {
         TRACE(ACCESS, 2, "Finalizing method: %s", SHOW(method));
         set_final(method);
         ++n_methods_finalized;

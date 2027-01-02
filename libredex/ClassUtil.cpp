@@ -119,12 +119,12 @@ bool add_supertypes(const DexClass* cls,
 }
 
 MissingInheritance::MissingInheritance(const Scope& scope) {
-  // Each class whose hierarchy the input does not define, with its own type and
-  // supertypes.
+  // Each non-abstract class whose hierarchy the input does not define, with its
+  // own type and supertypes.
   InsertOnlyConcurrentMap<const DexClass*, UnorderedSet<const DexType*>>
       missing;
   walk::parallel::classes(scope, [&](const DexClass* cls) {
-    if (is_interface(cls)) {
+    if (is_interface(cls) || is_abstract(cls)) {
       return;
     }
     UnorderedSet<const DexType*> types{cls->get_type()};

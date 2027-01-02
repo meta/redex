@@ -745,7 +745,9 @@ bool is_true_virtual(const Graph& graph, const DexMethod* method) {
     return true;
   }
   const auto& node = graph.get_node(method);
-  return !node.parents.empty() || !node.children.empty();
+  return !node.parents.empty() || !node.children.empty() ||
+         (method->is_virtual() &&
+          graph.missing_inheritance().may_run_missing_method(method));
 }
 
 bool may_be_implemented_at_runtime(const Graph& graph,

@@ -438,6 +438,31 @@ class UnknownTargetSourceUser {
   }
 }
 
+interface ModeSource {
+  @TestIntDef
+  int mode();
+}
+
+abstract class ModeSourceBase implements ModeSource {}
+
+class ModeSourceImpl extends ModeSourceBase {
+  @TestIntDef
+  public int mode() {
+    return TestIntDef.ONE;
+  }
+}
+
+class ModeSourceUser {
+  static int helper(ModeSource source) {
+    return source.mode();
+  }
+
+  @TestIntDef
+  static int use(ModeSource source) {
+    return helper(source);
+  }
+}
+
 class GraphQLInputSink {
   static void takesFoo(@com.crossapp.graphql.facebook.calls.Foo String value) {}
 }

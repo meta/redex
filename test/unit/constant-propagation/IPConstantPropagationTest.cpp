@@ -4061,6 +4061,55 @@ TEST_F(InterproceduralConstantPropagationTest, RootVirtualMethodReturnValue) {
   EXPECT_CODE_EQ(m1->get_code(), expected_code.get());
 }
 
+TEST_F(InterproceduralConstantPropagationTest,
+       InterfaceMethodImplementedByMissingReturnValue) {
+  // `LMissing;` has no definition and may declare `get()I`, which `LD;`
+  // inherits as its implementation of `LI;.get`. It may return any value,
+  // although `LE;.get`, the only implementation in the program, returns 0.
+  Scope scope;
+  for (const auto* cls_str : {
+           R"((interface (public) "LI;" (method "LI;.get:()I")))",
+           R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))",
+           R"((class (public) "LE;" implements ("LI;")
+                (method (public) "LE;.get:()I"
+                  ((load-param-object v0) (const v1 0) (return v1)))))",
+           R"((class (public) "LFoo;"
+                (method (public static) "LFoo;.bar:(LI;)V"
+                  ((load-param-object v0)
+                   (invoke-interface (v0) "LI;.get:()I")
+                   (move-result v0)
+                   (if-eqz v0 :label)
+                   (const v0 1)
+                   (:label)
+                   (return-void)))))",
+       }) {
+    scope.push_back(assembler::class_from_string(cls_str));
+  }
+  auto* bar = DexMethod::get_method("LFoo;.bar:(LI;)V")->as_def();
+  bar->rstate.set_root();
+  walk::code(scope, [](DexMethod*, IRCode& code) { code.build_cfg(); });
+
+  auto expected_code = assembler::ircode_from_string(R"(
+    (
+     (load-param-object v0)
+     (invoke-interface (v0) "LI;.get:()I")
+     (move-result v0)
+     (if-eqz v0 :label)
+     (const v0 1)
+     (:label)
+     (return-void)
+    )
+  )");
+
+  InterproceduralConstantPropagationPass::Config config;
+  config.max_heap_analysis_iterations = 1;
+  config.use_multiple_callee_callgraph = true;
+  InterproceduralConstantPropagationPass(config).run(make_simple_stores(scope),
+                                                     conf);
+  bar->get_code()->clear_cfg();
+  EXPECT_CODE_EQ(bar->get_code(), expected_code.get());
+}
+
 TEST_F(InterproceduralConstantPropagationTest, NativeImplementReturnValue) {
   auto* cls1_ty = DexType::make_type("LFoo;");
   ClassCreator creator(cls1_ty);

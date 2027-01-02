@@ -308,7 +308,8 @@ class Graph final {
   // implementation that we don't know about. Or methods that might have
   // implementations created at run time, such as classes from
   // Proxy.newProxyInstance (`method::may_have_runtime_implementations`).
-  // Or methods with native implementation.
+  // Or methods whose calls may run a method that a class inherits from a type
+  // missing from the input.
   // We are only collecting those for multiple callee callgraph because we
   // need to avoid propagating method return values for those true virtual
   // methods.

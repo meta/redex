@@ -703,3 +703,39 @@ TEST_F(SpecializeRtypeTest,
   EXPECT_EQ(intf_get->get_proto()->get_rtype(), type::java_lang_Object());
   EXPECT_EQ(get->get_proto()->get_rtype(), type::java_lang_Object());
 }
+
+TEST_F(SpecializeRtypeTest, keeps_default_method_implemented_by_missing) {
+  // `LMissing;` has no definition and may declare `m()` returning `Object`,
+  // which `D` inherits as its implementation of `A.m()` instead of the default
+  // method. Once `A.m()` returns `P`, a call of `A.m()` on a `D` would run the
+  // default method instead.
+  create_object_class();
+  auto* p_cls = assembler::class_from_string(R"((class (public) "LP;"))");
+  ClassCreator intf_creator(DexType::make_type("LA;"));
+  intf_creator.set_super(type::java_lang_Object());
+  intf_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* a_m = DexMethod::make_method("LA;.m:()Ljava/lang/Object;")
+                  ->make_concrete(ACC_PUBLIC, true);
+  a_m->set_code(assembler::ircode_from_string(R"((
+    (load-param-object v1)
+    (new-instance "LP;")
+    (move-result-pseudo-object v0)
+    (return-object v0)
+  ))"));
+  intf_creator.add_method(a_m);
+  auto* intf = intf_creator.create();
+  auto* d_cls = assembler::class_from_string(
+      R"((class (public) "LD;" extends "LMissing;" implements ("LA;")))");
+
+  Scope scope{p_cls, intf, d_cls};
+  DexStore store("classes");
+  store.add_classes(scope);
+  DexStoresVector stores{store};
+  resolve_refs::MethodToInferredReturnType candidates{
+      {a_m, DexType::get_type("LP;")}};
+  resolve_refs::RtypeSpecialization specialization(
+      candidates, XStoreRefs(stores, /* normal_primary_dex */ false));
+  specialization.specialize_rtypes(scope, build_subtype_maps(scope));
+
+  EXPECT_EQ(a_m->get_proto()->get_rtype(), type::java_lang_Object());
+}

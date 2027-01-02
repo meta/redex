@@ -17,7 +17,9 @@ NonOverriddenVirtuals::NonOverriddenVirtuals(
     const Scope& scope, const method_override_graph::Graph& override_graph) {
   walk::parallel::classes(scope, [&](DexClass* cls) {
     for (auto* method : cls->get_vmethods()) {
-      if (!mog::any_overriding_methods(override_graph, method)) {
+      if (!mog::any_overriding_methods(override_graph, method) &&
+          !override_graph.missing_inheritance().may_run_missing_method(
+              method)) {
         m_non_overridden_virtuals.emplace(method);
       }
     }

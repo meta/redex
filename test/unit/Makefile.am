@@ -25,6 +25,7 @@ AM_LOG_FLAGS = -c 'if [ -f $$0.env ] ; then . ./$$0.env ; fi ; sdk_path=$(ANDROI
 
 check_PROGRAMS = \
     access_marking_method_handle_test \
+    access_marking_missing_inheritance_test \
     accessibility_checker_test \
     aliased_registers_test \
     analysis_usage_test \
@@ -328,6 +329,8 @@ check_PROGRAMS = \
     string_tree_test
 
 access_marking_method_handle_test_SOURCES = AccessMarkingMethodHandleTest.cpp
+
+access_marking_missing_inheritance_test_SOURCES = AccessMarkingMissingInheritanceTest.cpp
 
 accessibility_checker_test_SOURCES = AccessibilityCheckerTest.cpp
 

@@ -334,3 +334,26 @@ TEST_F(NeverInlineEligibilityTest, ThrowConstructingInvokes) {
   // Up to and including the first invoke that is not a constructor call.
   EXPECT_EQ(names, (std::vector<std::string>{"message", "<init>"}));
 }
+
+TEST_F(NeverInlineEligibilityTest, ExactVirtualsExcludeHiddenImplementations) {
+  // `LMissing;` has no definition and may declare `run()`, which `LD;`
+  // inherits, so a call of the default method `LI;.run` on a `D` runs
+  // `Missing.run` instead.
+  ClassCreator intf_cc{DexType::make_type("LI;")};
+  intf_cc.set_super(type::java_lang_Object());
+  intf_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  auto* default_run =
+      DexMethod::make_method("LI;.run:()V")
+          ->make_concrete(ACC_PUBLIC,
+                          assembler::ircode_from_string(
+                              "((load-param-object v0) (return-void))"),
+                          /* is_virtual */ true);
+  intf_cc.add_method(default_run);
+  std::vector<DexClass*> scope{
+      intf_cc.create(),
+      assembler::class_from_string(
+          R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))")};
+  auto graph = method_override_graph::build_graph(scope);
+  auto exact = never_inline_analysis::exact_virtuals(*graph, scope);
+  EXPECT_EQ(exact.count(default_run), 0);
+}

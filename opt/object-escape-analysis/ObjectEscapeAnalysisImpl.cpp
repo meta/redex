@@ -43,10 +43,15 @@ DexMethod* resolve_invoke_method_if_unambiguous(
     return nullptr;
   }
   if (!callee->is_virtual() || insn->opcode() == OPCODE_INVOKE_SUPER ||
-      is_final(callee) || is_final(type_class(callee->get_class())) ||
-      !method_override_graph::any_overriding_methods(
+      is_final(callee) || is_final(type_class(callee->get_class()))) {
+    return callee;
+  }
+  const auto* static_base_type = insn->get_method()->get_class();
+  if (!method_override_graph::any_overriding_methods(
           method_override_graph, callee, [](auto*) { return true; },
-          /* include_interfaces*/ false, insn->get_method()->get_class())) {
+          /* include_interfaces*/ false, static_base_type) &&
+      !method_override_graph.missing_inheritance().may_run_missing_method(
+          insn->get_method())) {
     return callee;
   }
   return nullptr;
@@ -56,8 +61,11 @@ std::pair<const Callees*, bool> get_or_create_callees(
     const method_override_graph::Graph& method_override_graph,
     IROpcode op,
     DexMethod* resolved_callee,
-    const DexType* static_base_type,
+    const DexMethodRef* method_ref,
     CalleesCache* callees_cache) {
+  // A call resolves to a method of the same name and prototype, so
+  // `resolved_callee` and the class of `method_ref` determine `method_ref`.
+  const auto* static_base_type = method_ref->get_class();
   auto no_overrides = opcode::is_invoke_static(op) ||
                       opcode::is_invoke_direct(op) ||
                       opcode::is_invoke_super(op);
@@ -84,7 +92,9 @@ std::pair<const Callees*, bool> get_or_create_callees(
           if (!no_overrides && resolved_callee->is_virtual()) {
             always_assert(opcode::is_invoke_virtual(op) ||
                           opcode::is_invoke_interface(op));
-            if (method::may_have_runtime_implementations(resolved_callee)) {
+            if (method::may_have_runtime_implementations(resolved_callee) ||
+                method_override_graph.missing_inheritance()
+                    .may_run_missing_method(method_ref)) {
               res.any_unknown = true;
             }
             auto overriding_methods = mog::get_overriding_methods(
@@ -108,7 +118,7 @@ const Callees* resolve_invoke_callees(
   auto* callee = resolve_invoke_method(insn, caller);
   auto [callees, _] =
       get_or_create_callees(method_override_graph, insn->opcode(), callee,
-                            insn->get_method()->get_class(), callees_cache);
+                            insn->get_method(), callees_cache);
   return callees;
 }
 
@@ -317,7 +327,7 @@ void analyze_scope(const Scope& scope,
       }
       auto [callees, created] =
           get_or_create_callees(method_override_graph, op, resolved_callee,
-                                static_base_type, callees_cache);
+                                insn->get_method(), callees_cache);
       local_callees_cache[no_overrides].emplace(key, callees);
       if (created && (callees->any_unknown || callees->with_code.size() != 1)) {
         for (auto* callee : callees->with_code) {
@@ -422,7 +432,7 @@ const MethodSummary* resolve_invoke_method_summary(
   auto* callee = resolve_invoke_method(insn, caller);
   auto [callees, _] =
       get_or_create_callees(method_override_graph, insn->opcode(), callee,
-                            insn->get_method()->get_class(), callees_cache);
+                            insn->get_method(), callees_cache);
   return get_or_create_method_summary(method_summaries, callees,
                                       method_summary_cache);
 }

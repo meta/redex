@@ -393,12 +393,17 @@ std::optional<const DexType*> TypeInference::get_return_typedef_anno(
   if (!annotation || !is_pure_virtual_with_annotation(callee)) {
     return annotation;
   }
-  bool all_overrides_agree = method_override_graph::all_overriding_methods(
-      *m_method_override_graph, callee->as_def(),
-      [&](const DexMethod* overrider) {
-        return get_typedef_anno_from_member(overrider, m_annotations) ==
-               annotation;
-      });
+  // A method that a class inherits from a type missing from the input carries
+  // no annotation of the input.
+  bool all_overrides_agree =
+      !m_method_override_graph->missing_inheritance().may_run_missing_method(
+          callee) &&
+      method_override_graph::all_overriding_methods(
+          *m_method_override_graph, callee->as_def(),
+          [&](const DexMethod* overrider) {
+            return get_typedef_anno_from_member(overrider, m_annotations) ==
+                   annotation;
+          });
   return all_overrides_agree ? annotation : std::nullopt;
 }
 

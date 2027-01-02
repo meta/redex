@@ -18,7 +18,9 @@ namespace hierarchy_util {
  * external method, count(m) is 1 if the method or its class is final. For any
  * other method, it is 1 if m is a vmethod of a class in the given Scope that
  * no non-interface method overrides in the override graph (a redeclaration in
- * a subinterface does not count). It is 0 otherwise.
+ * a subinterface does not count), and no call of m may run a method that a
+ * class inherits from a type missing from the input
+ * (`method_override_graph::Graph::missing_inheritance`). It is 0 otherwise.
  */
 class NonOverriddenVirtuals {
  public:

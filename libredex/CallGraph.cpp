@@ -244,6 +244,13 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
       roots.insert(method);
       return;
     }
+    // A call of the method may run a method that a class inherits from a type
+    // missing from the input, which may return any value.
+    if (method->is_virtual() &&
+        m_method_override_graph.missing_inheritance().may_run_missing_method(
+            method)) {
+      dynamic_methods.emplace(method);
+    }
     const bool is_method_dynamic =
         method::may_have_runtime_implementations(method);
     if (!root(method) && !method_handle_pins.is_callee(method) &&

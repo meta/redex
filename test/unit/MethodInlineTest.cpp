@@ -5123,6 +5123,59 @@ void check_identical_implementation_callers(bool keep_shared_calls,
 
 } // namespace
 
+namespace {
+
+// `LMissing;` has no definition and may declare `get(I)I`, which `LD;`
+// inherits as its implementation of `LI;.get:(I)I`. So the call in `LCaller;`
+// may run a method other than the implementations of the program, and must
+// not be inlined.
+void check_hidden_implementation_not_inlined(bool identical_implementations) {
+  std::vector<DexClass*> classes{
+      assembler::class_from_string(
+          R"((interface (public) "LI;" (method "LI;.get:(I)I")))"),
+      make_choose_helper(),
+      make_choosing_impl("LA;"),
+      assembler::class_from_string(
+          R"((class (public) "LD;" extends "LMissing;" implements "LI;"))"),
+  };
+  if (identical_implementations) {
+    classes.push_back(make_choosing_impl("LB;"));
+  }
+  auto* caller_cls = make_constant_caller("LCaller;", 1);
+  classes.push_back(caller_cls);
+
+  DexStoresVector stores;
+  DexStore store("classes");
+  store.add_classes(classes);
+  stores.push_back(std::move(store));
+  auto scope = build_class_scope(stores);
+  walk::parallel::code(scope, [&](auto*, IRCode& code) { code.build_cfg(); });
+  api::LevelChecker::init(0, scope);
+  run_method_inline_pass(stores, /* normal_primary_dex */ false);
+
+  auto* code = caller_cls->get_dmethods().at(0)->get_code();
+  code->build_cfg();
+  size_t invokes = 0;
+  for (auto& mie : InstructionIterable(code->cfg())) {
+    if (mie.insn->opcode() == OPCODE_INVOKE_INTERFACE) {
+      invokes++;
+    }
+  }
+  EXPECT_EQ(invokes, 1);
+}
+
+} // namespace
+
+TEST_F(MethodInlineTest, hidden_implementation_keeps_monomorphic_call) {
+  check_hidden_implementation_not_inlined(
+      /* identical_implementations */ false);
+}
+
+TEST_F(MethodInlineTest, hidden_implementation_keeps_identical_impl_call) {
+  check_hidden_implementation_not_inlined(
+      /* identical_implementations */ true);
+}
+
 TEST_F(MethodInlineTest, identical_implementation_keeps_shared_call_sites) {
   check_identical_implementation_callers(/* keep_shared_calls */ true,
                                          /* extra_implementation */ false);

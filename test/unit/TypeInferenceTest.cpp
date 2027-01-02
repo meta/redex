@@ -9,6 +9,7 @@
 
 #include "Creators.h"
 #include "IRAssembler.h"
+#include "MethodOverrideGraph.h"
 #include "RedexTest.h"
 #include "RedexTestUtils.h"
 #include "TypeInference.h"
@@ -294,4 +295,59 @@ TEST_F(TypeInferenceTest, moveExceptionTypes) {
   const auto unseen = caught_type(R"((.catch (a) "LE1;") (.catch (b) "LE2;"))");
   EXPECT_EQ(unseen.get_dex_type(), type::java_lang_Throwable());
   EXPECT_TRUE(unseen.is_nullable());
+}
+
+TEST_F(TypeInferenceTest,
+       return_typedef_of_interface_method_implemented_by_missing) {
+  // `LMissing;` has no definition and may declare `get()I`, which `LD;`
+  // inherits as its implementation of `LI;.get`. That method carries no
+  // annotation, so the result of a call of `LI;.get` has no typedef, although
+  // `LI;.get` itself, with no implementation in the input, is annotated.
+  auto* safe_int_def = DexType::make_type("LSafeIntDef;");
+  ClassCreator anno_cc(DexType::make_type("LMyIntDef;"));
+  anno_cc.set_super(type::java_lang_Object());
+  anno_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT |
+                     ACC_ANNOTATION);
+  auto* anno_cls = anno_cc.create();
+  auto anno_cls_set = std::make_unique<DexAnnotationSet>();
+  anno_cls_set->add_annotation(
+      std::make_unique<DexAnnotation>(safe_int_def, DAV_RUNTIME));
+  ASSERT_TRUE(anno_cls->attach_annotation_set(std::move(anno_cls_set)));
+
+  auto* get = dynamic_cast<DexMethod*>(DexMethod::make_method("LI;.get:()I"));
+  auto anno_set = std::make_unique<DexAnnotationSet>();
+  anno_set->add_annotation(
+      std::make_unique<DexAnnotation>(anno_cls->get_type(), DAV_RUNTIME));
+  ASSERT_TRUE(get->attach_annotation_set(std::move(anno_set)));
+  get->make_concrete(ACC_PUBLIC | ACC_ABSTRACT, /* is_virtual */ true);
+  ClassCreator intf_cc(DexType::make_type("LI;"));
+  intf_cc.set_super(type::java_lang_Object());
+  intf_cc.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
+  intf_cc.add_method(get);
+  Scope scope{
+      anno_cls, intf_cc.create(),
+      assembler::class_from_string(
+          R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))")};
+  auto graph = method_override_graph::build_graph(scope);
+
+  auto code = assembler::ircode_from_string(R"(
+    (
+      (load-param-object v0)
+      (invoke-interface (v0) "LI;.get:()I")
+      (move-result v1)
+      (return v1)
+    )
+  )");
+  code->build_cfg();
+  type_inference::TypeInference inference(code->cfg(),
+                                          /* skip_check_cast_upcasting */ false,
+                                          {safe_int_def}, graph.get());
+  inference.run(/* is_static */ true, DexType::make_type("LCaller;"),
+                DexTypeList::make_type_list({DexType::make_type("LI;")}));
+  const auto& envs = inference.get_type_environments();
+  for (auto& mie : InstructionIterable(code->cfg())) {
+    if (opcode::is_a_return(mie.insn->opcode())) {
+      EXPECT_EQ(envs.at(mie.insn).get_annotation(1), std::nullopt);
+    }
+  }
 }

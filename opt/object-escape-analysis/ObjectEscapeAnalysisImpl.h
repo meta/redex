@@ -43,7 +43,9 @@ DexMethod* resolve_invoke_method_if_unambiguous(
 // - a method in `with_code` marked no_optimizations: the app may load a
 //   different definition of its class at run time;
 // - an implementation created at run time;
-// - an unknown target, when the call does not resolve.
+// - an unknown target, when the call does not resolve;
+// - an unknown target, when the call may run a method that a class inherits
+//   from a type that is missing from the input.
 // When `any_unknown` holds, the summary of the call uses no summary of the
 // methods in `with_code`: it lets every object argument escape and says
 // nothing about where a returned object comes from.

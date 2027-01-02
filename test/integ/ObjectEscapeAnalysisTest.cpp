@@ -27,6 +27,7 @@
 #include "IRCode.h"
 #include "IRList.h"
 #include "IROpcode.h"
+#include "MethodOverrideGraph.h"
 #include "MethodUtil.h"
 #include "NoOptimizationsMatcher.h"
 #include "ObjectEscapeAnalysis.h"
@@ -1443,4 +1444,33 @@ TEST_F(ObjectEscapeAnalysisVisibilityTest, discardedVariantLeavesVisibility) {
   EXPECT_TRUE(root_calls_make());
   EXPECT_TRUE(is_private(m_note));
   EXPECT_FALSE(is_static(m_note));
+}
+
+// LMissing; has no definition and may declare m(LO;)V, which LD; inherits as
+// its implementation of LI;.m. So a call of LI;.m may run a method other than
+// LE;.m, the only implementation in the program.
+TEST_F(ObjectEscapeAnalysisTest, calleesOfInterfaceMethodImplementedByMissing) {
+  Scope scope;
+  for (
+      const auto* cls_str : {
+          R"((interface (public) "LI;" (method "LI;.m:(Ljava/lang/Object;)V")))",
+          R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))",
+          R"((class (public) "LE;" implements ("LI;")
+                (method (public) "LE;.m:(Ljava/lang/Object;)V"
+                  ((load-param-object v0)
+                   (load-param-object v1)
+                   (return-void)))))",
+      }) {
+    scope.push_back(assembler::class_from_string(cls_str));
+  }
+  auto graph = method_override_graph::build_graph(scope);
+  auto insn = std::make_unique<IRInstruction>(OPCODE_INVOKE_INTERFACE);
+  insn->set_method(DexMethod::get_method("LI;.m:(Ljava/lang/Object;)V"))
+      ->set_srcs_size(2)
+      ->set_src(0, 0)
+      ->set_src(1, 1);
+  object_escape_analysis_impl::CalleesCache callees_cache;
+  const auto* callees = object_escape_analysis_impl::resolve_invoke_callees(
+      *graph, insn.get(), /* caller */ nullptr, &callees_cache);
+  EXPECT_TRUE(callees->any_unknown);
 }

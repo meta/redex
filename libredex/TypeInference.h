@@ -424,7 +424,9 @@ class TypeInference final
 
   bool is_pure_virtual_with_annotation(DexMethodRef* dex_method) const;
   // The typedef annotation of a value returned by calling `callee`. For a pure
-  // virtual callee, every override must carry the same annotation.
+  // virtual callee, every override must carry the same annotation, and no call
+  // of it may run a method that a class inherits from a type missing from the
+  // input.
   std::optional<const DexType*> get_return_typedef_anno(
       DexMethodRef* callee) const;
   void set_annotation(TypeEnvironment* state,

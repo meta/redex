@@ -273,6 +273,10 @@ SameImplementationMap get_same_implementation_map(
       // method. So we assume the worst.
       return;
     }
+    if (method_override_graph.missing_inheritance().may_run_missing_method(
+            method)) {
+      return;
+    }
     auto overriding_methods =
         mog::get_overriding_methods(method_override_graph, method);
     SameImplementation same_implementation{nullptr, {}};
@@ -329,7 +333,9 @@ SameImplementationMap get_same_implementation_map(
 
 bool can_have_unknown_implementations(const mog::Graph& method_override_graph,
                                       const DexMethod* method) {
-  if (method->is_external()) {
+  if (method->is_external() ||
+      method_override_graph.missing_inheritance().may_run_missing_method(
+          method)) {
     return true;
   }
   if (method::may_be_implemented_at_run_time(type_class(method->get_class()),

@@ -111,7 +111,9 @@ UnorderedBag<const DexMethod*> get_overridden_methods(
     bool include_interfaces = false);
 
 /*
- * Whether a method overrides or is overridden by any other method.
+ * Whether a method overrides or is overridden by any other method, including a
+ * method that a non-abstract class inherits from a type missing from the input
+ * (`Graph::missing_inheritance`).
  *
  * Abstract methods are always true virtuals, even if they lack an
  * implementation.

@@ -209,7 +209,10 @@ MethodOverrideAction get_base_or_overriding_method_action(
 // methods, including default methods of sub-interfaces, and run a handler
 // method for each method that should be included in the analysis.
 // Returns true if all invoked handlers returned true, and no method with an
-// unknown implementation was encountered.
+// unknown implementation was encountered. A class can inherit a method from a
+// type that is missing from the input. If a call of `method` may run such an
+// inherited method, the inherited method counts as having an unknown
+// implementation.
 bool process_base_and_overriding_methods(
     const method_override_graph::Graph* method_override_graph,
     const DexMethod* method,

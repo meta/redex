@@ -137,10 +137,13 @@ CallerBudget caller_inline_budget(size_t instructions,
                                   size_t max_registers);
 
 // The virtual methods of `scope` that an invoke-virtual reaches exactly: those
-// no method overrides. CallsiteNeverInlineCloningPass keeps the narrower set
-// of non-true virtuals (methods that neither override nor are overridden):
-// widening it would change which call sites it clones. ArtProfileWriterPass
-// resolves invoke-virtuals through receiver types instead.
+// that no method overrides. An override can also be a method that a
+// non-abstract class inherits from a type missing from the input
+// (`method_override_graph::Graph::missing_inheritance`).
+// CallsiteNeverInlineCloningPass keeps the narrower set of non-true virtuals
+// (methods that neither override nor are overridden): widening it would change
+// which call sites it clones. ArtProfileWriterPass resolves invoke-virtuals
+// through receiver types instead.
 InsertOnlyConcurrentSet<DexMethod*> exact_virtuals(
     const method_override_graph::Graph& graph,
     const std::vector<DexClass*>& scope);

@@ -12,6 +12,7 @@
 
 #include "Creators.h"
 #include "Debug.h"
+#include "DexUtil.h"
 #include "IRAssembler.h"
 #include "RedexTest.h"
 #include "Show.h"
@@ -150,6 +151,39 @@ struct TypedefAnnoCheckerTest : public RedexIntegrationTest {
       return std::nullopt;
     }
     return checker.error();
+  }
+
+  // Runs the patcher and then checks `ModeSourceUser.use`. `use` returns the
+  // result of the unannotated `helper`, which returns the result of
+  // `ModeSource.mode()`:
+  //
+  //   interface ModeSource { @TestIntDef int mode(); }
+  //   abstract class ModeSourceBase implements ModeSource {}
+  //   class ModeSourceImpl extends ModeSourceBase {
+  //     @TestIntDef public int mode() { return TestIntDef.ONE; }
+  //   }
+  //
+  // A test can change `ModeSourceBase` first. `use` passes only when the
+  // patcher annotates `helper`. Returns the error, if any.
+  std::optional<std::string> check_mode_source_user() {
+    auto scope = build_class_scope(stores);
+    build_cfg(scope);
+    auto method_override_graph = mog::build_graph(scope);
+    run_patcher(scope, *method_override_graph);
+    auto* use = DexMethod::get_method(
+                    "Lcom/facebook/redextest/ModeSourceUser;.use:(Lcom/"
+                    "facebook/redextest/ModeSource;)I")
+                    ->as_def();
+    auto checker = run_checker(scope, use, *method_override_graph);
+    if (checker.complete()) {
+      return std::nullopt;
+    }
+    return checker.error();
+  }
+
+  DexClass* get_mode_source_base() {
+    return type_class(
+        DexType::get_type("Lcom/facebook/redextest/ModeSourceBase;"));
   }
 };
 
@@ -2273,6 +2307,39 @@ TEST_F(TypedefAnnoCheckerTest, TestUnknownTargetCallPatchesNothing) {
   EXPECT_TRUE(param_annos == nullptr || param_annos->count(1) == 0);
   auto checker = run_checker(scope, use, *method_override_graph);
   EXPECT_TRUE(checker.complete()) << checker.error();
+}
+
+TEST_F(TypedefAnnoCheckerTest, TestPatcherAnnotatesHelperOfInterfaceCall) {
+  create_object_class();
+
+  EXPECT_EQ(check_mode_source_user(), std::nullopt);
+}
+
+// abstract class ModeSourceBase extends Missing implements ModeSource {}
+// `Missing` is not in the input and could declare `mode()`. No object has the
+// class `ModeSourceBase` itself, so every call of `ModeSource.mode()` runs
+// `ModeSourceImpl.mode()`, which is annotated.
+TEST_F(TypedefAnnoCheckerTest,
+       TestPatcherAnnotatesHelperWithAbstractClassBelowMissing) {
+  create_object_class();
+  get_mode_source_base()->set_super_class(DexType::make_type("LMissing;"));
+
+  EXPECT_EQ(check_mode_source_user(), std::nullopt);
+}
+
+// class ModeSourceBase extends Missing implements ModeSource {}
+// On a `ModeSourceBase`, `ModeSource.mode()` runs a method of `Missing`, which
+// may return a value that is not in the typedef.
+TEST_F(TypedefAnnoCheckerTest,
+       TestPatcherSkipsHelperWithNonAbstractClassBelowMissing) {
+  create_object_class();
+  auto* base = get_mode_source_base();
+  base->set_super_class(DexType::make_type("LMissing;"));
+  base->set_access(base->get_access() & ~ACC_ABSTRACT);
+
+  auto error = check_mode_source_user();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_THAT(*error, ::testing::HasSubstr("ModeSourceUser;.helper"));
 }
 
 // abstract class U extends MissingBase implements TakesIntDef {}

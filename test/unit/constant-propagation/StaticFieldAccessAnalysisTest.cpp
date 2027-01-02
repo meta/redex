@@ -817,14 +817,11 @@ TEST_F(StaticFieldAccessAnalysisTest,
 //   static { FooTask.task.run(); }
 // }
 // where MissingBase is missing from the input, so it is not part of the app.
-// On an Adapter, the call runs the run() that MissingBase may declare.
-// Exercises L02: Redex assumes that such a method reads no static field of the
-// app itself, and code of the app it calls back may see the values the
-// initializer stores after the call. So the analysis counts the reads of
-// Task.run, the one method the class initializer graph links the call to.
-TEST_F(
-    StaticFieldAccessAnalysisTest,
-    DefaultMethodCallOnAClassWithAMissingSuperclassReadsWhatTheDefaultReads) {
+// On an Adapter, the call runs the run() that MissingBase may declare, so
+// Task.run is not its only target: the class initializer graph links the call
+// to no method, and the analysis gives up on it.
+TEST_F(StaticFieldAccessAnalysisTest,
+       DefaultMethodCallOnAClassWithAMissingSuperclassIsUnknown) {
   ClassCreator task_creator(DexType::make_type("LTask;"));
   task_creator.set_access(ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT);
   task_creator.set_super(type::java_lang_Object());
@@ -861,18 +858,11 @@ TEST_F(
   auto method_override_graph = method_override_graph::build_graph(scope);
   auto graph =
       call_graph::Graph(cp::ClassInitStrategy(*method_override_graph, scope));
-  // The graph links the call only to Task.run, which nothing overrides.
-  expect_graph_links(graph, type_class(DexType::get_type("LFooTask;")),
-                     {"LTask;.run:()V"});
+  auto* foo = type_class(DexType::get_type("LFooTask;"));
+  expect_graph_links(graph, foo, {});
   cp::StaticFieldAccessAnalysis analysis(graph, *method_override_graph, {});
 
-  auto reads = analysis.analyze_reads(
-      type_class(DexType::get_type("LFooTask;"))->get_clinit());
-  ASSERT_FALSE(reads.is_top());
-  EXPECT_EQ(reads.size(), 2);
-  EXPECT_TRUE(
-      reads.contains(DexField::get_field("LFooTask;.task:LTask;")->as_def()));
-  EXPECT_TRUE(reads.contains(DexField::get_field("LFooTask;.y:I")->as_def()));
+  EXPECT_TRUE(analysis.analyze_reads(foo->get_clinit()).is_top());
 }
 
 // interface TaskV { default void run() { FooTaskV.seen = FooTaskV.y; } }

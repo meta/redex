@@ -3350,3 +3350,36 @@ TEST_F(CommonSubexpressionEliminationTest, if_loop_head_with_exit_block) {
   )");
   EXPECT_EQ(shrink_with_const_prop_and_cse(method).branches_eliminated, 1);
 }
+
+TEST_F(CommonSubexpressionEliminationTest,
+       interface_method_implemented_by_missing) {
+  // `LMissing;` has no definition and may declare `getX()I`, which `LD;`
+  // inherits as its implementation of `LI;.getX`. It may have side effects,
+  // although `LE;.getX`, the only implementation in the program, does not.
+  [[maybe_unused]] auto* field_x =
+      DexField::make_field("LE;.x:I")->make_concrete(ACC_PRIVATE);
+  Scope scope{type_class(type::java_lang_Object())};
+  for (const auto* cls_str : {
+           R"((interface (public) "LI;" (method "LI;.getX:()I")))",
+           R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))",
+           R"((class (public) "LE;" implements ("LI;")
+                (method (public) "LE;.getX:()I"
+                  ((load-param-object v0)
+                   (iget v0 "LE;.x:I")
+                   (move-result-pseudo v1)
+                   (return v1)))))",
+       }) {
+    scope.push_back(assembler::class_from_string(cls_str));
+  }
+
+  const auto* code_str = R"(
+    (
+      (const v0 0)
+      (invoke-interface (v0) "LI;.getX:()I")
+      (move-result v1)
+      (invoke-interface (v0) "LI;.getX:()I")
+      (move-result v1)
+    )
+  )";
+  test(scope, code_str, code_str, 0);
+}

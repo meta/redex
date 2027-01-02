@@ -541,6 +541,13 @@ bool process_base_and_overriding_methods_impl(
     return false;
   }
 
+  // A call of the method may run a method that a class inherits from a type
+  // missing from the input.
+  if (method_override_graph->missing_inheritance().may_run_missing_method(
+          method)) {
+    return false;
+  }
+
   // Okay, let's process all overridden methods just like the base method.
   // Interface methods are included, as a call can reach a default method of a
   // sub-interface.

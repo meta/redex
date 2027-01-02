@@ -1007,6 +1007,8 @@ void MethodReferencesGatherer::gather_invoke_targets(
     always_assert(base_cls);
     if (base_cls == nullptr || base_cls->is_external() ||
         (!is_abstract(resolved_callee) && resolved_callee->is_external()) ||
+        m_shared_state->method_override_graph->missing_inheritance()
+            .may_run_missing_method(method_ref) ||
         // We cannot rule out that there are dynamically added classes,
         // possibly even created at runtime via Proxy.newProxyInstance, that
         // override this method. So we assume the worst.

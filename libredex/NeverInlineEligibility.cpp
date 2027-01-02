@@ -163,7 +163,8 @@ InsertOnlyConcurrentSet<DexMethod*> exact_virtuals(
   InsertOnlyConcurrentSet<DexMethod*> result;
   walk::parallel::classes(scope, [&](DexClass* cls) {
     for (auto* method : cls->get_vmethods()) {
-      if (!method_override_graph::any_overriding_methods(graph, method)) {
+      if (!method_override_graph::any_overriding_methods(graph, method) &&
+          !graph.missing_inheritance().may_run_missing_method(method)) {
         result.insert(method);
       }
     }

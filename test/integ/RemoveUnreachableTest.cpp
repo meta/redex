@@ -1227,3 +1227,92 @@ TEST_F(RemoveUnreachableKeptConstructorTest,
   EXPECT_FALSE(find_class(*classes, "LNativeConstructed;"));
   EXPECT_FALSE(find_class(*classes, "LNativeConstructedChild;"));
 }
+
+namespace {
+
+// LMissing; has no definition. It may declare m(), which a DMissing inherits
+// and which implements IMissing.m. The call may therefore return although no
+// method of the program that implements IMissing.m does.
+//   interface IMissing { void m(); }
+//   class DMissing extends Missing implements IMissing {}
+//   class EMissing implements IMissing { public void m() { throw null; } }
+//   class TestMissing {
+//     public static void test() { IMissing i = new DMissing(); i.m(); after();
+//     } static void after() {}
+//   }
+void add_classes_with_missing_superclass(DexClasses* classes) {
+  for (const auto* cls_str : {
+           R"((interface (public) "LIMissing;"
+                (method "LIMissing;.m:()V")))",
+           R"((class (public) "LDMissing;" extends "LMissing;"
+                implements ("LIMissing;")
+                (method (public constructor) "LDMissing;.<init>:()V"
+                  ((load-param-object v0)
+                   (invoke-direct (v0) "LMissing;.<init>:()V")
+                   (return-void)))))",
+           R"((class (public) "LEMissing;" implements ("LIMissing;")
+                (method (public constructor) "LEMissing;.<init>:()V"
+                  ((load-param-object v0)
+                   (invoke-direct (v0) "Ljava/lang/Object;.<init>:()V")
+                   (return-void)))
+                (method (public) "LEMissing;.m:()V"
+                  ((load-param-object v0) (const v1 0) (throw v1)))))",
+           R"((class (public) "LTestMissing;"
+                (method (public static) "LTestMissing;.test:()V"
+                  ((new-instance "LDMissing;")
+                   (move-result-pseudo-object v0)
+                   (invoke-direct (v0) "LDMissing;.<init>:()V")
+                   (invoke-interface (v0) "LIMissing;.m:()V")
+                   (invoke-static () "LTestMissing;.after:()V")
+                   (return-void)))
+                (method (public static) "LTestMissing;.makeE:()V"
+                  ((new-instance "LEMissing;")
+                   (move-result-pseudo-object v0)
+                   (invoke-direct (v0) "LEMissing;.<init>:()V")
+                   (return-void)))
+                (method (static) "LTestMissing;.after:()V"
+                  ((return-void)))))",
+       }) {
+    classes->push_back(assembler::class_from_string(cls_str));
+  }
+}
+
+constexpr const char* kTestMissingKeepRules = R"(
+  -keepclasseswithmembers public class TestMissing {
+    public static void test();
+    public static void makeE();
+  }
+)";
+
+} // namespace
+
+TEST_F(RemoveUnreachableTest, ImplementationInheritedFromMissingSuperclass) {
+  add_classes_with_missing_superclass(classes);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(),
+                                                   kTestMissingKeepRules);
+  ASSERT_TRUE(pg_config->ok);
+
+  Json::Value config;
+  config["RemoveUnreachablePass"]["throw_propagation"] = true;
+  run_passes({new RemoveUnreachablePass()}, std::move(pg_config), config);
+
+  EXPECT_TRUE(find_dmethod(*classes, "LTestMissing;", "V", "after", {}));
+}
+
+// The type analysis infers that the receiver is a DMissing, on which the
+// search for m() finds nothing.
+TEST_F(RemoveUnreachableTest,
+       TypeAnalysisImplementationInheritedFromMissingSuperclass) {
+  add_classes_with_missing_superclass(classes);
+  auto pg_config = process_and_get_proguard_config(stores[0].get_dexen(),
+                                                   kTestMissingKeepRules);
+  ASSERT_TRUE(pg_config->ok);
+
+  Json::Value config;
+  config["TypeAnalysisAwareRemoveUnreachablePass"]["throw_propagation"] = true;
+  run_passes({new GlobalTypeAnalysisPass(),
+              new TypeAnalysisAwareRemoveUnreachablePass()},
+             std::move(pg_config), config);
+
+  EXPECT_TRUE(find_dmethod(*classes, "LTestMissing;", "V", "after", {}));
+}

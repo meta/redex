@@ -92,18 +92,20 @@ class MissingInheritance {
   explicit MissingInheritance(const Scope& scope);
 
   // Whether a virtual or interface call of `ref` may run a method that the
-  // input does not define: true when a class of the scope that is the type
-  // `ref` names, or extends or implements it at any depth, has a supertype
-  // missing from the input, and `resolve_virtual` finds no method of the input
-  // for `ref`'s name and prototype on it. "May" errs toward true: it counts
-  // abstract classes, which have no instances, and calls that throw because
-  // default methods conflict. `ref` need not resolve. A caller that gets true
-  // treats the call as a call to unknown code.
+  // input does not define. True when some non-abstract class of the scope meets
+  // three conditions: it is the type `ref` names, or extends or implements that
+  // type at any depth; it has a supertype missing from the input; and
+  // `resolve_virtual` on it finds no method of the input for `ref`'s name and
+  // prototype. An abstract class does not count, because no object has it as
+  // its own class. Its non-abstract subclasses count, even when only the
+  // abstract class names the missing type. "May" errs toward true: it counts
+  // calls that throw because default methods conflict. `ref` need not resolve.
+  // A caller that gets true treats the call as a call to unknown code.
   bool may_run_missing_method(const DexMethodRef* ref) const;
 
  private:
-  // The classes of the scope that are not interfaces and whose hierarchy the
-  // input does not define, by their own type and by each of their supertypes.
+  // The non-abstract classes of the scope whose hierarchy the input does not
+  // define, by their own type and by each of their supertypes.
   UnorderedMap<const DexType*, std::vector<const DexClass*>> m_missing_classes;
   // What `may_run_missing_method` found, by method reference.
   mutable InsertOnlyConcurrentMap<const DexMethodRef*, bool>

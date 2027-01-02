@@ -197,8 +197,8 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
     DexMethod* analysis_resolved_callee = nullptr;
     auto* base_type = callee_ref->get_class();
     if (analysis_cls) {
-      // If the analysis_cls is actually more precise than static_base_type,
-      // then we can use that. However, sometimes it falls back to a too generic
+      // If the analysis_cls is actually more precise than base_type, then we
+      // can use that. However, sometimes it falls back to a too generic
       // object type that cannot represent all interface demands, and then the
       // following check-cast fails, and we cannot use the analysis_cls.
       if (type::check_cast((*analysis_cls)->get_type(), base_type)) {
@@ -231,8 +231,7 @@ struct TypeAnalysisAwareClosureMarkerSharedState final
     if (resolved_callee == nullptr) {
       // e.g. clone() on an array, or a call whose target depends on a type
       // missing from the input
-      TRACE(TRMU, 2, "Unresolved callee at %s without analysis cls",
-            SHOW(invoke));
+      TRACE(TRMU, 2, "Unresolved callee at %s", SHOW(invoke));
       refs.unknown_invoke_virtual_targets = true;
       return;
     }

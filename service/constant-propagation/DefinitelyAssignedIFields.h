@@ -24,6 +24,10 @@ namespace definitely_assigned_ifields {
 // leave out the fields that L18 exempts, such as `transient` fields: for
 // those, Redex does not assume that the object ran a constructor. Fields
 // that a keep rule stops Redex from deleting or renaming are never in the set.
+// Nor are the fields of a class whose constructors may be skipped (see
+// gather_classes_with_skipped_constructors in IFieldAnalysisUtil.h). Accounts
+// for L15: an object of the class, or of a subclass, may run no constructor of
+// the class.
 // This method assumes that cfgs have been built, and exit-blocks calculated.
 UnorderedSet<const DexField*> get_definitely_assigned_ifields(
     const Scope& scope);

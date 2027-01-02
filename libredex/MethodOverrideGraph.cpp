@@ -95,7 +95,7 @@ class GraphBuilder {
       : m_scope(scope), m_config(config) {}
 
   std::unique_ptr<Graph> run() {
-    m_graph = std::make_unique<Graph>();
+    m_graph = std::make_unique<Graph>(m_scope);
     InsertOnlyConcurrentSet<const DexClass*> instantiable_interfaces;
     walk::parallel::classes(m_scope, [&](const DexClass* cls) {
       if (is_interface(cls)) {

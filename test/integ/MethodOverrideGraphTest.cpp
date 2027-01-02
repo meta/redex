@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "Creators.h"
+#include "IRAssembler.h"
 #include "RedexTest.h"
 #include "Show.h"
 #include "TypeUtil.h"
@@ -308,4 +309,32 @@ TEST_F(MethodOverrideGraphTest, externalInterfaceIsImplementedAtRuntime) {
 
   EXPECT_TRUE(mog::may_be_implemented_at_runtime(*graph, interface_method));
   EXPECT_FALSE(mog::may_be_implemented_at_runtime(*graph, class_method));
+}
+
+// The graph has no node for a method that a class inherits from a type missing
+// from the input (LMissing;), so it answers whether a call may run one with
+// the klass::MissingInheritance of its scope.
+TEST_F(MethodOverrideGraphTest, missingInheritanceOfScope) {
+  if (type_class(type::java_lang_Object()) == nullptr) {
+    create_object_class();
+  }
+  Scope scope;
+  for (const auto* cls_str : {
+           R"((interface (public) "LI;" (method "LI;.m:()V")))",
+           R"((class (public) "LD;" extends "LMissing;" implements ("LI;")))",
+           R"((interface (public) "LJ;" (method "LJ;.m:()V")))",
+           R"((class (public) "LE;" implements ("LJ;")
+                (method (public) "LE;.m:()V" ((return-void)))))",
+       }) {
+    scope.push_back(assembler::class_from_string(cls_str));
+  }
+  auto graph = mog::build_graph(scope);
+
+  const auto& missing_inheritance = graph->missing_inheritance();
+  EXPECT_TRUE(missing_inheritance.may_run_missing_method(
+      DexMethod::get_method("LI;.m:()V")));
+  EXPECT_FALSE(missing_inheritance.may_run_missing_method(
+      DexMethod::get_method("LJ;.m:()V")));
+  EXPECT_FALSE(mog::Graph().missing_inheritance().may_run_missing_method(
+      DexMethod::get_method("LI;.m:()V")));
 }

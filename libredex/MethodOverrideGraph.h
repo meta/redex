@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "ClassUtil.h"
 #include "ConcurrentContainers.h"
 #include "DeterministicContainers.h"
 #include "DexClass.h"
@@ -27,7 +28,10 @@ using ClassHierarchy =
 /*
  * This module builds a DAG that enables us to quickly answer the following
  * question: Given a method reference, what is the set of methods that it could
- * possibly resolve to at runtime?
+ * possibly resolve to at runtime? It has nodes only for methods the input
+ * defines: a method that a class inherits from a type missing from the input
+ * is in no answer, and `Graph::missing_inheritance` says which calls may run
+ * one.
  * Relies on L10: no type missing from the input overrides a method of the app.
  * Relies on L25: an external method that the library jars leave out is not in
  * the graph. So the graph does not show that an app method overrides it, or
@@ -176,6 +180,12 @@ struct Node {
 
 class Graph {
  public:
+  // A graph without nodes, as for an empty scope.
+  Graph() : Graph(Scope{}) {}
+
+  // A graph without nodes yet for `scope`; GraphBuilder adds them.
+  explicit Graph(const Scope& scope) : m_missing_inheritance(scope) {}
+
   const Node& get_node(const DexMethod* method) const;
 
   const ConcurrentMap<const DexMethod*, Node>& nodes() const { return m_nodes; }
@@ -221,6 +231,18 @@ class Graph {
     return m_interfaces_implemented_at_runtime.insert(intf).second;
   }
 
+  // Which calls may run a method that a class of the graph's scope inherits
+  // from a type missing from the input. The graph has no node for such a
+  // method, so no query of the graph returns it. A caller that takes the
+  // methods the graph links to a call as all the call may run first asks
+  // `may_run_missing_method` of the call's method reference, or of the
+  // method, and on true treats the call as a call to unknown code. A caller
+  // that renames a virtual method, changes its signature or devirtualizes it
+  // asks too, and on true leaves the method as it is.
+  const klass::MissingInheritance& missing_inheritance() const {
+    return m_missing_inheritance;
+  }
+
  private:
   static const Node& get_empty_node() {
     static const Node empty_node;
@@ -229,6 +251,7 @@ class Graph {
   ConcurrentMap<const DexMethod*, Node> m_nodes;
   bool m_has_miranda{false};
   UnorderedSet<const DexType*> m_interfaces_implemented_at_runtime;
+  klass::MissingInheritance m_missing_inheritance;
 };
 
 bool all_overriding_methods(const Graph& graph,

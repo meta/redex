@@ -19,6 +19,7 @@
 #include "DexAsm.h"
 #include "DexClass.h"
 #include "DexStore.h"
+#include "DexStructure.h"
 #include "DexUtil.h"
 #include "IRAssembler.h"
 #include "IRCode.h"
@@ -1258,4 +1259,40 @@ TEST_F(InstructionSequenceOutlinerTest, UnreachableValueIsNeverPassed) {
   // The stores on either side of the copy are still outlined, so the fixture
   // presents outlinable code.
   EXPECT_GT(outlined_calls, 0u);
+}
+
+namespace {
+
+// Records the refs reserved for later passes when it runs.
+class ReservedRefsProbe : public Pass {
+ public:
+  explicit ReservedRefsProbe(const std::string& name) : Pass(name) {}
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    reserved = mgr.get_reserved_refs();
+  }
+  ReserveRefsInfo reserved;
+};
+
+} // namespace
+
+// `reserved_mrefs` and `reserved_trefs` are held for the passes before the
+// outliner and released when it first runs, also when the same pass runs twice.
+TEST_F(InstructionSequenceOutlinerTest, reservesRefsUntilItRuns) {
+  auto* before = new ReservedRefsProbe("Before");
+  auto* between = new ReservedRefsProbe("Between");
+  auto* after = new ReservedRefsProbe("After");
+  auto* outliner = new InstructionSequenceOutliner();
+  Json::Value json(Json::objectValue);
+  json["reserved_mrefs"] = 100;
+  json["reserved_trefs"] = 10;
+  outliner->parse_config(JsonWrapper(json));
+  create();
+  run_passes({before, outliner, between, outliner, after}, m_classes,
+             /* type_check */ true);
+  EXPECT_EQ(before->reserved.mrefs, 100u);
+  EXPECT_EQ(before->reserved.trefs, 10u);
+  for (const auto* probe : {between, after}) {
+    EXPECT_EQ(probe->reserved.mrefs, 0u);
+    EXPECT_EQ(probe->reserved.trefs, 0u);
+  }
 }

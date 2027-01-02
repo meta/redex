@@ -3337,6 +3337,16 @@ void InstructionSequenceOutliner::bind_config() {
        m_config.savings_threshold,
        "Minimum number of code units saved before a particular code sequence "
        "is outlined anywhere");
+  bind("reserved_mrefs", m_config.reserved_mrefs, m_config.reserved_mrefs,
+       "Method refs reserved in every dex until this pass first runs, so that "
+       "the passes that lay out the dexes leave them free. Each method that "
+       "outlining creates or reuses in a dex takes one, and the pass stops "
+       "outlining a dex that has none left.");
+  bind("reserved_trefs", m_config.reserved_trefs, m_config.reserved_trefs,
+       "Type refs reserved in every dex until this pass first runs, so that "
+       "the passes that lay out the dexes leave them free. A method that "
+       "outlining creates or reuses in a dex takes one for each type in its "
+       "signature and for its class that the dex does not refer to yet.");
   bind("outline_from_primary_dex", m_config.outline_from_primary_dex,
        m_config.outline_from_primary_dex,
        "Whether to outline from primary dex");
@@ -3366,9 +3376,26 @@ void InstructionSequenceOutliner::bind_config() {
       });
 }
 
+void InstructionSequenceOutliner::eval_pass(DexStoresVector&,
+                                            ConfigFiles&,
+                                            PassManager& mgr) {
+  if (m_reserved_refs_handle) {
+    return;
+  }
+  m_reserved_refs_handle =
+      mgr.reserve_refs(name(),
+                       ReserveRefsInfo(/* frefs */ 0,
+                                       /* trefs */ m_config.reserved_trefs,
+                                       /* mrefs */ m_config.reserved_mrefs));
+}
+
 void InstructionSequenceOutliner::run_pass(DexStoresVector& stores,
                                            ConfigFiles& config,
                                            PassManager& mgr) {
+  if (m_reserved_refs_handle) {
+    mgr.release_reserved_refs(*m_reserved_refs_handle);
+    m_reserved_refs_handle = std::nullopt;
+  }
   int32_t min_sdk = mgr.get_redex_options().min_sdk;
   mgr.incr_metric("min_sdk", min_sdk);
   TRACE(ISO, 2, "[invoke sequence outliner] min_sdk: %d", min_sdk);

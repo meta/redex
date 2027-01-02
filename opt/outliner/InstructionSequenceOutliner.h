@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include <optional>
+
 #include "DeterministicContainers.h"
 #include "OutliningProfileGuidance.h"
 #include "Pass.h"
+#include "PassManager.h"
 
 namespace outliner {
 
@@ -22,6 +25,13 @@ struct Config {
   size_t max_outlined_methods_per_class{100};
   size_t savings_threshold{10};
   bool outline_from_primary_dex{false};
+  // Method and type refs reserved in every dex until this pass first runs, so
+  // that the passes that lay out the dexes leave them free. Each method that
+  // outlining creates or reuses in a dex takes a method ref, and a type ref for
+  // each type in its signature and for its class that the dex does not refer to
+  // yet. Outlining never adds a field ref to a dex.
+  size_t reserved_mrefs{0};
+  size_t reserved_trefs{0};
   bool full_dbg_positions{false};
   bool debug_make_crashing{false};
   ProfileGuidanceConfig profile_guidance;
@@ -70,6 +80,10 @@ class InstructionSequenceOutliner : public Pass {
 
   void bind_config() override;
 
+  void eval_pass(DexStoresVector& stores,
+                 ConfigFiles& config,
+                 PassManager& mgr) override;
+
   void run_pass(DexStoresVector& stores,
                 ConfigFiles& config,
                 PassManager& mgr) override;
@@ -77,4 +91,6 @@ class InstructionSequenceOutliner : public Pass {
  private:
   outliner::Config m_config;
   size_t m_iteration{0};
+  // Held from the first `eval_pass` to the first `run_pass`.
+  std::optional<ReserveRefsInfoHandle> m_reserved_refs_handle;
 };

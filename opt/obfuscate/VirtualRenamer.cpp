@@ -223,6 +223,8 @@ int VirtualRenamer::rename_scope(const virtual_scope::VirtualScope* scope,
 /**
  * A name is usable if it does not collide with an existing
  * one in the def and ref space.
+ * Relies on L25: an external method that the library jars leave out does not
+ * count, so the renamed method may start overriding it.
  */
 bool VirtualRenamer::usable_name(
     const DexString* name, const virtual_scope::VirtualScope* scope) const {
@@ -373,8 +375,8 @@ int VirtualRenamer::rename_virtual_scopes(const DexType* type, int& seed) {
   auto* const cls = type_class(type);
   TRACE(OBFUSCATE, 5, "Attempting to rename %s", SHOW(type));
   // object or external classes are not renamable, move
-  // to the children. Relies on L25: a framework method the SDK does not
-  // declare starts no scope, so a method of this class that overrides only
+  // to the children. Relies on L25: an external method that the library jars
+  // leave out starts no scope, so a method of this class that overrides only
   // such a method starts its own scope here and may be renamed.
   if (cls != nullptr && !cls->is_external()) {
     auto scopes_copy = vscopes.at(type);

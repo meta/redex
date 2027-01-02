@@ -136,6 +136,8 @@ DexMethod* find_default_method(const virtual_scope::VirtualScope& intf_scope,
  * every dex version allows.
  * vscopes.find(meth) finds the scope whether it is rooted at `type` or at a
  * superclass that implements the interface without defining the method.
+ * Relies on L25: a default method that the library jars leave out of an
+ * external interface is not returned.
  */
 std::vector<const DexMethod*> get_overridden_default_methods(
     const DexType* type, const virtual_scope::VirtualScopes& vscopes) {
@@ -1175,7 +1177,9 @@ void ModelBuilder::collect_methods() {
           continue;
         }
 
-        // non virtual methods
+        // non virtual methods. Relies on L25, as is_effectively_final() says:
+        // the merged class gets no dispatch for them, even when one overrides
+        // an external method that the library jars leave out.
         if (virt_scope->is_effectively_final()) {
           const auto* meth = virt_scope->top_def();
           TRACE(CLMG,

@@ -450,6 +450,9 @@ void gather_true_virtual_methods(
       if (root(method)) {
         add_other_call_site(method);
       } else {
+        // Relies on L25: an external method that the library jars leave out is
+        // not among these, so library calls through it do not count as other
+        // call sites.
         const auto& overridden_methods = mog::get_overridden_methods(
             method_override_graph, method, /* include_interfaces */ true);
         for (const auto* overridden_method :
@@ -855,6 +858,9 @@ void run_inliner(
   std::unique_ptr<const InsertOnlyConcurrentSet<DexMethod*>> non_virtual;
   if (inliner_config.virtual_inline) {
     method_override_graph = mog::build_graph(scope);
+    // Relies on L25: these include a non-abstract method that overrides only an
+    // external method that the library jars leave out, if nothing overrides it.
+    // It may be deleted when inlining removes the app's last call of it.
     non_virtual = std::make_unique<const InsertOnlyConcurrentSet<DexMethod*>>(
         mog::get_non_true_virtuals(*method_override_graph, scope));
   }

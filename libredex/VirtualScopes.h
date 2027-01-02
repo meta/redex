@@ -62,6 +62,8 @@ class VirtualScope {
   // devirtualizable: the scope has one member, is rooted at an internal class,
   // implements no interface and is not escaped.
   // Relies on L10: no missing type overrides it.
+  // Relies on L25: an external method that the library jars leave out is not in
+  // the scope, although the method may override it on the device.
   bool is_effectively_final() const { return m_non_virtual; }
 
   // True if any member method may escape -- its class (or an ancestor /

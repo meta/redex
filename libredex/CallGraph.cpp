@@ -96,6 +96,8 @@ RootAndDynamic SingleCalleeStrategy::get_roots() const {
   // annotation holds the handle, are roots, like methods called from classes
   // that are not part of the app.
   const auto method_handle_pins = method::gather_method_handle_pins(m_scope);
+  // Relies on L25, as BuildStrategy says: overriding an external method that
+  // the library jars leave out does not make a method definitely virtual.
   walk::code(m_scope, [&](DexMethod* method, IRCode& /* code */) {
     if (is_definitely_virtual(method) || root(method) ||
         method_handle_pins.is_callee(method) || method::is_clinit(method) ||
@@ -264,8 +266,8 @@ RootAndDynamic MultipleCalleeBaseStrategy::get_roots() const {
       add_root_method_overrides(overriding_method);
     }
   });
-  // Gather methods that override or implement external or native methods
-  // as well.
+  // Gather methods that override or implement external methods as well. Relies
+  // on L25, as BuildStrategy says.
   for (const auto& pair : UnorderedIterable(m_method_override_graph.nodes())) {
     const auto* method = pair.first;
     if (method->is_external()) {
@@ -381,7 +383,8 @@ RootAndDynamic CompleteCallGraphStrategy::get_roots() const {
       add_root_method_overrides(overriding_method);
     }
   });
-  // Gather methods that override or implement external methods
+  // Gather methods that override or implement external methods. Relies on L25,
+  // as BuildStrategy says.
   for (const auto& pair : UnorderedIterable(m_method_override_graph.nodes())) {
     const auto* method = pair.first;
     if (method->is_external()) {

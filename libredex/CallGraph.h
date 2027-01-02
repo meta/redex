@@ -77,6 +77,11 @@ struct RootAndDynamic {
  * get_callsites() on each returned method recursively until the graph is fully
  * mapped out. One can think of the BuildStrategy as implicitly encoding the
  * graph structure, with the Graph constructor reifying it.
+ *
+ * Relies on L25: overriding an external method that the library jars leave out
+ * does not make an app method a root. Unless something else does, the graph
+ * shows only the app's own calls of the method, if any, although library code
+ * may call it too.
  */
 class BuildStrategy {
  public:

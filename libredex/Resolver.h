@@ -795,6 +795,9 @@ DexMethod* find_top_intf_impl(const DexClass* cls,
  * Method references are assumed to be resolved to their definitions, so
  * references with the new signature elsewhere do not count. One on the class
  * of `method` does: `DexMethodRef::change` cannot take its key.
+ *
+ * Relies on L25: an external method that the library jars leave out does not
+ * count, so `method` may start overriding it.
  */
 bool has_signature_collision(const SubtypeMaps& subtype_maps,
                              const DexMethod* method,

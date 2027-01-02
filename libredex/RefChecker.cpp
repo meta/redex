@@ -151,6 +151,8 @@ bool RefChecker::check_class(
     if (!check_method_and_code(method)) {
       return false;
     }
+    // Relies on L25: overriding an external method that the library jars leave
+    // out does not make this check fail.
     if (mog && method->is_virtual()) {
       if (method_override_graph::any_overridden_methods(
               *mog, method,

@@ -68,7 +68,8 @@ struct Stats {
  * }
  * becomes one `public int m()` in Base, which casts its receiver to I before
  * passing it on. A subclass of Base that does not implement I gains a method
- * that no existing call can reach.
+ * that no existing call can reach, except library calls of an external method
+ * that the library jars leave out (relies on L25).
  *
  * Folds the copies' source blocks and method profile stats into the lifted
  * method. A lift is skipped when it would add more than

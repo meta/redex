@@ -340,6 +340,8 @@ Stats lift(const DexStoresVector& stores,
       reject(Rejection::kUnknownAncestor);
       continue;
     }
+    // Relies on L25: an external method that the library jars leave out does
+    // not count, so `target` and its other subclasses may start overriding it.
     if (resolve_method(type_class(target->get_super_class()), name, proto,
                        MethodSearch::Any) != nullptr) {
       reject(Rejection::kAncestorDeclaresMethod);

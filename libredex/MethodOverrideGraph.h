@@ -29,6 +29,9 @@ using ClassHierarchy =
  * question: Given a method reference, what is the set of methods that it could
  * possibly resolve to at runtime?
  * Relies on L10: no type missing from the input overrides a method of the app.
+ * Relies on L25: an external method that the library jars leave out is not in
+ * the graph. So the graph does not show that an app method overrides it, or
+ * that library code may call the app method.
  */
 namespace method_override_graph {
 

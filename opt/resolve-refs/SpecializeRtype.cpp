@@ -392,6 +392,8 @@ void RtypeSpecialization::specialize_rtypes(const Scope& scope,
         auto* meth = pair.first;
         const auto* better_rtype = const_cast<DexType*>(pair.second);
 
+        // Relies on L25: overriding an external method that the library jars
+        // leave out does not stop a method from getting another return type.
         if (!meth->is_virtual()) {
           // Simple direct methods. Fall through to 2nd step.
         } else if (!method_override_graph::is_true_virtual(*override_graph,

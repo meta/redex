@@ -301,8 +301,8 @@ void RootSetMarker::record_is_seed(Seed* seed) {
 
 /*
  * Mark as seeds all methods that override or implement an external method.
- * Relies on L25: a method that overrides only a framework method the SDK does
- * not declare overrides no external method, so it is not seeded here.
+ * Relies on L25: an external method that the library jars leave out is not in
+ * the override graph, so overriding it does not make a method a seed.
  */
 void RootSetMarker::mark_external_method_overriders() {
   UnorderedSet<const DexMethod*> visited;
@@ -1712,6 +1712,9 @@ void TransitiveClosureMarkerWorker::implementation_method(
   always_assert(method->is_virtual());
   always_assert(!is_abstract(method));
 
+  // Relies on L25: an external method that the library jars leave out is not
+  // among the overridden methods, so overriding it does not make `method`
+  // callable.
   auto is_unconditionally_instance_callable = [](const DexMethod* m) {
     return root(m) || m->is_external() || m->rstate.no_optimizations();
   };

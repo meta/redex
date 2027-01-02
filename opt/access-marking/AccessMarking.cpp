@@ -119,6 +119,8 @@ ConcurrentSet<DexMethod*> find_private_methods(
             candidates.insert(m);
           }
         }
+        // Relies on L25: overriding an external method that the library jars
+        // leave out does not stop a method from becoming private.
         for (auto* m : cls->get_vmethods()) {
           if (!is_excluded(m) &&
               !method_override_graph::is_true_virtual(override_graph, m)) {

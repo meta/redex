@@ -151,8 +151,6 @@ void UnreachableLoweringPass::run_pass(DexStoresVector& stores,
                                        ConfigFiles& conf,
                                        PassManager& mgr) {
   always_assert(m_reserved_refs_handle);
-  mgr.release_reserved_refs(*m_reserved_refs_handle);
-  m_reserved_refs_handle = std::nullopt;
 
   const auto scope = build_class_scope(stores);
   // Like other code-shape optimizations, not under instrumentation.
@@ -168,6 +166,11 @@ void UnreachableLoweringPass::run_pass(DexStoresVector& stores,
                conf.get_method_profiles()),
            mgr);
   }
+
+  // Held until here, so that the typing above leaves room for the refs that the
+  // lowering below adds.
+  mgr.release_reserved_refs(*m_reserved_refs_handle);
+  m_reserved_refs_handle = std::nullopt;
 
   std::atomic<size_t> unreachable_instructions{0};
   std::atomic<size_t> unreachable_methods{0};

@@ -8,14 +8,22 @@
 #include <atomic>
 #include <gtest/gtest.h>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <string>
 
 #include "SplitHugeSwitchPass.h"
 
+#include "ConfigFiles.h"
 #include "Creators.h"
 #include "DexClass.h"
+#include "DexLimits.h"
+#include "DexStore.h"
+#include "DexStructure.h"
 #include "IRAssembler.h"
+#include "InterDexPassMetrics.h"
 #include "MethodProfiles.h"
+#include "PassManager.h"
 #include "RedexTest.h"
 #include "Show.h"
 
@@ -477,4 +485,102 @@ TEST_F(SplitHugeSwitchTest, NoOptimizationsNotSplit) {
   auto expected = assembler::ircode_from_string(SRC);
   EXPECT_EQ(assembler::to_string(m->get_code()),
             assembler::to_string(expected.get()));
+}
+
+namespace {
+
+// Reserves method refs until it runs, like a pass that adds references after
+// the dexes are formed.
+class ReservingPass : public Pass {
+ public:
+  explicit ReservingPass(size_t mrefs)
+      : Pass("ReservingPass"), m_mrefs(mrefs) {}
+
+  void eval_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    m_handle = mgr.reserve_refs(name(), ReserveRefsInfo(0, 0, m_mrefs));
+  }
+
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    mgr.release_reserved_refs(*m_handle);
+  }
+
+ private:
+  size_t m_mrefs;
+  std::optional<ReserveRefsInfoHandle> m_handle;
+};
+
+// Stands in for an InterDexPass whose `reserved_mrefs` option is
+// `configured_mrefs`, without repacking the dexes.
+class FakeInterDexPass : public Pass {
+ public:
+  explicit FakeInterDexPass(size_t configured_mrefs)
+      : Pass("InterDexPass"), m_configured_mrefs(configured_mrefs) {}
+
+  void run_pass(DexStoresVector&, ConfigFiles&, PassManager& mgr) override {
+    mgr.set_metric(interdex::METRIC_RESERVED_MREFS, m_configured_mrefs);
+  }
+
+ private:
+  size_t m_configured_mrefs;
+};
+
+// Runs an InterDexPass configured to reserve `configured_mrefs`,
+// SplitHugeSwitchPass, and then a pass reserving `later_mrefs`, on a dex with
+// exactly the one free method ref that splitting SRC needs, and returns how
+// many methods SRC's class ends up with.
+size_t run_split_and_count_methods(size_t later_mrefs,
+                                   size_t configured_mrefs = 0) {
+  auto* m = SplitHugeSwitchTest::create("(I)V", SRC);
+
+  // The dex refers to SRC's method, the filler method and the filler's
+  // callees.
+  const size_t callees = kMaxMethodRefs - 1 - 2;
+  std::ostringstream filler_code;
+  filler_code << "(";
+  for (size_t i = 0; i < callees; i++) {
+    filler_code << "(invoke-static () \"LCallee;.m" << i << ":()V\")";
+  }
+  filler_code << "(return-void))";
+  ClassCreator filler_creator(DexType::make_type("LFiller;"));
+  filler_creator.set_super(type::java_lang_Object());
+  filler_creator.add_method(
+      DexMethod::make_method("LFiller;.fill:()V")
+          ->make_concrete(ACC_PUBLIC | ACC_STATIC,
+                          assembler::ircode_from_string(filler_code.str()),
+                          false));
+  auto* filler = filler_creator.create();
+
+  Json::Value json(Json::objectValue);
+  json["SplitHugeSwitchPass"]["method_size"] = 30;
+  json["SplitHugeSwitchPass"]["switch_size"] = 0;
+  json["SplitHugeSwitchPass"]["hotness_threshold"] = 0.0;
+  ConfigFiles config(json);
+  config.parse_global_config();
+  FakeInterDexPass interdex(configured_mrefs);
+  SplitHugeSwitchPass pass;
+  ReservingPass later(later_mrefs);
+  PassManager manager({&interdex, &pass, &later}, config);
+  DexStore store("classes");
+  store.add_classes({type_class(m->get_class()), filler});
+  std::vector<DexStore> stores;
+  stores.emplace_back(std::move(store));
+  manager.run_passes(stores, config);
+  return type_class(m->get_class())->get_all_methods().size();
+}
+
+} // namespace
+
+TEST_F(SplitHugeSwitchTest, UsesFreeMethodRef) {
+  EXPECT_EQ(run_split_and_count_methods(/* later_mrefs */ 0), 2);
+}
+
+TEST_F(SplitHugeSwitchTest, LeavesMethodRefReservedByLaterPass) {
+  EXPECT_EQ(run_split_and_count_methods(/* later_mrefs */ 1), 1);
+}
+
+// The dex has less room than InterDex's option asks for, so nothing is split.
+TEST_F(SplitHugeSwitchTest, LeavesMethodRefsReservedByInterDexOption) {
+  EXPECT_EQ(run_split_and_count_methods(/* later_mrefs */ 0,
+                                        /* configured_mrefs */ 2),
+            1);
 }

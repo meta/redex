@@ -1495,6 +1495,36 @@ TEST_F(TypedNonReturningMethodsTest, stub_needs_method_ref_room) {
   }
 }
 
+TEST_F(TypedNonReturningMethodsTest, leaves_method_ref_for_lowering) {
+  // The dex has one free method reference. The callers need it for the lowered
+  // `unreachable`, so the method gets no stub.
+  start_new_dex();
+  auto* fail = add_failures_class()->get_dmethods().front();
+  add_callers(20);
+  add_class("LBlocked;", type::java_lang_Object(),
+            {{"LBlocked;.call:()V", ACC_PUBLIC | ACC_STATIC, CALLER_CODE}})
+      ->get_dmethods()
+      .front()
+      ->rstate.set_no_optimizations();
+  // The filler method itself takes one more reference.
+  const size_t fillers = kMaxMethodRefs - 1 - count_method_refs(1) - 1;
+  std::string filler_code = "(";
+  for (size_t i = 0; i < fillers; ++i) {
+    filler_code +=
+        "(invoke-static () \"LElse;.m" + std::to_string(i) + ":()V\")";
+  }
+  filler_code += "(return-void))";
+  add_class("LFiller;", type::java_lang_Object(),
+            {{"LFiller;.fill:()V", ACC_PUBLIC | ACC_STATIC, filler_code}});
+  ASSERT_EQ(count_method_refs(1), kMaxMethodRefs - 1);
+
+  run_pass(/* enabled */ true);
+
+  expect_unchanged(fail, 20);
+  EXPECT_EQ(metric("typed_nonreturning_method_stubs"), 0);
+  EXPECT_EQ(count_method_refs(1), kMaxMethodRefs);
+}
+
 TEST_F(TypedNonReturningMethodsTest, method_ref_room_per_dex) {
   // Only dexes that gain a method reference need room: the defining dex and a
   // dex that holds both kinds of references, not a dex whose only reference
